@@ -7,6 +7,7 @@ mod config;
 mod http;
 mod persistent;
 mod progression;
+mod progression_aggregates;
 pub mod reference;
 mod showcase;
 mod storage;
@@ -34,13 +35,18 @@ pub fn log_json(value: &serde_json::Value) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    if let Err(error) = serve().await {
+fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
+    {
+        std::process::exit(progression_aggregates::run_cli());
+    }
+    if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
     }
 }
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;

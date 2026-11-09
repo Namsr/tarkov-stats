@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync, fork } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync, renameSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initializeSeasonalSchema } from '../lib/seasonal/storage.ts';
@@ -10,6 +10,7 @@ import { refreshSqliteProgressionAggregates } from '../lib/seasonal/daily-aggreg
 import { materializeSqlitePopulationSnapshot } from '../lib/seasonal/progression-db.ts';
 import { buildProgressionMetricSeries } from '../lib/seasonal/progression.ts';
 import { retrySqliteBusy } from '../lib/sqlite-busy-retry.ts';
+import { rustBackendBinary } from './fixtures/rust-seasonal-http.mjs';
 
 function seed(db, mode='regular', cycle='persistent') {
   initializeSeasonalSchema(db);
@@ -357,4 +358,103 @@ for(const phase of ['aggregate','population']) test(`${phase}: a later completed
     assert.deepEqual(payload(db),newer);
     assertNoStage(db);
   } finally {writer?.close();db.close();rmSync(directory,{recursive:true,force:true});}
+});
+
+const rustAggregateBinary = rustBackendBinary();
+test('native daily aggregates match the TS rows and the resulting population publication', {
+  skip: !process.env.RUST_BACKEND_BIN && !existsSync(rustAggregateBinary) && 'build the Rust backend to run the SQLite oracle',
+}, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'progression-rust-aggregates-'));
+  const nativeFile = join(directory, 'rust.db');
+  const expected = new DatabaseSync(join(directory, 'ts.db'));
+  const actual = new DatabaseSync(nativeFile);
+  const scopes = [['regular', 'persistent'], ['pve', 'persistent'], ['seasonal', 'cycle with spaces']];
+  const aggregateRows = db => db.prepare('SELECT * FROM daily_aggregates ORDER BY mode,cycle_id,kind,dimension,bucket_min,local_date').all();
+  const generations = db => db.prepare('SELECT * FROM progression_materializations ORDER BY mode,cycle_id').all();
+  const native = (mode, cycle, bucket) => JSON.parse(execFileSync(rustAggregateBinary,
+    ['refresh-progression-aggregates', nativeFile, mode, cycle, ...(bucket === undefined ? [] : [String(bucket)])],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, windowsHide: true }));
+  const refresh = (mode, cycle, bucket) => {
+    const started = Date.now();
+    const reference = refreshSqliteProgressionAggregates(expected, mode, cycle, bucket);
+    assert.deepEqual(native(mode, cycle, bucket), reference);
+    assert.deepEqual(aggregateRows(actual), aggregateRows(expected), 'all aggregate scopes and buckets');
+    assert.deepEqual(scores(actual), scores(expected), 'all interval scores and versions');
+    const compareGeneration = ({ materialized_at, ...row }) => row;
+    assert.deepEqual(generations(actual).map(compareGeneration), generations(expected).map(compareGeneration));
+    const { materialized_at } = actual.prepare(`SELECT materialized_at FROM progression_materializations
+      WHERE mode = ? AND cycle_id = ?`).get(mode, cycle);
+    assert.ok(materialized_at >= started && materialized_at <= Date.now());
+  };
+  try {
+    for (const db of [expected, actual]) {
+      db.exec('PRAGMA journal_mode=WAL');
+      for (const [mode, cycle] of scopes) seed(db, mode, cycle);
+      db.exec(`UPDATE player_profiles SET confirmed_banned = 1 WHERE aid % 23 = 0;
+        UPDATE progression_snapshots SET
+          pmc_raids = CASE WHEN aid % 19 = 0 THEN 0 WHEN aid % 2 = 0 AND profile_updated_at > 1
+            THEN pmc_raids + 10 ELSE pmc_raids END,
+          local_date = CASE WHEN aid % 2 = 0 THEN '2026-10-20' ELSE local_date END,
+          stats_json = CASE aid % 6
+            WHEN 0 THEN '{}'
+            WHEN 1 THEN json_object('pmcKdRatio', (aid % 17 + profile_updated_at) / 4.0, 'pvpStatsKnown', 1)
+            WHEN 2 THEN json_object('pmcKdRatio', 999, 'pvpStatsKnown', 0)
+            WHEN 3 THEN json_object('pmcKilledPmc', 0)
+            WHEN 4 THEN json_object('pmcKilledPmc', 10 - profile_updated_at)
+            ELSE json_object('pmcKilledPmc', profile_updated_at) END;
+        UPDATE progression_intervals SET
+          ended_at = CASE WHEN aid % 13 = 0 THEN 2 ELSE ended_at END,
+          elapsed_days = 0.125 + aid % 7 / 3.0,
+          local_date = CASE WHEN aid % 7 = 0 THEN '2026-10-23' ELSE local_date END,
+          pmc_deaths = aid % 5,
+          pmc_raids = CASE WHEN aid % 11 = 0 THEN 0 ELSE pmc_raids END,
+          status = CASE aid % 17 WHEN 0 THEN 'reset' WHEN 1 THEN 'schema_anomaly' ELSE status END,
+          confidence = 1.0 / (aid % 19 + 1), tempo_score = -1, form_score = -1, score_sample_n = 99, score_version = 0;`);
+    }
+    for (const [mode, cycle] of scopes) {
+      refresh(mode, cycle);
+      const now = 100;
+      assert.deepEqual(materializeSqlitePopulationSnapshot(actual, mode, cycle, now),
+        materializeSqlitePopulationSnapshot(expected, mode, cycle, now));
+      for (const table of ['progression_population_current', 'progression_population_generations', 'progression_population_chunks']) {
+        assert.deepEqual(actual.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+          expected.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(), table);
+      }
+    }
+    for (const db of [expected, actual]) db.exec(`UPDATE progression_intervals SET experience = 999999
+      WHERE mode = 'regular' AND aid = 2;
+      UPDATE progression_snapshots SET local_date = '2026-10-24'
+        WHERE mode = 'regular' AND aid = 2 AND pmc_raids > 10;
+      INSERT INTO daily_aggregates VALUES ('pve', 'persistent', '2026-10-20', 'cumulative', 'pmc_raids', -10, 0, 0, 0, 0, 1, 1, 1, 1);
+      CREATE TABLE writes (kind TEXT);
+      CREATE TRIGGER track_aggregate_update AFTER UPDATE ON daily_aggregates BEGIN INSERT INTO writes VALUES (NEW.kind); END;
+      CREATE TRIGGER track_aggregate_insert AFTER INSERT ON daily_aggregates BEGIN INSERT INTO writes VALUES (NEW.kind); END;
+      CREATE TRIGGER track_aggregate_delete AFTER DELETE ON daily_aggregates BEGIN INSERT INTO writes VALUES (OLD.kind); END;`);
+    refresh(...scopes[0], 20);
+    refresh(...scopes[1], 0);
+    actual.exec('DELETE FROM writes');
+    refresh(...scopes[2]);
+    assert.deepEqual(actual.prepare('SELECT * FROM writes').all(), [], 'unchanged aggregates keep their rows');
+
+    const content = () => [aggregateRows(actual), scores(actual), generations(actual)];
+    const before = content();
+    actual.exec(`UPDATE progression_snapshots SET experience = experience + 100 WHERE mode = 'pve';
+      CREATE TRIGGER reject_aggregate BEFORE UPDATE ON daily_aggregates WHEN OLD.mode = 'pve'
+      BEGIN SELECT RAISE(ABORT, 'reject aggregate'); END;`);
+    assert.throws(() => native(...scopes[1]), /reject aggregate/);
+    assert.deepEqual(content(), before, 'a failing write rolls back the generation and all staged results');
+    actual.exec('DROP TRIGGER reject_aggregate; BEGIN IMMEDIATE');
+    try {
+      assert.throws(() => native(...scopes[1]), error => error.status === 75, 'busy writer is retryable');
+      assert.deepEqual(content(), before);
+    } finally {
+      actual.exec('ROLLBACK');
+    }
+    expected.exec("UPDATE progression_snapshots SET experience = experience + 100 WHERE mode = 'pve'");
+    refresh(...scopes[1]);
+  } finally {
+    actual.close();
+    expected.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

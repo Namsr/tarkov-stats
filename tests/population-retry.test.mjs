@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
 import { materializeDueAchievementBaselines, materializeDuePopulations, retryIntervalMs } from "../scripts/materialize-progression-population.mjs";
@@ -177,4 +183,42 @@ test("population publisher repairs malformed payloads and future timestamps with
     assert.deepEqual(repaired.errors, []);
     assert.deepEqual(repaired.published.map(({ mode }) => mode), ["regular"]);
   } finally { db.close(); }
+});
+
+test("scheduled Rust refresh preserves SIGTERM status and waits for its child", { skip: process.platform === "win32" }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "progression-refresh-stop-"));
+  const marker = join(directory, "refresh-state");
+  writeFileSync(join(directory, "refresh-progression-aggregates"), `
+    const { writeFileSync } = require("node:fs");
+    process.once("SIGTERM", () => setTimeout(() => {
+      writeFileSync(process.env.REFRESH_TEST_MARKER, "closed");
+      process.exit(0);
+    }, 50));
+    writeFileSync(process.env.REFRESH_TEST_MARKER, "running");
+    setTimeout(() => process.exit(1), 15000);
+  `);
+  const worker = spawn(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+    resolve("scripts/materialize-progression-population.mjs")], {
+    cwd: directory, stdio: "ignore",
+    env: {
+      ...process.env, PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+      SQLITE_PATH: join(directory, "players.db"), SEASONAL_ENABLED: "false",
+      PROGRESSION_MATERIALIZE_ONCE: "true", RUST_PROGRESSION_AGGREGATES_ENABLED: "true",
+      RUST_API_BIN: process.execPath, REFRESH_TEST_MARKER: marker,
+    },
+  });
+  const closed = once(worker, "close");
+  try {
+    const deadline = Date.now() + 10_000;
+    const state = () => existsSync(marker) ? readFileSync(marker, "utf8") : "";
+    while (state() !== "running" && worker.exitCode == null && Date.now() < deadline) await delay(25);
+    assert.equal(state(), "running");
+    worker.kill("SIGTERM");
+    assert.deepEqual(await closed, [143, null]);
+    assert.equal(readFileSync(marker, "utf8"), "closed");
+  } finally {
+    if (worker.exitCode == null && worker.signalCode == null) worker.kill("SIGKILL");
+    await closed;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
