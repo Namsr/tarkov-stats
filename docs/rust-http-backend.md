@@ -120,6 +120,27 @@ and the candidate must carry the compatible capability label. Deployment health
 checks verify Next and the selected Rust listener; a healthy Next port alone is
 insufficient. Later compatible image updates retain the selected mode.
 
+## Published leaderboard pages
+
+`LEADERBOARD_API_UPSTREAM=web:3001` selects the Rust reader for the exact
+`GET /api/leaderboard` path when the query has no decoded `aid` key. The default
+`web:3000` keeps Next as the reader. Subject and rank requests, other methods
+and trailing-slash redirects continue through Next. Rust reads the existing
+publication and live player and Seasonal exclusions using read-only SQLite.
+The publication writer and its database schema stay with the existing jobs.
+
+Use the same coordinated web and Caddy recreation for this selector. With
+native routing enabled, the running rollback image and a candidate must carry
+`org.tarkovstats.rust-leaderboard-reads=v1`. Validate the HTTP differential
+test, proxy matcher and representative Linux traffic before switching.
+
+To move subject and rank reads later, first port the source-row decoders and
+candidate calculation with fixtures for each mode, then verify the on-demand
+overlay against the published formula, fingerprint, metric version, exclusions
+and generation. Compare rank, top and neighboring rows against Next on stale,
+new and excluded subjects before widening routing. Move the offline writer
+only once full and incremental publications match under the same inputs.
+
 ## Official implementation references
 
 [Axum HTTP serving](https://docs.rs/axum/latest/axum/serve/struct.Serve.html),

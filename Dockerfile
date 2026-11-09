@@ -58,6 +58,7 @@ ARG SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.revision=$SOURCE_REVISION
 LABEL org.tarkovstats.rust-http="seasonal-v1"
 LABEL org.tarkovstats.rust-home-showcase="v1"
+LABEL org.tarkovstats.rust-leaderboard-reads="v1"
 LABEL org.tarkovstats.rust-arena-ui="v1"
 WORKDIR /app
 ENV NODE_ENV=production
