@@ -4,6 +4,7 @@ mod cache;
 mod compute;
 mod config;
 mod http;
+mod leaderboard;
 mod showcase;
 mod storage;
 mod ui;
@@ -60,6 +61,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         storage,
     });
     let app = Router::new()
+        .route(
+            "/api/leaderboard",
+            get(leaderboard::get)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/leaderboard/", any(http::trailing))
         .route(
             "/api/axis-league/statistics",
             get(axis_stats::get)

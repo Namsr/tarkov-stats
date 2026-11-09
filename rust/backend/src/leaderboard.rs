@@ -1,0 +1,499 @@
+use axum::{
+    Json,
+    extract::RawQuery,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    env,
+    sync::{OnceLock, mpsc},
+};
+
+#[derive(Clone)]
+struct Scope {
+    scope: String,
+    mode: String,
+    arena: Option<String>,
+    cycle: Option<String>,
+    primary: &'static str,
+    minimum: i64,
+    cutoff: i64,
+    arp: Option<String>,
+    confirmed: bool,
+}
+fn int_env(name: &str, default: i64) -> Result<i64, String> {
+    match env::var(name) {
+        Err(_) => Ok(default),
+        Ok(s) if s.is_empty() => Ok(default),
+        Ok(s) => {
+            let value = crate::config::trim(&s);
+            let n = if value.is_empty() {
+                0.0
+            } else if let Some((radix, digits)) = [("0x", 16), ("0b", 2), ("0o", 8)]
+                .into_iter()
+                .find_map(|(prefix, radix)| {
+                    value
+                        .strip_prefix(prefix)
+                        .or_else(|| value.strip_prefix(prefix.to_ascii_uppercase().as_str()))
+                        .map(|digits| (radix, digits))
+                })
+            {
+                if digits.is_empty() {
+                    return Err(format!("{name} must be a non-negative integer"));
+                }
+                digits
+                    .chars()
+                    .try_fold(0.0, |n, digit| {
+                        digit
+                            .to_digit(radix)
+                            .map(|v| n * f64::from(radix) + f64::from(v))
+                    })
+                    .ok_or_else(|| format!("{name} must be a non-negative integer"))?
+            } else {
+                value
+                    .parse::<f64>()
+                    .map_err(|_| format!("{name} must be a non-negative integer"))?
+            };
+            if !n.is_finite() || n < 0. || n.fract() != 0. || n > 9007199254740991. {
+                return Err(format!("{name} must be a non-negative integer"));
+            }
+            Ok(n as i64)
+        }
+    }
+}
+fn parse(raw: &str) -> Result<(Scope, String, bool, usize), String> {
+    let q = crate::config::query(raw);
+    let mode = q.get("mode").map(String::as_str).unwrap_or("regular");
+    if !["regular", "pve", "arena", "pvp-season"].contains(&mode) {
+        return Err("invalid mode".into());
+    }
+    let arena = if mode == "arena" {
+        let a = q
+            .get("arenaMode")
+            .map(String::as_str)
+            .unwrap_or("blastGang");
+        if ![
+            "teamFight",
+            "lastHero",
+            "checkpoint",
+            "blastGang",
+            "shootOutDuo",
+        ]
+        .contains(&a)
+        {
+            return Err("arenaMode is required only for Arena".into());
+        }
+        Some(a.to_string())
+    } else {
+        None
+    };
+    let cutoff = int_env("LEADERBOARD_ACTIVITY_CUTOFF_MS", 1763154000000)?;
+    let arena_cutoff = int_env("LEADERBOARD_ARENA_ACTIVITY_CUTOFF_MS", 1763154000000)?;
+    let regular = int_env("LEADERBOARD_REGULAR_MINIMUM_RAIDS", 6)?;
+    let pve = int_env("LEADERBOARD_PVE_MINIMUM_RAIDS", 6)?;
+    let arena_min = int_env("LEADERBOARD_ARENA_MINIMUM_MATCHES", 6)?;
+    let last_hero = int_env("LEADERBOARD_LAST_HERO_MINIMUM_MATCHES", arena_min)?;
+    let arp_id = env::var("LEADERBOARD_ARP_SEASON_ID")
+        .ok()
+        .filter(|x| !x.is_empty())
+        .unwrap_or("initial".into())
+        .trim()
+        .to_string();
+    let confirmed = arp_id == "initial"
+        || env::var("LEADERBOARD_ARP_SEASON_CONFIRMED").as_deref() == Ok("true");
+    let seasonal = crate::config::Config::from_env();
+    let seasonal_min = if seasonal.leaderboard_cycle().is_some() {
+        Some(int_env("LEADERBOARD_SEASONAL_MINIMUM_RAIDS", 6)?)
+    } else {
+        None
+    };
+    let cycle = if mode == "pvp-season" {
+        seasonal.leaderboard_cycle()
+    } else {
+        None
+    };
+    if mode == "pvp-season" && cycle.is_none() {
+        return Err("unsupported leaderboard scope".into());
+    }
+    let cycle = cycle.map(str::to_owned);
+    let requested_cycle = q.get("cycle");
+    if let Some(c) = requested_cycle {
+        if crate::config::cycle(c).as_deref() != Some(c.as_str()) {
+            return Err("invalid cycle".into());
+        }
+    }
+    if if mode == "pvp-season" {
+        requested_cycle.is_some() && requested_cycle != cycle.as_ref()
+    } else {
+        requested_cycle.is_some()
+    } {
+        return Err("cycle does not match the active leaderboard".into());
+    }
+    let sort = q.get("sort").map(String::as_str).unwrap_or("primary");
+    if !["primary", "score", "kd", "killsPerMatch", "kills", "hours"].contains(&sort) {
+        return Err("invalid sort".into());
+    }
+    // This lane is deliberately never routed requests containing an aid.
+    if q.contains_key("aid") {
+        return Err("unsupported leaderboard subject".into());
+    }
+    let dir = q.get("dir").map(String::as_str).unwrap_or("desc");
+    if dir != "asc" && dir != "desc" {
+        return Err("invalid direction".into());
+    }
+    let limit = if let Some(s) = q.get("limit") {
+        if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid limit".into());
+        }
+        s.parse::<usize>()
+            .ok()
+            .filter(|n| *n <= 500)
+            .ok_or("invalid limit")?
+    } else {
+        500
+    };
+    let blast = arena.as_deref() == Some("blastGang");
+    let (scope, primary, minimum, cutoff, arp, confirmed) = match mode {
+        "regular" => (
+            "regular".to_string(),
+            "performance",
+            regular,
+            cutoff,
+            None,
+            false,
+        ),
+        "pve" => ("pve".to_string(), "performance", pve, cutoff, None, false),
+        "arena" => (
+            if blast {
+                format!("arena:blastGang:{arp_id}")
+            } else {
+                format!("arena:{}", arena.as_deref().unwrap())
+            },
+            if blast {
+                "arp"
+            } else if arena.as_deref() == Some("lastHero") {
+                "killsPerMatch"
+            } else {
+                "performance"
+            },
+            if arena.as_deref() == Some("lastHero") {
+                last_hero
+            } else {
+                arena_min
+            },
+            arena_cutoff,
+            if blast { Some(arp_id) } else { None },
+            blast && confirmed,
+        ),
+        _ => (
+            format!("seasonal:{}", cycle.as_deref().unwrap()),
+            "performance",
+            seasonal_min.expect("enabled seasonal scope"),
+            cutoff.max(seasonal.leaderboard_starts()),
+            None,
+            false,
+        ),
+    };
+    Ok((
+        Scope {
+            scope,
+            mode: mode.into(),
+            arena,
+            cycle,
+            primary,
+            minimum,
+            cutoff,
+            arp,
+            confirmed,
+        },
+        sort.into(),
+        dir == "asc",
+        limit,
+    ))
+}
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut r = (status, Json(json!({"code":code,"error":message}))).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, "300".parse().unwrap());
+    }
+    r
+}
+fn unavailable(message: &str) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "leaderboard_unavailable",
+        message,
+    )
+}
+fn read(
+    config: &Scope,
+    sort: &str,
+    ascending: bool,
+    limit: usize,
+) -> Result<Option<Value>, ReadError> {
+    let opened = open(config).map_err(|_| ReadError::Runtime)?;
+    read_db(&opened, config, sort, ascending, limit).map_err(|_| ReadError::Read)
+}
+
+#[derive(Debug)]
+enum ReadError {
+    Runtime,
+    Read,
+}
+fn open(config: &Scope) -> rusqlite::Result<Connection> {
+    let path = env::var("LEADERBOARD_SQLITE_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/data/leaderboards.db".into());
+    let players = env::var("SQLITE_PATH").unwrap_or_default();
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Next initializes its publication schema before a read. A new empty
+    // database therefore reports an unpublished leaderboard, not a read error.
+    let tables: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('leaderboard_current','leaderboard_generations','leaderboard_members','leaderboard_order','leaderboard_state')", [], |r| r.get(0))?;
+    if tables != 5 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.execute("ATTACH DATABASE ? AS players_db", [&players])?;
+    if config.mode == "pvp-season" {
+        let p = env::var("PROGRESSION_SQLITE_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                env::var("PROGRESSION_DB_PATH")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("/data/progression.db".into());
+        db.execute("ATTACH DATABASE ? AS progression_db", [p])?;
+    }
+    Ok(db)
+}
+fn read_db(
+    db: &Connection,
+    config: &Scope,
+    sort: &str,
+    ascending: bool,
+    limit: usize,
+) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let snapshot: Option<(i64,i64,i64,i64,i64,String,String,Option<i64>,Option<i64>,Option<String>)> = db.query_row("SELECT c.generation,c.generated_at,g.formula_version,g.ranked_count,g.group_count,g.params_json,g.meta_json,s.last_started_at,s.last_completed_at,s.last_error FROM leaderboard_current c JOIN leaderboard_generations g ON g.scope=c.scope AND g.generation=c.generation LEFT JOIN leaderboard_state s ON s.scope=c.scope WHERE c.scope=?", [&config.scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
+    let Some((
+        generation,
+        generated,
+        version,
+        ranked,
+        group,
+        params_json,
+        meta_json,
+        started,
+        completed,
+        last_error,
+    )) = snapshot
+    else {
+        return Ok(None);
+    };
+    let saved: Value = serde_json::from_str(&params_json)?;
+    let mut meta: Value = serde_json::from_str(&meta_json)?;
+    if [
+        "mode",
+        "arenaMode",
+        "cycleId",
+        "minimumSample",
+        "activityCutoffMs",
+        "arpSeasonId",
+        "arpSourceConfirmed",
+    ]
+    .iter()
+    .any(|key| saved.get(*key).is_none())
+        || saved["mode"] != json!(config.mode)
+        || saved["arenaMode"] != json!(config.arena)
+        || saved["cycleId"] != json!(config.cycle)
+        || saved["minimumSample"] != config.minimum
+        || saved["activityCutoffMs"] != config.cutoff
+        || saved["arpSeasonId"] != json!(config.arp)
+        || saved["arpSourceConfirmed"] != config.confirmed
+    {
+        return Ok(None);
+    }
+    let exclusions = if config.mode == "pvp-season" {
+        "SELECT aid FROM players_db.excluded_players UNION SELECT aid FROM progression_db.excluded_players UNION SELECT aid FROM progression_db.player_profiles WHERE mode='seasonal' AND cycle_id=?3 AND confirmed_banned=1"
+    } else {
+        "SELECT aid FROM players_db.excluded_players WHERE ?3 IS ?3"
+    };
+    let banned_sql = format!(
+        "SELECT COALESCE(SUM(m.status='ranked'),0),COALESCE(SUM(m.status='insufficient_sample'),0) FROM ({exclusions}) x CROSS JOIN leaderboard_members m ON m.scope=?1 AND m.generation=?2 AND m.aid=x.aid"
+    );
+    let (removed_ranked, removed_group): (i64, i64) = db.query_row(
+        &banned_sql,
+        params![config.scope, generation, config.cycle],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let ranked = (ranked - removed_ranked).max(0);
+    let group = (group - removed_group).max(0);
+    if let Some(tabs) = meta.get_mut("arenaTabs").and_then(Value::as_array_mut) {
+        for tab in tabs {
+            if let Some(mode) = tab.get("mode").and_then(Value::as_str) {
+                if [
+                    "blastGang",
+                    "teamFight",
+                    "lastHero",
+                    "checkpoint",
+                    "shootOutDuo",
+                ]
+                .contains(&mode)
+                {
+                    let id = env::var("LEADERBOARD_ARP_SEASON_ID")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("initial".into())
+                        .trim()
+                        .to_string();
+                    let scope = if mode == "blastGang" {
+                        format!("arena:blastGang:{id}")
+                    } else {
+                        format!("arena:{mode}")
+                    };
+                    let n: i64 = db.query_row("SELECT COUNT(*) FROM players_db.excluded_players x CROSS JOIN leaderboard_current c CROSS JOIN leaderboard_members m ON m.scope=c.scope AND m.generation=c.generation AND m.aid=x.aid WHERE c.scope=? AND json_extract(m.stats_json,'$.raidsOrMatches') IS NOT NULL", [&scope], |r| r.get(0))?;
+                    if let Some(old) = tab.get("knownMatchProfiles").and_then(Value::as_i64) {
+                        tab["knownMatchProfiles"] = json!((old - n).max(0));
+                    }
+                }
+            }
+        }
+    }
+    let bans_sql = format!(
+        "SELECT o.ordinal FROM ({exclusions}) x CROSS JOIN leaderboard_order o ON o.scope=?1 AND o.generation=?2 AND o.sort=?4 AND o.aid=x.aid ORDER BY o.ordinal"
+    );
+    let bans = |name: &str| -> rusqlite::Result<Vec<i64>> {
+        db.prepare(&bans_sql)?
+            .query_map(params![config.scope, generation, config.cycle, name], |r| {
+                r.get(0)
+            })?
+            .collect()
+    };
+    let selected_bans = bans(sort)?;
+    let primary_bans = if sort == "primary" {
+        selected_bans.clone()
+    } else {
+        bans("primary")?
+    };
+    let sql = format!(
+        "SELECT o.aid,m.nickname,o.ordinal,p.ordinal,m.status,m.score,m.stats_json FROM leaderboard_order o JOIN leaderboard_members m ON m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid LEFT JOIN leaderboard_order p ON p.scope=o.scope AND p.generation=o.generation AND p.aid=o.aid AND p.sort='primary' WHERE o.scope=?1 AND o.generation=?2 AND o.sort=?4 AND NOT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=o.aid) ORDER BY o.ordinal {} LIMIT ?5",
+        if ascending { "DESC" } else { "ASC" }
+    );
+    let mut statement = db.prepare(&sql)?;
+    let rows = statement
+        .query_map(
+            params![config.scope, generation, config.cycle, sort, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut top = Vec::new();
+    for (aid, nickname, ordinal, primary, status, score, stats) in rows {
+        let mut stats: Value = serde_json::from_str(&stats)?;
+        if !stats.is_object() {
+            stats = json!({});
+        }
+        let prestige = stats
+            .get("prestige")
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= 9007199254740991);
+        stats["prestige"] = json!(prestige);
+        top.push(json!({"aid":aid,"nickname":nickname,"position":ordinal-selected_bans.partition_point(|n| *n <= ordinal) as i64,"primaryRank":primary.map(|n| n-primary_bans.partition_point(|b| *b <= n) as i64),"groupStart":if status == "insufficient_sample" {Some(ranked+1)} else {None},"status":status,"score":score,"stats":stats,"selected":false}));
+    }
+    let status = if last_error.is_some() {
+        "error"
+    } else if started.is_some_and(|n| n > completed.unwrap_or(0)) {
+        "publishing"
+    } else if crate::now_ms() - generated > 26 * 60 * 60_000 {
+        "stale"
+    } else {
+        "ready"
+    };
+    let current: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?",
+            [&config.scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if current != Some((generation, generated)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"meta":{"generation":generation,"generatedAt":generated,"formulaVersion":version,"publicationStatus":status,"mode":config.mode,"arenaMode":config.arena,"cycleId":config.cycle,"sort":sort,"primaryMetric":config.primary,"rankedCount":ranked,"groupCount":group,"arenaTabs":meta.get("arenaTabs").filter(|x| x.is_array()).cloned()},"top":top,"around":null,"subject":null}),
+    ))
+}
+pub async fn get(RawQuery(raw): RawQuery) -> Response {
+    let (scope, sort, ascending, limit) = match parse(raw.as_deref().unwrap_or("")) {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_leaderboard_request", &e),
+    };
+    if env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false")
+        || env::var("SQLITE_PATH").map_or(true, |s| s.is_empty())
+    {
+        return unavailable("Leaderboard has not been published");
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let work = Work {
+        scope,
+        sort,
+        ascending,
+        limit,
+        reply: tx,
+    };
+    if worker().try_send(work).is_err() {
+        return unavailable("Leaderboard is temporarily unavailable");
+    }
+    match rx.await {
+        Ok(Ok(Some(value))) => {
+            let mut r = Json(value).into_response();
+            r.headers_mut()
+                .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+            r
+        }
+        Ok(Ok(None)) | Ok(Err(ReadError::Runtime)) => {
+            unavailable("Leaderboard has not been published")
+        }
+        _ => unavailable("Leaderboard is temporarily unavailable"),
+    }
+}
+
+struct Work {
+    scope: Scope,
+    sort: String,
+    ascending: bool,
+    limit: usize,
+    reply: tokio::sync::oneshot::Sender<Result<Option<Value>, ReadError>>,
+}
+fn worker() -> &'static mpsc::SyncSender<Work> {
+    static WORKER: OnceLock<mpsc::SyncSender<Work>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Work>(32);
+        std::thread::spawn(move || {
+            while let Ok(work) = rx.recv() {
+                let result = read(&work.scope, &work.sort, work.ascending, work.limit);
+                let _ = work.reply.send(result);
+            }
+        });
+        tx
+    })
+}
