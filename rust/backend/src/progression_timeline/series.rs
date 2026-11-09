@@ -44,7 +44,7 @@ pub fn coerced(value: Option<&Value>) -> Option<f64> {
 fn ratio(kills: f64, deaths: f64) -> f64 {
     if deaths > 0.0 { kills / deaths } else { kills }
 }
-fn cumulative(r: &Row, metric: &str, pvp_kills: Option<f64>) -> Option<f64> {
+pub(super) fn cumulative(r: &Row, metric: &str, pvp_kills: Option<f64>) -> Option<f64> {
     if metric == "xp" {
         return number(r, "experience");
     }
@@ -67,7 +67,7 @@ fn cumulative(r: &Row, metric: &str, pvp_kills: Option<f64>) -> Option<f64> {
         ratio((kills - pvp).max(0.0), deaths)
     })
 }
-fn snapshot_pvp_kills(r: &Row) -> Option<f64> {
+pub(super) fn snapshot_pvp_kills(r: &Row) -> Option<f64> {
     let deaths = number(r, "pmc_deaths")?;
     let stats = snapshot_stats(r.get("stats_json"));
     let exact = finite(stats.get("pmcKilledPmc"));
@@ -86,7 +86,7 @@ fn snapshot_pvp_kills(r: &Row) -> Option<f64> {
     })
 }
 
-fn rate(metrics: &interval::Metrics, metric: &str) -> Option<f64> {
+pub(super) fn rate(metrics: &interval::Metrics, metric: &str) -> Option<f64> {
     match metric {
         "xp_per_day" => Some(metrics.xp_day),
         "pmc_raids_per_day" => Some(metrics.raids_day),
