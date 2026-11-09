@@ -8,6 +8,7 @@ mod http;
 mod persistent;
 mod progression;
 pub mod reference;
+mod seasonal_population;
 mod showcase;
 mod storage;
 mod ui;
@@ -87,6 +88,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state)
         .merge(
             Router::new()
+                .route(
+                    "/api/seasonal/average",
+                    get(seasonal_population::get)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/api/seasonal/average/", any(http::trailing))
                 .route(
                     "/api/average",
                     get(persistent::average_get)
