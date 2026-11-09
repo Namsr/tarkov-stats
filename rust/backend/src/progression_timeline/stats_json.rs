@@ -132,6 +132,9 @@ mod tests {
             snapshot_stats(Some(&Value::String(value.to_string())))["pmcKilledPmc"],
             7
         );
+        let mut corrupted = value.clone();
+        corrupted["__tarkovstats_storage"]["sha256"] = Value::String("0".repeat(64));
+        assert!(snapshot_stats(Some(&Value::String(corrupted.to_string()))).is_empty());
         value["pmcKilledPmc"] = Value::from(8);
         assert!(snapshot_stats(Some(&Value::String(value.to_string()))).is_empty());
     }

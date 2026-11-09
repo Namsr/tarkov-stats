@@ -1,14 +1,17 @@
 mod details;
+mod encoding;
 mod interval;
 mod series;
+mod service;
 mod static_risk;
 mod stats_json;
 mod storage;
 
 use serde_json::{Map, Value, json};
+pub use service::router;
 use std::collections::HashMap;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineRequest {
     pub mode: String,
     pub cycle: String,
@@ -16,8 +19,6 @@ pub struct TimelineRequest {
     pub home: bool,
 }
 
-// This module is intentionally not routed until the complete timeline response
-// and its revision-aware cache have been implemented and verified.
 pub fn parse(raw: &str) -> Option<TimelineRequest> {
     let mut values: HashMap<String, Vec<String>> = HashMap::new();
     for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
@@ -129,7 +130,11 @@ fn add_comparison(metrics: &mut Map<String, Value>, payload: Option<&Value>, hou
     }
 }
 
-pub fn full(request: &TimelineRequest, source: &storage::Source) -> Option<Value> {
+pub fn full(
+    request: &TimelineRequest,
+    source: &storage::Source,
+    cycle_starts_at: Option<i64>,
+) -> Option<Value> {
     let population = source.population.as_ref().and_then(Population::read);
     let payload = population.as_ref().map(|p| &p.payload);
     let mut metrics = series::personal(&source.snapshots, &source.intervals);
@@ -169,7 +174,7 @@ pub fn full(request: &TimelineRequest, source: &storage::Source) -> Option<Value
     Some(json!({
         "identity": { "mode": request.mode, "cycleId": request.cycle, "aid": request.aid },
         "axis": "pmc_raids",
-        "cycleStartsAt": source.cycle_starts_at,
+        "cycleStartsAt": cycle_starts_at,
         "metrics": metrics,
         "history": history(&source.history, &source.counts),
         "risk": risk,
@@ -239,10 +244,9 @@ mod tests {
             }))],
             history: row(json!({"snapshots":2,"first_observed_at":1,"last_observed_at":2})),
             counts: row(json!({"all_intervals":1,"changed_intervals":1,"raid_intervals":1})),
-            cycle_starts_at: None,
             population: None,
         };
-        let warming = full(&request, &source).unwrap();
+        let warming = full(&request, &source, None).unwrap();
         assert_eq!(warming["comparison"]["status"], "warming");
         assert_eq!(warming["risk"]["progression"], Value::Null);
         assert_eq!(warming["longTerm"]["pmcKillsPerDay"].as_f64(), Some(11.0));
@@ -258,7 +262,7 @@ mod tests {
         source.population = Some(row(
             json!({"generation":1,"generated_at":3,"payload":payload.to_string()}),
         ));
-        let ready = full(&request, &source).unwrap();
+        let ready = full(&request, &source, None).unwrap();
         assert_eq!(ready["comparison"]["status"], "ready");
         assert_eq!(ready["freshnessAt"].as_f64(), Some(3.0));
         assert_eq!(ready["metrics"]["xp"]["nearby"], json!([{"value":75}]));

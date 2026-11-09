@@ -44,7 +44,7 @@ pub fn coerced(value: Option<&Value>) -> Option<f64> {
 fn ratio(kills: f64, deaths: f64) -> f64 {
     if deaths > 0.0 { kills / deaths } else { kills }
 }
-fn cumulative(r: &Row, metric: &str, stats: &Map<String, Value>) -> Option<f64> {
+fn cumulative(r: &Row, metric: &str, pvp_kills: Option<f64>) -> Option<f64> {
     if metric == "xp" {
         return number(r, "experience");
     }
@@ -57,20 +57,7 @@ fn cumulative(r: &Row, metric: &str, stats: &Map<String, Value>) -> Option<f64> 
     if metric == "survival" {
         return Some((number(r, "pmc_survived")? / raids * 100.0).clamp(0.0, 100.0));
     }
-    let exact = finite(stats.get("pmcKilledPmc"));
-    let known = stats.get("pvpStatsKnown") != Some(&Value::Bool(false));
-    let stored = if known {
-        finite(stats.get("pmcKdRatio"))
-    } else {
-        None
-    };
-    let pvp = exact.or_else(|| stored.map(|x| x * deaths)).or_else(|| {
-        if !stats.contains_key("pvpStatsKnown") {
-            number(r, "killed_pmc")
-        } else {
-            None
-        }
-    })?;
+    let pvp = pvp_kills?;
     if pvp < 0.0 {
         return None;
     }
@@ -80,6 +67,25 @@ fn cumulative(r: &Row, metric: &str, stats: &Map<String, Value>) -> Option<f64> 
         ratio((kills - pvp).max(0.0), deaths)
     })
 }
+fn snapshot_pvp_kills(r: &Row) -> Option<f64> {
+    let deaths = number(r, "pmc_deaths")?;
+    let stats = snapshot_stats(r.get("stats_json"));
+    let exact = finite(stats.get("pmcKilledPmc"));
+    let known = stats.get("pvpStatsKnown") != Some(&Value::Bool(false));
+    let stored = if known {
+        finite(stats.get("pmcKdRatio"))
+    } else {
+        None
+    };
+    exact.or_else(|| stored.map(|x| x * deaths)).or_else(|| {
+        if !stats.contains_key("pvpStatsKnown") {
+            number(r, "killed_pmc")
+        } else {
+            None
+        }
+    })
+}
+
 fn rate(metrics: &interval::Metrics, metric: &str) -> Option<f64> {
     match metric {
         "xp_per_day" => Some(metrics.xp_day),
@@ -105,18 +111,14 @@ struct Point<'a> {
     observed: f64,
     id: f64,
 }
-fn js_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
-        format!("{n:.0}")
-    } else {
-        n.to_string()
-    }
-}
 fn point(p: &Point<'_>, metric: &str, rate: bool) -> Value {
     let mut out = Map::new();
     out.insert(
         "pointId".into(),
-        json!(format!("{metric}:player:{}", js_number(p.id))),
+        json!(format!(
+            "{metric}:player:{}",
+            ryu_js::Buffer::new().format_finite(p.id)
+        )),
     );
     out.insert(
         "date".into(),
@@ -164,10 +166,7 @@ fn point(p: &Point<'_>, metric: &str, rate: bool) -> Value {
 pub fn personal(snapshots: &[Row], intervals: &[Row]) -> Map<String, Value> {
     let mut result = Map::new();
     let rates: Vec<_> = intervals.iter().map(interval::chart).collect();
-    let stats: Vec<_> = snapshots
-        .iter()
-        .map(|row| snapshot_stats(row.get("stats_json")))
-        .collect();
+    let pvp_kills: Vec<_> = snapshots.iter().map(snapshot_pvp_kills).collect();
     for metric in METRICS {
         let rate = !matches!(*metric, "xp" | "survival" | "pvp_kd" | "ai_kd");
         let mut rows: Vec<Point<'_>> = Vec::new();
@@ -194,7 +193,7 @@ pub fn personal(snapshots: &[Row], intervals: &[Row]) -> Map<String, Value> {
                     .as_ref()
                     .and_then(|metrics| self::rate(metrics, metric))
             } else {
-                cumulative(row, metric, &stats[index])
+                cumulative(row, metric, pvp_kills[index])
             };
             let Some(value) = value.filter(|x| x.is_finite()) else {
                 continue;

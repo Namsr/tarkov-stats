@@ -14,13 +14,12 @@ pub struct Source {
     pub detail_intervals: Vec<Row>,
     pub history: Row,
     pub counts: Row,
-    pub cycle_starts_at: Option<Value>,
     pub population: Option<Row>,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Revisions {
-    pub personal: f64,
-    pub population: f64,
+    pub personal: i64,
+    pub population: i64,
 }
 
 const DETAIL_INTERVAL_SQL: &str = r#"SELECT i.aid, i.local_date, i.ended_at, i.elapsed_days, i.status,
@@ -143,40 +142,21 @@ fn one(db: &Connection, sql: &str, request: &TimelineRequest) -> rusqlite::Resul
         .optional()
 }
 pub fn revisions(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Revisions> {
-    let personal = db.query_row(
+    db.prepare_cached(
         "SELECT COALESCE(
             (SELECT revision FROM progression_personal_revisions WHERE mode=?1 AND cycle_id=?2 AND aid=?3),
-            (SELECT MAX(id) FROM progression_snapshots WHERE mode=?1 AND cycle_id=?2 AND aid=?3), 0)",
-        params![request.mode, request.cycle, request.aid as i64],
-        |r| cell(r.get_ref(0)?, 0),
-    )?.as_f64().unwrap_or(0.0);
-    let population = db
-        .query_row(
-            "SELECT generation FROM progression_population_current WHERE mode=? AND cycle_id=?",
-            params![request.mode, request.cycle],
-            |r| cell(r.get_ref(0)?, 0),
-        )
-        .optional()?
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    Ok(Revisions {
-        personal,
-        population,
+            (SELECT MAX(id) FROM progression_snapshots WHERE mode=?1 AND cycle_id=?2 AND aid=?3), 0),
+            COALESCE((SELECT generation FROM progression_population_current WHERE mode=?1 AND cycle_id=?2), 0)",
+    )?.query_row(params![request.mode, request.cycle, request.aid as i64], |row| {
+        Ok(Revisions {
+            personal: cell(row.get_ref(0)?, 0)?.as_i64().unwrap_or(0),
+            population: cell(row.get_ref(1)?, 1)?.as_i64().unwrap_or(0),
+        })
     })
 }
 pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Source>> {
     let Some(profile) = one(db, STATIC_PROFILE_SQL, request)? else {
         return Ok(None);
-    };
-    let cycle_starts_at = if request.mode == "seasonal" {
-        db.query_row(
-            "SELECT starts_at FROM season_cycles WHERE mode='seasonal' AND cycle_id=?",
-            [&request.cycle],
-            |r| cell(r.get_ref(0)?, 0),
-        )
-        .optional()?
-    } else {
-        None
     };
     let snapshots = all(db, TIMELINE_SNAPSHOT_SQL, request)?;
     let intervals = all(db, TIMELINE_INTERVAL_SQL, request)?;
@@ -191,7 +171,6 @@ pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
         detail_intervals,
         history,
         counts,
-        cycle_starts_at,
         population,
     }))
 }

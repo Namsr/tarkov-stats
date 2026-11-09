@@ -62,8 +62,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let state = Arc::new(http::App {
-        config,
-        cache,
+        config: config.clone(),
+        cache: cache.clone(),
         storage,
     });
     let app = Router::new()
@@ -137,6 +137,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true") {
+        app.merge(progression_timeline::router(config, cache))
+    } else {
+        app
+    };
     let app = if let Some(state) = arena_ui {
         app.merge(
             Router::new()

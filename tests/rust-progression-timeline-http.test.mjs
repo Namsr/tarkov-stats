@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { encodeStorageJson } from "../lib/storage-json.ts";
 import "./fixtures/rust-cohort-data.mjs";
 import { rustBackendBinary, startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
@@ -11,6 +13,7 @@ import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 const directory = mkdtempSync(join(tmpdir(), "timeline-http-parity-"));
 Object.assign(process.env, {
   PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+  SQLITE_PATH: join(directory, "players.db"),
   AVERAGE_PUBLICATION_SQLITE_PATH: join(directory, "averages.db"),
   ADMIN_ANALYTICS_SQLITE_PATH: join(directory, "analytics.db"),
   NODE_ENV: "test", AVERAGE_PUBLICATIONS_ENABLED: "false",
@@ -38,6 +41,14 @@ const interval = db.prepare(`INSERT INTO progression_intervals
   (mode,cycle_id,aid,from_snapshot_id,to_snapshot_id,ended_at,local_date,elapsed_days,status,
    experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,confidence)
   VALUES (?,?,?,?,?,?,?,1,'valid',?,10,1,5,5,20,5,1)`);
+const updateStats = db.prepare("UPDATE progression_snapshots SET stats_json=?, level=? WHERE id=?");
+const updateSeries = db.prepare("UPDATE progression_snapshots SET series_id=2 WHERE id=?");
+const compressedStats = (pmcKilledPmc) => {
+  const raw = encodeStorageJson(JSON.stringify({ pmcKilledPmc, pvpStatsKnown: true, padding: "a".repeat(2000) }));
+  const envelope = JSON.parse(raw);
+  assert.equal(envelope.__tarkovstats_storage?.codec, "gzip-base64");
+  return envelope;
+};
 const DAY = 86_400_000;
 for (const [mode, cycleId] of [["regular", "persistent"], ["pve", "persistent"], ["seasonal", "s1"]]) {
   db.exec("BEGIN");
@@ -49,14 +60,26 @@ for (const [mode, cycleId] of [["regular", "persistent"], ["pve", "persistent"],
       const id = Number(snapshot.run(mode, cycleId, aid, version * DAY, version * DAY, version * DAY,
         date, `p${aid}`, version * (1000 + aid), version * 10, version, version * 5, version * 5,
         version * 20, version * 5).lastInsertRowid);
+      if (aid === 1) {
+        const exact = [2, 23, 45][version - 1];
+        const stats = version === 1 ? { pmcKilledPmc: exact, pvpStatsKnown: true } : compressedStats(exact);
+        updateStats.run(JSON.stringify(stats), version === 3 ? 42 : 12 + version, id);
+      }
+      if (aid === 2 && version === 3) {
+        const bad = compressedStats(200);
+        bad.__tarkovstats_storage.sha256 = "0".repeat(64);
+        updateStats.run(JSON.stringify(bad), 30, id);
+        updateSeries.run(id);
+      }
       if (previous != null) interval.run(mode, cycleId, aid, previous, id, version * DAY, date, 1000 + aid);
       previous = id;
     }
   }
+  db.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=1");
   db.exec("COMMIT");
   materializeSqlitePopulationSnapshot(db, mode, cycleId, 100);
 }
-db.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=1");
+db.exec("INSERT INTO season_cycles VALUES ('seasonal', 's1', 1, NULL, 1, 'direct_profile') ON CONFLICT(mode, cycle_id) DO UPDATE SET starts_at=1");
 
 async function request(base, query, encoding = "identity") {
   const response = await fetch(`${base}/api/progression/timeline?${query}`, {
@@ -101,10 +124,16 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
       const full = await referenceOnly(query);
       const home = await referenceOnly(`${query}&view=home`);
       assert.equal(full.status, 200, query);
+      assert.ok(Buffer.byteLength(JSON.stringify(full.body)) >= 8192, query);
       assert.equal(home.status, 200, query);
       assert.ok(full.body.metrics.xp.player.length >= 3, query);
       assert.ok(full.body.metrics.xp.overall.length > 0, query);
-      assert.ok(full.body.risk && full.body.longTerm, query);
+      assert.equal(full.body.metrics.pvp_kd.player.at(-1).value, 3, query);
+      assert.equal(full.body.metrics.pmc_kills_per_day.player.at(-1).value, 5, query);
+      assert.equal(full.body.longTerm.pmcKillsPerDay, 5, query);
+      assert.ok(full.body.risk.markers.some((marker) => marker.reasons.includes("pmc_kills_per_raid")), query);
+      assert.equal(home.body.metrics.xp.player.at(-1).level, 42, query);
+      if (mode === "seasonal") assert.equal(full.body.cycleStartsAt, Date.parse(process.env.SEASONAL_STARTS_AT));
       assert.deepEqual(home.body.identity, full.body.identity);
       assert.ok(home.body.metrics.xp.player.length >= 3, query);
     }
@@ -113,14 +142,21 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   assert.ok(existsSync(rustBackendBinary()), `build the Rust backend first: ${rustBackendBinary()}`);
   assert.ok(existsSync(rustCohortBinary()), `build the Rust worker first: ${rustCohortBinary()}`);
   reference = await startTsGetAdapter(GET, NextRequest);
-  backend = await startRustBackend();
-  for (const [mode, cycle] of [["regular", "persistent"], ["pve", "persistent"], ["seasonal", "s1"]]) {
+  backend = await startRustBackend({ RUST_PROGRESSION_TIMELINE_ENABLED: "true" });
+  for (const [mode, cycle] of [["seasonal", "s1"], ["regular", "persistent"], ["pve", "persistent"]]) {
     for (const view of ["", "&view=home"]) {
       const query = `mode=${mode}&cycle=${cycle}&aid=1${view}`;
+      const actual = await request(backend.base, query);
+      if (mode === "seasonal" && view === "") {
+        assert.equal(db.prepare("SELECT starts_at FROM season_cycles WHERE cycle_id = 's1'").get().starts_at, 1);
+        assert.equal(actual.body.cycleStartsAt, Date.parse(process.env.SEASONAL_STARTS_AT));
+      }
       const expected = await request(reference.base, query);
       assert.equal(expected.status, 200, query);
-      compare(await request(backend.base, query), expected, query);
-      compare(await request(backend.base, query, "br, gzip"), await request(reference.base, query, "br, gzip"), `${query} br`);
+      compare(actual, expected, query);
+      const encoded = await request(backend.base, query, "br, gzip");
+      compare(encoded, await request(reference.base, query, "br, gzip"), query + " br");
+      assert.equal(encoded.headers.get("content-encoding"), view ? null : "br");
     }
   }
   for (const query of ["", "mode=regular&cycle=persistent&aid=0", "mode=regular&cycle=persistent&aid=1&aid=1",
@@ -128,4 +164,76 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
     "mode=seasonal&cycle=other&aid=1", "mode=pve&cycle=persistent&aid=999999"]) {
     compare(await request(backend.base, query), await request(reference.base, query), query);
   }
+
+  const mixed = "mode=regular&cycle=persistent&aid=2";
+  const corrupt = await request(backend.base, mixed);
+  compare(corrupt, await request(reference.base, mixed), "corrupt gzip checksum");
+  assert.equal(corrupt.body.metrics.pvp_kd.player.at(-1).value, 1);
+  const compact = await request(backend.base, mixed + "&view=home");
+  compare(compact, await request(reference.base, mixed + "&view=home"), "home reset series");
+  assert.equal(compact.body.metrics.xp.player.length, 1);
+
+  const varyQuery = "mode=pve&cycle=persistent&aid=1";
+  for (const encoding of ["gzip", "br;q=0.123, gzip;q=0.123", "br;q=1.001", "*;q=0.4", "br;q=0, *"]) {
+    compare(await request(backend.base, varyQuery, encoding),
+      await request(reference.base, varyQuery, encoding), "Brotli " + encoding);
+  }
+
+  db.exec("DELETE FROM progression_population_current WHERE mode='regular'");
+  db.exec("DELETE FROM progression_personal_revisions WHERE mode='regular' AND aid=3");
+  const warming = "mode=regular&cycle=persistent&aid=3";
+  const warmingResult = await request(backend.base, warming);
+  compare(warmingResult, await request(reference.base, warming), "population warming");
+  assert.equal(warmingResult.body.comparison.status, "warming");
+  assert.equal(warmingResult.body.risk.progression, null);
+
+  db.exec("DELETE FROM season_cycles WHERE mode='seasonal' AND cycle_id='s1'");
+  const missingCycle = "mode=seasonal&cycle=s1&aid=3";
+  const nativeCycle = await request(backend.base, missingCycle);
+  assert.equal(db.prepare("SELECT starts_at FROM season_cycles WHERE cycle_id='s1'").get(), undefined);
+  compare(nativeCycle, await request(reference.base, missingCycle), "unpersisted Seasonal config");
+
+  await backend.stop();
+  process.env.AVERAGE_PUBLICATIONS_ENABLED = "true";
+  resetDynamicAverageCacheForTests();
+  const cacheQuery = "mode=pve&cycle=persistent&aid=2";
+  const savedByTs = await request(reference.base, cacheQuery);
+  const identity = ["progression-timeline-v2", "pve", "persistent", 2];
+  const cacheKey = "statistics-v1:" + JSON.stringify(identity);
+  function revisionKey() {
+    const revision = db.prepare("SELECT revision FROM progression_personal_revisions WHERE mode='pve' AND aid=2").get().revision;
+    const generation = db.prepare("SELECT generation FROM progression_population_current WHERE mode='pve'").get().generation;
+    return JSON.stringify([...identity, revision, generation]);
+  }
+  function saved() {
+    const publication = new DatabaseSync(process.env.AVERAGE_PUBLICATION_SQLITE_PATH, { readOnly: true });
+    try {
+      return JSON.parse(publication.prepare("SELECT payload_json FROM statistics_response_cache WHERE cache_key=?").get(cacheKey).payload_json);
+    } finally {
+      publication.close();
+    }
+  }
+  assert.equal(saved().key, revisionKey());
+  backend = await startRustBackend({ RUST_PROGRESSION_TIMELINE_ENABLED: "true" });
+  const restored = await request(backend.base, cacheQuery);
+  compare(restored, savedByTs, "Rust restores fresh TypeScript row");
+  assert.equal(restored.headers.get("x-statistics-stale"), "0");
+  assert.equal(restored.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
+
+  db.exec("UPDATE progression_snapshots SET experience=experience+11 WHERE mode='pve' AND aid=2 AND pmc_raids=30");
+  const stale = await request(backend.base, cacheQuery);
+  assert.deepEqual(stale.body, restored.body);
+  assert.equal(stale.headers.get("x-statistics-stale"), "1");
+  assert.equal(stale.headers.get("retry-after"), "5");
+  const nextKey = revisionKey();
+  const deadline = Date.now() + 5000;
+  while (saved().key !== nextKey && Date.now() < deadline) await delay(10);
+  assert.equal(saved().key, nextKey);
+  const fresh = await request(backend.base, cacheQuery);
+  assert.equal(fresh.headers.get("x-statistics-stale"), "0");
+  assert.equal(fresh.body.metrics.xp.player.at(-1).value, restored.body.metrics.xp.player.at(-1).value + 11);
+  resetDynamicAverageCacheForTests();
+  const rolledBack = await request(reference.base, cacheQuery);
+  compare(rolledBack, fresh, "TypeScript restores fresh Rust row");
+  assert.equal(rolledBack.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
 });
