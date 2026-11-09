@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,7 +33,7 @@ const { materializeCandidate } = await import("../lib/leaderboard/materialize.ts
 // npm test and Linux CI run the actual differential test by default.
 const tsOnly = process.env.LEADERBOARD_TS_ONLY === "1";
 const name = tsOnly ? "TypeScript leaderboard HTTP oracle smoke" : "native published pages match the real TypeScript route";
-test(name, { timeout: 60000 }, async (t) => {
+test(name, { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "native-leaderboard-"));
   const env = {
     SQLITE_PATH: join(dir, "players.db"),
@@ -153,6 +153,35 @@ test(name, { timeout: 60000 }, async (t) => {
   assert.ok((await compare("mode=regular")).top.every((row) => row.aid !== 5));
   progression.exec("DELETE FROM excluded_players WHERE aid=3; INSERT INTO excluded_players VALUES (6)");
   assert.ok((await compare("mode=pvp-season")).top.every((row) => ![2, 4, 5, 6].includes(row.aid)));
+  // Give Next a fresh publication handle for each attachment attempt. The
+  // native request runs first so the oracle cannot create a file for it.
+  const missingAttachments = [
+    { mode: "regular", key: "SQLITE_PATH", path: join(dir, "missing-players.db"), nextCreates: true },
+    { mode: "pvp-season", key: "PROGRESSION_SQLITE_PATH", path: join(dir, "missing-progression.db"), nextCreates: true },
+    { mode: "pvp-season", key: "PROGRESSION_SQLITE_PATH", path: join(dir, "missing", "progression.db"), nextCreates: false },
+  ];
+  for (const [i, { mode, key, path, nextCreates }] of missingAttachments.entries()) {
+    const caseEnv = { ...env, [key]: path, LEADERBOARD_SQLITE_PATH: join(dir, "attachment-case-" + i + ".db") };
+    publication.prepare("VACUUM INTO ?").run(caseEnv.LEADERBOARD_SQLITE_PATH);
+    Object.assign(process.env, caseEnv);
+    const route = "/api/leaderboard?mode=" + mode;
+    if (!tsOnly) {
+      const instance = await startRustBackend(caseEnv);
+      servers.push(instance);
+      const actual = await fetch(instance.base + route, { signal: AbortSignal.timeout(10000) });
+      assert.equal(actual.status, 503);
+      assert.equal((await actual.json()).error, "Leaderboard has not been published");
+      assert.equal(existsSync(path), false, "the Rust reader must leave a missing attachment absent");
+      await instance.stop();
+    }
+    const reference = await fetch(typescript.base + route, { signal: AbortSignal.timeout(10000) });
+    assert.equal(reference.status, 503);
+    assert.equal((await reference.json()).error, nextCreates
+      ? "Leaderboard is temporarily unavailable" : "Leaderboard has not been published");
+    assert.equal(existsSync(path), nextCreates);
+  }
+  Object.assign(process.env, env);
+
   publication.prepare("UPDATE leaderboard_current SET generated_at=? WHERE scope='regular'").run(Date.now() - 27 * 60 * 60_000);
   assert.equal((await compare("mode=regular")).meta.publicationStatus, "stale");
   publication.prepare("UPDATE leaderboard_state SET last_started_at=? WHERE scope='regular'").run(Date.now());
