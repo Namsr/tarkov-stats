@@ -16,9 +16,13 @@ const snapshotsPerPlayer = Number(process.env.BENCH_SNAPSHOTS || 24);
 const padding = Number(process.env.BENCH_PADDING || 2048);
 const load = (file) => import(pathToFileURL(join(root, file)).href);
 const { initializeSeasonalSchema } = await load('lib/seasonal/storage.ts');
-const { materializeDuePopulations } = await load('scripts/materialize-progression-population.mjs');
+const { materializeDuePopulations, nativePopulationPublisher } = await load('scripts/materialize-progression-population.mjs');
 const directory = mkdtempSync(join(process.env.BENCH_TMPDIR || tmpdir(), 'progression-benchmark-'));
 const file = join(directory, 'progression.db');
+const populationEngine = process.env.BENCH_POPULATION_ENGINE || 'typescript';
+if (!['typescript', 'rust'].includes(populationEngine)) throw new Error('invalid BENCH_POPULATION_ENGINE');
+const publish = populationEngine === 'rust' ? nativePopulationPublisher(file) : undefined;
+if (publish) process.env.SQLITE_TMPDIR ||= directory;
 const db = new DatabaseSync(file);
 db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=250');
 initializeSeasonalSchema(db);
@@ -43,7 +47,7 @@ const scopes = [{ mode:'regular', cycleId:'persistent' }];
 const report = { node:process.version, platform:process.platform,
   sqlite:db.prepare('SELECT sqlite_version() version').get().version,
   pragmas:Object.fromEntries(['journal_mode','synchronous','cache_size','temp_store','page_size'].map(name=>[name,db.prepare('PRAGMA '+name).get()])),
-  players, snapshotsPerPlayer, padding, databaseBytes:statSync(file).size, phases:[] };
+  populationEngine, countersScope: 'node connection and process', players, snapshotsPerPlayer, padding, databaseBytes:statSync(file).size, phases:[] };
 let active, mainCommitStarted;
 const audited = {
   prepare(sql) {
@@ -92,7 +96,7 @@ try {
     const before = Number(db.prepare('SELECT total_changes() n').get().n);
     active = { name, statements:{}, commitSectionsMs:[], persistedRowChanges:0 };
     const started=performance.now();
-    const result=await materializeDuePopulations(audited, scopes, {now:start+60*day+index*21_600_001});
+    const result=await materializeDuePopulations(audited, scopes, {publish, now:start+60*day+index*21_600_001});
     if(result.errors.length) throw new Error(JSON.stringify(result.errors));
     active.durationMs=performance.now()-started;
     process.stderr.write(`${name}: ${Math.round(active.durationMs)}ms\n`);
@@ -105,6 +109,9 @@ try {
     // The scheduled time changes; formulas and every other output must match.
     delete payload.average.generatedAt;
     active.payloadHash=hash(JSON.stringify(payload));
+    active.canonicalPayloadHash=hash(JSON.stringify(payload, (_key, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value));
     const intervalHash=createHash('sha256');
     for(const row of db.prepare('SELECT * FROM progression_intervals ORDER BY id').iterate()) intervalHash.update(JSON.stringify(row));
     active.intervalsHash=intervalHash.digest('hex');
@@ -123,5 +130,5 @@ try {
   }
   const output=JSON.stringify(report,null,2);
   if(process.argv[3]) writeFileSync(process.argv[3],output+'\n');
-  console.log(JSON.stringify(report.phases.map(({name,durationMs,walBytes,changes,peakRssMiB,workerPhases,payloadHash,intervalsHash,aggregatesHash,statementExecutions,commitSectionsMs,persistedRowChanges,tempAllocatedBytes})=>({name,durationMs,walBytes,changes,peakRssMiB,workerPhases,payloadHash,intervalsHash,aggregatesHash,statementExecutions,commitSectionsMs,persistedRowChanges,tempAllocatedBytes})),null,2));
+  console.log(JSON.stringify(report.phases.map(({name,durationMs,walBytes,changes,peakRssMiB,workerPhases,payloadHash,canonicalPayloadHash,intervalsHash,aggregatesHash,statementExecutions,commitSectionsMs,persistedRowChanges,tempAllocatedBytes})=>({name,durationMs,walBytes,changes,peakRssMiB,workerPhases,payloadHash,canonicalPayloadHash,intervalsHash,aggregatesHash,statementExecutions,commitSectionsMs,persistedRowChanges,tempAllocatedBytes})),null,2));
 } finally {db.close();rmSync(directory,{recursive:true,force:true});}

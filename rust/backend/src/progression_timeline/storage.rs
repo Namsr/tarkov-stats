@@ -22,7 +22,7 @@ pub struct Revisions {
     pub population: i64,
 }
 
-const DETAIL_INTERVAL_SQL: &str = r#"SELECT i.aid, i.local_date, i.ended_at, i.elapsed_days, i.status,
+pub(super) const DETAIL_INTERVAL_SQL: &str = r#"SELECT i.aid, i.local_date, i.ended_at, i.elapsed_days, i.status,
     i.experience, i.pmc_raids, i.scav_raids, i.pmc_survived, i.pmc_deaths,
     i.pmc_kills, i.killed_pmc,
     CASE
@@ -59,7 +59,7 @@ const STATIC_PROFILE_SQL: &str = r#"SELECT p.nickname, p.experience, p.pmc_raids
     ORDER BY latest.profile_updated_at DESC, latest.id DESC LIMIT 1
   ) WHERE p.mode = ? AND p.cycle_id = ? AND p.aid = ?"#;
 
-const TIMELINE_SNAPSHOT_SQL: &str = r#"SELECT s.aid, s.id AS point_id, s.local_date,
+pub(super) const TIMELINE_SNAPSHOT_SQL: &str = r#"SELECT s.aid, s.id AS point_id, s.local_date,
     s.profile_updated_at AS observed_at, s.experience, s.pmc_raids, s.level,
     s.pmc_survived, s.pmc_deaths, s.pmc_kills, s.killed_pmc, s.stats_json, s.series_id,
     COALESCE(p.lifetime_pvp_hours, s.hours) AS lifetime_hours
@@ -68,7 +68,7 @@ const TIMELINE_SNAPSHOT_SQL: &str = r#"SELECT s.aid, s.id AS point_id, s.local_d
   WHERE s.mode = ? AND s.cycle_id = ? AND s.aid = ? AND s.pmc_raids > 0
   ORDER BY s.aid, s.profile_updated_at, s.id"#;
 
-const TIMELINE_INTERVAL_SQL: &str = r#"SELECT i.aid, i.id AS point_id, i.local_date,
+pub(super) const TIMELINE_INTERVAL_SQL: &str = r#"SELECT i.aid, i.id AS point_id, i.local_date,
     i.ended_at AS observed_at, i.elapsed_days, i.status,
     i.experience AS delta_experience, i.pmc_raids AS delta_pmc_raids,
     i.scav_raids AS delta_scav_raids, i.pmc_survived AS delta_pmc_survived,
@@ -114,7 +114,7 @@ fn cell(value: ValueRef<'_>, index: usize) -> rusqlite::Result<Value> {
         }
     })
 }
-fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let stmt = row.as_ref();
     let mut output = Map::new();
     for index in 0..stmt.column_count() {
