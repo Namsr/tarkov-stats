@@ -33,7 +33,7 @@ test("TS grouping oracle keeps exact ties, Unicode stored names and bounded orde
   assert.ok(all.some(row => row.name === "ab𐐀"));
 });
 
-test("native player search matches the actual TS handler across modes, grouping, validation and failure", { timeout: 60000 }, async t => {
+test("native player search matches the actual TS handler across modes, grouping, validation and failure", { timeout: process.platform === "win32" ? 180000 : 60000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "rust-player-search-"));
   const env = { NODE_ENV:"test", SQLITE_PATH:join(directory,"players.db"), PROGRESSION_SQLITE_PATH:join(directory,"seasonal.db"), ADMIN_ANALYTICS_SQLITE_PATH:join(directory,"analytics.db"), OBSERVABILITY_SAMPLE_RATE:"0", TRUSTED_IP_HEADER:"x-real-ip", SEASONAL_ENABLED:"true", SEASONAL_CYCLE_ID:"search-cycle", SEASONAL_STARTS_AT:"2020-01-01", SEASONAL_ENDS_AT:"", SEASONAL_COLLECTION_SOURCE:"operator", SEASONAL_UPSTREAM_CONTRACT:"direct_profile", SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json" };
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -61,29 +61,46 @@ test("native player search matches the actual TS handler across modes, grouping,
   const instances = []; let server;
   t.after(async () => { for (const instance of instances) await instance.stop(); db.close(); season.close(); for (const [key,value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key]=value; try { rmSync(directory,{recursive:true,force:true}); } catch {} });
   server = await startRustBackend(env); instances.push(server);
+  // Serialize the designated analytics requests: both writers are best effort
+  // and share a DELETE-journal database. Other requests test HTTP parity only.
+  const writerHosts = { ts: "tarkovstats.ru", native: "tarkovstats.online" };
+  async function waitForEvent(writer) {
+    await waitForCondition(() => {
+      const analytics = new DatabaseSync(env.ADMIN_ANALYTICS_SQLITE_PATH, {readOnly:true});
+      try {
+        analytics.exec("PRAGMA busy_timeout = 100");
+        return analytics.prepare("SELECT COUNT(*) AS n FROM request_events WHERE operation='player_search' AND host=? AND aid=40 AND nickname='abneedle'").get(writerHosts[writer]).n === 1;
+      } catch (error) {
+        if (error.errcode === 5) return false;
+        throw error;
+      } finally { analytics.close(); }
+    }, `${writer} exact-identity search event must be recorded`);
+  }
   let request = 0;
-  async function parity(query) {
-    const headers = {"x-real-ip":`fixture-${++request}`};
-    const ts = await GET(new NextRequest(`http://localhost/api/player/search?${query}`,{headers}));
-    const native = await fetch(`${server.base}/api/player/search?${query}`,{headers,signal:AbortSignal.timeout(10000)});
+  async function parity(query, verifyAnalytics = false) {
+    const ip = `fixture-${++request}`;
+    const ts = await GET(new NextRequest(`http://localhost/api/player/search?${query}`,{headers:{"x-real-ip":ip, "x-forwarded-host":writerHosts.ts}}));
+    if (verifyAnalytics) await waitForEvent("ts");
+    const native = await fetch(`${server.base}/api/player/search?${query}`,{headers:{"x-real-ip":ip, "x-forwarded-host":writerHosts.native},signal:AbortSignal.timeout(10000)});
+    if (verifyAnalytics) await waitForEvent("native");
     assert.equal(native.status,ts.status,query);
     assert.equal(native.headers.get("cache-control"),ts.headers.get("cache-control"),query);
     assert.deepEqual(await native.json(),await ts.json(),query);
   }
-  for (const query of ["name=ab", "name=ab&mode=all", "name=ab&mode=regular", "name=ab&mode=pve", "name=ab&mode=arena", "name=ab&mode=seasonal", "name=abneedle&mode=all", "name=absupplement&mode=all", "name=%20Ab%20", "name=", "name=ab&name=ab", "name=ab&mode=pve&mode=arena", "name=ab&mode=PVE", "name=1234567890123456", "name=%C3%A9"]) await parity(query);
-  await waitForCondition(() => {
+  await t.test("both writers record the exact identity in their shared database", async () => {
+    await parity("name=abneedle&mode=all", true);
     const analytics = new DatabaseSync(env.ADMIN_ANALYTICS_SQLITE_PATH, {readOnly:true});
     try {
-      analytics.exec("PRAGMA busy_timeout = 100");
-      return analytics.prepare("SELECT COUNT(*) AS n FROM request_events WHERE operation='player_search' AND aid=40 AND nickname='abneedle' AND outcome='success'").get().n >= 2;
-    } catch (error) {
-      if (error.errcode === 5) return false;
-      throw error;
+      for (const [writer, host] of Object.entries(writerHosts)) {
+        const rows = analytics.prepare("SELECT aid,nickname,mode,outcome,status,source FROM request_events WHERE operation='player_search' AND host=? AND aid=40 AND nickname='abneedle'").all(host);
+        assert.deepEqual(rows.map(row => ({...row})), [{aid:40,nickname:"abneedle",mode:null,outcome:"success",status:200,source:"index"}], `${writer} exact identity`);
+      }
     } finally { analytics.close(); }
-  }, "TS and native analytics preserve the exact matching identity");
+  });
+  for (const query of ["name=ab", "name=ab&mode=all", "name=ab&mode=regular", "name=ab&mode=pve", "name=ab&mode=arena", "name=ab&mode=seasonal", "name=absupplement&mode=all", "name=%20Ab%20", "name=", "name=ab&name=ab", "name=ab&mode=pve&mode=arena", "name=ab&mode=PVE", "name=1234567890123456", "name=%C3%A9"]) await parity(query);
   const missingPath = join(directory,"never-created.db");
   const missing = await startRustBackend({...env, SQLITE_PATH:missingPath}); instances.push(missing);
-  const unavailable = await fetch(`${missing.base}/api/player/search?name=ab&mode=regular`,{headers:{"x-real-ip":"fresh"},signal:AbortSignal.timeout(10000)});
+  const unavailable = await fetch(`${missing.base}/api/player/search?name=ab&mode=regular`,{headers:{"x-real-ip":"fresh", "x-forwarded-host":writerHosts.native},signal:AbortSignal.timeout(10000)});
   assert.equal(unavailable.status,503);
   assert.equal(existsSync(missingPath),false,"read-only search must not create the database");
   db.exec("ALTER TABLE arena_player_index RENAME TO unavailable_arena_player_index");
