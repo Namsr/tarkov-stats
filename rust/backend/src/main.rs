@@ -7,6 +7,7 @@ mod config;
 mod http;
 mod persistent;
 mod progression;
+mod progression_timeline;
 pub mod reference;
 mod showcase;
 mod storage;

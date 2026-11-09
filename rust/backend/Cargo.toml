@@ -12,6 +12,8 @@ tarkov-ui = { path = "../ui", features = ["ssr"] }
 leptos = { version = "=0.8.22", default-features = false, features = ["ssr", "islands"] }
 leptos_axum = { version = "=0.8.10", default-features = false }
 sha2 = "0.10.9"
+base64 = "0.22.1"
+flate2 = "1"
 percent-encoding = "2.3"
 any_spawner = { version = "0.3.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
