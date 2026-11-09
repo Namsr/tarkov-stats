@@ -19,6 +19,8 @@ url = "2.5.8"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+icu_collator = "2.3.1"
+icu_locale_core = "2.4.0"
 
 [profile.release]
 lto = "thin"

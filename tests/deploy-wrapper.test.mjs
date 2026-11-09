@@ -47,6 +47,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     'native-candidate-incompatible', 'native-upgrade', 'current-rust', 'current-rust-sick'];
   const routingCases = [...scenarios.map((scenario) => ({ scenario, selector: 'SEASONAL_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'HOME_SHOWCASE_API_UPSTREAM' })),
+    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PLAYER_SEARCH_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_UI_UPSTREAM' }))];
   for (const { scenario, selector } of routingCases) {
     const dir = await mkdtemp(join(tmpdir(), 'deploy-behavior-'));
@@ -73,9 +74,9 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
             esac;;
           'image inspect '*)
             case "$*" in
-              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-arena-ui*)
+              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-arena-ui*)
                 if [ "$SCENARIO" != unsupported-rollback ]; then
-                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-arena-ui*) echo v1;; *) echo seasonal-v1;; esac;; esac
+                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-arena-ui*) echo v1;; *) echo seasonal-v1;; esac;; esac
                 fi;;
               *) if [ "$SCENARIO" = revision-mismatch ]; then echo wrong; else echo remote; fi;;
             esac;;

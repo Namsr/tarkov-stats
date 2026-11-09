@@ -579,7 +579,7 @@ impl ArenaService {
         self.storage.event(event);
     }
 }
-fn normalized_host(raw: &str) -> Option<String> {
+pub(crate) fn normalized_host(raw: &str) -> Option<String> {
     let raw = config::trim(raw.split(',').next()?).to_lowercase();
     let host = raw
         .rsplit_once(':')
@@ -590,7 +590,7 @@ fn normalized_host(raw: &str) -> Option<String> {
         .contains(&host)
         .then(|| host.into())
 }
-fn sampled() -> bool {
+pub(crate) fn sampled() -> bool {
     let fallback = if std::env::var("NODE_ENV").as_deref() == Ok("production") {
         0.05
     } else {

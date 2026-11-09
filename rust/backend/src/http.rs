@@ -291,7 +291,8 @@ pub fn secure(routes: axum::Router) -> axum::Router {
 pub async fn security(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let early_redirect = matches!(
         request.uri().path(),
-        "/api/seasonal/cohort/"
+        "/api/player/search/"
+            | "/api/seasonal/cohort/"
             | "/api/home/showcase/"
             | "/api/average/"
             | "/population/arena/"
