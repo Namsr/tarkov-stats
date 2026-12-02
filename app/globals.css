@@ -903,7 +903,6 @@ a.leaderboard-rank { transition: border-color 160ms ease, background-color 160ms
 .axis-cards { display: none; list-style: none; margin: 0; padding: 12px; }
 .axis-cards .leaderboard-card__name a { color: var(--foreground); }
 .axis-empty { padding: 24px 18px; color: var(--muted-strong); }
-.axis-leaderboard-link { margin-top: 18px; }
 .axis-admin-search { margin-top: 18px; }
 .axis-admin-players { display: grid; gap: 18px; list-style: none; margin: 18px 0 0; padding: 0; }
 .axis-admin-linked { margin-top: 20px; border-top: 1px solid var(--card-border); }
@@ -1045,7 +1044,6 @@ html[data-theme="light"] .axis-history { --axis-team-a: #286894; }
 .axis-kda-clear:hover { color: var(--foreground); }
 .axis-kda-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
 .axis-kda-actions button:disabled { opacity: .5; }
-.axis-admin-history { display: inline-flex; margin-top: 14px; }
 .axis-editor-access { margin-top: 20px; padding: 18px 0; border-top: 1px solid var(--card-border); border-bottom: 1px solid var(--card-border); }
 .axis-editor-access h3 { font-size: .9rem; }
 .axis-editor-access .admin-moderation { margin-top: 14px; }
@@ -1581,6 +1579,122 @@ a.help-card:hover { border-color: var(--foreground); }
 .support-fundraising__track { height: 10px; overflow: hidden; border-radius: 999px; background: var(--input-bg); border: 1px solid var(--card-border); }
 .support-fundraising__fill { display: block; height: 100%; background: var(--foreground); }
 .support-fundraising__status { margin: 0; color: var(--muted); font-size: .72rem; }
+
+/* Support page: inline editor for the main administrator. */
+.support-editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px dashed var(--card-border);
+  border-radius: 10px;
+  background: var(--card-bg);
+}
+
+.support-editor-bar__copy { display: grid; gap: 4px; }
+.support-editor-bar__copy strong { font-family: var(--heading-font); font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; }
+.support-editor-bar__copy span { max-width: 620px; color: var(--muted); font-size: .74rem; line-height: 1.5; }
+
+.support-editor-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.support-editor-section-visibility { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.support-editor-section-visibility span {
+  color: var(--muted);
+  font-size: .66rem;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.support-editor-section-visibility .ghost-button { min-height: 38px; }
+
+.support-editor-error {
+  border: 1px solid var(--danger);
+  border-left-width: 3px;
+  border-radius: 8px;
+  padding: 12px 16px;
+  color: var(--danger);
+  font-size: .8rem;
+}
+
+.support-editor-stack { display: grid; gap: 14px; margin-top: 18px; }
+.support-editor-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+
+.support-editor-row,
+.support-editor-add,
+.support-editor-panel {
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--card-bg);
+}
+
+.support-editor-add { border-style: dashed; margin-top: 0; }
+.support-editor-panel { margin: 0; }
+
+.support-editor-row__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.support-editor-row label,
+.support-editor-add label,
+.support-editor-panel label { display: grid; gap: 6px; min-width: 0; }
+.support-editor-row label > span,
+.support-editor-add label > span,
+.support-editor-panel label > span { color: var(--muted); font-size: .65rem; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
+
+.support-editor-row input,
+.support-editor-add input,
+.support-editor-panel input {
+  width: 100%;
+  min-height: 42px;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--foreground);
+  padding: 9px 12px;
+  font: inherit;
+  font-size: .82rem;
+}
+
+.support-editor-row__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.support-editor-row__actions .ghost-button { min-height: 38px; }
+.support-editor-add .tactical-button { justify-self: start; }
+
+.support-editor-qr { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.support-editor-qr__preview {
+  inline-size: 120px;
+  block-size: 120px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 120px;
+  border: 1px solid var(--card-border);
+  background: #ffffff;
+  color: #555;
+  font-size: .68rem;
+  text-align: center;
+  padding: 6px;
+}
+.support-editor-qr__preview img { inline-size: 100%; block-size: 100%; object-fit: contain; }
+.support-editor-qr__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.support-editor-file { position: relative; overflow: hidden; cursor: pointer; }
+.support-editor-file input { position: absolute; inline-size: 1px; block-size: 1px; opacity: 0; pointer-events: none; }
+.support-editor-file__name { color: var(--muted-strong); font-size: .72rem; }
+.support-editor-file__error { color: var(--danger); font-size: .72rem; }
+
+.crypto-card__body--no-qr { grid-template-columns: minmax(0, 1fr); }
+
+@media (max-width: 760px) {
+  .support-editor-row__fields { grid-template-columns: 1fr; }
+  .support-editor-row__actions { justify-content: flex-start; }
+}
 
 /* Unread-notice dot on the header support link. The pill is fully rounded, so
    there is no straight right border to sit on — the corner is a half-disc of
