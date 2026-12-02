@@ -8,10 +8,12 @@ import {
   DEFAULT_SUPPORT_PAYMENT,
   SUPPORT_QR_INPUT_TYPES,
   SUPPORT_QR_MAX_BYTES,
+  normalizeSupportSections,
   type BankCardConfig,
   type CryptoPaymentMethod,
   type DonationService,
   type SupportPaymentConfig,
+  type SupportPaymentSection,
 } from "@/lib/support-payment";
 
 type T = (key: string, vars?: Record<string, string | number>) => string;
@@ -28,6 +30,11 @@ function isPaymentConfig(value: unknown): value is SupportPaymentConfig {
     && Boolean(config.bank)
     && typeof config.bank?.number === "string"
     && typeof config.bank?.details === "string";
+}
+
+// Older cached responses may omit sections; treat them as visible.
+function normalizeConfig(config: SupportPaymentConfig): SupportPaymentConfig {
+  return { ...config, sections: normalizeSupportSections(config.sections) };
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -72,7 +79,7 @@ export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) 
       .then((response) => (response.ok ? response.json() : null))
       .then((body) => {
         if (current && isPaymentConfig(body)) {
-          setConfig(body);
+          setConfig(normalizeConfig(body));
           setReady(true);
         }
       })
@@ -97,7 +104,7 @@ export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) 
         setError(result?.error === "qr_too_large" ? t("support.edit.qrTooLarge") : t("support.edit.error"));
         return false;
       }
-      setConfig(result.config);
+      setConfig(normalizeConfig(result.config));
       return true;
     } catch {
       setError(t("support.edit.error"));
@@ -135,6 +142,28 @@ export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) 
   );
 }
 
+function SectionVisibility({ section, visible, busy, t, mutate }: {
+  section: SupportPaymentSection;
+  visible: boolean;
+  busy: boolean;
+  t: T;
+  mutate: Mutate;
+}) {
+  return (
+    <div className="support-editor-section-visibility">
+      {!visible && <span>{t("support.edit.sectionHidden")}</span>}
+      <button
+        type="button"
+        className="ghost-button"
+        disabled={busy}
+        onClick={() => { void mutate({ action: "set_section_visibility", section, visible: !visible }); }}
+      >
+        {visible ? t("support.edit.hideSection") : t("support.edit.showSection")}
+      </button>
+    </div>
+  );
+}
+
 function DonationsSection({ config, editing, busy, t, mutate }: {
   config: SupportPaymentConfig;
   editing: boolean;
@@ -142,12 +171,19 @@ function DonationsSection({ config, editing, busy, t, mutate }: {
   t: T;
   mutate: Mutate;
 }) {
-  if (!editing && config.donations.length === 0) return null;
+  if (!editing && (!config.sections.donations || config.donations.length === 0)) return null;
 
   return (
     <section aria-labelledby="support-fast">
-      <p className="section-kicker">{t("support.quickKicker")}</p>
-      <h2 id="support-fast" className="section-heading project-section-title">{t("support.quickTitle")}</h2>
+      <div className="support-editor-section-head">
+        <div>
+          <p className="section-kicker">{t("support.quickKicker")}</p>
+          <h2 id="support-fast" className="section-heading project-section-title">{t("support.quickTitle")}</h2>
+        </div>
+        {editing && (
+          <SectionVisibility section="donations" visible={config.sections.donations} busy={busy} t={t} mutate={mutate} />
+        )}
+      </div>
       <p className="project-section-copy">{t("support.quickDescription")}</p>
 
       {editing ? (
@@ -270,11 +306,18 @@ function BankSection({ config, editing, busy, t, mutate }: {
   t: T;
   mutate: Mutate;
 }) {
+  if (!editing && !config.sections.bank) return null;
+
   if (editing) {
     return (
       <section className="support-editor-panel data-panel" aria-labelledby="support-bank">
-        <p className="section-kicker">{t("support.bankKicker")}</p>
-        <h2 id="support-bank" className="section-heading">{t("support.bankTitle")}</h2>
+        <div className="support-editor-section-head">
+          <div>
+            <p className="section-kicker">{t("support.bankKicker")}</p>
+            <h2 id="support-bank" className="section-heading">{t("support.bankTitle")}</h2>
+          </div>
+          <SectionVisibility section="bank" visible={config.sections.bank} busy={busy} t={t} mutate={mutate} />
+        </div>
         <BankForm bank={config.bank} busy={busy} t={t} mutate={mutate} />
       </section>
     );
@@ -340,12 +383,19 @@ function CryptoSection({ config, editing, busy, t, mutate }: {
   t: T;
   mutate: Mutate;
 }) {
-  if (!editing && config.crypto.length === 0) return null;
+  if (!editing && (!config.sections.crypto || config.crypto.length === 0)) return null;
 
   return (
     <section aria-labelledby="support-crypto">
-      <p className="section-kicker">{t("support.cryptoKicker")}</p>
-      <h2 id="support-crypto" className="section-heading project-section-title">{t("support.cryptoTitle")}</h2>
+      <div className="support-editor-section-head">
+        <div>
+          <p className="section-kicker">{t("support.cryptoKicker")}</p>
+          <h2 id="support-crypto" className="section-heading project-section-title">{t("support.cryptoTitle")}</h2>
+        </div>
+        {editing && (
+          <SectionVisibility section="crypto" visible={config.sections.crypto} busy={busy} t={t} mutate={mutate} />
+        )}
+      </div>
       <p className="project-section-copy">{t("support.cryptoDescription")}</p>
 
       {editing ? (

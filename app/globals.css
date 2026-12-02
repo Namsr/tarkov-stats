@@ -1597,6 +1597,24 @@ a.help-card:hover { border-color: var(--foreground); }
 .support-editor-bar__copy strong { font-family: var(--heading-font); font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; }
 .support-editor-bar__copy span { max-width: 620px; color: var(--muted); font-size: .74rem; line-height: 1.5; }
 
+.support-editor-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.support-editor-section-visibility { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.support-editor-section-visibility span {
+  color: var(--muted);
+  font-size: .66rem;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.support-editor-section-visibility .ghost-button { min-height: 38px; }
+
 .support-editor-error {
   border: 1px solid var(--danger);
   border-left-width: 3px;

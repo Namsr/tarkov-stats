@@ -67,6 +67,7 @@ test("payment details are seeded once, then edits and deletions persist", (t) =>
   assert.equal(initial.bank.number, DEFAULT_SUPPORT_PAYMENT.bank.number);
   assert.equal(initial.crypto.length, 4);
   assert.equal(initial.crypto[0].qrSrc, "/support/qr/usdt-ton.png");
+  assert.deepEqual(initial.sections, { donations: true, bank: true, crypto: true });
 
   store.deleteDonation(initial.donations[0].id);
   const added = store.createDonation({ name: "  New service  ", href: " https://example.com/donate " });
@@ -86,6 +87,19 @@ test("payment details are seeded once, then edits and deletions persist", (t) =>
     ["DonationAlerts", "New service"],
     "the seed marker must survive a restart"
   );
+});
+
+test("payment sections can be hidden without deleting their data", (t) => {
+  const { db, store } = setup(t);
+  const bank = store.getPaymentConfig().bank;
+  const hidden = store.setSectionVisible("bank", false);
+  assert.deepEqual(hidden.sections, { donations: true, bank: false, crypto: true });
+  assert.deepEqual(hidden.bank, bank, "hiding a section must keep its details");
+
+  const reopened = createSupportStore(db);
+  assert.equal(reopened.getPaymentConfig().sections.bank, false, "the hidden section must survive a restart");
+  assert.equal(reopened.setSectionVisible("bank", true).sections.bank, true);
+  assert.throws(() => store.setSectionVisible("other", false), /invalid section/);
 });
 
 test("payment links and required fields are validated in the store", (t) => {
@@ -145,6 +159,11 @@ test("only the main admin may write payment details; AXIS roles are not accepted
   assert.equal(bank.status, 200);
   assert.equal((await bank.json()).config.bank.number, "2200 0000 0000 0000");
 
+  const hidden = await adminPaymentPost(adminRequest({ action: "set_section_visibility", section: "bank", visible: false }));
+  assert.equal(hidden.status, 200);
+  assert.equal((await hidden.json()).config.sections.bank, false);
+  assert.equal((await adminPaymentPost(adminRequest({ action: "set_section_visibility", section: "other", visible: false }))).status, 400);
+
   const crypto = await adminPaymentPost(adminRequest({
     action: "create_crypto",
     asset: "USDT",
@@ -160,6 +179,7 @@ test("only the main admin may write payment details; AXIS roles are not accepted
   const publicBody = await (await publicPaymentGet()).json();
   assert.equal(publicBody.donations.at(-1).name, "Boosty");
   assert.equal(publicBody.bank.details, "T-Bank");
+  assert.equal(publicBody.sections.bank, false);
   assert.equal(publicBody.crypto.at(-1).address, "TWallet");
 
   const qrResponse = await publicQrGet(new Request(`http://localhost${method.qrSrc}`));
@@ -199,17 +219,18 @@ test("the support page gates the inline editor on the exact admin subject", asyn
   assert.match(editor, /const ADMIN_ENDPOINT = "\/api\/admin\/support-payment"/);
   assert.match(editor, /method: "POST"/);
   assert.match(editor, /"Content-Type": "application\/json"/);
-  for (const action of ["create_donation", "update_donation", "delete_donation", "update_bank", "create_crypto", "update_crypto", "delete_crypto"]) {
+  for (const action of ["create_donation", "update_donation", "delete_donation", "update_bank", "set_section_visibility", "create_crypto", "update_crypto", "delete_crypto"]) {
     assert.match(route, new RegExp(`"${action}"`));
     assert.match(editor, new RegExp(action));
   }
   assert.match(route, /rejectInvalidAdminMutation\(request\)/);
   assert.match(route, /export const runtime = "nodejs"/);
   assert.doesNotMatch(route, /axis-access|requireAxis/);
-  for (const key of ["support.edit.title", "support.edit.start", "support.edit.cardNumber", "support.edit.qrUpload", "support.edit.deleteDonation"]) {
+  for (const key of ["support.edit.title", "support.edit.start", "support.edit.cardNumber", "support.edit.qrUpload", "support.edit.deleteDonation", "support.edit.hideSection", "support.edit.showSection", "support.edit.sectionHidden"]) {
     const matches = dictionary.match(new RegExp(`"${key}":`, "g")) ?? [];
     assert.equal(matches.length, 2, `${key} must exist in both dictionaries`);
   }
   assert.match(styles, /\.support-editor-bar/);
+  assert.match(styles, /\.support-editor-section-head/);
   assert.match(styles, /\.support-editor-qr__preview/);
 });

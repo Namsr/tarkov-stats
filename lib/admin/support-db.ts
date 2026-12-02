@@ -4,12 +4,17 @@
 // Keep the mode contract here so the module stays self-contained in both loaders.
 import {
   DEFAULT_SUPPORT_PAYMENT,
+  isSupportPaymentSection,
+  normalizeSupportSections,
   type BankCardConfig,
   type CryptoPaymentMethod,
   type DonationService,
   type SupportPaymentConfig,
+  type SupportPaymentSection,
   type SupportQrImage,
 } from "../support-payment.ts";
+
+const PAYMENT_SECTIONS_KEY = "payment_sections";
 
 const NOTIFICATION_LEVELS = ["info", "warn", "danger"] as const;
 export type NotificationLevel = (typeof NOTIFICATION_LEVELS)[number];
@@ -297,6 +302,18 @@ function rowBankCard(row: Record<string, unknown> | undefined): BankCardConfig {
     : { ...DEFAULT_SUPPORT_PAYMENT.bank };
 }
 
+function rowPaymentSections(db: SqliteDatabase) {
+  const row = db.prepare("SELECT value FROM support_settings WHERE key = ?").get(PAYMENT_SECTIONS_KEY) as
+    | { value: string }
+    | undefined;
+  if (!row) return { ...DEFAULT_SUPPORT_PAYMENT.sections };
+  try {
+    return normalizeSupportSections(JSON.parse(row.value));
+  } catch {
+    return { ...DEFAULT_SUPPORT_PAYMENT.sections };
+  }
+}
+
 export interface SupportStore {
   listNotifications(): SupportNotification[];
   createNotification(input: { title: string; body: string; href?: string | null; level?: NotificationLevel; language?: NotificationLanguage }): SupportNotification;
@@ -314,6 +331,7 @@ export interface SupportStore {
   updateDonation(id: number, patch: { name?: string; href?: string }): SupportPaymentConfig;
   deleteDonation(id: number): SupportPaymentConfig;
   updateBankCard(patch: { number?: string; details?: string }): SupportPaymentConfig;
+  setSectionVisible(section: SupportPaymentSection, visible: boolean): SupportPaymentConfig;
   createCrypto(input: { asset: string; network: string; address: string; qr?: SupportQrImage | null }): SupportPaymentConfig;
   updateCrypto(
     id: number,
@@ -387,7 +405,7 @@ export function createSupportStore(db: SqliteDatabase): SupportStore {
       | undefined;
     const crypto = (db.prepare("SELECT * FROM support_crypto_methods ORDER BY sort_order ASC, id ASC").all() as
       Record<string, unknown>[]).map(rowCrypto);
-    return { donations, bank: rowBankCard(bankRow), crypto };
+    return { donations, bank: rowBankCard(bankRow), crypto, sections: rowPaymentSections(db) };
   }
 
   function nextOrder(table: "support_donation_links" | "support_crypto_methods"): number {
@@ -579,6 +597,20 @@ export function createSupportStore(db: SqliteDatabase): SupportStore {
           `INSERT INTO support_bank_card (id, number, details, updated_at) VALUES (1, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET number = excluded.number, details = excluded.details, updated_at = excluded.updated_at`
         ).run(number, details, Date.now());
+        return paymentConfig();
+      });
+    },
+
+    setSectionVisible(section, visible) {
+      if (!isSupportPaymentSection(section)) throw new TypeError("invalid section");
+      if (typeof visible !== "boolean") throw new TypeError("invalid visibility");
+      return write(() => {
+        const sections = rowPaymentSections(db);
+        sections[section] = visible;
+        db.prepare(
+          `INSERT INTO support_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        ).run(PAYMENT_SECTIONS_KEY, JSON.stringify(sections), Date.now());
         return paymentConfig();
       });
     },

@@ -7,7 +7,11 @@ import {
   normalizeSupportQr,
   SupportQrInputError,
 } from "@/lib/support-payment-image";
-import type { SupportPaymentConfig, SupportQrImage } from "@/lib/support-payment";
+import {
+  isSupportPaymentSection,
+  type SupportPaymentConfig,
+  type SupportQrImage,
+} from "@/lib/support-payment";
 
 export const runtime = "nodejs";
 
@@ -16,6 +20,7 @@ type Action =
   | "update_donation"
   | "delete_donation"
   | "update_bank"
+  | "set_section_visibility"
   | "create_crypto"
   | "update_crypto"
   | "delete_crypto";
@@ -71,6 +76,10 @@ export async function POST(request: Request) {
         if (body.number !== undefined) patch.number = body.number as string;
         if (body.details !== undefined) patch.details = body.details as string;
         return ok(store.updateBankCard(patch));
+      }
+      case "set_section_visibility": {
+        if (!isSupportPaymentSection(body.section) || typeof body.visible !== "boolean") return bad();
+        return ok(store.setSectionVisible(body.section, body.visible));
       }
       case "create_crypto": {
         if (typeof body.asset !== "string" || typeof body.network !== "string" || typeof body.address !== "string") return bad();

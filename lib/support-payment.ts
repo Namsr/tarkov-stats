@@ -19,11 +19,35 @@ export interface CryptoPaymentMethod {
   qrSrc: string | null;
 }
 
+export const SUPPORT_PAYMENT_SECTIONS = ["donations", "bank", "crypto"] as const;
+export type SupportPaymentSection = (typeof SUPPORT_PAYMENT_SECTIONS)[number];
+
+export function isSupportPaymentSection(value: unknown): value is SupportPaymentSection {
+  return typeof value === "string" && (SUPPORT_PAYMENT_SECTIONS as readonly string[]).includes(value);
+}
+
+/** Which payment blocks are visible to visitors. Hidden blocks keep their data. */
+export interface SupportPaymentSections {
+  donations: boolean;
+  bank: boolean;
+  crypto: boolean;
+}
+
 /** Public donation details: the services, the bank card and the crypto wallets. */
 export interface SupportPaymentConfig {
   donations: DonationService[];
   bank: BankCardConfig;
   crypto: CryptoPaymentMethod[];
+  sections: SupportPaymentSections;
+}
+
+export function normalizeSupportSections(value: unknown): SupportPaymentSections {
+  const raw = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  return {
+    donations: typeof raw.donations === "boolean" ? raw.donations : true,
+    bank: typeof raw.bank === "boolean" ? raw.bank : true,
+    crypto: typeof raw.crypto === "boolean" ? raw.crypto : true,
+  };
 }
 
 /** Normalized raster uploaded as a QR image; stored in the support database. */
@@ -57,4 +81,5 @@ export const DEFAULT_SUPPORT_PAYMENT: SupportPaymentConfig = {
     address: item.address,
     qrSrc: item.qrSrc,
   })),
+  sections: { donations: true, bank: true, crypto: true },
 };
