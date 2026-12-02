@@ -185,3 +185,54 @@ test("population API routing is independent and preserves first-mode semantics",
   assert.equal((await request(port, "/api/average?mode=pve")).status, 503);
   assert.equal(nextCount, before); assert.equal(nativeCount, nativeBefore + 1);
 });
+
+// Exercise the search selector against the actual production Caddyfile without a load test.
+test("production proxy routes player search independently on both hosts", {
+  skip: !caddy && "Set CADDY_BIN for the real production-proxy integration test", timeout: 30000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "rust-search-proxy-"));
+  let nextCount = 0, rustCount = 0, fail = false, nativeClosed = false;
+  const next = http.createServer((req, res) => { nextCount++; res.end("next"); });
+  const native = http.createServer((req, res) => { rustCount++; res.writeHead(fail ? 503 : 200); res.end("rust"); });
+  const nextPort = await listen(next), rustPort = await listen(native);
+  const probe = http.createServer(); const port = await listen(probe); await close(probe);
+  const source = await readFile("ops/Caddyfile", "utf8");
+  const config = source.replace("{", `{\n    admin off\n    persist_config off\n    auto_https off\n    default_bind 127.0.0.1`)
+    .replaceAll("web:3000", `127.0.0.1:${nextPort}`)
+    .replace(/^tarkovstats\.ru, www\.tarkovstats\.ru \{/m, `http://tarkovstats.ru:${port}, http://www.tarkovstats.ru:${port} {`)
+    .replace(/^tarkovstats\.online, www\.tarkovstats\.online \{/m, `http://tarkovstats.online:${port}, http://www.tarkovstats.online:${port} {`);
+  await mkdir(join(directory, "data"));
+  const path = join(directory, "Caddyfile"); await writeFile(path, config);
+  const child = spawn(caddy, ["run", "--config", path, "--adapter", "caddyfile"], {
+    cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, PLAYER_SEARCH_API_UPSTREAM: `127.0.0.1:${rustPort}`, PROFILE_CHALLENGE_UPSTREAM: `127.0.0.1:${nextPort}`, APPDATA: directory, XDG_DATA_HOME: directory, XDG_CONFIG_HOME: directory },
+  });
+  let logs = ""; child.stderr.setEncoding("utf8"); child.stderr.on("data", chunk => { logs += chunk; });
+  const stopped = once(child, "close");
+  t.after(async () => {
+    child.kill(); await stopped; await close(next); if (!nativeClosed) await close(native);
+    assert.equal(dirname(resolve(directory)), resolve(tmpdir()));
+    assert.ok(basename(directory).startsWith("rust-search-proxy-"));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const deadline = Date.now() + 10000;
+  while (true) {
+    assert.equal(child.exitCode, null, logs);
+    try { await request(port, "/proxy-ready"); break; } catch { assert.ok(Date.now() < deadline, logs); await delay(20); }
+  }
+  for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
+    for (const url of ["/api/player/search?name=abc", "/api/player/search/?name=abc"]) {
+      const response = await request(port, url, host);
+      assert.equal(response.status, 200); assert.equal(response.body, "rust");
+    }
+    assert.equal((await request(port, "/api/player/search-extra", host)).body, "next");
+    assert.equal((await request(port, "/api/player/search?name=abc", host, { RSC: "1", "Next-Router-Prefetch": "1" })).body, "rust");
+  }
+  const before = nextCount, nativeBefore = rustCount;
+  fail = true;
+  assert.equal((await request(port, "/api/player/search?name=abc")).status, 503);
+  assert.equal(rustCount, nativeBefore + 1); assert.equal(nextCount, before);
+  await close(native); nativeClosed = true;
+  assert.equal((await request(port, "/api/player/search?name=abc")).status, 502);
+  assert.equal(nextCount, before);
+});
