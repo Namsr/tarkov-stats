@@ -132,7 +132,7 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
   assert.match(workflow, /else\s+node scripts\/ci-scope\.mjs/);
-  assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+run: npm test/);
+  assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+env:\s+RUST_PROGRESSION_POPULATION_PARITY: "1"\s+run: npm test/);
   assert.match(workflow, /home_counter == 'true'\s+run: node .*tests\/public-index-coverage\.test\.ts tests\/home-showcase-mode\.test\.mjs/);
   assert.match(workflow, /ops == 'true'\s+run: node .*tests\/background-isolation\.test\.mjs tests\/deploy-wrapper\.test\.mjs/);
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
