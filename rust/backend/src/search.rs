@@ -343,9 +343,9 @@ impl<'a> Index<'a> {
                     Some(x as f64)
                 }
                 rusqlite::types::ValueRef::Real(x) => Some(x),
-                rusqlite::types::ValueRef::Text(x) => std::str::from_utf8(x)
-                    .ok()
-                    .and_then(|s| crate::arena::number(s)),
+                rusqlite::types::ValueRef::Text(x) => {
+                    std::str::from_utf8(x).ok().and_then(crate::arena::number)
+                }
                 _ => None,
             }
             .filter(|n: &f64| n.is_finite());
@@ -353,7 +353,7 @@ impl<'a> Index<'a> {
                 aid,
                 mode: self.mode.name(),
                 cycle_id: if matches!(self.mode, Mode::Seasonal) {
-                    self.cycle.to_string().into()
+                    self.cycle.to_string()
                 } else {
                     "persistent".into()
                 },
@@ -572,6 +572,11 @@ impl Reader {
     }
 }
 
+struct SearchMatch<'a> {
+    mode: Option<&'a str>,
+    identity: Option<(i64, &'a str)>,
+}
+
 #[derive(Clone)]
 pub struct Search {
     storage: crate::storage::Storage,
@@ -630,9 +635,7 @@ impl Search {
         start: std::time::Instant,
         status: u16,
         outcome: &str,
-        mode: Option<&str>,
-        source: Option<&str>,
-        identity: Option<(i64, &str)>,
+        matched: Option<SearchMatch<'_>>,
         body: serde_json::Value,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
@@ -646,15 +649,15 @@ impl Search {
             _ => Some("application"),
         };
         let mut event = serde_json::json!({"at":crate::now_ms(),"operation":"player_search","outcome":outcome,"status":status,"total_ms":elapsed});
-        if let Some(mode) = mode {
-            event["mode"] = mode.into();
-        }
-        if let Some(source) = source {
-            event["source"] = source.into();
-        }
-        if let Some((aid, nickname)) = identity {
-            event["aid"] = aid.into();
-            event["nickname"] = nickname.into();
+        if let Some(matched) = matched {
+            event["source"] = "index".into();
+            if let Some(mode) = matched.mode {
+                event["mode"] = mode.into();
+            }
+            if let Some((aid, nickname)) = matched.identity {
+                event["aid"] = aid.into();
+                event["nickname"] = nickname.into();
+            }
         }
         if let Some(stage) = stage {
             event["failure_stage"] = stage.into();
@@ -714,8 +717,6 @@ pub async fn get(
             429,
             "rate_limited",
             None,
-            None,
-            None,
             json!({"error":"Rate limit exceeded"}),
         );
     }
@@ -739,7 +740,7 @@ pub async fn get(
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
         || !["regular", "pve", "arena", "seasonal", "all"].contains(&mode)
     {
-        return state.finish(&headers,start,400,"invalid",None,None,None,json!({"error":"Invalid nickname. Use alphanumeric characters, dashes, or underscores (1-15 chars)."}));
+        return state.finish(&headers,start,400,"invalid",None,json!({"error":"Invalid nickname. Use alphanumeric characters, dashes, or underscores (1-15 chars)."}));
     }
     let cycle = state.config.cycle.clone().unwrap_or_default();
     let seasonal_ready = state.config.ready(&cycle, crate::now_ms());
@@ -754,8 +755,6 @@ pub async fn get(
                 start,
                 503,
                 "unavailable",
-                None,
-                None,
                 None,
                 json!({"error":"Player nickname index is not ready"}),
             );
@@ -789,9 +788,10 @@ pub async fn get(
                 start,
                 200,
                 outcome,
-                (mode != "all").then_some(mode),
-                Some("index"),
-                exact,
+                Some(SearchMatch {
+                    mode: (mode != "all").then_some(mode),
+                    identity: exact,
+                }),
                 body,
             )
         }
@@ -801,8 +801,6 @@ pub async fn get(
             502,
             "error",
             None,
-            None,
-            None,
             json!({"error":"Failed to search players"}),
         ),
         Err(_) => state.finish(
@@ -810,8 +808,6 @@ pub async fn get(
             start,
             503,
             "unavailable",
-            None,
-            None,
             None,
             json!({"error":"Player nickname index is not ready"}),
         ),
