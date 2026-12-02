@@ -76,7 +76,7 @@ test("CI retains full manual and missing-diff runs, and builds every deployed ma
   const fixtureTests = selectCiScope(["tests/rust-arena-browser-lifecycle.test.mjs"], "pull_request");
   assert.equal(fixtureTests.proxy, true);
   assert.equal(fixtureTests.arena_browser, false);
-  for (const path of ["ops/Caddyfile", "scripts/serve-rust-arena-benchmark.mjs"]) {
+  for (const path of ["ops/Caddyfile", "scripts/serve-rust-arena-benchmark.mjs", "scripts/benchmark-rust-arena-browser.mjs"]) {
     assert.equal(selectCiScope([path], "pull_request").arena_browser, true);
   }
 });
