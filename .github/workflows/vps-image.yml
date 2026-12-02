@@ -23,6 +23,7 @@ jobs:
       full: ${{ steps.scope.outputs.full }}
       image: ${{ steps.scope.outputs.image }}
       benchmarks: ${{ steps.scope.outputs.benchmarks }}
+      persistent_benchmark: ${{ steps.scope.outputs.persistent_benchmark }}
       runtime_contract: ${{ steps.scope.outputs.runtime_contract }}
       arena_browser: ${{ steps.scope.outputs.arena_browser }}
     steps:
@@ -48,11 +49,12 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install the Rust pilot toolchain
-        if: steps.scope.outputs.full == 'true'
+        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
-          rustup target add wasm32-unknown-unknown --toolchain 1.98.1
+      - if: steps.scope.outputs.full == 'true'
+        run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
       - name: Install the verified WebAssembly binding CLI
         if: steps.scope.outputs.full == 'true'
         run: |
@@ -79,9 +81,9 @@ jobs:
         run: cargo fmt --manifest-path rust/axis-probability/Cargo.toml -- --check
       - if: steps.scope.outputs.full == 'true'
         run: cargo clippy --locked --all-targets --manifest-path rust/axis-probability/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
+      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
         run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
+      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
         run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
       - run: npm ci
       - run: npm run i18n:check
@@ -121,6 +123,23 @@ jobs:
       - name: Run the affected startup, operations and CI selector tests
         if: steps.scope.outputs.full != 'true' && steps.scope.outputs.ops == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/background-isolation.test.mjs tests/deploy-wrapper.test.mjs tests/worker-supervisor.test.mjs tests/runtime-health.test.mjs tests/test-registry.test.mjs tests/profile-challenge.test.mjs
+      - name: Run the affected Rust worker and HTTP tests
+        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.cohort_worker == 'true'
+        env:
+          SHARED_WORKER_CHANGED: ${{ steps.scope.outputs.benchmarks }}
+        run: |
+          npm run rust:build
+          npm run rust:test
+          npm run rust:backend:build
+          tests=(tests/rust-population.test.mjs tests/rust-persistent-http.test.mjs)
+          if [[ "$SHARED_WORKER_CHANGED" == true ]]; then
+            tests+=(tests/native-compute-worker.test.mjs tests/rust-cohort.test.mjs
+              tests/rust-arena-seasonal.test.mjs tests/rust-arena-http.test.mjs tests/rust-seasonal-http.test.mjs)
+          fi
+          node --experimental-strip-types --experimental-sqlite --test "${tests[@]}"
+      - name: Run the Regular risk worker tests
+        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.risk_test == 'true'
+        run: node --experimental-strip-types --experimental-sqlite --test tests/risk-latency.test.mjs
       - if: steps.scope.outputs.full == 'true'
         run: npm test
       - run: npm audit --omit=dev
@@ -286,11 +305,11 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Compare isolated production Regular and PvE population APIs
-        if: needs.checks.outputs.benchmarks == 'true'
+        if: needs.checks.outputs.persistent_benchmark == 'true'
         timeout-minutes: 28
         run: bash scripts/benchmark-rust-persistent-http-container.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-persistent-http"
       - name: Save persistent API comparison evidence
-        if: always() && needs.checks.outputs.benchmarks == 'true'
+        if: always() && needs.checks.outputs.persistent_benchmark == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-persistent-http-${{ github.sha }}

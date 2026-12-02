@@ -23,6 +23,7 @@ const { getRiskEvaluation, readRiskEvaluation, saveRiskEvaluation } = await impo
 const { riskScoreVersion } = await import("../lib/admin/risk-version.ts");
 const { parseProfileStats } = await import("../lib/tarkov-api.ts");
 const { getStore } = await import("../lib/db.ts");
+const { getAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
 const { persistRegularProfileSnapshot } = await import("../lib/regular-profile-capture.ts");
 const { makePlayerSnapshot } = await import("../lib/ban-db.ts");
 const { EVENT_ACHIEVEMENT_IDS } = await import("../lib/cheater-score.ts");
@@ -94,6 +95,9 @@ test("regular worker stores the same evidence as direct scoring and cannot overw
   const source = input();
   const store = await getStore();
   for (let aid = 100; aid < 140; aid++) await store.upsert(aid, source.stats, []);
+  // Scoring starts a best-effort analytics write. Initialize its schema
+  // before the child opens moderation on the same rollback-journal database.
+  assert.ok(await getAnalyticsStore());
   const expected = await evaluateAndStoreRisk(source);
   const worker = new RegularRiskWorker();
   t.after(() => worker.stop());

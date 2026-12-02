@@ -44,6 +44,24 @@ test("CI scopes AXIS seasons with shared store callers and composes mixed change
   }
 });
 
+test("CI selects population-only checks and expands them when the shared worker changes", () => {
+  const paths = ["rust/cohort-worker/src/population.rs", "tests/rust-population.test.mjs", "tests/risk-latency.test.mjs"];
+  for (const event of ["pull_request", "push"]) {
+    const population = selectCiScope(paths, event);
+    for (const key of ["cohort_worker", "persistent_benchmark", "risk_test", "image"]) assert.equal(population[key], true, key);
+    for (const key of ["full", "benchmarks", "arena_browser", "runtime_contract"]) assert.equal(population[key], false, key);
+    for (const path of ["rust/cohort-worker/src/main.rs", "rust/cohort-worker/Cargo.toml", "rust/cohort-worker/Cargo.lock"]) {
+      const shared = selectCiScope([...paths, path], event);
+      for (const key of ["cohort_worker", "persistent_benchmark", "benchmarks", "arena_browser", "runtime_contract"]) assert.equal(shared[key], true, key);
+      assert.equal(shared.full, false);
+    }
+    const fallback = selectCiScope([...paths, "lib/db.ts"], event);
+    assert.equal(fallback.full, true);
+    assert.equal(fallback.persistent_benchmark, true);
+  }
+  assert.equal(selectCiScope(["tests/risk-latency.test.mjs"], "pull_request").cohort_worker, false);
+});
+
 test("CI retains full manual and missing-diff runs, and builds every deployed main revision", () => {
   for (const paths of [null, []]) assert.equal(selectCiScope(paths, "pull_request").full, true);
   assert.equal(selectCiScope(["lib/home-counter.ts"], "workflow_dispatch").full, true);
@@ -99,10 +117,13 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
     assert.ok(axisStep[1].includes(`tests/${file}.test.mjs`), file);
   }
   assert.match(workflow, /if: needs\.checks\.outputs\.image == 'true'/);
-  for (const name of ["Benchmark isolated TypeScript and Rust API workloads", "Benchmark production Next and Rust HTTP endpoints", "Compare isolated production Regular and PvE population APIs"]) {
+  for (const name of ["Benchmark isolated TypeScript and Rust API workloads", "Benchmark production Next and Rust HTTP endpoints"]) {
     assert.ok(workflow.includes(`name: ${name}\n        if: needs.checks.outputs.benchmarks == 'true'`));
   }
-  assert.ok(workflow.includes("name: Save persistent API comparison evidence\n        if: always() && needs.checks.outputs.benchmarks == 'true'"));
+  assert.ok(workflow.includes("name: Compare isolated production Regular and PvE population APIs\n        if: needs.checks.outputs.persistent_benchmark == 'true'"));
+  assert.ok(workflow.includes("name: Save persistent API comparison evidence\n        if: always() && needs.checks.outputs.persistent_benchmark == 'true'"));
+  assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
+  assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
   assert.match(workflow, /cache-from: type=gha,scope=vps-image/);
   assert.match(workflow, /load: true/);
   assert.match(workflow, /name: Verify the runtime image\s+run:/);
