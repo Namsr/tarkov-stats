@@ -72,14 +72,16 @@ test("driver retains the short Chrome kill deadline and the longer fixture grace
 
 test("Chrome readiness waits for a complete local port and browser WebSocket path", async () => {
   const { api } = lifecycle({ delay: async () => {} });
-  const snapshots = ["", "51234\n", "51234\n/devtools/browser/", "51234\n/devtools/browser/test-id"];
+  const path = "/devtools/browser/01234567-89ab-4cde-8fed-0123456789ab";
+  const snapshots = ["", "51234\n", "51234\n/devtools/browser/", "51234\n/devtools/browser/01234567", `51234\n${path}`];
   const endpoint = await api.until(() => api.parseChromeEndpoint(snapshots.shift()), 1000, "Chrome endpoint fixture");
   assert.equal(snapshots.length, 0);
   assert.equal(endpoint.port, 51234);
-  assert.equal(endpoint.path, "/devtools/browser/test-id");
-  assert.equal(api.parseChromeEndpoint("65536\n/devtools/browser/test-id"), null);
+  assert.equal(endpoint.path, path);
+  assert.equal(api.parseChromeEndpoint(`65536\n${path}`), null);
   assert.equal(api.parseChromeEndpoint("51234\nws://example.invalid/devtools/browser/test-id"), null);
-  assert.equal(api.parseChromeEndpoint("51234\r\n/devtools/browser/test-id\r\n").port, 51234);
+  assert.equal(api.parseChromeEndpoint(`51234\r\n${path}\r\n`).port, 51234);
+  assert.equal(api.parseChromeEndpoint("51234\n/devtools/browser").path, "/devtools/browser");
 });
 
 test("signal cancels synchronously, prevents new ownership, and lets main finally clean up", async () => {

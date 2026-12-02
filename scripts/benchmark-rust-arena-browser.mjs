@@ -159,7 +159,7 @@ const instrumentation = String.raw`(() => {
   inspect();
 })();`;
 function parseChromeEndpoint(contents) {
-  const match = /^(\d+)\r?\n(\/devtools\/browser\/[A-Za-z0-9._-]+)$/.exec(contents.trim());
+  const match = /^(\d+)\r?\n(\/devtools\/browser(?:\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?)$/.exec(contents.trim());
   if (!match) return null;
   const port = Number(match[1]);
   return port >= 1 && port <= 65535 ? { port, path: match[2] } : null;
