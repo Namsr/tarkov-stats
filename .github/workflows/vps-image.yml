@@ -141,6 +141,8 @@ jobs:
         if: steps.scope.outputs.full != 'true' && steps.scope.outputs.risk_test == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/risk-latency.test.mjs
       - if: steps.scope.outputs.full == 'true'
+        env:
+          RUST_PROGRESSION_POPULATION_PARITY: "1"
         run: npm test
       - run: npm audit --omit=dev
       - if: steps.scope.outputs.full == 'true'
