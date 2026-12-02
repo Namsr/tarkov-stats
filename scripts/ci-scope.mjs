@@ -23,6 +23,10 @@ const navigation = new Set([
   "components/AverageNavButton.tsx", "components/AxisLeaguePage.tsx", "components/FaqWidget.tsx",
   "components/LeaderboardPage.tsx", "components/SiteFooter.tsx", "components/SiteHeader.tsx",
 ]);
+const persistentPopulation = new Set([
+  "rust/cohort-worker/src/population.rs", "tests/rust-population.test.mjs",
+  "tests/rust-persistent-http.test.mjs",
+]);
 const proxy = new Set([
   "ops/Caddyfile", "tests/caddy-overload.test.mjs", "tests/rust-http-proxy.test.mjs",
   "scripts/serve-rust-arena-benchmark.mjs", "tests/rust-arena-browser-lifecycle.test.mjs",
@@ -33,6 +37,7 @@ const proxy = new Set([
 export function selectCiScope(paths, eventName) {
   const scope = { full: false, home_counter: false, axis_seasons: false, ops: false, proxy: false,
     navigation: false, arena_browser: false, benchmarks: false, runtime_contract: false,
+    persistent_benchmark: false, cohort_worker: false, risk_test: false,
     image: eventName !== "pull_request" };
   if (!["pull_request", "push"].includes(eventName) || !paths?.length) scope.full = true;
   for (const path of paths ?? []) {
@@ -53,10 +58,23 @@ export function selectCiScope(paths, eventName) {
       if (["ops/Caddyfile", "scripts/serve-rust-arena-benchmark.mjs"].includes(path)) {
         scope.arena_browser = true;
       }
+    } else if (persistentPopulation.has(path)) {
+      scope.cohort_worker = true;
+      scope.persistent_benchmark = true;
+    } else if (path === "rust/cohort-worker/Cargo.toml" || path === "rust/cohort-worker/Cargo.lock" ||
+               (path.startsWith("rust/cohort-worker/src/") && path.endsWith(".rs"))) {
+      // The shared executable also serves Regular, PvE, Arena, and Seasonal cohorts.
+      scope.cohort_worker = true;
+      scope.benchmarks = true;
+      scope.persistent_benchmark = true;
+      scope.runtime_contract = true;
+      scope.arena_browser = true;
+    } else if (path === "tests/risk-latency.test.mjs") {
+      scope.risk_test = true;
     } else scope.full = true;
   }
   if (scope.full) {
-    for (const key of ["image", "benchmarks", "runtime_contract", "arena_browser"]) scope[key] = true;
+    for (const key of ["image", "benchmarks", "persistent_benchmark", "runtime_contract", "arena_browser"]) scope[key] = true;
   }
   return scope;
 }
