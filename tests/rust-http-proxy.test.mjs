@@ -9,12 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 const caddy = process.env.CADDY_BIN;
-const request = (port, path, host = "tarkovstats.ru", extraHeaders = {}) => new Promise((resolve, reject) => {
-  const req = http.get({ host: "127.0.0.1", port, path, headers: { Host: host, ...extraHeaders }, timeout: 10000 }, (res) => {
+const request = (port, path, host = "tarkovstats.ru", extraHeaders = {}, method = "GET") => new Promise((resolve, reject) => {
+  const req = http.request({ host: "127.0.0.1", port, path, method, headers: { Host: host, ...extraHeaders }, timeout: 10000 }, (res) => {
     let body = ""; res.setEncoding("utf8"); res.on("data", (chunk) => { body += chunk; });
     res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
   });
   req.on("error", reject); req.on("timeout", () => req.destroy(new Error("proxy fixture timed out")));
+  req.end();
 });
 async function listen(server, port = 0) {
   server.listen(port, "127.0.0.1"); await once(server, "listening"); return server.address().port;
@@ -43,13 +44,14 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
   const source = await readFile("ops/Caddyfile", "utf8");
   const config = source.replace("{", `{\n    admin off\n    persist_config off\n    auto_https off\n    default_bind 127.0.0.1`)
     .replaceAll("web:3000", `127.0.0.1:${nextPort}`)
+    .replaceAll("web:3001", `127.0.0.1:${rustPort}`)
     .replace(/^tarkovstats\.ru, www\.tarkovstats\.ru \{/m, `http://tarkovstats.ru:${port}, http://www.tarkovstats.ru:${port} {`)
     .replace(/^tarkovstats\.online, www\.tarkovstats\.online \{/m, `http://tarkovstats.online:${port}, http://www.tarkovstats.online:${port} {`);
   await mkdir(join(directory, "data"));
   const path = join(directory, "Caddyfile"); await writeFile(path, config);
   const child = spawn(caddy, ["run", "--config", path, "--adapter", "caddyfile"], {
     cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...process.env, SEASONAL_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${rustPort}`, ARENA_UI_UPSTREAM: `127.0.0.1:${rustPort}`, GOMEMLIMIT: "192MiB",
+    env: { ...process.env, SEASONAL_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${rustPort}`, LEADERBOARD_API_UPSTREAM: `127.0.0.1:${rustPort}`, ARENA_UI_UPSTREAM: `127.0.0.1:${rustPort}`, GOMEMLIMIT: "192MiB",
       APPDATA: directory, XDG_DATA_HOME: directory, XDG_CONFIG_HOME: directory },
   });
   let logs = ""; child.stderr.setEncoding("utf8"); child.stderr.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-16000); });
@@ -80,15 +82,50 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
       assert.equal(JSON.parse((await request(port, path, host)).body).backend, "next");
     }
   }
+  // The literal, case-sensitive path and the presence of any form-decoded
+  // aid key decide admission before the value can be interpreted by Rust.
+  for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
+    for (const path of [
+      "/api/leaderboard",
+      "/api/leaderboard?mode=arena&limit=2",
+      "/api/leaderboard?AID=1&x=foo%26aid%3D1",
+      "/api/leaderboard?notaid=1&aid%3D=1",
+      "/api/leaderboard?x=1;aid=2",
+    ]) {
+      const result = await request(port, path, host);
+      assert.equal(result.status, 200, path);
+      assert.equal(JSON.parse(result.body).backend, "rust", path);
+      assert.equal(JSON.parse(result.body).path, path);
+    }
+    for (const path of [
+      "/api/leaderboard?aid", "/api/leaderboard?aid=", "/api/leaderboard?aid=42",
+      "/api/leaderboard?aid=42&aid=", "/api/leaderboard?aid=&aid=42",
+      "/api/leaderboard?mode=pve&%61i%64", "/api/leaderboard?%61%69%64=42&mode=pve",
+      "/api/leaderboard?x=1&a%69d=42", "/api/leaderboard?x=1;foo&aid=2",
+      "/api/leaderboard/rank?aid=42", "/api/leaderboard/", "/api/leaderboards",
+      "/api/Leaderboard", "/api/%6ceaderboard",
+    ]) {
+      const result = await request(port, path, host);
+      assert.equal(result.status, 200, path);
+      assert.equal(JSON.parse(result.body).backend, "next", path);
+    }
+    const beforeMethods = rustCount;
+    for (const method of ["HEAD", "OPTIONS", "POST"]) {
+      assert.equal((await request(port, "/api/leaderboard", host, {}, method)).status, 200);
+    }
+    assert.equal(rustCount, beforeMethods, "non-GET requests stay on Next");
+  }
   const before = nextCount, nativeBefore = rustCount;
   fail = true;
   assert.equal((await request(port, "/api/seasonal/cohort?aid=1")).status, 503);
   assert.equal(rustCount, nativeBefore + 1); assert.equal(nextCount, before);
   assert.equal((await request(port, "/api/home/showcase")).status, 503);
+  assert.equal((await request(port, "/api/leaderboard")).status, 503);
   assert.equal(nextCount, before);
   fail = false; reset = true;
   assert.equal((await request(port, "/api/seasonal/cohort?aid=1")).status, 502);
   assert.equal((await request(port, "/api/home/showcase")).status, 502);
+  assert.equal((await request(port, "/api/leaderboard")).status, 502);
   assert.equal(nextCount, before); reset = false;
 
   for (const path of ["/population/arena", "/api/seasonal/cohort", "/api/home/showcase", "/api/average?mode=arena"]) {
@@ -116,6 +153,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
 
   await close(native);
   assert.equal((await request(port, "/api/seasonal/cohort")).status, 502);
+  assert.equal((await request(port, "/api/leaderboard")).status, 502);
   assert.equal(nextCount, before + 32);
   // Enter handle_errors on refused dial first, then accept and reset. A GET
   // retry policy here would replay after the application accepted this request.
@@ -128,7 +166,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
   await resumed;
   assert.equal(afterRefused.status, 502);
   assert.equal(rustCount, acceptedBefore + 1, "no replay after refused dial recovers to a connected reset");
-  assert.equal(nextCount, before + 32, "refused native home never falls back to Next");
+  assert.equal(nextCount, before + 32, "refused native APIs never fall back to Next");
   reset = false;
   const recoveredHome = await request(port, "/api/home/showcase");
   assert.equal(recoveredHome.status, 200);
