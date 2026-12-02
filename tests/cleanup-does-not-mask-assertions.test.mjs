@@ -691,6 +691,8 @@ const suitesWhoseDeleteNeedsAGuard = [
   "tests/operator-seasonal-run-outcome.test.mjs",
   "tests/player-index-sync.test.mjs",
   "tests/pve-index-sync.test.mjs",
+  // On assertion failure, the force-killed grandchild can still be closing handles.
+  "tests/population-retry.test.mjs",
   "tests/seasonal-average-buckets.test.ts",
   "tests/seasonal-average-materialize.test.ts",
   "tests/seasonal-average.test.ts",

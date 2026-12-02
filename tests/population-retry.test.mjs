@@ -199,7 +199,7 @@ test("scheduled Rust refresh preserves SIGTERM status and waits for its child", 
   `);
   const worker = spawn(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
     resolve("scripts/materialize-progression-population.mjs")], {
-    cwd: directory, stdio: "ignore",
+    cwd: directory, stdio: "ignore", detached: true,
     env: {
       ...process.env, PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
       SQLITE_PATH: join(directory, "players.db"), SEASONAL_ENABLED: "false",
@@ -208,6 +208,7 @@ test("scheduled Rust refresh preserves SIGTERM status and waits for its child", 
     },
   });
   const closed = once(worker, "close");
+  let finished = false;
   try {
     const deadline = Date.now() + 10_000;
     const state = () => existsSync(marker) ? readFileSync(marker, "utf8") : "";
@@ -216,9 +217,16 @@ test("scheduled Rust refresh preserves SIGTERM status and waits for its child", 
     worker.kill("SIGTERM");
     assert.deepEqual(await closed, [143, null]);
     assert.equal(readFileSync(marker, "utf8"), "closed");
+    finished = true;
   } finally {
-    if (worker.exitCode == null && worker.signalCode == null) worker.kill("SIGKILL");
+    if (!finished && worker.pid !== undefined) {
+      // If the supervisor crashes, terminate its isolated process group too.
+      try { process.kill(-worker.pid, "SIGKILL"); } catch (error) {
+        if (error.code !== "ESRCH") console.warn("fixture process cleanup:", error.code);
+      }
+    }
     await closed;
-    rmSync(directory, { recursive: true, force: true });
+    // A force-killed grandchild may still be releasing its handles.
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });
