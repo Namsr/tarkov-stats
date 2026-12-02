@@ -2385,7 +2385,7 @@ version = "0.1.0"
 dependencies = [
  "any_spawner",
  "axum",
- "base64",
+ "base64 0.22.1",
  "brotli",
  "chrono",
  "flate2",
