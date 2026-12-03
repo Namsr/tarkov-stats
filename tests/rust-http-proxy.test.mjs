@@ -49,7 +49,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
   const path = join(directory, "Caddyfile"); await writeFile(path, config);
   const child = spawn(caddy, ["run", "--config", path, "--adapter", "caddyfile"], {
     cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
-    env: { ...process.env, SEASONAL_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_COVERAGE_API_UPSTREAM: `127.0.0.1:${rustPort}`, ARENA_UI_UPSTREAM: `127.0.0.1:${rustPort}`, GOMEMLIMIT: "192MiB",
+    env: { ...process.env, SEASONAL_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${rustPort}`, HOME_COVERAGE_API_UPSTREAM: `127.0.0.1:${rustPort}`, PROGRESSION_TIMELINE_API_UPSTREAM: `127.0.0.1:${rustPort}`, ARENA_UI_UPSTREAM: `127.0.0.1:${rustPort}`, GOMEMLIMIT: "192MiB",
       APPDATA: directory, XDG_DATA_HOME: directory, XDG_CONFIG_HOME: directory },
   });
   let logs = ""; child.stderr.setEncoding("utf8"); child.stderr.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-16000); });
@@ -68,7 +68,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
     try { await request(port, "/proxy-ready"); break; } catch { assert.ok(Date.now() < deadline, logs); await delay(20); }
   }
   for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
-    for (const path of ["/api/seasonal/cohort?aid=1", "/api/seasonal/cohort/?aid=1", "/api/home/showcase", "/api/home/showcase/?x=1", "/api/home/coverage", "/api/home/coverage/?x=1", "/population/arena", "/average/arena?x=1", "/_rust/arena/hash/tarkov_ui.js", "/api/average?mode=arena", "/api/average?mode=arena&mode=pve", "/api/average?m%6Fde=%61r%65%6Ea"]) {
+    for (const path of ["/api/seasonal/cohort?aid=1", "/api/seasonal/cohort/?aid=1", "/api/home/showcase", "/api/home/showcase/?x=1", "/api/home/coverage", "/api/home/coverage/?x=1", "/api/progression/timeline", "/api/progression/timeline/?x=1", "/population/arena", "/average/arena?x=1", "/_rust/arena/hash/tarkov_ui.js", "/api/average?mode=arena", "/api/average?mode=arena&mode=pve", "/api/average?m%6Fde=%61r%65%6Ea"]) {
       const result = await request(port, path, host);
       assert.equal(result.status, 200); assert.equal(JSON.parse(result.body).backend, "rust");
       assert.equal(JSON.parse(result.body).path, path);
@@ -76,7 +76,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
       assert.equal(result.headers.server, undefined);
       assert.match(result.headers["strict-transport-security"], /max-age=31536000/);
     }
-    for (const path of ["/api/seasonal/profile", "/api/seasonal/cohort-extra", "/api/home/showcase-extra", "/api/home/coverage-extra", "/healthz", "/population/pve", "/api/average", "/api/average/metrics", "/api/average/achievements", "/api/progression/average", "/api/average?mode=pve&mode=arena", "/api/average?mode=&mode=arena", "/api/average?MODE=arena", "/api/average?mode=arenax", "/api/average?mode=arena%20", "/api/average?mode=pve"]) {
+    for (const path of ["/api/seasonal/profile", "/api/seasonal/cohort-extra", "/api/home/showcase-extra", "/api/home/coverage-extra", "/api/progression/timeline-extra", "/healthz", "/population/pve", "/api/average", "/api/average/metrics", "/api/average/achievements", "/api/progression/average", "/api/average?mode=pve&mode=arena", "/api/average?mode=&mode=arena", "/api/average?MODE=arena", "/api/average?mode=arenax", "/api/average?mode=arena%20", "/api/average?mode=pve"]) {
       assert.equal(JSON.parse((await request(port, path, host)).body).backend, "next");
     }
   }
@@ -86,6 +86,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
   assert.equal(rustCount, nativeBefore + 1); assert.equal(nextCount, before);
   assert.equal((await request(port, "/api/home/showcase")).status, 503);
   assert.equal((await request(port, "/api/home/coverage")).status, 503);
+  assert.equal((await request(port, "/api/progression/timeline")).status, 503);
   assert.equal(nextCount, before);
   fail = false; reset = true;
   assert.equal((await request(port, "/api/seasonal/cohort?aid=1")).status, 502);
@@ -133,6 +134,7 @@ test("production proxy selects the Rust endpoint, bounds each upstream and never
   reset = false;
   const recoveredHome = await request(port, "/api/home/coverage");
   assert.equal(recoveredHome.status, 200);
+  assert.equal((await request(port, "/api/progression/timeline")).status, 200);
   const recovered = await request(port, "/api/seasonal/cohort");
   assert.equal(recovered.status, 200); assert.equal(JSON.parse(recovered.body).backend, "rust");
 });
@@ -155,6 +157,7 @@ test("population API routing is independent and preserves first-mode semantics",
   const file = join(directory, "Caddyfile"); await writeFile(file, config);
   const env = { ...process.env };
   delete env.HOME_COVERAGE_API_UPSTREAM;
+  delete env.PROGRESSION_TIMELINE_API_UPSTREAM;
   const child = spawn(caddy, ["run", "--config", file, "--adapter", "caddyfile"], {
     cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
     env: { ...env, PERSISTENT_POPULATION_API_UPSTREAM: `127.0.0.1:${rustPort}`,
@@ -172,6 +175,7 @@ test("population API routing is independent and preserves first-mode semantics",
   for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
     const response = await request(port, "/api/home/coverage", host);
     assert.equal(JSON.parse(response.body).backend, "next", "coverage defaults to Next");
+    assert.equal(JSON.parse((await request(port, "/api/progression/timeline", host)).body).backend, "next");
   }
   const families = ["/api/average", "/api/average/metrics", "/api/average/achievements", "/api/progression/average"];
   for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {

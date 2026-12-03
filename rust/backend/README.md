@@ -110,6 +110,20 @@ existing null fallbacks and 60-second public cache policy. Switching the selecto
 requires coordinated recreation of web and Caddy. Both the current and rollback
 images must support capability label `org.tarkovstats.rust-home-coverage=v1`.
 
+## Player progression timeline
+
+`PROGRESSION_TIMELINE_API_UPSTREAM=web:3001` selects the Rust reader for
+`/api/progression/timeline`. Next remains selected by default. Rust reads the
+existing progression history and durable cache. It retains the full and compact
+views and response compression. Web and Caddy must be recreated together when
+switching. The candidate and rollback images must carry the capability label
+`org.tarkovstats.rust-progression-timeline=v1`.
+
+The [paced Linux comparison](https://github.com/Namsr/tarkov-stats/actions/runs/47020375815)
+with a 150 ms interval showed lower Rust p95 in every tested mode and view. In
+both [back-to-back Linux rounds](https://github.com/Namsr/tarkov-stats/actions/runs/47016617789)
+at 0.5 CPU, the full Regular view had higher Rust p95 on cache hits and misses.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

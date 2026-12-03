@@ -3,6 +3,7 @@ use crate::{
     cache::{Cache, Loaded},
     compute::{Computed, Failure},
     config::Config,
+    http as runtime_http,
 };
 use axum::{
     Json, Router,
@@ -10,7 +11,7 @@ use axum::{
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -42,7 +43,13 @@ pub fn router(config: Config, cache: Cache) -> Router {
         .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
         .unwrap_or_else(|| "/data/progression.db".into());
     Router::new()
-        .route(PATH, get(get_timeline))
+        .route(
+            PATH,
+            get(get_timeline)
+                .options(runtime_http::options)
+                .fallback(runtime_http::method_not_allowed),
+        )
+        .route("/api/progression/timeline/", any(runtime_http::trailing))
         .with_state(App {
             config,
             cache,

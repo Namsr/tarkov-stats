@@ -255,6 +255,10 @@
 	reverse_proxy @homeCoverage {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	@progressionTimeline path /api/progression/timeline /api/progression/timeline/
+	reverse_proxy @progressionTimeline {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# Speculative Next.js prefetch shares the real upstream counter, but stops
 	# at 8 in-flight requests so it cannot fill all 32 navigation/API slots.
 	@nextPrefetch {
@@ -310,6 +314,17 @@
 			@retryHomeCoverage path /api/home/coverage /api/home/coverage/
 			handle @retryHomeCoverage {
 				reverse_proxy {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryProgressionTimeline path /api/progression/timeline /api/progression/timeline/
+			handle @retryProgressionTimeline {
+				reverse_proxy {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms
