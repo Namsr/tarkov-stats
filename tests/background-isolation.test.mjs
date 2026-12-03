@@ -322,24 +322,30 @@ test("daily refresh remains sequential and tries progression and achievement tem
     }
 `;
     const succeeds = mock.replace("return 9", "return 0");
-    for (const [name, setup, expected, enabled] of [
-      ["average-failure", mock, 1, undefined],
-      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, undefined],
-      ["success-default", succeeds, 0, undefined],
-      ["success-rust", succeeds, 0, "true"],
+    const aggregateFlag = "RUST_PROGRESSION_AGGREGATES_ENABLED";
+    const writerFlag = "RUST_PROGRESSION_POPULATION_WRITER_ENABLED";
+    for (const [name, setup, expected, flags] of [
+      ["average-failure", mock, 1, {}],
+      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, {}],
+      ["success-default", succeeds, 0, {}],
+      ["success-rust-aggregates", succeeds, 0, { [aggregateFlag]: "true" }],
+      ["success-rust-writer", succeeds, 0, { [writerFlag]: "true" }],
+      ["success-both-rust", succeeds, 0, { [aggregateFlag]: "true", [writerFlag]: "true" }],
     ]) {
       const file = join(dir, `${name}.sh`);
       await writeFile(file, setup + source.replaceAll("/usr/local/sbin/tarkovstats-run-background", "runner"));
       const env = { ...process.env };
-      if (enabled === undefined) delete env.RUST_PROGRESSION_AGGREGATES_ENABLED;
-      else env.RUST_PROGRESSION_AGGREGATES_ENABLED = enabled;
+      for (const flag of [aggregateFlag, writerFlag]) delete env[flag];
+      Object.assign(env, flags);
       const result = spawnSync(shell, [file], { env, encoding: "utf8", timeout: 10_000 });
       assert.ifError(result.error);
       assert.equal(result.status, expected, result.stderr);
       const lines = result.stdout.trim().split(/\r?\n/);
       assert.deepEqual(lines.map(line => line.split(":")[0]), ["average", "progression", "tempo"]);
-      assert.match(lines[1], new RegExp("(^| )-e RUST_PROGRESSION_AGGREGATES_ENABLED=" + (enabled ?? "false") + "( |$)"));
-      for (const line of [lines[0], lines[2]]) assert.doesNotMatch(line, /RUST_PROGRESSION_AGGREGATES_ENABLED/);
+      for (const flag of [aggregateFlag, writerFlag]) {
+        assert.match(lines[1], new RegExp(`(^| )-e ${flag}=${flags[flag] ?? "false"}( |$)`));
+        for (const line of [lines[0], lines[2]]) assert.ok(!line.includes(flag));
+      }
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
