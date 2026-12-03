@@ -32,7 +32,7 @@ healthy() {
   [ "$health_status" = 200 ] || return 1
   # Inspect the actual container, including rollback images, rather than the
   # checkout's desired environment. Next alone cannot prove an opted-in API ready.
-  health_native=$(docker inspect --format '{{range .Config.Env}}{{if or (eq . "SEASONAL_API_UPSTREAM=web:3001") (eq . "HOME_SHOWCASE_API_UPSTREAM=web:3001") (eq . "HOME_COVERAGE_API_UPSTREAM=web:3001") (eq . "LEADERBOARD_API_UPSTREAM=web:3001") (eq . "ARENA_UI_UPSTREAM=web:3001") (eq . "PERSISTENT_POPULATION_API_UPSTREAM=web:3001") (eq . "SEASONAL_POPULATION_API_UPSTREAM=web:3001") (eq . "AXIS_STATISTICS_API_UPSTREAM=web:3001")}}rust{{end}}{{end}}' "$health_cid") || return 1
+  health_native=$(docker inspect --format '{{range .Config.Env}}{{if or (eq . "SEASONAL_API_UPSTREAM=web:3001") (eq . "HOME_SHOWCASE_API_UPSTREAM=web:3001") (eq . "HOME_COVERAGE_API_UPSTREAM=web:3001") (eq . "LEADERBOARD_API_UPSTREAM=web:3001") (eq . "PLAYER_SEARCH_API_UPSTREAM=web:3001") (eq . "ARENA_UI_UPSTREAM=web:3001") (eq . "PERSISTENT_POPULATION_API_UPSTREAM=web:3001") (eq . "SEASONAL_POPULATION_API_UPSTREAM=web:3001") (eq . "AXIS_STATISTICS_API_UPSTREAM=web:3001")}}rust{{end}}{{end}}' "$health_cid") || return 1
   if [ -n "$health_native" ]; then
     health_rust_status=$(curl --silent --show-error --noproxy '*' --connect-timeout 2 --max-time 5 \
       --header 'Host: tarkovstats.ru' --output /dev/null --write-out '%{http_code}' \
@@ -69,10 +69,11 @@ desired_native=false
 desired_showcase=false
 desired_home_coverage=false
 desired_leaderboard=false
+desired_search=false
 desired_ui=false
 desired_population=false
 desired_seasonal_population=false
-for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM HOME_COVERAGE_API_UPSTREAM LEADERBOARD_API_UPSTREAM ARENA_UI_UPSTREAM PERSISTENT_POPULATION_API_UPSTREAM SEASONAL_POPULATION_API_UPSTREAM; do
+for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM HOME_COVERAGE_API_UPSTREAM LEADERBOARD_API_UPSTREAM PLAYER_SEARCH_API_UPSTREAM ARENA_UI_UPSTREAM PERSISTENT_POPULATION_API_UPSTREAM SEASONAL_POPULATION_API_UPSTREAM; do
   desired_api=$(printf '%s\n' "$interpolation" | sed -n "s/^$selector=//p")
   desired_api=${desired_api:-web:3000}
   case "$desired_api" in
@@ -94,6 +95,7 @@ for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM HOME_COVERAGE_A
       HOME_SHOWCASE_API_UPSTREAM) desired_showcase=true ;;
       HOME_COVERAGE_API_UPSTREAM) desired_home_coverage=true ;;
       LEADERBOARD_API_UPSTREAM) desired_leaderboard=true ;;
+      PLAYER_SEARCH_API_UPSTREAM) desired_search=true ;;
       ARENA_UI_UPSTREAM) desired_ui=true ;;
       PERSISTENT_POPULATION_API_UPSTREAM) desired_population=true ;;
       SEASONAL_POPULATION_API_UPSTREAM) desired_seasonal_population=true ;;
@@ -114,6 +116,9 @@ image_supports_routing() {
   if [ "$desired_leaderboard" = true ]; then
     [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-leaderboard-reads"}}' "$1")" = v1 ] || return 1
   fi
+  if [ "$desired_search" = true ]; then
+    [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-player-search"}}' "$1")" = v1 ] || return 1
+  fi
   if [ "$desired_ui" = true ]; then
     [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "$1")" = v1 ] || return 1
   fi
@@ -125,7 +130,7 @@ image_supports_routing() {
   fi
   return 0
 }
-if [ "$desired_native" = true ] || [ "$desired_showcase" = true ] || [ "$desired_home_coverage" = true ] || [ "$desired_leaderboard" = true ] || [ "$desired_ui" = true ] || [ "$desired_population" = true ] || [ "$desired_seasonal_population" = true ]; then
+if [ "$desired_native" = true ] || [ "$desired_showcase" = true ] || [ "$desired_home_coverage" = true ] || [ "$desired_leaderboard" = true ] || [ "$desired_search" = true ] || [ "$desired_ui" = true ] || [ "$desired_population" = true ] || [ "$desired_seasonal_population" = true ]; then
   # All requested listeners/routes must remain usable after an image rollback.
   if [ -z "$previous_image" ] || ! image_supports_routing "$previous_image"; then
     logger -t tarkovstats-deploy "deploy deferred: Rust routing requires a compatible running rollback image"

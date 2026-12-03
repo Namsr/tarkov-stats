@@ -12,6 +12,7 @@ mod progression;
 mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
+mod search;
 mod seasonal_population;
 mod showcase;
 mod storage;
@@ -70,6 +71,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let search = search::Search::new(storage.clone(), config.clone());
     let state = Arc::new(http::App {
         config: config.clone(),
         cache: cache.clone(),
@@ -120,6 +122,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/api/average/metrics/", any(http::trailing))
                 .with_state(persistent),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/player/search",
+                    get(search::get)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/api/player/search/", any(http::trailing))
+                .with_state(search),
         )
         .merge(
             Router::new()

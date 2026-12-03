@@ -132,6 +132,9 @@ configuration read does not use the cohort/analytics write queue. Activation
 requires coordinated web/Caddy recreation and a rollback image labeled
 `org.tarkovstats.rust-home-showcase=v1`. See the [home endpoint contract](docs/rust-home-showcase.md).
 
+`PLAYER_SEARCH_API_UPSTREAM=web:3000|web:3001` selects the default Next or
+opt-in Rust player-search endpoint. See the [player search contract](docs/rust-player-search.md).
+
 The Arena population dashboard now has a Rust SSR/WebAssembly implementation,
 including its native `/api/average?mode=arena` data path and shared public shell.
 `ARENA_UI_UPSTREAM=web:3000|web:3001` selects the complete route boundary; Next
