@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import { dirname } from "node:path";
+import { execFile } from "node:child_process";
+import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
+import { promisify } from "node:util";
 import { materializeRegularProgression, PERSISTENT_MATERIALIZATION_VERSION } from "../lib/regular-progression.ts";
 import { refreshSqliteProgressionAggregates } from "../lib/seasonal/daily-aggregates.ts";
 import {
@@ -26,6 +28,38 @@ const initialDelayMs = Number.isFinite(configuredInitialDelayMs) && configuredIn
 const databasePath = process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db";
 const playersDatabasePath = process.env.SQLITE_PATH || "/data/players.db";
 let running = false;
+const execFileAsync = promisify(execFile);
+
+async function refreshRustProgressionAggregates(_db, mode, cycleId) {
+  const binary = process.env.RUST_API_BIN || resolve("rust/backend/target/release",
+    process.platform === "win32" ? "tarkov-backend.exe" : "tarkov-backend");
+  const operation = execFileAsync(binary, ["refresh-progression-aggregates", databasePath, mode, cycleId],
+    { windowsHide: true });
+  let stopping;
+  let killTimer;
+  const stop = (signal) => {
+    if (stopping) return;
+    stopping = signal;
+    operation.child.kill(signal);
+    killTimer = setTimeout(() => operation.child.kill("SIGKILL"), 5000);
+    killTimer.unref();
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  try {
+    await operation;
+  } catch (error) {
+    // The CLI reserves exit 75 for SQLite BUSY and LOCKED, including extended codes.
+    if (error.code === 75) error.errcode = 5;
+    throw error;
+  } finally {
+    clearTimeout(killTimer);
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+    // execFile settles after the direct child has closed.
+    if (stopping) process.exit(stopping === "SIGINT" ? 130 : 143);
+  }
+}
 
 export function materializeDueAchievementBaselines(db, { now = Date.now(), publish = materializeAchievementBaseline } = {}) {
   db.exec(ACHIEVEMENT_BASELINE_PUBLICATION_SCHEMA);
@@ -90,7 +124,10 @@ function materializeAchievementBaselines(reason) {
   }
 }
 
-export async function materializeDuePopulations(db, scopes, { now = Date.now(), refresh, publish = materializeSqlitePopulationSnapshot } = {}) {
+export async function materializeDuePopulations(db, scopes, {
+  now = Date.now(), refresh, refreshAggregates = refreshSqliteProgressionAggregates,
+  publish = materializeSqlitePopulationSnapshot,
+} = {}) {
   const published = [];
   const errors = [];
   const phases = [];
@@ -134,9 +171,9 @@ export async function materializeDuePopulations(db, scopes, { now = Date.now(), 
         refreshStarted = Date.now();
         activePhase = "refreshMs";
         phaseStarted = refreshStarted;
-        await retrySqliteBusy(() => refreshSqliteProgressionAggregates(db, mode, cycleId));
+        await retrySqliteBusy(() => refreshAggregates(db, mode, cycleId));
       }
-      else await retrySqliteBusy(() => refreshSqliteProgressionAggregates(db, mode, cycleId));
+      else await retrySqliteBusy(() => refreshAggregates(db, mode, cycleId));
       phase.refreshMs = Date.now() - refreshStarted;
       const publishStarted = Date.now();
       activePhase = "publishMs";
@@ -172,7 +209,11 @@ export async function materializeProgressionPopulation(reason = "manual") {
       { mode: "regular", cycleId: "persistent" },
       { mode: "pve", cycleId: "persistent" },
       ...cycles.map((cycleId) => ({ mode: "seasonal", cycleId })),
-    ]);
+    ], {
+      refreshAggregates: process.env.RUST_PROGRESSION_AGGREGATES_ENABLED === "true"
+        ? refreshRustProgressionAggregates
+        : refreshSqliteProgressionAggregates,
+    });
     if (result.published.length || result.errors.length) {
       console.log(`progression population checked (${reason}) in ${Date.now() - startedAt}ms`, result);
     }
