@@ -67,6 +67,58 @@ struct State {
     writer: Option<Connection>,
     analytics: Option<Connection>,
 }
+// The Rust writer owns only request events. The Next analytics reader initializes
+// the remaining admin tables when needed. Never switch an existing journal mode.
+fn initialize_analytics(db: &Connection) -> rusqlite::Result<()> {
+    let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !journal.eq_ignore_ascii_case("delete") {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    db.execute_batch("SAVEPOINT rust_request_events")?;
+    let result = (|| {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS request_events(id INTEGER PRIMARY KEY,occurred_at INTEGER NOT NULL,host TEXT,operation TEXT NOT NULL,aid INTEGER,nickname TEXT,mode TEXT,cycle_id TEXT,outcome TEXT NOT NULL,status INTEGER NOT NULL,force INTEGER,source TEXT,cache TEXT,storage TEXT,failure_stage TEXT,error_code TEXT,latency_ms INTEGER NOT NULL,profile_ms INTEGER,baseline_ms INTEGER,metadata_ms INTEGER,mastery_ms INTEGER,cohort_ms INTEGER,risk_ms INTEGER,store_read_ms INTEGER,store_write_ms INTEGER,averages_ms INTEGER); CREATE INDEX IF NOT EXISTS idx_request_events_time ON request_events(occurred_at); CREATE INDEX IF NOT EXISTS idx_request_events_account ON request_events(aid,occurred_at DESC); CREATE INDEX IF NOT EXISTS idx_request_events_operation_time ON request_events(operation,occurred_at); CREATE INDEX IF NOT EXISTS idx_request_events_operation_mode_time ON request_events(operation,mode,occurred_at);")?;
+        let columns: std::collections::HashSet<String> = db
+            .prepare("PRAGMA table_info(request_events)")?
+            .query_map([], |row| row.get(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (name, kind) in [
+            ("storage", "TEXT"),
+            ("failure_stage", "TEXT"),
+            ("error_code", "TEXT"),
+            ("profile_ms", "INTEGER"),
+            ("baseline_ms", "INTEGER"),
+            ("metadata_ms", "INTEGER"),
+            ("mastery_ms", "INTEGER"),
+            ("cohort_ms", "INTEGER"),
+            ("risk_ms", "INTEGER"),
+            ("store_read_ms", "INTEGER"),
+            ("store_write_ms", "INTEGER"),
+            ("averages_ms", "INTEGER"),
+            ("queue_ms", "INTEGER"),
+            ("achievements_ms", "INTEGER"),
+            ("store_open_ms", "INTEGER"),
+            ("worker_ms", "INTEGER"),
+            ("seasonal_ms", "INTEGER"),
+            ("levels_ms", "INTEGER"),
+            ("parse_ms", "INTEGER"),
+            ("bucket_aggregate_ms", "INTEGER"),
+            ("range_bounds_ms", "INTEGER"),
+            ("request_id", "TEXT"),
+        ] {
+            if !columns.contains(name) {
+                db.execute_batch(&format!(
+                    "ALTER TABLE request_events ADD COLUMN {name} {kind}"
+                ))?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = db.execute_batch("ROLLBACK TO rust_request_events; RELEASE rust_request_events");
+        return result;
+    }
+    db.execute_batch("RELEASE rust_request_events")
+}
 impl State {
     fn from_env() -> Self {
         Self {
@@ -310,9 +362,12 @@ impl State {
         if self.analytics.is_none() {
             let db = Connection::open_with_flags(
                 &self.analytics_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             db.busy_timeout(std::time::Duration::from_millis(100))?;
+            initialize_analytics(&db)?;
             self.analytics = Some(db);
         }
         let db = self.analytics.as_mut().unwrap();
@@ -320,7 +375,11 @@ impl State {
         let number = |key: &str| event.get(key).and_then(Value::as_i64);
         let operation = text("operation").unwrap_or("average_cohort");
         let mode = text("mode").or_else(|| (operation == "average_cohort").then_some("seasonal"));
-        db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,mode,cycle_id,outcome,status,source,cache,storage,failure_stage,error_code,latency_ms,cohort_ms,queue_ms,worker_ms,request_id,averages_ms,store_open_ms,baseline_ms,metadata_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),mode,text("cycle"),text("outcome"),number("status"),text("source"),text("cache"),text("storage"),text("failure_stage"),text("error_code"),number("total_ms"),number("cohort_ms"),number("queue_ms"),number("worker_ms"),text("request_id"),number("averages_ms"),number("store_open_ms"),number("baseline_ms"),number("metadata_ms")])?;
+        if operation == "player_search" {
+            db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,nickname,mode,outcome,status,source,failure_stage,error_code,latency_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),text("nickname"),mode,text("outcome"),number("status"),text("source"),text("failure_stage"),text("error_code"),number("total_ms")])?;
+        } else {
+            db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,mode,cycle_id,outcome,status,source,cache,storage,failure_stage,error_code,latency_ms,cohort_ms,queue_ms,worker_ms,request_id,averages_ms,store_open_ms,baseline_ms,metadata_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),mode,text("cycle"),text("outcome"),number("status"),text("source"),text("cache"),text("storage"),text("failure_stage"),text("error_code"),number("total_ms"),number("cohort_ms"),number("queue_ms"),number("worker_ms"),text("request_id"),number("averages_ms"),number("store_open_ms"),number("baseline_ms"),number("metadata_ms")])?;
+        }
         Ok(())
     }
 }
@@ -626,6 +685,130 @@ mod tests {
             )
             .unwrap();
         assert!(!std::path::Path::new(&state.reference_dir).exists());
+    }
+    #[test]
+    fn analytics_initializes_missing_database_and_records_search_identity() {
+        let mut state = state();
+        state.analytics_path = state.cache_path.clone();
+        assert!(!std::path::Path::new(&state.analytics_path).exists());
+        state.event(&serde_json::json!({"at":1,"operation":"player_search","aid":42,"nickname":"Exact","outcome":"success","status":200,"source":"index","total_ms":2})).unwrap();
+        let row: (i64, String, String) = state
+            .analytics
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT aid,nickname,source FROM request_events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, (42, "Exact".into(), "index".into()));
+        let path = state.analytics_path.clone();
+        drop(state);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn analytics_writer_preserves_old_events_until_next_owner_backfills() {
+        let mut state = state();
+        state.analytics_path = state.cache_path.clone();
+        let db = Connection::open(&state.analytics_path).unwrap();
+        initialize_analytics(&db).unwrap();
+        db.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep'); INSERT INTO request_events(occurred_at,operation,outcome,status,latency_ms)VALUES(1,'old','success',200,0)").unwrap();
+        state.event(&serde_json::json!({"at":crate::now_ms(),"operation":"player_search","outcome":"success","status":200,"total_ms":1})).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM request_events WHERE operation='old'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT value FROM sentinel", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        let path = state.analytics_path.clone();
+        drop(state);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn analytics_initialization_preserves_unrelated_data_and_upgrades_legacy_columns() {
+        let mut state = state();
+        state.analytics_path = state.cache_path.clone();
+        let db = Connection::open(&state.analytics_path).unwrap();
+        db.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep'); CREATE TABLE request_events(id INTEGER PRIMARY KEY,occurred_at INTEGER,host TEXT,operation TEXT,aid INTEGER,nickname TEXT,mode TEXT,cycle_id TEXT,outcome TEXT,status INTEGER,source TEXT,cache TEXT,latency_ms INTEGER); INSERT INTO request_events(occurred_at,operation,outcome,status,latency_ms)VALUES(1,'old','success',200,0);").unwrap();
+        state.event(&serde_json::json!({"at":2,"operation":"player_search","outcome":"not_found","status":200,"source":"index","total_ms":1})).unwrap();
+        assert_eq!(
+            db.query_row("SELECT value FROM sentinel", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM request_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(
+            db.prepare("SELECT failure_stage,request_id,worker_ms FROM request_events")
+                .is_ok()
+        );
+        let path = state.analytics_path.clone();
+        drop(state);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn analytics_does_not_switch_wal_and_can_retry_after_mode_is_restored() {
+        let mut state = state();
+        state.analytics_path = state.cache_path.clone();
+        let db = Connection::open(&state.analytics_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep')").unwrap();
+        let event = serde_json::json!({"at":1,"operation":"player_search","outcome":"success","status":200,"total_ms":1});
+        assert!(state.event(&event).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            db.query_row("SELECT value FROM sentinel", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        db.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        state.event(&event).unwrap();
+        let path = state.analytics_path.clone();
+        drop(state);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn analytics_bad_legacy_schema_fails_without_changing_unrelated_data() {
+        let mut state = state();
+        state.analytics_path = state.cache_path.clone();
+        let db = Connection::open(&state.analytics_path).unwrap();
+        db.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep'); CREATE TABLE request_events(broken TEXT)").unwrap();
+        assert!(state.event(&serde_json::json!({"at":1,"operation":"player_search","outcome":"success","status":200,"total_ms":1})).is_err());
+        assert_eq!(
+            db.query_row("SELECT value FROM sentinel", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_request_events_time'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let path = state.analytics_path.clone();
+        drop(state);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 }
 
