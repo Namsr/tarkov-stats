@@ -12,6 +12,9 @@ tarkov-ui = { path = "../ui", features = ["ssr"] }
 leptos = { version = "=0.8.22", default-features = false, features = ["ssr", "islands"] }
 leptos_axum = { version = "=0.8.10", default-features = false }
 sha2 = "0.10.9"
+base64 = "0.22.1"
+brotli = "8.0.4"
+flate2 = "1"
 percent-encoding = "2.3"
 any_spawner = { version = "0.3.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
@@ -20,7 +23,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["std", "clo
 url = "2.5.8"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+ryu-js = "1.0.2"
 
 [profile.release]
 lto = "thin"

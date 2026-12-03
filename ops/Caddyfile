@@ -231,6 +231,11 @@
 	reverse_proxy @persistentPopulation {$PERSISTENT_POPULATION_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# Seasonal population routing is independent of the Seasonal cohort selector.
+	@seasonalPopulation `path('/api/seasonal/average', '/api/seasonal/average/') || (path('/api/average/metrics', '/api/average/metrics/', '/api/average/achievements', '/api/average/achievements/', '/api/progression/average', '/api/progression/average/') && {average_first_mode}.matches('^(s|%73)(e|%65)(a|%61)(s|%73)(o|%6[fF])(n|%6[eE])(a|%61)(l|%6[cC])$'))`
+	reverse_proxy @seasonalPopulation {$SEASONAL_POPULATION_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# AXIS aggregate metrics are calculated and served by the Rust HTTP backend.
 	@axisStatistics path /api/axis-league/statistics /api/axis-league/statistics/
 	reverse_proxy @axisStatistics {$AXIS_STATISTICS_API_UPSTREAM:web:3001} {
@@ -333,6 +338,17 @@
 			}
 			handle @retryPersistentPopulation {
 				reverse_proxy {$PERSISTENT_POPULATION_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retrySeasonalPopulation `path('/api/seasonal/average', '/api/seasonal/average/') || (path('/api/average/metrics', '/api/average/metrics/', '/api/average/achievements', '/api/average/achievements/', '/api/progression/average', '/api/progression/average/') && {average_first_mode}.matches('^(s|%73)(e|%65)(a|%61)(s|%73)(o|%6[fF])(n|%6[eE])(a|%61)(l|%6[cC])$'))`
+			handle @retrySeasonalPopulation {
+				reverse_proxy {$SEASONAL_POPULATION_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms
