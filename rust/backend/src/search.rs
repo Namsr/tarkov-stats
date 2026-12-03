@@ -54,13 +54,12 @@ fn locale_name() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "en-US-posix".into())
+        .unwrap_or_else(|| "en-US".into())
 }
-fn locale() -> Locale {
-    let raw = locale_name();
+fn parse_locale(raw: &str) -> Locale {
     let language = raw.split(['.', '@']).next().unwrap_or("").replace('_', "-");
     let language = if language == "C" || language == "POSIX" {
-        "en-US-posix"
+        "en-US"
     } else {
         &language
     };
@@ -70,7 +69,8 @@ fn locale() -> Locale {
 }
 
 pub fn collator() -> Result<CollatorBorrowed<'static>, String> {
-    Collator::try_new(locale().into(), Default::default()).map_err(|e| e.to_string())
+    Collator::try_new(parse_locale(&locale_name()).into(), Default::default())
+        .map_err(|e| e.to_string())
 }
 
 fn mode_order(mode: &str) -> usize {
@@ -145,6 +145,41 @@ pub fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn production_search_locale_matches_node_collation() {
+        for name in ["C", "C.UTF-8", "POSIX", "en_US.UTF-8"] {
+            assert_eq!(parse_locale(name).to_string(), "en-US");
+        }
+        assert_eq!(parse_locale("ru_RU.UTF-8").to_string(), "ru-RU");
+        let collator = Collator::try_new(parse_locale("C").into(), Default::default()).unwrap();
+        let mut names = [
+            "ab0",
+            "aba",
+            "ab-",
+            "ab_",
+            "ab\u{1f600}",
+            "ab\u{e9}",
+            "abe\u{301}",
+            "ab\u{42f}",
+            "ab\u{10400}",
+        ];
+        names.sort_by(|a, b| collator.compare(a, b));
+        assert_eq!(
+            names,
+            [
+                "ab_",
+                "ab-",
+                "ab\u{1f600}",
+                "ab0",
+                "aba",
+                "ab\u{e9}",
+                "abe\u{301}",
+                "ab\u{42f}",
+                "ab\u{10400}"
+            ]
+        );
+    }
+
     #[test]
     fn exact_groups_first_enrichment_keeps_mode_profiles_and_limits() {
         let item = |aid, mode, name: &str| Match {
