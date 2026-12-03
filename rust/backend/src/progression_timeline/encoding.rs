@@ -65,7 +65,7 @@ pub fn json_bytes(value: &Value) -> Vec<u8> {
 pub fn compress(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let params = BrotliEncoderParams {
-        quality: 4,
+        quality: 1,
         mode: BrotliEncoderMode::BROTLI_MODE_TEXT,
         size_hint: input.len(),
         ..BrotliEncoderParams::default()
