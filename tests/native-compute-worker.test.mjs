@@ -107,6 +107,30 @@ test("mixed native and Node jobs retain one FIFO, one active job, and the same a
 });
 
 
+test("an incompatible native job keeps its FIFO position and deadline when retried on Node", async (t) => {
+  const worker = new ComputeWorker({ ...options,
+    executableForArgs: ([action]) => action === "node" ? undefined : process.execPath,
+    executable: undefined, totalTimeoutMs: 3000, maxPending: 2, retryOnNode: (_args, result) => result === null });
+  t.after(() => worker.stop());
+  const node = await worker.compute("node");
+  const native = await worker.compute("normal");
+  assert.notEqual(node.pid, native.pid);
+  const finished = [];
+  const phases = [];
+  const fallback = worker.computeObserved(["fallback"], phase => phases.push(phase)).then(result => {
+    finished.push("fallback");
+    return result;
+  });
+  const next = worker.compute("normal").then(result => { finished.push("next"); return result; });
+  await assert.rejects(worker.compute("overflow"), error => error.reason === "queue_full");
+  assert.equal((await fallback).pid, node.pid);
+  assert.equal((await next).pid, native.pid);
+  assert.deepEqual(finished, ["fallback", "next"]);
+  assert.equal(phases.at(-1).nodeFallback, true);
+  await assert.rejects(worker.compute("fallback-stall"), error => error.reason === "deadline");
+  assert.equal((await worker.compute("normal")).pid, native.pid, "Node timeout does not evict the idle native worker");
+});
+
 test("switching queued transports leaves both idle children unreferenced", () => {
   const workerUrl = pathToFileURL(resolve("lib/compute-worker.ts")).href;
   const probe = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `

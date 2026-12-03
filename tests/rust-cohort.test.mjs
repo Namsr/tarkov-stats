@@ -109,11 +109,11 @@ test("Linux report validator rejects incomplete coverage, wrong limits and OOM e
   assert.notEqual(validate().status, 0, "missing API scenarios must not look complete");
 });
 
-test("Rust opt-in selects all four comparison modes independently", () => {
-  const variables = ["REGULAR_COHORT_BACKEND", "PVE_COHORT_BACKEND", "ARENA_COHORT_BACKEND", "SEASONAL_COHORT_BACKEND"];
+test("Rust opt-in selects comparison and baseline jobs independently", () => {
+  const variables = ["REGULAR_COHORT_BACKEND", "PVE_COHORT_BACKEND", "ARENA_COHORT_BACKEND", "SEASONAL_COHORT_BACKEND", "BASELINE_COHORT_BACKEND"];
   const saved = Object.fromEntries(variables.map((key) => [key, process.env[key]]));
   const jobs = [cohortJob(), cohortJob({ mode: "pve" }),
-    { kind: "arena", args: [1, "overall"] }, { kind: "seasonal", args: [{ aid: 1, cycleId: "test" }] }];
+    { kind: "arena", args: [1, "overall"] }, { kind: "seasonal", args: [{ aid: 1, cycleId: "test" }] }, { kind: "baseline", mode: "regular", args: [null, null] }];
   try {
     for (const job of [...jobs, { kind: "arena_population", args: [{}] }]) {
       assert.equal(cohortComputeBackend(job, "typescript"), "typescript");
@@ -131,7 +131,7 @@ test("Rust opt-in selects all four comparison modes independently", () => {
       assert.equal(cohortComputeBackend({ kind: "arena_population", args: [{}] }), selected === 2 ? "rust" : "typescript");
     }
     assert.equal(cohortComputeBackend({ ...cohortJob(), mode: "arena" }, "rust"), "typescript");
-    for (const kind of ["seasonal_average", "baseline", "average_metrics"]) {
+    for (const kind of ["seasonal_average", "average_metrics"]) {
       assert.equal(cohortComputeBackend({ kind, mode: "pve", args: [] }, "rust"), "typescript");
     }
   } finally {
@@ -139,42 +139,6 @@ test("Rust opt-in selects all four comparison modes independently", () => {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   }
-});
-
-test("Rust baseline matches the production TypeScript calculation in Regular, PvE and Arena", async (t) => {
-  const binary = rustCohortBinary();
-  assert.ok(existsSync(binary), `build the native worker before running parity tests: ${binary}`);
-  const fixture = await createCohortFixture("rust-baseline-");
-  const typescript = new CohortComputeWorker();
-  const rust = new CohortComputeWorker({ executable: binary });
-  t.after(() => { typescript.stop(); rust.stop(); fixture.db.close(); });
-  const rows = [
-    { aid: 1, hours: 0, pmc_survival_rate: 0, pmc_kd_ratio: null, longest_win_streak: 1 },
-    { aid: 2, hours: 100, pmc_survival_rate: 40, pmc_kd_ratio: 2, longest_win_streak: 0 },
-    { aid: 3, hours: 150, pmc_survival_rate: 100, pmc_kd_ratio: 9, longest_win_streak: 15 },
-    { aid: 4, hours: 200, pmc_survival_rate: 80, pmc_kd_ratio: 4, longest_win_streak: 8 },
-  ];
-  for (const [mode, delta] of [["regular", 0], ["pve", 1], ["arena", 2]]) {
-    fixture.seed(rows.map(row => ({ ...row, longest_win_streak: row.longest_win_streak + delta })), Date.now(), mode);
-  }
-  fixture.db.exec("INSERT INTO excluded_players (aid, reason, created_at) VALUES (3, 'synthetic', 1);" +
-    " UPDATE players SET pmc_kills_per_raid = 2 WHERE aid = 2;" +
-    " UPDATE mode_players SET pmc_kills_per_raid = 6 WHERE aid = 2 AND mode = 'pve';");
-  for (const mode of ["regular", "pve", "arena"]) {
-    for (const args of [[null, null], [0, 100], [100, 200], [200, null], [100, 100], [200, 100]]) {
-      const job = { kind: "baseline", mode, args };
-      const expected = await typescript.compute(job);
-      assert.deepEqual(await rust.compute(job), expected, `${mode} ${JSON.stringify(args)}`);
-      if (args[0] === 100 && args[1] === 200) {
-        assert.equal(expected.n, 1, "exclusive bound and tombstone must remove the other rows");
-        const metric = expected.metrics.pmc_kills_per_raid;
-        assert.deepEqual(metric, mode === "arena" ? { n: 0, mean: 0, std: 0 } :
-          { n: 1, mean: mode === "pve" ? 6 : 2, std: 0 });
-      }
-    }
-  }
-  await assert.rejects(rust.compute({ kind: "baseline", mode: "seasonal", args: [null, null] }), /Invalid baseline game mode/);
-  await assert.rejects(rust.compute({ kind: "baseline", mode: "regular", args: [-1, null] }), /Invalid baseline playtime range/);
 });
 
 test("Rust persistent cohorts preserve TypeScript results on the same SQLite data", async (t) => {
@@ -199,6 +163,77 @@ test("Rust persistent cohorts preserve TypeScript results on the same SQLite dat
       }
     }
   }
+
+  await t.test("Rust baseline matches TypeScript for each mode and falls back on a legacy schema", async (baseline) => {
+    const rows = [
+      { aid: 1, hours: 0, pmc_survival_rate: 0, pmc_kd_ratio: null, longest_win_streak: 1 },
+      { aid: 2, hours: 100, pmc_survival_rate: 40, pmc_kd_ratio: 2, longest_win_streak: 0 },
+      { aid: 3, hours: 150, pmc_survival_rate: 100, pmc_kd_ratio: 9, longest_win_streak: 15 },
+      { aid: 4, hours: 200, pmc_survival_rate: 80, pmc_kd_ratio: 4, longest_win_streak: 8 },
+    ];
+    for (const [mode, delta] of [["regular", 0], ["pve", 1], ["arena", 2]]) {
+      fixture.seed(rows.map(row => ({ ...row, longest_win_streak: row.longest_win_streak + delta })), Date.now(), mode);
+    }
+    fixture.db.exec("INSERT INTO excluded_players (aid, reason, created_at) VALUES (3, 'synthetic', 1);" +
+      " UPDATE players SET pmc_kills_per_raid = 2 WHERE aid = 2;" +
+      " UPDATE mode_players SET pmc_kills_per_raid = 6 WHERE aid = 2 AND mode = 'pve';");
+    for (const mode of ["regular", "pve", "arena"]) {
+      for (const args of [[null, null], [0, 100], [100, 200], [200, null], [100, 100], [200, 100]]) {
+        const job = { kind: "baseline", mode, args };
+        const expected = await typescript.compute(job);
+        assert.deepEqual(await rust.compute(job), expected, `${mode} ${JSON.stringify(args)}`);
+        if (args[0] === 100 && args[1] === 200) {
+          assert.equal(expected.n, 1, "exclusive bound and tombstone must remove the other rows");
+          const metric = expected.metrics.pmc_kills_per_raid;
+          assert.deepEqual(metric, mode === "arena" ? { n: 0, mean: 0, std: 0 } :
+            { n: 1, mean: mode === "pve" ? 6 : 2, std: 0 });
+        }
+      }
+    }
+    await assert.rejects(rust.compute({ kind: "baseline", mode: "seasonal", args: [null, null] }), /Invalid baseline game mode/);
+    await assert.rejects(rust.compute({ kind: "baseline", mode: "regular", args: [-1, null] }), /Invalid baseline playtime range/);
+    const { GET } = await import("../app/api/baseline/route.ts");
+    const { NextRequest } = await import("next/server");
+    const { resetDynamicAverageCacheForTests } = await import("../lib/average-dynamic-cache.ts");
+    const prior = Object.fromEntries(["BASELINE_COHORT_BACKEND", "RUST_COHORT_BIN", "SQLITE_PATH",
+      "AVERAGE_PUBLICATIONS_ENABLED"].map(key => [key, process.env[key]]));
+    process.env.BASELINE_COHORT_BACKEND = "rust";
+    process.env.RUST_COHORT_BIN = binary;
+    process.env.AVERAGE_PUBLICATIONS_ENABLED = "false";
+    resetDynamicAverageCacheForTests();
+    stopCohortWorkersForTests();
+    const events = [];
+    const log = baseline.mock.method(console, "info", line => {
+      if (typeof line !== "string") return;
+      try {
+        const event = JSON.parse(line);
+        if (event.event === "cohort_job_v1" && event.kind === "baseline") events.push(event);
+      } catch { /* Other diagnostics do not identify the selected backend. */ }
+    });
+    const request = mode => GET(new NextRequest(`https://tarkovstats.ru/api/baseline?mode=${mode}&minHours=100&maxHours=200`));
+    try {
+      const nativeResponse = await request("regular");
+      assert.equal(nativeResponse.status, 200);
+      assert.equal((await nativeResponse.json()).n, 1);
+      assert.equal(events.at(-1)?.backend, "rust");
+      fixture.db.exec("DROP VIEW pve_players");
+      const fallbackResponse = await request("pve");
+      assert.equal(fallbackResponse.status, 200);
+      const fallbackBody = await fallbackResponse.json();
+      assert.equal(fallbackBody.n, 1);
+      assert.equal(fallbackBody.metrics.pmc_kills_per_raid.mean, 6);
+      assert.equal(events.at(-1)?.backend, "typescript");
+      assert.equal(events.at(-1)?.fallback_from, "rust");
+    } finally {
+      log.mock.restore();
+      stopCohortWorkersForTests();
+      fixture.db.exec("CREATE VIEW IF NOT EXISTS pve_players AS SELECT * FROM mode_players WHERE mode = 'pve'");
+      resetDynamicAverageCacheForTests();
+      for (const [key, value] of Object.entries(prior)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
 
   await t.test("empty populations and zero activity keep their reason and null distributions", async () => {
     fixture.clear();
