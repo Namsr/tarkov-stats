@@ -103,10 +103,10 @@ and allowlisted identity fields, never cookies or arbitrary query strings.
 
 ## Scheduled progression aggregates
 
-Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the scheduled materializer
-environment to use the Rust command after the existing schema initialization
-and Regular normalization. The worker starts the same `RUST_API_BIN` as a
-one-shot command. Its default refresh uses TypeScript.
+Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service
+environment, using the updated wrapper. The wrapper forwards the flag only to
+the progression job. After schema initialization and Regular normalization,
+that job uses `RUST_API_BIN` for each refresh. An unset flag selects TypeScript.
 
 On an initialized database, the command can also be run directly:
 
