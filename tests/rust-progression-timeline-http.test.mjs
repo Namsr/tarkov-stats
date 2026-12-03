@@ -92,12 +92,14 @@ async function referenceOnly(query) {
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
 
-function compare(actual, expected, label) {
+function compare(actual, expected, label, contentEncoding = null) {
   assert.equal(actual.status, expected.status, label);
   assert.deepEqual(actual.body, expected.body, label);
-  for (const header of ["content-type", "cache-control", "vary", "content-encoding", "x-statistics-stale", "retry-after"]) {
+  for (const header of ["content-type", "cache-control", "vary", "x-statistics-stale", "retry-after"]) {
     assert.equal(actual.headers.get(header), expected.headers.get(header), `${label}: ${header}`);
   }
+  assert.equal(expected.headers.get("content-encoding"), null, `${label}: TS handler returns plain JSON`);
+  assert.equal(actual.headers.get("content-encoding"), contentEncoding, `${label}: Rust content encoding`);
   const generated = expected.headers.get("x-statistics-generated-at");
   if (generated === null) assert.equal(actual.headers.get("x-statistics-generated-at"), null, label);
   else assert.match(actual.headers.get("x-statistics-generated-at") ?? "", /^\d+$/, label);
@@ -155,8 +157,7 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
       assert.equal(expected.status, 200, query);
       compare(actual, expected, query);
       const encoded = await request(backend.base, query, "br, gzip");
-      compare(encoded, await request(reference.base, query, "br, gzip"), query + " br");
-      assert.equal(encoded.headers.get("content-encoding"), view ? null : "br");
+      compare(encoded, await request(reference.base, query, "br, gzip"), query + " br", view ? null : "br");
     }
   }
   for (const query of ["", "mode=regular&cycle=persistent&aid=0", "mode=regular&cycle=persistent&aid=1&aid=1",
@@ -174,9 +175,10 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   assert.equal(compact.body.metrics.xp.player.length, 1);
 
   const varyQuery = "mode=pve&cycle=persistent&aid=1";
-  for (const encoding of ["gzip", "br;q=0.123, gzip;q=0.123", "br;q=1.001", "*;q=0.4", "br;q=0, *"]) {
+  for (const [encoding, expectedEncoding] of [["gzip", null], ["br;q=0.123, gzip;q=0.123", "br"],
+    ["br;q=1.001", null], ["*;q=0.4", "br"], ["br;q=0, *", null]]) {
     compare(await request(backend.base, varyQuery, encoding),
-      await request(reference.base, varyQuery, encoding), "Brotli " + encoding);
+      await request(reference.base, varyQuery, encoding), "Brotli " + encoding, expectedEncoding);
   }
 
   db.exec("DELETE FROM progression_population_current WHERE mode='regular'");
