@@ -47,7 +47,9 @@ async function getSqliteProgressionDatabase() {
     try {
       // The full initializer contains DDL/backfill writes; probe first so a
       // public read cannot contend with post-response profile capture.
-      opened.prepare(SQLITE_READ_SCHEMA_PROBE).get();
+      // Preparing resolves table and column names. Stepping would load
+      // snapshot and publication payloads merely to check that they exist.
+      opened.prepare(SQLITE_READ_SCHEMA_PROBE);
     } catch (error) {
       if (!/no such table|no such column/i.test((error as Error).message)) {
         opened.close();

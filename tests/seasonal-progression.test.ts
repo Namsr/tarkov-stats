@@ -394,7 +394,21 @@ test("the published Seasonal achievement baseline keeps a zero anchor and a miss
   try {
     publish({ eligibleN: 10, seasonStartsAt: null, achievements: [row(0)] });
     const { getPublishedSeasonalAchievementBaseline } = await import("../lib/seasonal/progression-db.ts");
-    const zero = await getPublishedSeasonalAchievementBaseline("s1");
+    const sqlitePrepare = DatabaseSync.prototype.prepare;
+    let preparedSchemaProbe = false;
+    const compileOnly = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+      const statement = sqlitePrepare.call(this, sql);
+      if (!sql.includes("AS population_payload")) return statement;
+      preparedSchemaProbe = true;
+      return { get() { throw new Error("schema probe should not read publication payloads"); } };
+    });
+    let zero;
+    try {
+      zero = await getPublishedSeasonalAchievementBaseline("s1");
+      assert.ok(preparedSchemaProbe, "a cold read must still validate the schema");
+    } finally {
+      compileOnly.mock.restore();
+    }
     // `Number(0) || mean` published the 800h mean here, inventing an anchor.
     assert.equal(zero?.eligibleN, 10);
     assert.equal(zero?.achievements[0]?.earlyHours, 0);
