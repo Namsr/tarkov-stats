@@ -39,6 +39,10 @@ const cases = arenaUi ? [] : [
 if (!arenaUi) {
   for (const method of ["GET", "HEAD", "OPTIONS", "POST"]) cases.push([method, "/api/home/showcase"]);
   for (const method of ["GET", "HEAD", "POST"]) cases.push([method, "/api/home/showcase/?x=1"]);
+  if (process.env.HOME_COVERAGE_API_UPSTREAM === "web:3001") {
+    for (const method of ["GET", "HEAD", "OPTIONS", "POST"]) cases.push([method, "/api/home/coverage"]);
+    for (const method of ["GET", "HEAD", "POST"]) cases.push([method, "/api/home/coverage/?x=1"]);
+  }
 }
 const mismatches = [];
 for (const [method, path] of cases) {

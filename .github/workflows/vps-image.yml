@@ -189,6 +189,8 @@ jobs:
             assert.equal(services.caddy.environment.SEASONAL_API_UPSTREAM, services.web.environment.SEASONAL_API_UPSTREAM);
             assert.equal(services.web.environment.HOME_SHOWCASE_API_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.HOME_SHOWCASE_API_UPSTREAM, services.web.environment.HOME_SHOWCASE_API_UPSTREAM);
+            assert.equal(services.web.environment.HOME_COVERAGE_API_UPSTREAM, "web:3000");
+            assert.equal(services.caddy.environment.HOME_COVERAGE_API_UPSTREAM, services.web.environment.HOME_COVERAGE_API_UPSTREAM);
             assert.equal(services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.PERSISTENT_POPULATION_API_UPSTREAM, services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM);
             assert.equal(services.web.environment.SEASONAL_POPULATION_API_UPSTREAM, "web:3000");
@@ -204,6 +206,7 @@ jobs:
           '
       - name: Verify the runtime image
         run: |
+          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-home-coverage"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "tarkovstats-web:$GITHUB_SHA")" = "$GITHUB_SHA"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
@@ -258,7 +261,7 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
             --tmpfs /app/.next/cache:rw,noexec,nosuid,nodev,size=32m,uid=1001,gid=1001,mode=0700 \
             --env WEB_BACKGROUND_WORKERS=false --env SEASONAL_API_UPSTREAM=web:3001 \
-            --env SEASONAL_ENABLED=false --name rust-http-smoke "tarkovstats-web:$GITHUB_SHA"
+            --env HOME_COVERAGE_API_UPSTREAM=web:3001 --env SEASONAL_ENABLED=false --name rust-http-smoke "tarkovstats-web:$GITHUB_SHA"
           trap 'docker logs rust-http-smoke; docker rm --force rust-http-smoke' EXIT
           docker exec rust-http-smoke node scripts/verify-rust-http-runtime.mjs
       - name: Verify the independently enabled Rust Arena UI runtime

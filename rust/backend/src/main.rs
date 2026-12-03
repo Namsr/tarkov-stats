@@ -4,6 +4,7 @@ mod axis_stats;
 mod cache;
 mod compute;
 mod config;
+mod home_coverage;
 mod http;
 mod persistent;
 mod progression;
@@ -151,6 +152,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if env::var("HOME_COVERAGE_API_UPSTREAM").as_deref() == Ok("web:3001") {
+        app.merge(home_coverage::router())
+    } else {
+        app
+    };
     let app = if env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true") {
         app.merge(progression_timeline::router(config, cache))
     } else {
