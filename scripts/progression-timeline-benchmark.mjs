@@ -226,7 +226,9 @@ function summarize(output) {
         return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18]};
       };
       const compare=(actual,expected)=>{
-        assert.equal(actual.encoding,expected.encoding);
+        // Compare decoded JSON. Next owns gzip and Rust negotiates Brotli.
+        assert.ok((group.view === "full" ? ["gzip"] : [null, "gzip"]).includes(expected.encoding));
+        assert.ok((group.view === "full" ? ["br"] : [null, "br"]).includes(actual.encoding));
         assert.deepEqual(actual.body,expected.body);
       };
       compare(rust.prime,ts.prime);
