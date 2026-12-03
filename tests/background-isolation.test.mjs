@@ -11,6 +11,11 @@ test("CI selects the union of affected groups and keeps unknown changes on the f
   assert.equal(counter.home_counter, true);
   assert.equal(counter.full, false);
   assert.equal(counter.benchmarks, false);
+  const publications = selectCiScope(["ops/materialize-publications.sh"], "pull_request");
+  assert.equal(publications.ops, true);
+  assert.equal(publications.runtime_contract, true);
+  assert.equal(publications.full, false);
+  assert.equal(publications.benchmarks, false);
   const mixed = selectCiScope(["lib/home-counter.ts", "scripts/start-web.mjs", "components/SiteHeader.tsx", "ops/Caddyfile"], "pull_request");
   for (const key of ["home_counter", "ops", "proxy", "navigation", "arena_browser", "runtime_contract", "image"]) assert.equal(mixed[key], true, key);
   assert.equal(mixed.full, false);
@@ -305,24 +310,32 @@ test("daily refresh remains sequential and tries progression and achievement tem
   try {
     const mock = `runner() {
       case "$*" in
-        *AVERAGE_MATERIALIZE_ONCE*) echo average; return 9;;
-        *PROGRESSION_MATERIALIZE_ONCE*) echo progression; return 0;;
-        *materialize-achievement-tempo.mjs*) echo tempo; return 0;;
+        *AVERAGE_MATERIALIZE_ONCE*) echo "average:$*"; return 9;;
+        *PROGRESSION_MATERIALIZE_ONCE*) echo "progression:$*"; return 0;;
+        *materialize-achievement-tempo.mjs*) echo "tempo:$*"; return 0;;
         *) return 88;;
       esac
     }
 `;
-    for (const [name, setup, expected] of [
-      ["average-failure", mock, 1],
-      ["tempo-failure", mock.replace("echo average; return 9", "echo average; return 0").replace("echo tempo; return 0", "echo tempo; return 7"), 1],
-      ["success", mock.replace("echo average; return 9", "echo average; return 0"), 0],
+    const succeeds = mock.replace("return 9", "return 0");
+    for (const [name, setup, expected, enabled] of [
+      ["average-failure", mock, 1, undefined],
+      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, undefined],
+      ["success-default", succeeds, 0, undefined],
+      ["success-rust", succeeds, 0, "true"],
     ]) {
       const file = join(dir, `${name}.sh`);
       await writeFile(file, setup + source.replaceAll("/usr/local/sbin/tarkovstats-run-background", "runner"));
-      const result = spawnSync(shell, [file], { encoding: "utf8", timeout: 10_000 });
+      const env = { ...process.env };
+      if (enabled === undefined) delete env.RUST_PROGRESSION_AGGREGATES_ENABLED;
+      else env.RUST_PROGRESSION_AGGREGATES_ENABLED = enabled;
+      const result = spawnSync(shell, [file], { env, encoding: "utf8", timeout: 10_000 });
       assert.ifError(result.error);
       assert.equal(result.status, expected, result.stderr);
-      assert.deepEqual(result.stdout.trim().split(/\r?\n/), ["average", "progression", "tempo"]);
+      const lines = result.stdout.trim().split(/\r?\n/);
+      assert.deepEqual(lines.map(line => line.split(":")[0]), ["average", "progression", "tempo"]);
+      assert.match(lines[1], new RegExp("(^| )-e RUST_PROGRESSION_AGGREGATES_ENABLED=" + (enabled ?? "false") + "( |$)"));
+      for (const line of [lines[0], lines[2]]) assert.doesNotMatch(line, /RUST_PROGRESSION_AGGREGATES_ENABLED/);
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

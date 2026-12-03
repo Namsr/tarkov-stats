@@ -9,7 +9,8 @@ const home = new Set([
 ]);
 const runtime = new Set([
   "Dockerfile", ".dockerignore", "ops/docker-compose.vps.yml", "scripts/start-web.mjs",
-  "scripts/supervise-worker.mjs", "tests/worker-supervisor.test.mjs", "tests/runtime-health.test.mjs",
+  "scripts/supervise-worker.mjs", "ops/materialize-publications.sh",
+  "tests/worker-supervisor.test.mjs", "tests/runtime-health.test.mjs",
 ]);
 const ci = new Set([
   ".github/workflows/vps-image.yml", "scripts/ci-scope.mjs", "tests/background-isolation.test.mjs",

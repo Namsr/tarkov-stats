@@ -6,6 +6,7 @@ status=0
   worker nice -n 19 node --experimental-strip-types --experimental-sqlite \
   --experimental-loader ./scripts/ts-alias-loader.mjs scripts/materialize-average-publications.mjs || status=1
 /usr/local/sbin/tarkovstats-run-background -e PROGRESSION_MATERIALIZE_ONCE=true \
+  -e "RUST_PROGRESSION_AGGREGATES_ENABLED=${RUST_PROGRESSION_AGGREGATES_ENABLED:-false}" \
   worker nice -n 19 node --experimental-strip-types --experimental-sqlite \
   scripts/materialize-progression-population.mjs || status=1
 /usr/local/sbin/tarkovstats-run-background \
