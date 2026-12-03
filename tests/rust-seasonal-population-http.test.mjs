@@ -131,14 +131,16 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
     parity(result, expected, `${path}?${q}`); assert.equal(result.status, status, `${path}?${q}`); return result;
   };
   const db = fixture.seasonalDb;
-  function publishProgression(generatedAt, generation = 1) {
+  function publishProgression(generatedAt, generation = 1, legacy = false) {
     const average = { mode: "seasonal", cycleId: CYCLE, population: { n: 61 }, series: { cumulative: { kind: "cumulative", overall: [{ pointId: `g${generation}`, pmcRaids: 10, value: 5000 }], n: 61 }, tempo: { kind: "tempo", overall: [], n: 0 } } };
     const baseline = { eligibleN: 61, achievements: [
       { id: "zero", owners: 30, samplePct: 49, meanHours: 25, stdHours: 0, earlyHours: 5, unlockHours: 0 },
       { id: "first", owners: 30, samplePct: 49, meanHours: 35, stdHours: 2, earlyHours: 4, unlockHours: 7 },
       { id: "tie", owners: 2, samplePct: 3, meanHours: 45, stdHours: 3, earlyHours: null, unlockHours: null },
     ] };
-    db.prepare("INSERT OR REPLACE INTO progression_population_generations(mode,cycle_id,generation,generated_at,payload) VALUES('seasonal',?,?,?,?)").run(CYCLE, generation, generatedAt, JSON.stringify({ average, metrics: {}, riskBaselines: [], achievementBaseline: baseline }));
+    const payload = JSON.stringify({ average, metrics: {}, riskBaselines: [], achievementBaseline: baseline });
+    const stored = legacy ? '{"achievementBaseline":null,' + payload.slice(1) : payload;
+    db.prepare("INSERT OR REPLACE INTO progression_population_generations(mode,cycle_id,generation,generated_at,payload) VALUES('seasonal',?,?,?,?)").run(CYCLE, generation, generatedAt, stored);
     db.prepare("INSERT OR REPLACE INTO progression_population_current(mode,cycle_id,generation,generated_at) VALUES('seasonal',?,?,?)").run(CYCLE, generation, generatedAt);
     return average;
   }
@@ -165,7 +167,8 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
   });
   await t.test("progression and achievements require scheduled publication, preserve zero, order and localized metadata", async () => {
     await compare(PATHS[2], seasonal, 503); await compare(PATHS[3], seasonal, 503);
-    const body = publishProgression(Date.now());
+    // The existing TS reader accepts legacy duplicate keys, taking the last value.
+    const body = publishProgression(Date.now(), 1, true);
     assert.deepEqual((await compare(PATHS[2], seasonal, 200)).body, body);
     const achievements = (await compare(PATHS[3], seasonal, 200)).body.achievements;
     assert.deepEqual(achievements.map(x => x.id), ["zero", "first", "tie"]);
