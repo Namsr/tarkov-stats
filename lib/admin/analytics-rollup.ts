@@ -37,7 +37,7 @@ export function archiveAnalyticsBatch(db: DatabaseSync, now: number, limit = 2_0
       ORDER BY occurred_at, id LIMIT ?`).run(recent, diagnostics, limit);
     db.exec(`INSERT INTO analytics_request_days (day, host, requests, errors)
       SELECT ${MOSCOW_DAY_SQL}, COALESCE(host, ''), COUNT(*), SUM(${isError})
-      FROM analytics_rollup_batch JOIN request_events USING (id)
+      FROM analytics_rollup_batch CROSS JOIN request_events USING (id)
       WHERE operation <> 'risk_evaluation'
       GROUP BY 1, 2
       ON CONFLICT(day, host) DO UPDATE SET
@@ -49,7 +49,7 @@ export function archiveAnalyticsBatch(db: DatabaseSync, now: number, limit = 2_0
       SELECT id FROM page_views WHERE occurred_at < ? ORDER BY occurred_at, id LIMIT ?`).run(recent, limit);
     db.exec(`INSERT INTO analytics_visitor_days (day, host, visitor_id, pageviews, last_at)
       SELECT ${MOSCOW_DAY_SQL}, COALESCE(host, ''), visitor_id, COUNT(*), MAX(occurred_at)
-      FROM analytics_rollup_batch JOIN page_views USING (id)
+      FROM analytics_rollup_batch CROSS JOIN page_views USING (id)
       GROUP BY 1, 2, 3
       ON CONFLICT(day, host, visitor_id) DO UPDATE SET
         pageviews = pageviews + excluded.pageviews, last_at = MAX(last_at, excluded.last_at);`);
