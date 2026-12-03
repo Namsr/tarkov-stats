@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as pause } from "node:timers/promises";
+import { diagnosticStream, stopOwnedChild, validateIsolation } from "./benchmark-rust-persistent-http.mjs";
+import { snapshotContainerResources } from "./benchmark-worker-resources.mjs";
+
+const route = "/api/progression/timeline";
+const backends = ["typescript", "rust"];
+const rounds = [1, 2];
+const policy = ["no-store", "0", "application/json"];
+const fixtureSha256 = "fee3243e13bbd84510b1430ce895642c11d52a7e72f23af8160aee0cada2a3e6";
+const modes = [["regular","persistent"],["pve","persistent"],["seasonal","s1"]];
+const groups = modes.flatMap(([mode,cycle])=>["full","home"].map((view,index)=>({mode,cycle,view,prime:50+index,
+  misses:Array.from({length:20},(_,i)=>(index ? 24 : 3)+i)})));
+
+async function fixture() {
+  const directory=mkdtempSync(join(tmpdir(),"timeline-benchmark-"));
+  const paths=Object.fromEntries(["PROGRESSION_SQLITE_PATH","SQLITE_PATH","AVERAGE_PUBLICATION_SQLITE_PATH","ADMIN_ANALYTICS_SQLITE_PATH"]
+    .map(name=>[name,join(directory,name+".db")]));
+  Object.assign(process.env,paths);
+  const db=new DatabaseSync(paths.PROGRESSION_SQLITE_PATH);
+  const {seedTimelineFixture}=await import("./timeline-benchmark-fixture.mjs");
+  try { seedTimelineFixture(db); } finally { db.close(); }
+  const {writeStatisticsResponse}=await import("../lib/average-publication.ts");
+  await writeStatisticsResponse("benchmark-initialize",{},Date.now());
+  return paths;
+}
+
+function key(mode,cycle,aid){ return "statistics-v1:"+JSON.stringify(["progression-timeline-v2",mode,cycle,aid]); }
+function validateSample(sample, group, aid) {
+  assert.equal(sample.status,200);
+  assert.deepEqual(sample.policy,policy);
+  assert.match(sample.generation,/^[1-9]\d*$/);
+  assert.equal(sample.aid,aid);
+  assert.equal(sample.body.identity.mode,group.mode);
+  assert.equal(sample.body.identity.cycleId,group.cycle);
+  assert.equal(sample.body.identity.aid,aid);
+  assert.ok(sample.body.metrics.xp.player.length >= 3);
+  assert.equal("longTerm" in sample.body,group.view==="full");
+  assert.ok(sample.encoding===null || sample.encoding==="br");
+  assert.ok(Number.isFinite(sample.totalMs)&&sample.totalMs>=0);
+}
+
+async function measure(backend) {
+  assert.ok(backends.includes(backend));
+  assert.equal(process.platform, "linux");
+  assert.equal(process.env.BENCHMARK_RUST_TIMELINE_ISOLATED, "1");
+  assert.equal(process.env.NODE_ENV, "production");
+  assert.ok(existsSync("/.dockerenv") && existsSync("server.js"));
+  validateIsolation(snapshotContainerResources());
+  const revision = process.env.BENCHMARK_SOURCE_REVISION;
+  const imageId = process.env.BENCHMARK_IMAGE_ID;
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
+
+  const native = backend === "rust";
+  const paths=await fixture();
+  const env = {
+    ...process.env, ...paths, WEB_BACKGROUND_WORKERS:"false", PORT:"3000", HOSTNAME:"127.0.0.1",
+    SEASONAL_ENABLED:"true", SEASONAL_CYCLE_ID:"s1", SEASONAL_STARTS_AT:"2020-01-01T00:00:00Z",
+    SEASONAL_COLLECTION_SOURCE:"operator", SEASONAL_UPSTREAM_CONTRACT:"direct_profile", SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json",
+    RUST_API_BIND:"127.0.0.1:3001", PROGRESSION_TIMELINE_API_UPSTREAM:native ? "web:3001" : "web:3000",
+    SEASONAL_API_UPSTREAM:"web:3000", HOME_SHOWCASE_API_UPSTREAM:"web:3000", ARENA_UI_UPSTREAM:"web:3000",
+    PERSISTENT_POPULATION_API_UPSTREAM:"web:3000", AXIS_STATISTICS_API_UPSTREAM:"web:3000",
+  };
+  const child = spawn(process.execPath, ["scripts/start-web.mjs"], { env, stdio:["ignore","pipe","pipe"] });
+  const record = { child, exited:false, error:null, startup:[], jobs:[] };
+  record.closed = new Promise(done => {
+    child.once("error", error => { record.error=error; });
+    child.once("close", (code, signal) => { record.exited=true; done({code,signal}); });
+  });
+  for (const stream of [child.stdout,child.stderr]) {
+    const collect = diagnosticStream(record);
+    stream.on("data", chunk => { process.stderr.write(chunk); collect(chunk); });
+  }
+  const cancellation = new AbortController();
+  const cancel = () => cancellation.abort();
+  process.on("SIGTERM",cancel);
+  process.on("SIGINT",cancel);
+  const local = port => "http://127.0.0.1:" + port;
+  const results=[];
+  const cacheDb=new DatabaseSync(paths.AVERAGE_PUBLICATION_SQLITE_PATH,{readOnly:true,timeout:1000});
+  const lookup=cacheDb.prepare("SELECT payload_json FROM statistics_response_cache WHERE cache_key=?");
+  try {
+    for (const port of native ? [3000,3001] : [3000]) {
+      const deadline = performance.now() + 60_000;
+      let ready = false;
+      while (!ready && performance.now()<deadline) {
+        cancellation.signal.throwIfAborted();
+        assert.ifError(record.error);
+        assert.equal(record.exited,false);
+        try {
+          const response=await fetch(local(port)+"/healthz",{signal:AbortSignal.timeout(1000)});
+          await response.body?.cancel();
+          ready=response.status===200;
+        } catch { /* Wait for the owned listener only. */ }
+        if (!ready) await pause(50);
+      }
+      assert.ok(ready, "health check failed for " + port);
+    }
+    const url = local(native ? 3001 : 3000) + route;
+    async function sample(group, aid, hit) {
+      const identity=key(group.mode,group.cycle,aid);
+      assert.equal(Boolean(lookup.get(identity)),hit,"unexpected durable cache state before request");
+      const params=new URLSearchParams({mode:group.mode,cycle:group.cycle,aid:String(aid)});
+      if (group.view==="home") params.set("view","home");
+      const signal=AbortSignal.any([cancellation.signal,AbortSignal.timeout(30_000)]);
+      const started=performance.now();
+      const response=await fetch(url+"?"+params,{signal,headers:{"accept-encoding":"br,gzip"}});
+      const body=await response.json();
+      const totalMs=performance.now()-started;
+      assert.equal(response.status,200,JSON.stringify(body).slice(0,512));
+      const sample={aid,totalMs,status:response.status,body,encoding:response.headers.get("content-encoding"),
+        policy:["cache-control","x-statistics-stale","content-type"].map(name=>response.headers.get(name)),
+        generation:response.headers.get("x-statistics-generated-at")};
+      validateSample(sample,group,aid);
+      const durable=lookup.get(identity);
+      assert.ok(durable,"missing durable timeline cache result");
+      const saved=JSON.parse(durable.payload_json);
+      assert.equal(String(saved.generatedAt),sample.generation);
+      assert.equal(saved.value.status,"ready");
+      assert.deepEqual(saved.value.timeline.identity,sample.body.identity);
+      if(group.view==="full") assert.deepEqual(saved.value.timeline,body);
+      return sample;
+    }
+    for(const group of groups){
+      const prime=await sample(group,group.prime,false);
+      const hits=[], misses=[];
+      for(let i=0;i<20;i++) hits.push(await sample(group,group.prime,true));
+      for(const aid of group.misses) misses.push(await sample(group,aid,false));
+      for(const hit of hits){ assert.equal(hit.generation,prime.generation); assert.deepEqual(hit.body,prime.body); }
+      results.push({mode:group.mode,view:group.view,prime,hits,misses});
+    }
+  } finally {
+    try { await stopOwnedChild(record); }
+    finally { cacheDb.close(); process.off("SIGTERM",cancel); process.off("SIGINT",cancel); }
+  }
+  const resources=snapshotContainerResources();
+  validateIsolation(resources);
+  return {backend,revision,imageId,fixtureSha256,route,results,resources};
+}
+
+function summarize(output) {
+  const read=file=>JSON.parse(readFileSync(join(output,file),"utf8"));
+  let identity;
+  return rounds.map(round=>{
+    const pair=backends.map(backend=>{
+      const stem="timeline-round"+round+"-"+backend;
+      const run=read(stem+".json"), container=read(stem+".inspect.json");
+      identity??=[run.revision,run.imageId];
+      assert.match(run.revision,/^[a-f0-9]{40}$/);
+      assert.match(run.imageId,/^sha256:[a-f0-9]{64}$/);
+      assert.deepEqual([run.revision,run.imageId],identity);
+      assert.equal(run.backend,backend);
+      assert.equal(run.route,route);
+      assert.equal(run.fixtureSha256,fixtureSha256);
+      assert.deepEqual([container.sourceRevision,container.imageId],identity);
+      assert.deepEqual([container.exitCode,container.oomKilled,container.network,container.readOnly],[0,false,"none",true]);
+      validateIsolation(run.resources);
+      assert.equal(run.results.length,groups.length);
+      return run;
+    });
+    const results=groups.map((group,index)=>{
+      const [ts,rust]=pair.map(run=>run.results[index]);
+      for(const result of [ts,rust]){
+        assert.deepEqual([result.mode,result.view],[group.mode,group.view]);
+        validateSample(result.prime,group,group.prime);
+        assert.equal(result.hits.length,20);
+        assert.equal(result.misses.length,20);
+        for(const [i,sample] of result.misses.entries()) validateSample(sample,group,group.misses[i]);
+        for(const sample of result.hits){
+          validateSample(sample,group,group.prime);
+          assert.equal(sample.generation,result.prime.generation);
+          assert.deepEqual(sample.body,result.prime.body);
+        }
+      }
+      const quantiles=samples=>{
+        const sorted=samples.map(sample=>sample.totalMs).sort((a,b)=>a-b);
+        return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18]};
+      };
+      const compare=(actual,expected)=>{
+        assert.equal(actual.encoding,expected.encoding);
+        assert.deepEqual(actual.body,expected.body);
+      };
+      compare(rust.prime,ts.prime);
+      return {mode:group.mode,view:group.view,cache:Object.fromEntries(["hits","misses"].map(state=>{
+        for(const [i,sample] of rust[state].entries()) compare(sample,ts[state][i]);
+        return [state,{typescript:quantiles(ts[state]),rust:quantiles(rust[state])}];
+      }))};
+    });
+    return {round,revision:identity[0],imageId:identity[1],fixtureSha256,results};
+  });
+}
+
+const [mode, output] = process.argv.slice(2);
+console.log(JSON.stringify(mode === "--summarize" ? summarize(output) : await measure(mode),null,2));
