@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { Agent, get } from "node:http";
+import { brotliDecompress, gunzip, inflate } from "node:zlib";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -42,8 +45,46 @@ function validateSample(sample, group, aid) {
   assert.equal(sample.body.identity.aid,aid);
   assert.ok(sample.body.metrics.xp.player.length >= 3);
   assert.equal("longTerm" in sample.body,group.view==="full");
-  assert.ok(sample.encoding===null || sample.encoding==="br");
+  assert.ok(sample.encoding===null || sample.encoding.split(",").every(coding=>["br","gzip","deflate"].includes(coding.trim().toLowerCase())));
   assert.ok(Number.isFinite(sample.totalMs)&&sample.totalMs>=0);
+}
+
+const contentDecoders = { br: promisify(brotliDecompress), gzip: promisify(gunzip), deflate: promisify(inflate) };
+
+function readHttp(url, signal, agent) {
+  return new Promise((resolve,reject)=>{
+    const request=get(url,{signal,agent,headers:{"accept-encoding":"br,gzip"}},response=>{
+      const chunks=[];
+      let size=0;
+      response.on("error",reject);
+      response.on("data",chunk=>{
+        size+=chunk.length;
+        if(size>4*1024**2) response.destroy(new Error("timeline response exceeds the fixture size limit"));
+        else chunks.push(chunk);
+      });
+      response.on("end",()=>resolve({status:response.statusCode,headers:response.headers,bytes:Buffer.concat(chunks)}));
+    });
+    request.on("error",reject);
+  });
+}
+
+async function decodeTimeline(response) {
+  const {headers,bytes}=response;
+  const encoding=headers["content-encoding"]??null;
+  const codings=encoding?.split(",").map(value=>value.trim().toLowerCase())??[];
+  let body=bytes;
+  try {
+    for(const coding of codings.toReversed()){
+      assert.ok(Object.hasOwn(contentDecoders,coding),"unexpected content coding: "+coding);
+      body=await contentDecoders[coding](body,{maxOutputLength:4*1024**2});
+    }
+    return JSON.parse(body.toString("utf8"));
+  } catch(error) {
+    console.error(JSON.stringify({event:"timeline_wire_decode_failed",status:response.status,encoding,
+      contentType:headers["content-type"]??null,rawBytes:bytes.length,rawPrefix:bytes.subarray(0,8).toString("hex"),
+      decodedBytes:body.length,decodedPrefix:body.subarray(0,8).toString("hex"),problem:String(error)}));
+    throw error;
+  }
 }
 
 async function measure(backend) {
@@ -84,6 +125,7 @@ async function measure(backend) {
   process.on("SIGINT",cancel);
   const local = port => "http://127.0.0.1:" + port;
   const results=[];
+  const agent=new Agent({keepAlive:true,maxSockets:1});
   const cacheDb=new DatabaseSync(paths.AVERAGE_PUBLICATION_SQLITE_PATH,{readOnly:true,timeout:1000});
   const lookup=cacheDb.prepare("SELECT payload_json FROM statistics_response_cache WHERE cache_key=?");
   try {
@@ -111,13 +153,13 @@ async function measure(backend) {
       if (group.view==="home") params.set("view","home");
       const signal=AbortSignal.any([cancellation.signal,AbortSignal.timeout(30_000)]);
       const started=performance.now();
-      const response=await fetch(url+"?"+params,{signal,headers:{"accept-encoding":"br,gzip"}});
-      const body=await response.json();
+      const response=await readHttp(url+"?"+params,signal,agent);
+      const body=await decodeTimeline(response);
       const totalMs=performance.now()-started;
       assert.equal(response.status,200,JSON.stringify(body).slice(0,512));
-      const sample={aid,totalMs,status:response.status,body,encoding:response.headers.get("content-encoding"),
-        policy:["cache-control","x-statistics-stale","content-type"].map(name=>response.headers.get(name)),
-        generation:response.headers.get("x-statistics-generated-at")};
+      const sample={aid,totalMs,status:response.status,body,encoding:response.headers["content-encoding"]??null,
+        policy:["cache-control","x-statistics-stale","content-type"].map(name=>response.headers[name]??null),
+        generation:response.headers["x-statistics-generated-at"]??null};
       validateSample(sample,group,aid);
       const durable=lookup.get(identity);
       assert.ok(durable,"missing durable timeline cache result");
@@ -138,7 +180,7 @@ async function measure(backend) {
     }
   } finally {
     try { await stopOwnedChild(record); }
-    finally { cacheDb.close(); process.off("SIGTERM",cancel); process.off("SIGINT",cancel); }
+    finally { agent.destroy(); cacheDb.close(); process.off("SIGTERM",cancel); process.off("SIGINT",cancel); }
   }
   const resources=snapshotContainerResources();
   validateIsolation(resources);
