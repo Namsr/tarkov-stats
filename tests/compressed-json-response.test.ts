@@ -23,7 +23,7 @@ test("Next applies the negotiated encoding once to timeline JSON", async () => {
     const address = server.address();
     assert.ok(address && typeof address === "object");
     for (const [acceptEncoding, expected] of [["identity", null], ["br, gzip", "gzip"]] as const) {
-      const response = await fetch(`http://127.0.0.1:${address.port}/api/progression/timeline`, {
+      const response: Response = await fetch(`http://127.0.0.1:${address.port}/api/progression/timeline`, {
         headers: { "Accept-Encoding": acceptEncoding }, signal: AbortSignal.timeout(5000),
       });
       assert.equal(response.status, 200);
