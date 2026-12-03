@@ -143,7 +143,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
-    let app = if env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true") {
+    let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
+        || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
+    {
         app.merge(progression_timeline::router(config, cache))
     } else {
         app

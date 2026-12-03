@@ -101,6 +101,15 @@ web-container resource budget have been checked. The frontend URLs stay the
 same. Structured request/worker events include the selected backend, phases
 and allowlisted identity fields, never cookies or arbitrary query strings.
 
+## Player progression timeline
+
+`PROGRESSION_TIMELINE_API_UPSTREAM=web:3001` selects the Rust reader for
+`/api/progression/timeline`. Next remains selected by default. Rust reads the
+existing progression history and durable cache. It retains the full and compact
+views and response compression. Web and Caddy must be recreated together when
+switching. The candidate and rollback images must carry the capability label
+`org.tarkovstats.rust-progression-timeline=v1`.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the scheduled materializer

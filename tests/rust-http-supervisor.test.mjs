@@ -23,7 +23,7 @@ async function fixture(t, env = {}) {
   `);
   const child = spawn(process.execPath, [entry], { cwd: directory, windowsHide: true,
     env: { ...process.env, WEB_BACKGROUND_WORKERS: "false", RUNTIME_HEALTH_ENABLED: "false",
-      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
+      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
     stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   const done = new Promise((resolve) => { child.once("close", (code, signal) => resolve({ code, signal })); });
@@ -153,9 +153,10 @@ test("home-only Rust routing validates the selector and requires native readines
   assert.notEqual(missing.child.exitCode, 0);
 });
 
-test("home-only and combined native selections start exactly one critical Rust server", { timeout: 30000 }, async (t) => {
-  for (const seasonal of ["web:3000", "web:3001"]) {
-    const run = await fixture(t, { HOME_SHOWCASE_API_UPSTREAM: "web:3001", SEASONAL_API_UPSTREAM: seasonal });
+test("home and timeline selectors start exactly one critical Rust server", { timeout: 30000 }, async (t) => {
+  for (const env of [{ HOME_SHOWCASE_API_UPSTREAM: "web:3001" }, { PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" },
+    { HOME_SHOWCASE_API_UPSTREAM: "web:3001", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001", SEASONAL_API_UPSTREAM: "web:3001" }]) {
+    const run = await fixture(t, env);
     const next = await run.waitEvent((event) => event.event === "next_fixture_ready");
     const native = run.events().filter((event) => event.event === "web_critical_process_v1" && event.name === "Rust API");
     assert.equal(native.length, 1);
