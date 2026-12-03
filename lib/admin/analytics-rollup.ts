@@ -54,11 +54,13 @@ export function archiveAnalyticsBatch(db: DatabaseSync, now: number, limit = 2_0
       ON CONFLICT(day, host, visitor_id) DO UPDATE SET
         pageviews = pageviews + excluded.pageviews, last_at = MAX(last_at, excluded.last_at);`);
     const pageviews = Number(db.prepare("DELETE FROM page_views WHERE id IN (SELECT id FROM analytics_rollup_batch)").run().changes);
-    const expires = moscowDayStart(now - 365 * DAY);
-    db.prepare("DELETE FROM analytics_request_days WHERE day < ?").run(expires);
+    db.prepare("DELETE FROM analytics_request_days WHERE day < ?").run(moscowDayStart(now - 365 * DAY));
+    // Both calendar periods and the return-visitor window fit in the
+    // original 90-day audience retention window.
+    const visitorExpiry = moscowDayStart(now - 90 * DAY);
     db.prepare(`DELETE FROM analytics_visitor_days WHERE (day, host, visitor_id) IN (
       SELECT day, host, visitor_id FROM analytics_visitor_days WHERE day < ? ORDER BY day LIMIT ?
-    )`).run(expires, limit);
+    )`).run(visitorExpiry, limit);
     db.exec("DELETE FROM analytics_rollup_batch; COMMIT");
     return { requests, pageviews };
   } catch (error) {

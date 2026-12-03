@@ -21,7 +21,8 @@ export async function GET(request: NextRequest) {
   const entry = reports.get(key) ?? {};
   reports.set(key, entry);
   const now = Date.now();
-  const last = entry.report?.from === calendarRange(period, now).from ? entry.report : undefined;
+  const { from } = calendarRange(period, now);
+  const last = entry.report?.from === from ? entry.report : undefined;
   if (!entry.pending && (now - (entry.updatedAt ?? 0) >= FRESH_MS || (entry.report && !last))) {
     entry.updatedAt = now;
     entry.pending = (async () => {
@@ -37,6 +38,6 @@ export async function GET(request: NextRequest) {
     void entry.pending.catch(() => {});
   }
   const report = last ?? await entry.pending?.catch(() => undefined);
-  if (!report) return NextResponse.json({ error: "calendar_unavailable" }, { status: 503, headers: ADMIN_NO_STORE_HEADERS });
+  if (!report || report.from !== from) return NextResponse.json({ error: "calendar_unavailable" }, { status: 503, headers: ADMIN_NO_STORE_HEADERS });
   return NextResponse.json(report, { headers: ADMIN_NO_STORE_HEADERS });
 }
