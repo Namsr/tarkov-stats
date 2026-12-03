@@ -141,6 +141,42 @@ test("Rust opt-in selects all four comparison modes independently", () => {
   }
 });
 
+test("Rust baseline matches the production TypeScript calculation in Regular, PvE and Arena", async (t) => {
+  const binary = rustCohortBinary();
+  assert.ok(existsSync(binary), `build the native worker before running parity tests: ${binary}`);
+  const fixture = await createCohortFixture("rust-baseline-");
+  const typescript = new CohortComputeWorker();
+  const rust = new CohortComputeWorker({ executable: binary });
+  t.after(() => { typescript.stop(); rust.stop(); fixture.db.close(); });
+  const rows = [
+    { aid: 1, hours: 0, pmc_survival_rate: 0, pmc_kd_ratio: null, longest_win_streak: 1 },
+    { aid: 2, hours: 100, pmc_survival_rate: 40, pmc_kd_ratio: 2, longest_win_streak: 0 },
+    { aid: 3, hours: 150, pmc_survival_rate: 100, pmc_kd_ratio: 9, longest_win_streak: 15 },
+    { aid: 4, hours: 200, pmc_survival_rate: 80, pmc_kd_ratio: 4, longest_win_streak: 8 },
+  ];
+  for (const [mode, delta] of [["regular", 0], ["pve", 1], ["arena", 2]]) {
+    fixture.seed(rows.map(row => ({ ...row, longest_win_streak: row.longest_win_streak + delta })), Date.now(), mode);
+  }
+  fixture.db.exec("INSERT INTO excluded_players (aid, reason, created_at) VALUES (3, 'synthetic', 1);" +
+    " UPDATE players SET pmc_kills_per_raid = 2 WHERE aid = 2;" +
+    " UPDATE mode_players SET pmc_kills_per_raid = 6 WHERE aid = 2 AND mode = 'pve';");
+  for (const mode of ["regular", "pve", "arena"]) {
+    for (const args of [[null, null], [0, 100], [100, 200], [200, null], [100, 100], [200, 100]]) {
+      const job = { kind: "baseline", mode, args };
+      const expected = await typescript.compute(job);
+      assert.deepEqual(await rust.compute(job), expected, `${mode} ${JSON.stringify(args)}`);
+      if (args[0] === 100 && args[1] === 200) {
+        assert.equal(expected.n, 1, "exclusive bound and tombstone must remove the other rows");
+        const metric = expected.metrics.pmc_kills_per_raid;
+        assert.deepEqual(metric, mode === "arena" ? { n: 0, mean: 0, std: 0 } :
+          { n: 1, mean: mode === "pve" ? 6 : 2, std: 0 });
+      }
+    }
+  }
+  await assert.rejects(rust.compute({ kind: "baseline", mode: "seasonal", args: [null, null] }), /Invalid baseline game mode/);
+  await assert.rejects(rust.compute({ kind: "baseline", mode: "regular", args: [-1, null] }), /Invalid baseline playtime range/);
+});
+
 test("Rust persistent cohorts preserve TypeScript results on the same SQLite data", async (t) => {
   const binary = rustCohortBinary();
   assert.ok(existsSync(binary), `build the native worker before running parity tests: ${binary}`);

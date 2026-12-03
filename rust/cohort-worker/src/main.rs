@@ -1,4 +1,5 @@
 mod arena;
+mod baseline;
 mod population;
 mod seasonal;
 mod seasonal_population;
@@ -633,6 +634,13 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "baseline" => {
+                let query = baseline::Query::parse(&job.mode, &job.args)?;
+                let db = databases
+                    .players()
+                    .map_err(|_| "Baseline storage is unavailable".to_string())?;
+                baseline::compute(db, &query).map_err(|error| error.to_string())
             }
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
