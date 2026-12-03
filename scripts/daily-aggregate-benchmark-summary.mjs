@@ -16,8 +16,14 @@ const results=[1,2].map(round=>{
     assert.equal(report.imageId,image);
     assert.deepEqual([container.sourceRevision,container.imageId],[report.revision,image]);
     assert.deepEqual([container.exitCode,container.oomKilled,container.network,container.readOnly],[0,false,"none",true]);
+    const databaseMount = container.mounts.filter(mount => mount.Destination === "/benchmark-data");
+    assert.equal(databaseMount.length, 1);
+    assert.equal(databaseMount[0].Type, "bind");
+    assert.equal(databaseMount[0].RW, true);
+    assert.ok(databaseMount[0].Source.endsWith("/" + stem + ".data"));
     assert.deepEqual([report.players,report.snapshotsPerPlayer,report.padding],[2000,24,2048]);
     assert.deepEqual(report.phases.map(p=>p.name),["initial","unchanged","one_percent"]);
+    assert.deepEqual(report.phases.map(p => p.workerPhases[0]?.normalizedPlayers), [2000, 0, 20]);
     const {available,version,memory,cpu,memoryEvents}=report.resources;
     assert.ok(available); assert.equal(version,2);
     assert.deepEqual([memory.maxBytes,memory.swapMaxBytes,cpu.quotaUs/cpu.periodUs,memoryEvents.oomKill],[cap,0,0.5,0]);

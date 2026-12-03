@@ -118,7 +118,10 @@ try {
       JOIN progression_population_generations g USING(mode,cycle_id,generation)`).get().payload);
     // The scheduled time changes; formulas and every other output must match.
     delete payload.average.generatedAt;
-    active.payloadHash=hash(JSON.stringify(payload));
+    active.canonicalPayloadHash=hash(JSON.stringify(payload, (_key, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+        : value));
     const intervalHash=createHash('sha256');
     for(const row of db.prepare('SELECT * FROM progression_intervals ORDER BY id').iterate()) intervalHash.update(JSON.stringify(row));
     active.intervalsHash=intervalHash.digest('hex');

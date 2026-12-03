@@ -14,7 +14,6 @@ while (($#)); do
 done
 [[ -n $image && -n $output ]] || { echo 'Usage: daily-aggregate-benchmark-container.sh --image IMAGE --output NEW_DIRECTORY' >&2; exit 2; }
 [[ $(uname -s) == Linux ]] || { echo 'This experiment requires local Linux Docker.' >&2; exit 2; }
-root=$(git rev-parse --show-toplevel)
 helper_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 docker_binary=$(command -v docker)
 # An inherited DOCKER_HOST/DOCKER_CONTEXT may target production. Explicitly
@@ -32,8 +31,7 @@ output=$(cd "$output" && pwd)
 payload="$output/payload"
 mkdir -p "$payload/scripts"
 for file in daily-aggregate-benchmark.mjs benchmark-worker-resources.mjs; do cp "$helper_dir/$file" "$payload/scripts/$file"; done
-# No app/, lib/, server.js, start-web or .next mount: both HTTP implementations
-# and the supervisor must come from the immutable production image itself.
+# Both implementations and the publication worker come from the immutable image.
 active_id=''
 cleanup() {
   if [[ -n $active_id ]]; then docker rm --force "$active_id" >/dev/null 2>&1 || true; fi
@@ -46,6 +44,8 @@ for round in 1 2; do
   if ((round == 2)); then backends=(rust typescript); fi
   for backend in "${backends[@]}"; do
     stem="$output/aggregates-round$round-$backend"
+    data="$stem.data"
+    install -d -m 1777 "$data"
     name="rust-daily-aggregate-bench-$round-$backend-$$"
     echo "Production daily progression aggregate: repetition $round, $backend (0.5 CPU, 512 MiB, no extra swap)" >&2
     # Only an ID returned by this successful create is eligible for cleanup.
@@ -53,7 +53,9 @@ for round in 1 2; do
     active_id=$(docker create --pull never --name "$name" --network none --ipc private \
       --cpus 0.5 --memory 512m --memory-swap 512m --read-only --pids-limit 128 \
       --cap-drop ALL --security-opt no-new-privileges \
-      --tmpfs /tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777 \
+      --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+      --mount "type=bind,src=$data,dst=/benchmark-data" \
+      --env BENCH_TMPDIR=/benchmark-data --env SQLITE_TMPDIR=/benchmark-data \
       --mount "type=bind,src=$payload/scripts/benchmark-worker-resources.mjs,dst=/app/scripts/benchmark-worker-resources.mjs,readonly" \
       --mount "type=bind,src=$payload/scripts/daily-aggregate-benchmark.mjs,dst=/app/scripts/daily-aggregate-benchmark.mjs,readonly" \
       --env BENCHMARK_RUST_DAILY_AGGREGATES_ISOLATED=1 --env "BENCHMARK_IMAGE_ID=$image_id" \
