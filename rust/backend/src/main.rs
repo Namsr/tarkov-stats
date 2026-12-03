@@ -7,6 +7,8 @@ mod config;
 mod http;
 mod persistent;
 mod progression;
+mod progression_aggregates;
+mod progression_timeline;
 pub mod reference;
 mod seasonal_population;
 mod showcase;
@@ -35,13 +37,18 @@ pub fn log_json(value: &serde_json::Value) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
-    if let Err(error) = serve().await {
+fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
+    {
+        std::process::exit(progression_aggregates::run_cli());
+    }
+    if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
     }
 }
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
@@ -62,8 +69,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let state = Arc::new(http::App {
-        config,
-        cache,
+        config: config.clone(),
+        cache: cache.clone(),
         storage,
     });
     let app = Router::new()
@@ -144,6 +151,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true") {
+        app.merge(progression_timeline::router(config, cache))
+    } else {
+        app
+    };
     let app = if let Some(state) = arena_ui {
         app.merge(
             Router::new()
