@@ -158,6 +158,13 @@ const instrumentation = String.raw`(() => {
   window.__rustArenaBenchmark={snapshot(){for(const{observer,callback}of observers)callback(observer.takeRecords());const dom=inspect();const html=document.documentElement?.outerHTML || '';const n=performance.getEntriesByType('navigation')[0];return{...state,dom,timeOrigin:performance.timeOrigin,now:performance.now(),navigation:n?{ttfbMs:n.responseStart-n.startTime,loadMs:n.loadEventEnd-n.startTime,responseStatus:n.responseStatus,type:n.type}:null,marker:html.includes('/_rust/arena/')?'rust':html.includes('/_next/')?'next':'missing'};}};
   inspect();
 })();`;
+function parseChromeEndpoint(contents) {
+  const match = /^(\d+)\r?\n(\/devtools\/browser(?:\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?)$/.exec(contents.trim());
+  if (!match) return null;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65535 ? { port, path: match[2] } : null;
+}
+
 async function browser() {
   requireRunning();
   // Synchronous allocation + registration prevents a signal between creation and ownership.
@@ -165,10 +172,15 @@ async function browser() {
   const flags = ["--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--metrics-recording-only", "--no-first-run", "--no-default-browser-check", "--remote-debugging-address=127.0.0.1", "--remote-allow-origins=*", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"];
   const process = start(chrome, flags);
   try {
-    const endpoint = await until(async () => { if (process.child.exitCode !== null) throw new Error(`Chrome exited: ${process.text()}`); try { return (await readFile(join(profile, "DevToolsActivePort"), "utf8")).trim().split("\n"); } catch { return null; } }, 20000, "Chrome debugging endpoint");
-    const cdp = await Cdp.connect(`ws://127.0.0.1:${endpoint[0]}${endpoint[1]}`);
+    const endpoint = await until(async () => {
+      if (process.child.exitCode !== null) throw new Error(`Chrome exited: ${process.text()}`);
+      // Chrome can create the file before both lines are visible.
+      try { return parseChromeEndpoint(await readFile(join(profile, "DevToolsActivePort"), "utf8")); }
+      catch { return null; }
+    }, 20000, "complete Chrome debugging endpoint");
+    const cdp = await Cdp.connect(`ws://127.0.0.1:${endpoint.port}${endpoint.path}`);
     const version = await cdp.send("Browser.getVersion");
-    const protocol = await (await fetch(`http://127.0.0.1:${endpoint[0]}/json/protocol`)).json();
+    const protocol = await (await fetch(`http://127.0.0.1:${endpoint.port}/json/protocol`)).json();
     const commands = new Set(protocol.domains.flatMap(domain => (domain.commands || []).map(command => `${domain.domain}.${command.name}`)));
     for (const name of ["Network.emulateNetworkConditionsByRule", "Network.overrideNetworkState", "Emulation.setCPUThrottlingRate", "Emulation.setLocaleOverride"]) assert.ok(commands.has(name), `${version.product} lacks required ${name}`);
     if (results.versions.chrome) assert.equal(version.product, results.versions.chrome.product, "Chrome version changed inside the series");
