@@ -750,11 +750,7 @@ function copyAchievementBaseline(value: PublishedSeasonalAchievementBaseline): P
   return { ...value, achievements: value.achievements.map((row) => ({ ...row })) };
 }
 
-/** Cache only the small display baseline, never the full population payload. */
-export function readPublishedSeasonalAchievementBaseline(
-  db: PopulationReader,
-  cycleId: string,
-): PublishedSeasonalAchievementBaseline | null {
+function seasonalAchievementBaselineState(db: PopulationReader, cycleId: string) {
   let cache = publishedAchievementBaselines.get(db);
   if (!cache) {
     cache = new Map();
@@ -762,20 +758,27 @@ export function readPublishedSeasonalAchievementBaseline(
   }
   const version = Number(db.prepare("PRAGMA data_version").get()?.data_version);
   const changes = Number(db.prepare("SELECT total_changes() AS n").get()?.n);
-  const current = db.prepare(`SELECT g.generation, g.generated_at
+  const row = db.prepare(`SELECT g.generation, g.generated_at
     FROM progression_population_current c JOIN progression_population_generations g
       ON g.mode = c.mode AND g.cycle_id = c.cycle_id AND g.generation = c.generation
     WHERE c.mode = 'seasonal' AND c.cycle_id = ?`).get(cycleId);
-  const cached = cache.get(cycleId);
-  if (current && cached && cached.generation === Number(current.generation) &&
-      cached.generatedAt === Number(current.generated_at) && cached.version === version && cached.changes === changes) {
-    return copyAchievementBaseline(cached.value);
-  }
-  cache.delete(cycleId);
-  if (!current) return null;
-  const population = sqlitePopulationSnapshot(db, "seasonal", cycleId);
-  const baseline = population?.payload.achievementBaseline;
-  if (!population || !baseline) return null;
+  const current = row && { generation: Number(row.generation), generatedAt: Number(row.generated_at) };
+  const entry = cache.get(cycleId);
+  const cached = current && entry && entry.generation === current.generation &&
+    entry.generatedAt === current.generatedAt && entry.version === version && entry.changes === changes
+    ? entry.value : null;
+  return { cache, version, changes, current, cached };
+}
+
+type AchievementBaselineState = ReturnType<typeof seasonalAchievementBaselineState>;
+type AchievementPublication = NonNullable<PopulationSnapshotPayload["achievementBaseline"]>;
+
+function rememberAchievementBaseline(
+  cycleId: string,
+  { cache, version, changes }: AchievementBaselineState,
+  { generation, generatedAt }: { generation: number; generatedAt: number },
+  baseline: AchievementPublication,
+): PublishedSeasonalAchievementBaseline {
   const value = {
     eligibleN: baseline.eligibleN,
     achievements: baseline.achievements.map((achievement) => ({
@@ -789,8 +792,72 @@ export function readPublishedSeasonalAchievementBaseline(
     })),
   };
   if (cache.size >= 4) cache.delete(cache.keys().next().value!);
-  cache.set(cycleId, { generation: population.generation, generatedAt: population.generatedAt, version, changes, value });
-  return copyAchievementBaseline(value);
+  cache.set(cycleId, { generation, generatedAt, version, changes, value });
+  return value;
+}
+
+/** Cache only the small display baseline, never the full population payload. */
+export function readPublishedSeasonalAchievementBaseline(
+  db: PopulationReader,
+  cycleId: string,
+): PublishedSeasonalAchievementBaseline | null {
+  const state = seasonalAchievementBaselineState(db, cycleId);
+  if (state.cached) return copyAchievementBaseline(state.cached);
+  state.cache.delete(cycleId);
+  if (!state.current) return null;
+  const population = sqlitePopulationSnapshot(db, "seasonal", cycleId);
+  const baseline = population?.payload.achievementBaseline;
+  return population && baseline
+    ? copyAchievementBaseline(rememberAchievementBaseline(cycleId, state, population, baseline))
+    : null;
+}
+
+type PendingAchievementBaseline = {
+  identity: string;
+  result: Promise<PublishedSeasonalAchievementBaseline | null>;
+};
+const pendingAchievementBaselines = new WeakMap<PopulationReader, Map<string, PendingAchievementBaseline>>();
+
+async function readNativeSeasonalAchievementBaseline(
+  db: PopulationReader,
+  cycleId: string,
+): Promise<PublishedSeasonalAchievementBaseline | null> {
+  const state = seasonalAchievementBaselineState(db, cycleId);
+  if (state.cached) return copyAchievementBaseline(state.cached);
+  const current = state.current;
+  if (!current) return null;
+  if (!Number.isSafeInteger(current.generation) || !Number.isFinite(current.generatedAt)) {
+    return readPublishedSeasonalAchievementBaseline(db, cycleId);
+  }
+
+  let pending = pendingAchievementBaselines.get(db);
+  if (!pending) {
+    pending = new Map();
+    pendingAchievementBaselines.set(db, pending);
+  }
+  const identity = JSON.stringify([current, state.version, state.changes]);
+  let entry = pending.get(cycleId);
+  if (!entry || entry.identity !== identity) {
+    const result = (async () => {
+      const { readSeasonalAchievementBaselineProjection } = await import("./achievement-baseline-worker.ts");
+      const projection = await readSeasonalAchievementBaselineProjection(cycleId, current.generation, current.generatedAt);
+      if (projection !== null) {
+        const updated = seasonalAchievementBaselineState(db, cycleId);
+        if (updated.cached) return updated.cached;
+        if (updated.version === state.version && updated.changes === state.changes &&
+            updated.current?.generation === current.generation && updated.current.generatedAt === current.generatedAt) {
+          return rememberAchievementBaseline(cycleId, state, current, JSON.parse(projection) as AchievementPublication);
+        }
+      }
+      return readPublishedSeasonalAchievementBaseline(db, cycleId);
+    })().finally(() => {
+      if (pending.get(cycleId)?.identity === identity) pending.delete(cycleId);
+    });
+    entry = { identity, result };
+    pending.set(cycleId, entry);
+  }
+  const value = await entry.result;
+  return value && copyAchievementBaseline(value);
 }
 
 /** Read the already-published achievement sample without rescanning players. */
@@ -798,7 +865,10 @@ export async function getPublishedSeasonalAchievementBaseline(
   cycleId: string,
 ): Promise<PublishedSeasonalAchievementBaseline | null> {
   try {
-    return readPublishedSeasonalAchievementBaseline(await getSqliteProgressionDatabase(), cycleId);
+    const db = await getSqliteProgressionDatabase();
+    return process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND === "rust"
+      ? await readNativeSeasonalAchievementBaseline(db, cycleId)
+      : readPublishedSeasonalAchievementBaseline(db, cycleId);
   } catch (error) {
     console.warn("published Seasonal achievement baseline unavailable: " + (error as Error).message);
     return null;
