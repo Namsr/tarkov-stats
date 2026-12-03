@@ -340,7 +340,7 @@ test("Rust coverage HTTP matches the TypeScript readers and keeps the configured
     PROGRESSION_SQLITE_PATH: join(directory, "native-missing-progression.db"),
     BANS_SQLITE_PATH: join(directory, "native-missing-bans.db"),
   };
-  const missing = await startRustBackend({ ...absent, RUST_HOME_COVERAGE_ENABLED: "true" });
+  const missing = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3001" });
   try {
     const response = await fetch(missing.base + "/api/home/coverage", { signal: AbortSignal.timeout(3000) });
     assert.equal(response.status, 200);
@@ -349,7 +349,7 @@ test("Rust coverage HTTP matches the TypeScript readers and keeps the configured
   } finally { await missing.stop(); }
 
   await counterFixture(async ({ progression, players, bans, paths, archive, upstream }) => {
-    const native = await startRustBackend({ ...paths, RUST_HOME_COVERAGE_ENABLED: "true" });
+    const native = await startRustBackend({ ...paths, HOME_COVERAGE_API_UPSTREAM: "web:3001" });
     try {
       const expected = async () => ({
         ...await getPublicIndexCoverage(), counter: await getPublicHomeCounter(), banned: await getPublicBanCount(),
@@ -380,7 +380,7 @@ test("Rust coverage HTTP matches the TypeScript readers and keeps the configured
     } finally { await native.stop(); }
   });
 
-  const defaultBackend = await startRustBackend({ ...absent, RUST_HOME_COVERAGE_ENABLED: "false" });
+  const defaultBackend = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3000" });
   try {
     const response = await fetch(defaultBackend.base + "/api/home/coverage", { signal: AbortSignal.timeout(3000) });
     assert.equal(response.status, 404);

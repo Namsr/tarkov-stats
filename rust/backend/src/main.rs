@@ -143,7 +143,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
-    let app = if env::var("RUST_HOME_COVERAGE_ENABLED").as_deref() == Ok("true") {
+    let app = if env::var("HOME_COVERAGE_API_UPSTREAM").as_deref() == Ok("web:3001") {
         app.merge(home_coverage::router())
     } else {
         app

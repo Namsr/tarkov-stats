@@ -103,11 +103,12 @@ and allowlisted identity fields, never cookies or arbitrary query strings.
 
 ## Homepage coverage
 
-`RUST_HOME_COVERAGE_ENABLED=true` registers `/api/home/coverage` on the Rust
-listener. The handler reads published counters and ban IDs from the existing
-SQLite files in read-only mode. Each missing source keeps its existing null
-fallback and the public cache lifetime remains 60 seconds. The public proxy
-still routes this endpoint to Next until a routing selector is deployed.
+`HOME_COVERAGE_API_UPSTREAM=web:3001` selects the Rust route for
+`/api/home/coverage`. The default `web:3000` uses Next. Rust reads published
+counters and ban IDs from the existing SQLite files in read-only mode, with the
+existing null fallbacks and 60-second public cache policy. Switching the selector
+requires coordinated recreation of web and Caddy. Both the current and rollback
+images must support capability label `org.tarkovstats.rust-home-coverage=v1`.
 
 ## Scheduled progression aggregates
 
