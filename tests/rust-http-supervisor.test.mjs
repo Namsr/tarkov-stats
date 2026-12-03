@@ -23,7 +23,7 @@ async function fixture(t, env = {}) {
   `);
   const child = spawn(process.execPath, [entry], { cwd: directory, windowsHide: true,
     env: { ...process.env, WEB_BACKGROUND_WORKERS: "false", RUNTIME_HEALTH_ENABLED: "false",
-      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
+      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", LEADERBOARD_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
     stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   const done = new Promise((resolve) => { child.once("close", (code, signal) => resolve({ code, signal })); });
@@ -83,6 +83,16 @@ test("population API selection is independent and requires a ready Rust process"
 
 test("AXIS statistics alone requires the Rust API", { timeout: 20000 }, async (t) => {
   const missing = await fixture(t, { AXIS_STATISTICS_API_UPSTREAM: "web:3001", RUST_API_BIN: resolve("missing-rust-http-server") });
+  assert.equal((await missing.done).code, 1);
+  assert.match(missing.stderr(), /Rust API spawn failed/);
+  assert.equal(missing.events().some((event) => event.event === "next_fixture_ready"), false);
+});
+
+test("leaderboard routing alone validates its selector and requires the Rust API when enabled", { timeout: 20000 }, async (t) => {
+  const invalid = await fixture(t, { LEADERBOARD_API_UPSTREAM: "other:3001" });
+  assert.equal((await invalid.done).code, 1);
+  assert.match(invalid.stderr(), /LEADERBOARD_API_UPSTREAM must be/);
+  const missing = await fixture(t, { LEADERBOARD_API_UPSTREAM: "web:3001", RUST_API_BIN: resolve("missing-rust-http-server") });
   assert.equal((await missing.done).code, 1);
   assert.match(missing.stderr(), /Rust API spawn failed/);
   assert.equal(missing.events().some((event) => event.event === "next_fixture_ready"), false);
