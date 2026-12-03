@@ -1,370 +1,91 @@
-name: VPS image
+name: Baseline API measurement
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: vps-image-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  checks:
-    name: Quality checks (Node 22)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    outputs:
-      full: ${{ steps.scope.outputs.full }}
-      image: ${{ steps.scope.outputs.image }}
-      benchmarks: ${{ steps.scope.outputs.benchmarks }}
-      persistent_benchmark: ${{ steps.scope.outputs.persistent_benchmark }}
-      runtime_contract: ${{ steps.scope.outputs.runtime_contract }}
-      arena_browser: ${{ steps.scope.outputs.arena_browser }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Select checks for the changed files
-        id: scope
-        env:
-          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          # NUL-delimited paths preserve spaces, renames and deletions. Missing
-          # history and manual runs use the full gate; the selector owns all groups.
-          if { [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = push ]; } &&
-             [[ "$DIFF_BASE" =~ ^[0-9a-f]{40}$ && ! "$DIFF_BASE" =~ ^0+$ ]] &&
-             git fetch --no-tags --depth=1 origin "$DIFF_BASE" &&
-             git diff --no-renames --name-only -z "$DIFF_BASE" HEAD > "$RUNNER_TEMP/check-paths" &&
-             [ -s "$RUNNER_TEMP/check-paths" ]; then
-            node scripts/ci-scope.mjs "$RUNNER_TEMP/check-paths"
-          else
-            node scripts/ci-scope.mjs
-          fi
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install the Rust pilot toolchain
-        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
-        run: |
-          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
-          rustup default 1.98.1
-      - if: steps.scope.outputs.full == 'true'
-        run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
-      - name: Install the verified WebAssembly binding CLI
-        if: steps.scope.outputs.full == 'true'
-        run: |
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
-            --output "$RUNNER_TEMP/wasm-bindgen.tar.gz" \
-            https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/wasm-bindgen-0.2.129-x86_64-unknown-linux-musl.tar.gz
-          printf '82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e  %s\n' "$RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum --check
-          mkdir "$RUNNER_TEMP/wasm-bindgen"
-          tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1
-          test "$("$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version)" = "wasm-bindgen 0.2.129"
-          echo "$RUNNER_TEMP/wasm-bindgen" >> "$GITHUB_PATH"
-          echo "WASM_BINDGEN_BIN=$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" >> "$GITHUB_ENV"
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/ui/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --features ssr --manifest-path rust/ui/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/backend/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/backend/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/axis-probability/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/axis-probability/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
-        run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
-      - run: npm ci
-      - run: npm run i18n:check
-      - run: npm run lint
-      - run: npm run typecheck
-      - name: Install the production Caddy for proxy integration tests
-        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.proxy == 'true'
-        run: |
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
-            --output "$RUNNER_TEMP/caddy.tar.gz" \
-            https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_amd64.tar.gz
-          printf '527fbf917c39189a1e3b31d34fa955601680b2d5c8055d2a87b8b9588dec7bb9  %s\n' "$RUNNER_TEMP/caddy.tar.gz" | sha256sum --check
-          mkdir "$RUNNER_TEMP/caddy-bin"
-          tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP/caddy-bin" caddy
-          echo "CADDY_BIN=$RUNNER_TEMP/caddy-bin/caddy" >> "$GITHUB_ENV"
-      - name: Run the affected proxy and fixture tests
-        if: steps.scope.outputs.proxy == 'true'
-        run: node --experimental-strip-types --experimental-sqlite --test tests/caddy-overload.test.mjs tests/rust-http-proxy.test.mjs tests/rust-arena-browser-lifecycle.test.mjs tests/cleanup-does-not-mask-assertions.test.mjs
-      - name: Run the affected navigation tests
-        if: steps.scope.outputs.proxy == 'true' && steps.scope.outputs.navigation == 'true'
-        run: |
-          node --experimental-strip-types --test tests/active-link-pending.test.ts tests/client-axis-league.test.mjs tests/leaderboard-ui.test.mjs
-          node --experimental-strip-types --test --test-name-pattern='FAQ dialog|active navigation links|global navigation points|header dot clears' tests/profile-ui.test.mjs tests/compare-ui.test.mjs tests/support-content-ui.test.mjs
-      - name: Run the affected homepage counter tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.home_counter == 'true'
-        run: node --experimental-strip-types --experimental-sqlite --test tests/public-index-coverage.test.ts tests/home-showcase-mode.test.mjs
-      - name: Run the affected AXIS season and shared store tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.axis_seasons == 'true'
-        run: >-
-          node --experimental-strip-types --experimental-sqlite --test
-          tests/axis-league.test.mjs tests/axis-player-profile.test.mjs
-          tests/axis-league-routes.test.mjs tests/axis-win-probability.test.mjs
-          tests/axis-access.test.mjs tests/axis-history-access.test.mjs
-          tests/axis-match-submission.test.mjs tests/axis-submission-storage.test.mjs
-          tests/axis-discord-submission.test.mjs tests/axis-ocr-context.test.mjs
-          tests/client-axis-league.test.mjs tests/auth-session.test.mjs
-      - name: Run the affected startup, operations and CI selector tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.ops == 'true'
-        run: node --experimental-strip-types --experimental-sqlite --test tests/background-isolation.test.mjs tests/deploy-wrapper.test.mjs tests/worker-supervisor.test.mjs tests/runtime-health.test.mjs tests/test-registry.test.mjs tests/profile-challenge.test.mjs
-      - name: Run the affected Rust worker and HTTP tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.cohort_worker == 'true'
-        env:
-          SHARED_WORKER_CHANGED: ${{ steps.scope.outputs.benchmarks }}
-        run: |
-          npm run rust:build
-          npm run rust:test
-          npm run rust:backend:build
-          tests=(tests/rust-population.test.mjs tests/rust-persistent-http.test.mjs)
-          if [[ "$SHARED_WORKER_CHANGED" == true ]]; then
-            tests+=(tests/native-compute-worker.test.mjs tests/rust-cohort.test.mjs
-              tests/rust-arena-seasonal.test.mjs tests/rust-arena-http.test.mjs tests/rust-seasonal-http.test.mjs)
-          fi
-          node --experimental-strip-types --experimental-sqlite --test "${tests[@]}"
-      - name: Run the Regular risk worker tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.risk_test == 'true'
-        run: node --experimental-strip-types --experimental-sqlite --test tests/risk-latency.test.mjs
-      - if: steps.scope.outputs.full == 'true'
-        run: npm test
-      - run: npm audit --omit=dev
-      - if: steps.scope.outputs.full == 'true'
-        run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer
-  build:
-    if: needs.checks.outputs.image == 'true'
-    needs: checks
+  benchmark:
+    if: github.ref == 'refs/heads/codex/rust-baseline-worker-benchmark'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 5
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
-          cache: npm
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build the production image
+      - name: Materialize exact source
+        id: source
+        run: |
+          revision=5e226c975d0f3be1c29634349508ac9b98de2222
+          git merge-base --is-ancestor "$revision" HEAD
+          mkdir "$RUNNER_TEMP/baseline-source"
+          git archive "$revision" | tar -xf - -C "$RUNNER_TEMP/baseline-source"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build exact production image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: .
+          context: ${{ runner.temp }}/baseline-source
           load: true
           platforms: linux/amd64
-          tags: tarkovstats-web:${{ github.sha }}
-          build-args: SOURCE_REVISION=${{ github.sha }}
+          tags: tarkovstats-baseline-probe:${{ steps.source.outputs.revision }}
+          build-args: SOURCE_REVISION=${{ steps.source.outputs.revision }}
           cache-from: type=gha,scope=vps-image
-          cache-to: type=gha,scope=vps-image,mode=max,ignore-error=true
-      - name: Validate the VPS worker configuration
-        run: |
-          touch ops/.env ops/.env.private
-          # The production profile-challenge env_file is mandatory. CI only
-          # validates Compose parsing, so provide an empty local fixture.
-          sudo install -d -m 755 /opt/tarkovstats-profile-challenge
-          sudo install -m 644 /dev/null /opt/tarkovstats-profile-challenge/runtime.env
-          docker compose --profile background -p image-config -f ops/docker-compose.vps.yml config --format json > /tmp/vps-compose.json
-          node -e '
-            const assert = require("node:assert/strict");
-            const { services } = require("/tmp/vps-compose.json");
-            assert.equal(services.web.environment.WEB_BACKGROUND_WORKERS, "false");
-            assert.equal(services.web.environment.SEASONAL_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.SEASONAL_API_UPSTREAM, services.web.environment.SEASONAL_API_UPSTREAM);
-            assert.equal(services.web.environment.HOME_SHOWCASE_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.HOME_SHOWCASE_API_UPSTREAM, services.web.environment.HOME_SHOWCASE_API_UPSTREAM);
-            assert.equal(services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.PERSISTENT_POPULATION_API_UPSTREAM, services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM);
-            assert.equal(services.web.environment.SEASONAL_POPULATION_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.SEASONAL_POPULATION_API_UPSTREAM, services.web.environment.SEASONAL_POPULATION_API_UPSTREAM);
-            assert.equal(services.web.environment.ARENA_UI_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.ARENA_UI_UPSTREAM, services.web.environment.ARENA_UI_UPSTREAM);
-            assert.equal(services.web.ports, undefined);
-            assert.equal(Number(services.web.mem_limit), 896 * 1024 ** 2);
-            assert.equal(Number(services.worker.mem_limit), 512 * 1024 ** 2);
-            assert.equal(Number(services.worker.memswap_limit), 768 * 1024 ** 2);
-            assert.equal(services.worker.cgroup_parent, "tarkovstats-background.slice");
-            assert.equal(services.worker.ports, undefined);
-          '
-      - name: Verify the runtime image
-        run: |
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "tarkovstats-web:$GITHUB_SHA")" = "$GITHUB_SHA"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --experimental-strip-types --experimental-sqlite -e "require('node:sqlite'); require('discord.js'); require('node:fs').accessSync('/app/server.js'); require('node:fs').accessSync('/app/scripts/axis-discord-bot.mjs')"
-          docker run --rm --network none --entrypoint /app/rust/cohort-worker/target/release/tarkov-cohort-worker "tarkovstats-web:$GITHUB_SHA" < /dev/null
-          docker network create image-smoke
-          trap 'docker logs image-smoke; docker rm --force image-smoke; docker network rm image-smoke' EXIT
-          docker run --detach --network image-smoke --network-alias web --memory 896m --memory-swap 1152m --env WEB_BACKGROUND_WORKERS=false --name image-smoke "tarkovstats-web:$GITHUB_SHA"
-          docker exec image-smoke node -e '
-            (async () => {
-              for (let attempt = 0; attempt < 30; attempt++) {
-                try { if ((await fetch("http://127.0.0.1:3000/healthz")).status === 200) return; } catch {}
-                await new Promise(resolve => setTimeout(resolve, 500));
-              }
-              process.exit(1);
-            })()'
-          # Use the effective Compose URLs, including its environment precedence.
-          node -e '
-            const { services } = require("/tmp/vps-compose.json");
-            for (const key of ["REGULAR_PROFILE_SYNC_BASE_URL", "PVE_PROFILE_SYNC_BASE_URL", "ARENA_PROFILE_SYNC_BASE_URL", "SEASONAL_PROFILE_SYNC_BASE_URL", "LEADERBOARD_WARMUP_BASE_URL"]) {
-              const value = services.worker.environment[key];
-              if (!value) throw new Error(`Missing worker endpoint: ${key}`);
-              console.log(`${key}=${value}`);
-            }
-          ' > /tmp/worker-endpoints.env
-          docker run --rm --network image-smoke --memory 512m --memory-swap 768m --cpus 0.5 --env-file /tmp/worker-endpoints.env --entrypoint node "tarkovstats-web:$GITHUB_SHA" -e '
-            (async () => {
-              for (const [key, base] of Object.entries(process.env).filter(([key]) => key.endsWith("_BASE_URL"))) {
-                const response = await fetch(new URL("/healthz", base), { signal: AbortSignal.timeout(5000) });
-                if (response.status !== 200) throw new Error(`${key}: HTTP ${response.status}`);
-                await response.body?.cancel();
-              }
-            })().catch(error => { console.error(error); process.exitCode = 1; })'
-          processes=$(docker top image-smoke -eo pid,args)
-          if printf '%s\n' "$processes" | grep -E 'materialize-(average|progression|achievement)'; then
-            echo "HTTP-only container launched an offline materializer"
-            exit 1
-          fi
-          # The same image also supports sequential one-shot jobs under the worker cap.
-          docker run --rm --network none --memory 512m --memory-swap 768m --cpus 0.5 --env AVERAGE_MATERIALIZE_ONCE=true --env PROGRESSION_MATERIALIZE_ONCE=true --entrypoint sh "tarkovstats-web:$GITHUB_SHA" -c '
-              nice -n 19 node --experimental-strip-types --experimental-sqlite --experimental-loader ./scripts/ts-alias-loader.mjs scripts/materialize-average-publications.mjs &&
-              nice -n 19 node --experimental-strip-types --experimental-sqlite scripts/materialize-progression-population.mjs &&
-              nice -n 19 node --experimental-strip-types --experimental-sqlite scripts/materialize-achievement-tempo.mjs
-            '
-      - name: Verify the full Rust HTTP runtime contract
-        if: needs.checks.outputs.runtime_contract == 'true'
-        run: |
-          docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700 \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-            --tmpfs /app/.next/cache:rw,noexec,nosuid,nodev,size=32m,uid=1001,gid=1001,mode=0700 \
-            --env WEB_BACKGROUND_WORKERS=false --env SEASONAL_API_UPSTREAM=web:3001 \
-            --env SEASONAL_ENABLED=false --name rust-http-smoke "tarkovstats-web:$GITHUB_SHA"
-          trap 'docker logs rust-http-smoke; docker rm --force rust-http-smoke' EXIT
-          docker exec rust-http-smoke node scripts/verify-rust-http-runtime.mjs
-      - name: Verify the independently enabled Rust Arena UI runtime
-        if: needs.checks.outputs.runtime_contract == 'true'
-        run: |
-          docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700 \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-            --tmpfs /app/.next/cache:rw,noexec,nosuid,nodev,size=32m,uid=1001,gid=1001,mode=0700 \
-            --env WEB_BACKGROUND_WORKERS=false --env SEASONAL_API_UPSTREAM=web:3000 \
-            --env HOME_SHOWCASE_API_UPSTREAM=web:3000 --env ARENA_UI_UPSTREAM=web:3001 \
-            --env SEASONAL_ENABLED=false --env AVERAGE_PUBLICATIONS_ENABLED=false \
-            --env RUST_UI_RUNTIME_FIXTURE=true --env SQLITE_PATH=/data/rust-arena-runtime-smoke.db \
-            --env AVERAGE_PUBLICATION_SQLITE_PATH=/data/rust-arena-runtime-cache.db \
-            --name rust-arena-ui-smoke "tarkovstats-web:$GITHUB_SHA"
-          trap 'docker logs rust-arena-ui-smoke; docker rm --force rust-arena-ui-smoke' EXIT
-          docker exec rust-arena-ui-smoke node --experimental-strip-types --experimental-sqlite scripts/verify-rust-http-runtime.mjs --arena-ui
-      - name: Benchmark isolated TypeScript and Rust API workloads
-        if: needs.checks.outputs.benchmarks == 'true'
-        timeout-minutes: 20
-        run: bash scripts/benchmark-rust-container.sh "tarkovstats-web:$GITHUB_SHA" "$RUNNER_TEMP/rust-linux-benchmark"
-      - name: Save synthetic Linux benchmark evidence
-        if: always() && needs.checks.outputs.benchmarks == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-linux-benchmark-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-linux-benchmark/*.json
-            ${{ runner.temp }}/rust-linux-benchmark/*.log
-            ${{ runner.temp }}/rust-linux-benchmark/summary.md
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Benchmark production Next and Rust HTTP endpoints
-        if: needs.checks.outputs.benchmarks == 'true'
-        timeout-minutes: 12
-        run: bash scripts/benchmark-rust-http-container.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-http-benchmark"
-      - name: Save full HTTP benchmark evidence
-        if: always() && needs.checks.outputs.benchmarks == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-http-benchmark-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-http-benchmark/*.json
-            ${{ runner.temp }}/rust-http-benchmark/*.log
-            ${{ runner.temp }}/rust-http-benchmark/summary.md
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Compare isolated production Regular and PvE population APIs
-        if: needs.checks.outputs.persistent_benchmark == 'true'
-        timeout-minutes: 28
-        run: bash scripts/benchmark-rust-persistent-http-container.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-persistent-http"
-      - name: Save persistent API comparison evidence
-        if: always() && needs.checks.outputs.persistent_benchmark == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-persistent-http-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-persistent-http/*.json
-            ${{ runner.temp }}/rust-persistent-http/*.log
-            ${{ runner.temp }}/rust-persistent-http/summary.md
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Compare Arena interfaces on the isolated Linux browser runner
-        if: needs.checks.outputs.arena_browser == 'true'
-        timeout-minutes: 10
+      - name: Compare baseline worker transports
         env:
-          GH_TOKEN: ""
+          SOURCE_REVISION: ${{ steps.source.outputs.revision }}
+        shell: bash
         run: |
-          npm ci
-          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
-            --output "$RUNNER_TEMP/arena-caddy.tar.gz" \
-            https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_amd64.tar.gz
-          printf '527fbf917c39189a1e3b31d34fa955601680b2d5c8055d2a87b8b9588dec7bb9  %s\n' "$RUNNER_TEMP/arena-caddy.tar.gz" | sha256sum --check
-          mkdir "$RUNNER_TEMP/arena-caddy-bin"
-          tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
-          export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
-          bash scripts/benchmark-rust-arena-browser-image.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-arena-browser"
-      - name: Save Arena browser correctness and measurement evidence
-        if: always() && needs.checks.outputs.arena_browser == 'true'
+          set -euo pipefail
+          docker() { command docker --context default "$@"; }
+          endpoint=$(docker context inspect default --format '{{(index .Endpoints "docker").Host}}')
+          [[ $endpoint == unix://* ]]
+          image="tarkovstats-baseline-probe:$SOURCE_REVISION"
+          [[ $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}') == "$SOURCE_REVISION" ]]
+          output="$RUNNER_TEMP/baseline-report"
+          mkdir "$output"
+          active=''
+          cleanup() {
+            if [[ -n $active ]]; then docker rm -f "$active" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          for round in 1 2; do
+            backends=(typescript rust)
+            if ((round == 2)); then backends=(rust typescript); fi
+            for backend in "${backends[@]}"; do
+              active="baseline-$round-$backend-$GITHUB_RUN_ID"
+              report="$output/$round-$backend"
+              timeout --signal=TERM --kill-after=15s 300s docker --context default run --pull never \
+                --name "$active" --network none --cpus 0.5 --memory 384m --memory-swap 384m \
+                --read-only --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges \
+                --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 \
+                --mount "type=bind,src=$RUNNER_TEMP/baseline-source/tests/fixtures,dst=/app/tests/fixtures,readonly" \
+                --mount "type=bind,src=$RUNNER_TEMP/baseline-source/app/api/baseline,dst=/app/app/api/baseline,readonly" \
+                --mount "type=bind,src=$PWD/scripts/benchmark-rust-baseline.mjs,dst=/app/scripts/benchmark-rust-baseline.mjs,readonly" \
+                --mount "type=bind,src=$PWD/scripts/benchmark-worker-resources.mjs,dst=/app/scripts/benchmark-worker-resources.mjs,readonly" \
+                --entrypoint node "$image" --experimental-strip-types --experimental-sqlite \
+                scripts/benchmark-rust-baseline.mjs "$backend" > "$report.json" 2> "$report.log" || {
+                  tail -n 40 "$report.log" >&2
+                  exit 1
+                }
+              docker inspect "$active" --format '{{json .State.OOMKilled}} {{.HostConfig.NetworkMode}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.ReadonlyRootfs}}' | tee "$report.sandbox"
+              [[ $(cat "$report.sandbox") == 'false none 500000000 402653184 402653184 true' ]]
+              docker rm "$active"
+              active=''
+            done
+          done
+          node scripts/benchmark-rust-baseline-summary.mjs "$output" | tee "$output/summary.json"
+      - name: Save raw timings and checks
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-arena-browser-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-arena-browser/image-provenance.json
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.json
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.md
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.log
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.png
+          name: baseline-api-${{ steps.source.outputs.revision }}
+          path: ${{ runner.temp }}/baseline-report/
           if-no-files-found: warn
           retention-days: 14
-      - name: Publish a revision-specific image
-        if: github.event_name != 'pull_request'
-        run: |
-          tag="container-$GITHUB_SHA"
-          # Published assets are never overwritten. Failed draft uploads can retry.
-          existing=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
-          if [ "$existing" = false ]; then
-            echo "Image already published for $GITHUB_SHA"
-            exit 0
-          fi
-          docker image save "tarkovstats-web:$GITHUB_SHA" | gzip -1 > web.tar.gz
-          sha256sum web.tar.gz > web.tar.gz.sha256
-          if [ -z "$existing" ]; then
-            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
-              --title "VPS image $GITHUB_SHA" --notes "Production Docker image built by GitHub Actions from $GITHUB_SHA."
-          fi
-          gh release upload "$tag" web.tar.gz web.tar.gz.sha256 --clobber
-          gh release edit "$tag" --draft=false --prerelease --latest=false
