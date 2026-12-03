@@ -48,9 +48,9 @@ pub fn compute(db: &Connection, query: &Query) -> rusqlite::Result<Value> {
     let mut sql = "SELECT COUNT(*)".to_string();
     for metric in METRICS {
         sql.push_str(&format!(
-            ", COUNT(CASE WHEN {metric} > 0 THEN 1 END),
-             AVG(CASE WHEN {metric} > 0 THEN {metric} END),
-             AVG(CASE WHEN {metric} > 0 THEN {metric} * {metric} END)"
+            ", COUNT(*) FILTER (WHERE {metric} > 0),
+             AVG({metric}) FILTER (WHERE {metric} > 0),
+             AVG({metric} * {metric}) FILTER (WHERE {metric} > 0)"
         ));
     }
     sql.push_str(&format!(
