@@ -47,10 +47,17 @@ function summarize(directory) {
           assert.equal(sample.hash, expectedHashes.get(index), `round ${round} ${input.mode} ${input.kind}`);
           assert.equal(sample.count, input.count);
           assert.ok(Number.isFinite(sample.totalMs) && sample.totalMs > 0);
+          assert.ok(Number.isFinite(sample.startedAfterReadyMs) && sample.startedAfterReadyMs >= 0);
+          assert.ok(Number.isSafeInteger(sample.throttledPeriods) && sample.throttledPeriods >= 0);
+          assert.ok(Number.isSafeInteger(sample.throttledTimeUs) && sample.throttledTimeUs >= 0);
         }
         const http = distribution(group.samples.map(sample => sample.totalMs));
         assert.deepEqual(group.http, http);
-        row[backend] = { firstMs: group.first.totalMs, ...http };
+        row[backend] = { firstMs: group.first.totalMs, firstThrottledPeriods: group.first.throttledPeriods,
+          ...http, throttledSamples: group.samples.filter(value => value.throttledPeriods > 0).length,
+          slowestRequests: group.samples.map((value, i) => ({ index: i + 1, totalMs: value.totalMs,
+            startedAfterReadyMs: value.startedAfterReadyMs, throttledPeriods: value.throttledPeriods,
+            throttledTimeUs: value.throttledTimeUs })).sort((a, b) => b.totalMs - a.totalMs).slice(0, 3) };
       }
       summary.push(row);
     }

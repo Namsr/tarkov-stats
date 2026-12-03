@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -42,6 +42,22 @@ export async function inspectResponse(response, input) {
   }
   const hash = createHash("sha256").update(canonicalBody(body)).digest("hex");
   return { hash, count: body.length };
+}
+
+export function parseThrottleCounters(source) {
+  const values = new Map(source.trim().split("\n").map(line => line.trim().split(/\s+/)));
+  function read(name) {
+    const value = values.get(name);
+    assert.match(value ?? "", /^\d+$/, "missing or invalid cgroup counter " + name);
+    const count = Number(value);
+    assert.ok(Number.isSafeInteger(count), "unsafe cgroup counter " + name);
+    return count;
+  }
+  return { periods: read("nr_throttled"), timeUs: read("throttled_usec") };
+}
+
+function throttleCounters() {
+  return parseThrottleCounters(readFileSync("/sys/fs/cgroup/cpu.stat", "utf8"));
 }
 
 async function waitForWeb(port, record, signal) {
@@ -103,20 +119,24 @@ export async function measure(backend) {
     await waitForWeb(3000, record, controller.signal);
     if (native) await waitForWeb(3001, record, controller.signal);
     const root = `http://127.0.0.1:${native ? 3001 : 3000}/api/player/search`;
+    const readyAt = performance.now();
     let requestId = 0;
     async function sample(input) {
       const query = new URLSearchParams({ name: input.name, mode: input.mode });
       const id = requestId++;
       const ip = `198.18.${Math.floor(id / 250)}.${1 + id % 250}`;
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+      const before = throttleCounters();
       const started = performance.now();
       const response = await fetch(`${root}?${query}`, { signal, headers: { "x-real-ip": ip } });
       // Parse and validate after reading the response bytes so JSON checks
       // and canonical hashing are outside the measured interval.
       const bytes = await response.arrayBuffer();
       const totalMs = performance.now() - started;
+      const after = throttleCounters();
       const parsed = await inspectResponse(new Response(bytes, { status: response.status, headers: response.headers }), input);
-      return { ...parsed, totalMs };
+      return { ...parsed, totalMs, startedAfterReadyMs: started - readyAt,
+        throttledPeriods: after.periods - before.periods, throttledTimeUs: after.timeUs - before.timeUs };
     }
 
     for (const input of cases) {
