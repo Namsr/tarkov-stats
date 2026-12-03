@@ -11,7 +11,11 @@ test("CI selects the union of affected groups and keeps unknown changes on the f
   assert.equal(counter.home_counter, true);
   assert.equal(counter.full, false);
   assert.equal(counter.benchmarks, false);
-  const publications = selectCiScope(["ops/materialize-publications.sh"], "pull_request");
+  const publications = selectCiScope([
+    "ops/materialize-publications.sh", "rust/backend/README.md",
+    "scripts/ci-scope.mjs", "tests/background-isolation.test.mjs",
+  ], "pull_request");
+  assert.equal(selectCiScope(["rust/backend/README.md"], "pull_request").image, false);
   assert.equal(publications.ops, true);
   assert.equal(publications.runtime_contract, true);
   assert.equal(publications.full, false);
