@@ -154,10 +154,18 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   assert.equal(post.status, 405);
   assert.equal(post.headers.get("allow"), null);
   assert.equal(await post.text(), "");
-  const redirect = await raw(canonical + "/?mode=pve", "GET");
-  assert.equal(redirect.status, 308);
-  assert.equal(redirect.headers.get("location"), canonical + "?mode=pve");
-  assert.equal(await redirect.text(), canonical + "?mode=pve");
+  const location = canonical + "?mode=pve";
+  for (const method of ["GET", "HEAD", "POST"]) {
+    const redirect = await raw(canonical + "/?mode=pve", method);
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get("location"), location);
+    assert.equal(redirect.headers.get("refresh"), "0;url=" + location);
+    for (const name of ["content-security-policy", "x-frame-options", "x-content-type-options",
+      "referrer-policy", "permissions-policy", "x-dns-prefetch-control", "strict-transport-security"]) {
+      assert.equal(redirect.headers.get(name), null, `${method} redirect: ${name}`);
+    }
+    assert.equal(await redirect.text(), method === "HEAD" ? "" : location);
+  }
   const head = await raw(canonical + "?mode=regular&cycle=persistent&aid=1&view=home", "HEAD");
   assert.equal(head.status, 200);
   assert.equal(await head.text(), "");
