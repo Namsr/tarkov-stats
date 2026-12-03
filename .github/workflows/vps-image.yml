@@ -22,7 +22,7 @@ jobs:
       - name: Materialize the exact PR source
         id: source
         run: |
-          source_revision=0c9613af7e13eb037be39a3ff667dd6a48c4f314
+          source_revision=ace060570a77813336d9d497096258a71f275d2e
           git merge-base --is-ancestor "$source_revision" HEAD
           mkdir "$RUNNER_TEMP/timeline-source"
           git archive "$source_revision" | tar -xf - -C "$RUNNER_TEMP/timeline-source"

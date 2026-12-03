@@ -46,7 +46,14 @@ function validateSample(sample, group, aid) {
   assert.ok(sample.body.metrics.xp.player.length >= 3);
   assert.equal("longTerm" in sample.body,group.view==="full");
   assert.ok(sample.encoding===null || sample.encoding.split(",").every(coding=>["br","gzip","deflate"].includes(coding.trim().toLowerCase())));
+  assert.ok(Number.isSafeInteger(sample.wireBytes) && sample.wireBytes > 0);
   assert.ok(Number.isFinite(sample.totalMs)&&sample.totalMs>=0);
+}
+
+function throttleCounters() {
+  const values = Object.fromEntries(readFileSync("/sys/fs/cgroup/cpu.stat", "utf8").trim().split("\n")
+    .map(line => line.split(/\s+/)).map(([key, value]) => [key, Number(value)]));
+  return {periods: values.nr_throttled, timeUs: values.throttled_usec};
 }
 
 const contentDecoders = { br: promisify(brotliDecompress), gzip: promisify(gunzip), deflate: promisify(inflate) };
@@ -157,7 +164,7 @@ async function measure(backend) {
       const body=await decodeTimeline(response);
       const totalMs=performance.now()-started;
       assert.equal(response.status,200,JSON.stringify(body).slice(0,512));
-      const sample={aid,totalMs,status:response.status,body,encoding:response.headers["content-encoding"]??null,
+      const sample={aid,totalMs,wireBytes:response.bytes.length,status:response.status,body,encoding:response.headers["content-encoding"]??null,
         policy:["cache-control","x-statistics-stale","content-type"].map(name=>response.headers[name]??null),
         generation:response.headers["x-statistics-generated-at"]??null};
       validateSample(sample,group,aid);
@@ -171,12 +178,15 @@ async function measure(backend) {
       return sample;
     }
     for(const group of groups){
+      const before=throttleCounters();
       const prime=await sample(group,group.prime,false);
       const hits=[], misses=[];
       for(let i=0;i<20;i++) hits.push(await sample(group,group.prime,true));
       for(const aid of group.misses) misses.push(await sample(group,aid,false));
       for(const hit of hits){ assert.equal(hit.generation,prime.generation); assert.deepEqual(hit.body,prime.body); }
-      results.push({mode:group.mode,view:group.view,prime,hits,misses});
+      const after=throttleCounters();
+      results.push({mode:group.mode,view:group.view,prime,hits,misses,
+        throttling:{periods:after.periods-before.periods,timeUs:after.timeUs-before.timeUs}});
     }
   } finally {
     try { await stopOwnedChild(record); }
@@ -212,6 +222,7 @@ function summarize(output) {
       for(const result of [ts,rust]){
         assert.deepEqual([result.mode,result.view],[group.mode,group.view]);
         validateSample(result.prime,group,group.prime);
+        assert.ok(Object.values(result.throttling).every(count => Number.isSafeInteger(count) && count >= 0));
         assert.equal(result.hits.length,20);
         assert.equal(result.misses.length,20);
         for(const [i,sample] of result.misses.entries()) validateSample(sample,group,group.misses[i]);
@@ -223,7 +234,8 @@ function summarize(output) {
       }
       const quantiles=samples=>{
         const sorted=samples.map(sample=>sample.totalMs).sort((a,b)=>a-b);
-        return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18]};
+        const wireBytes=samples.map(sample=>sample.wireBytes).sort((a,b)=>a-b);
+        return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18],medianWireBytes:wireBytes[9]};
       };
       const compare=(actual,expected)=>{
         // Compare decoded JSON. Next owns gzip and Rust negotiates Brotli.
@@ -232,7 +244,7 @@ function summarize(output) {
         assert.deepEqual(actual.body,expected.body);
       };
       compare(rust.prime,ts.prime);
-      return {mode:group.mode,view:group.view,cache:Object.fromEntries(["hits","misses"].map(state=>{
+      return {mode:group.mode,view:group.view,throttling:{typescript:ts.throttling,rust:rust.throttling},cache:Object.fromEntries(["hits","misses"].map(state=>{
         for(const [i,sample] of rust[state].entries()) compare(sample,ts[state][i]);
         return [state,{typescript:quantiles(ts[state]),rust:quantiles(rust[state])}];
       }))};
