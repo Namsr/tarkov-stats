@@ -185,3 +185,65 @@ test("population API routing is independent and preserves first-mode semantics",
   assert.equal((await request(port, "/api/average?mode=pve")).status, 503);
   assert.equal(nextCount, before); assert.equal(nativeCount, nativeBefore + 1);
 });
+
+test("Seasonal population selector is independent, bounded and never falls back", {
+  skip: !caddy && "Set CADDY_BIN for the real production-proxy integration test", timeout: 60000,
+}, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rust-seasonal-population-proxy-"));
+  let hold = false, fail = false, reset = false, nextCount = 0, nativeCount = 0;
+  const held = [];
+  const next = http.createServer((req, res) => { nextCount++; res.end(JSON.stringify({ backend: "next" })); });
+  const native = http.createServer((req, res) => { nativeCount++; if (reset) { req.socket.destroy(); return; } if (hold) { held.push(res); return; } res.writeHead(fail ? 503 : 200); res.end(JSON.stringify({ backend: "rust" })); });
+  const nextPort = await listen(next), rustPort = await listen(native);
+  const probe = http.createServer(), port = await listen(probe); await close(probe);
+  const source = await readFile("ops/Caddyfile", "utf8");
+  const config = source.replace("{", "{\n admin off\n persist_config off\n auto_https off\n default_bind 127.0.0.1")
+    .replaceAll("web:3000", `127.0.0.1:${nextPort}`)
+    .replace(/^tarkovstats\.ru, www\.tarkovstats\.ru \{/m, `http://tarkovstats.ru:${port} {`)
+    .replace(/^tarkovstats\.online, www\.tarkovstats\.online \{/m, `http://tarkovstats.online:${port} {`);
+  const file = join(directory, "Caddyfile"); await writeFile(file, config);
+  const child = spawn(caddy, ["run", "--config", file, "--adapter", "caddyfile"], {
+    cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, SEASONAL_POPULATION_API_UPSTREAM: `127.0.0.1:${rustPort}`,
+      PERSISTENT_POPULATION_API_UPSTREAM: `127.0.0.1:${nextPort}`, SEASONAL_API_UPSTREAM: `127.0.0.1:${nextPort}`,
+      ARENA_UI_UPSTREAM: `127.0.0.1:${nextPort}`, AXIS_STATISTICS_API_UPSTREAM: `127.0.0.1:${nextPort}`,
+      APPDATA: directory, XDG_CONFIG_HOME: directory, XDG_DATA_HOME: directory },
+  });
+  let logs = ""; child.stderr.on("data", value => { logs = (logs + value).slice(-16000); });
+  const stopped = once(child, "close");
+  t.after(async () => { for (const res of held) res.destroy(); child.kill(); await stopped; await close(next); await close(native);
+    assert.equal(dirname(resolve(directory)), resolve(tmpdir())); assert.ok(basename(directory).startsWith("rust-seasonal-population-proxy-"));
+    await rm(directory, { recursive: true, force: true }); });
+  const deadline = Date.now() + 15000;
+  while (true) { assert.equal(child.exitCode, null, logs); try { await request(port, "/proxy-ready"); break; } catch { assert.ok(Date.now() < deadline, logs); await delay(20); } }
+  for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
+    for (const path of ["/api/seasonal/average", "/api/seasonal/average/?cycle=x", ...["/api/average/metrics", "/api/average/achievements", "/api/progression/average"].flatMap(path => [path + "?mode=seasonal", path + "/?m%6Fde=%73easona%6C&mode=pve"])]) {
+      assert.equal(JSON.parse((await request(port, path, host)).body).backend, "rust", path);
+    }
+    for (const path of ["/api/seasonal/cohort", "/api/seasonal/average-extra", "/population/pvp-season", "/api/average?mode=seasonal", "/api/average/metrics", "/api/average/metrics?mode=pve&mode=seasonal", "/api/average/metrics?mode=&mode=seasonal", "/api/average/metrics?mode=seasonal%20"]) {
+      assert.equal(JSON.parse((await request(port, path, host)).body).backend, "next", path);
+    }
+  }
+  const before = nextCount, nativeBefore = nativeCount; fail = true;
+  assert.equal((await request(port, "/api/seasonal/average?cycle=x")).status, 503);
+  assert.equal(nextCount, before); assert.equal(nativeCount, nativeBefore + 1); fail = false;
+  hold = true;
+  const pending = Array.from({ length: 32 }, (_, i) => request(port, i % 2 ? "/api/seasonal/average?cycle=x" : "/api/average/metrics?mode=seasonal", i % 2 ? "tarkovstats.online" : "tarkovstats.ru"));
+  const fillDeadline = Date.now() + 10000;
+  while (held.length !== 32) { assert.ok(Date.now() < fillDeadline, `held ${held.length}: ${logs}`); await delay(10); }
+  assert.equal((await request(port, "/api/seasonal/average?cycle=x")).status, 503);
+  assert.equal((await request(port, "/api/average/metrics?mode=seasonal")).status, 503);
+  assert.equal(JSON.parse((await request(port, "/api/seasonal/cohort")).body).backend, "next");
+  hold = false; for (const res of held) res.end("released");
+  for (const result of await Promise.all(pending)) assert.equal(result.status, 200);
+  await close(native);
+  const priorNext = nextCount, priorNative = nativeCount; reset = true;
+  const resumed = new Promise((resolve, reject) => setTimeout(() => listen(native, rustPort).then(resolve, reject), 650));
+  const afterRefused = await request(port, "/api/seasonal/average?cycle=x");
+  await resumed;
+  assert.equal(afterRefused.status, 502);
+  assert.equal(nativeCount, priorNative + 1, "connected reset must not replay the request");
+  assert.equal(nextCount, priorNext, "refused Seasonal dial must never fall back to Next");
+  reset = false;
+  assert.equal(JSON.parse((await request(port, "/api/seasonal/average?cycle=x")).body).backend, "rust");
+});

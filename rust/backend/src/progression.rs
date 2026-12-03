@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{collections::HashMap, env, time::Duration};
 
 const REFRESH_MS: f64 = 6.0 * 60.0 * 60_000.0;
@@ -34,7 +34,7 @@ fn valid(value: &Value, mode: &str, cycle: &str) -> bool {
 
 // Called only by the existing bounded storage thread; no unbounded blocking
 // tasks, persistent history handles, migrations, or writes are introduced.
-pub fn read(mode: &str, cycle: &str, now: i64) -> Option<Published> {
+fn open() -> Option<Connection> {
     let path = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
         .into_iter()
         .find_map(|key| env::var(key).ok().filter(|value| !value.is_empty()))
@@ -45,7 +45,10 @@ pub fn read(mode: &str, cycle: &str, now: i64) -> Option<Published> {
     )
     .ok()?;
     db.busy_timeout(Duration::from_millis(100)).ok()?;
-    read_from(&db, mode, cycle, now)
+    Some(db)
+}
+pub fn read(mode: &str, cycle: &str, now: i64) -> Option<Published> {
+    read_from(&open()?, mode, cycle, now)
 }
 
 fn read_from(db: &Connection, mode: &str, cycle: &str, now: i64) -> Option<Published> {
@@ -77,6 +80,60 @@ fn read_from(db: &Connection, mode: &str, cycle: &str, now: i64) -> Option<Publi
         generated_at,
         stale: now as f64 - generated_at >= REFRESH_MS,
     })
+}
+
+// Read only the compact published baseline on the bounded storage thread.
+// The source requires truthy metrics and an array riskBaselines for a valid
+// population publication; do not accept an arbitrary standalone baseline.
+pub fn read_achievement_baseline(cycle: &str, now: i64) -> Option<Value> {
+    let db = open()?;
+    read_achievement_baseline_from(&db, cycle, now)
+}
+fn read_achievement_baseline_from(db: &Connection, cycle: &str, now: i64) -> Option<Value> {
+    db.prepare_cached(
+        "SELECT g.generation, g.generated_at, g.payload
+         FROM progression_population_current c JOIN progression_population_generations g
+         ON g.mode=c.mode AND g.cycle_id=c.cycle_id AND g.generation=c.generation
+         WHERE c.mode='seasonal' AND c.cycle_id=?",
+    )
+    .ok()?
+    .query_row([cycle], |row| {
+        for index in 0..2 {
+            if let rusqlite::types::ValueRef::Integer(n) = row.get_ref(index)?
+                && !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&n)
+            {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(index, n));
+            }
+            if !row.get::<_, f64>(index)?.is_finite() {
+                return Ok(None);
+            }
+        }
+        let payload = row.get_ref(2)?.as_str()?;
+        Ok(project_achievement_baseline(payload, now))
+    })
+    .ok()?
+}
+
+fn project_achievement_baseline(payload: &str, now: i64) -> Option<Value> {
+    // Borrow fragments so the timeline and other large fields are never
+    // materialized in Rust. Map deserialization preserves JSON.parse's
+    // last-key-wins behavior for legacy publications.
+    let fields = serde_json::from_str::<HashMap<String, &RawValue>>(payload).ok()?;
+    let metrics = fields.get("metrics")?.get();
+    let metrics_present = match metrics.as_bytes().first()? {
+        b'{' | b'[' => true,
+        b'"' => metrics != "\"\"",
+        b't' => true,
+        _ => metrics.parse::<f64>().is_ok_and(|value| value != 0.0),
+    };
+    let baseline = fields.get("achievementBaseline")?.get();
+    if !metrics_present
+        || !fields.get("riskBaselines")?.get().starts_with('[')
+        || baseline.len() > MAX_RESPONSE_BYTES
+    {
+        return None;
+    }
+    crate::achievements::parse_seasonal(&serde_json::from_str::<Value>(baseline).ok()?, now)
 }
 
 #[derive(Clone)]
@@ -244,5 +301,68 @@ mod tests {
                 "{payload}"
             );
         }
+    }
+    #[test]
+    fn seasonal_baseline_uses_current_compact_publication_and_zero_unlock_hours() {
+        let db = fixture();
+        db.execute(
+            "INSERT INTO progression_population_current VALUES('seasonal','s1',2)",
+            [],
+        )
+        .unwrap();
+        let payload = json!({"metrics":{},"riskBaselines":[],"achievementBaseline":{"eligibleN":10,"achievements":[{"id":"zero","owners":2,"samplePct":20,"meanHours":90,"stdHours":0,"earlyHours":5,"unlockHours":0},{"id":"fallback","owners":1,"samplePct":10,"meanHours":20,"stdHours":0,"earlyHours":null}]}});
+        db.execute(
+            "INSERT INTO progression_population_generations VALUES('seasonal','s1',2,1000,?1)",
+            [payload.to_string()],
+        )
+        .unwrap();
+        let value = read_achievement_baseline_from(&db, "s1", 5000).unwrap();
+        assert_eq!(value["total"], 10.0);
+        assert_eq!(value["rows"][0]["unlockHours"], 0.0);
+        assert_eq!(value["rows"][1]["earlyHours"], 20.0);
+        assert_eq!(value["rows"][1]["unlockHours"], 20.0);
+        assert!(read_achievement_baseline_from(&db, "s2", 5000).is_none());
+        let mut corrupt = payload.clone();
+        corrupt["riskBaselines"] = json!({});
+        db.execute(
+            "UPDATE progression_population_generations SET payload=?1",
+            [corrupt.to_string()],
+        )
+        .unwrap();
+        assert!(read_achievement_baseline_from(&db, "s1", 5000).is_none());
+        db.execute("UPDATE progression_population_generations SET payload=?1,generated_at=9007199254740993",[payload.to_string()]).unwrap();
+        assert!(read_achievement_baseline_from(&db, "s1", 5000).is_none());
+    }
+    #[test]
+    fn seasonal_baseline_matches_last_legacy_keys_without_materializing_the_timeline() {
+        let db = fixture();
+        db.execute(
+            "INSERT INTO progression_population_current VALUES('seasonal','s1',2)",
+            [],
+        )
+        .unwrap();
+        let payload = format!(
+            r#"{{"metrics":false,"metrics":{{}},"riskBaselines":null,"riskBaselines":[],"achievementBaseline":null,"achievement\u0042aseline":{{"eligibleN":31,"achievements":[]}},"timeline":"{}"}}"#,
+            "x".repeat(MAX_RESPONSE_BYTES + 1)
+        );
+        db.execute(
+            "INSERT INTO progression_population_generations VALUES('seasonal','s1',2,1000,?1)",
+            [&payload],
+        )
+        .unwrap();
+        assert_eq!(
+            read_achievement_baseline_from(&db, "s1", 5000).unwrap()["total"],
+            31.0
+        );
+        let invalid = format!(
+            r#"{}, "riskBaselines":null}}"#,
+            &payload[..payload.len() - 1]
+        );
+        db.execute(
+            "UPDATE progression_population_generations SET payload=?1",
+            [invalid],
+        )
+        .unwrap();
+        assert!(read_achievement_baseline_from(&db, "s1", 5000).is_none());
     }
 }

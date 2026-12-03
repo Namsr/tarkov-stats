@@ -403,7 +403,8 @@ test("the Rust-owned Seasonal HTTP endpoint preserves GET, cache and worker-fail
       } finally { setWorkerControl(worker.controlPath, "echo"); await worker.instance.stop(); }
     });
   }
-  for (const [mode, timeout] of [["hold", "1200"], ["crash", "15000"], ["invalid_reply", "15000"]]) {
+  // The held job still reaches the deadline, but a fresh Node worker needs time to start under parallel CI.
+  for (const [mode, timeout] of [["hold", "4000"], ["crash", "15000"], ["invalid_reply", "15000"]]) {
     await t.test(`a ${mode} worker fails with 503, is reaped and a replacement serves the next request`, async () => {
       const worker = await controlledWorker(mode, timeout);
       try {
@@ -414,7 +415,8 @@ test("the Rust-owned Seasonal HTTP endpoint preserves GET, cache and worker-fail
         assert.ok(old, "the worker must have accepted the failed job");
         await waitForCondition(() => !alive(old.pid), "the failed worker was not reaped");
         setWorkerControl(worker.controlPath, "echo");
-        assert.equal((await getSeasonal(worker.instance.base, query(9202))).status, 200);
+        const recovered = await getSeasonal(worker.instance.base, query(9202));
+        assert.equal(recovered.status, 200, worker.instance.logs());
         const replacement = readWorkerEvents(worker.eventsPath).find((event) => event.aid === 9202);
         assert.ok(replacement && replacement.pid !== old.pid);
       } finally { setWorkerControl(worker.controlPath, "echo"); await worker.instance.stop(); }

@@ -158,6 +158,13 @@ used to turn a correctness check into a claim of universal performance gain.
 
 ## Regular and PvE population APIs
 
-`PERSISTENT_POPULATION_API_UPSTREAM` independently selects the Regular/PvE average, metric-series, progression-average and achievement-average API routes. The default `web:3000` keeps them on Next; `web:3001` selects Rust. A missing mode defaults to Regular; explicit empty, unknown, Arena and Seasonal modes retain their existing routing and validation. The first mode parameter determines the upstream. This selector does not change page rendering.
+`PERSISTENT_POPULATION_API_UPSTREAM` independently selects the Regular/PvE average, metric-series, progression-average and achievement-average API routes. The default `web:3000` keeps them on Next; `web:3001` selects Rust. A missing mode defaults to Regular; explicit empty, unknown and Arena modes retain their existing routing and validation. Seasonal population APIs use their own selector. The first mode parameter determines the upstream. This selector does not change page rendering.
 
 Change the web and Caddy settings together. The deploy guard checks the running rollback image and candidate image for `org.tarkovstats.rust-population-api=v1`, and checks native health when selected. API differential tests and the Linux image comparison exercise the existing response, cache, publication and error contracts; they are not proof of production latency.
+
+
+## Seasonal population APIs
+
+`SEASONAL_POPULATION_API_UPSTREAM` independently selects `/api/seasonal/average` and the Seasonal mode of metric-series, progression-average and achievement-average. It defaults to `web:3000`; `web:3001` selects Rust. The existing `SEASONAL_API_UPSTREAM` controls the separate player cohort endpoint. Neither selector changes page rendering. Configure web and Caddy together. The deploy guard requires native health and the `org.tarkovstats.rust-seasonal-population-api=v1` capability on candidate and rollback images.
+
+Population reads use the existing SQLite snapshots and publications; collection and scheduled publication jobs remain Node services. The selector does not migrate those jobs.
