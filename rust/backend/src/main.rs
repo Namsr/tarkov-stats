@@ -4,6 +4,7 @@ mod axis_stats;
 mod cache;
 mod compute;
 mod config;
+mod home_coverage;
 mod http;
 mod persistent;
 mod progression;
@@ -142,6 +143,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if env::var("RUST_HOME_COVERAGE_ENABLED").as_deref() == Ok("true") {
+        app.merge(home_coverage::router())
+    } else {
+        app
+    };
     let app = if let Some(state) = arena_ui {
         app.merge(
             Router::new()

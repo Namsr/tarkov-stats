@@ -101,6 +101,14 @@ web-container resource budget have been checked. The frontend URLs stay the
 same. Structured request/worker events include the selected backend, phases
 and allowlisted identity fields, never cookies or arbitrary query strings.
 
+## Homepage coverage
+
+`RUST_HOME_COVERAGE_ENABLED=true` registers `/api/home/coverage` on the Rust
+listener. The handler reads published counters and ban IDs from the existing
+SQLite files in read-only mode. Each missing source keeps its existing null
+fallback and the public cache lifetime remains 60 seconds. The public proxy
+still routes this endpoint to Next until a routing selector is deployed.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the scheduled materializer
