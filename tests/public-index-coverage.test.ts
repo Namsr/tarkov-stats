@@ -340,11 +340,25 @@ test("Rust coverage HTTP matches the TypeScript readers and keeps the configured
     PROGRESSION_SQLITE_PATH: join(directory, "native-missing-progression.db"),
     BANS_SQLITE_PATH: join(directory, "native-missing-bans.db"),
   };
-  const missing = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3001" });
+  const missing = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3001", NODE_ENV: "production" });
   try {
     const response = await fetch(missing.base + "/api/home/coverage", { signal: AbortSignal.timeout(3000) });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { total: null, syncedAt: null, counter: null, banned: null });
+    for (const method of ["GET", "HEAD", "POST"]) {
+      const redirect = await fetch(missing.base + "/api/home/coverage/?x=1", {
+        method, redirect: "manual", signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(redirect.status, 308);
+      assert.equal(redirect.headers.get("location"), "/api/home/coverage?x=1");
+      assert.equal(redirect.headers.get("refresh"), "0;url=/api/home/coverage?x=1");
+      for (const header of ["content-security-policy", "x-frame-options", "x-content-type-options",
+        "referrer-policy", "permissions-policy", "x-dns-prefetch-control", "strict-transport-security"]) {
+        assert.ok(response.headers.has(header), `missing policy on normal response: ${header}`);
+        assert.equal(redirect.headers.get(header), null, `${method} redirect: ${header}`);
+      }
+      assert.equal(await redirect.text(), method === "HEAD" ? "" : "/api/home/coverage?x=1");
+    }
     assert.ok(Object.values(absent).every(path => !existsSync(path)));
   } finally { await missing.stop(); }
 

@@ -293,6 +293,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         request.uri().path(),
         "/api/seasonal/cohort/"
             | "/api/home/showcase/"
+            | "/api/home/coverage/"
             | "/api/average/"
             | "/api/average/metrics/"
             | "/api/progression/average/"
