@@ -1,0 +1,11 @@
+[Unit]
+Description=Aggregate expired TarkovStats analytics details
+After=docker.service tarkovstats-background.slice
+Requires=docker.service tarkovstats-background.slice
+ConditionPathExists=/usr/local/sbin/tarkovstats-run-background
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n -E 75 /run/tarkovstats-data-sync.lock /usr/local/sbin/tarkovstats-run-background worker nice -n 19 ionice -c 3 node --experimental-strip-types --experimental-sqlite scripts/archive-admin-analytics.mjs
+SuccessExitStatus=75
+TimeoutStartSec=90s

@@ -1,0 +1,10 @@
+[Unit]
+Description=Archive TarkovStats analytics in small batches
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+Unit=tarkovstats-analytics-archive.service
+
+[Install]
+WantedBy=timers.target

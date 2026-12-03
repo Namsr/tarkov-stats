@@ -10,6 +10,7 @@ import type { AuthSummary, VisitorEngagement } from "@/lib/admin/analytics-db";
 import type { AudienceSummary, HealthPhaseSummary, LocalSummary } from "@/lib/admin/analytics-db";
 import { useI18n } from "@/lib/i18n/context";
 import type { AdminDomain, AdminPeriod } from "@/lib/admin/types";
+import { CALENDAR_PERIODS, parseCalendarPeriod, type CalendarPeriod, type CalendarReport } from "@/lib/admin/analytics-calendar";
 import type { AccountModeration } from "@/lib/admin/moderation-db";
 import { loadAdminReport } from "@/lib/admin/report-client";
 import type { AdminReport } from "@/lib/admin/report-worker";
@@ -51,6 +52,8 @@ type SystemMetrics = { available: boolean; configured: boolean; reason?: string;
 
 const tabs: Tab[] = ["overview", "showcase", "axis", "support", "traffic", "accounts", "suspicious", "achievements", "health", "monitoring"];
 const periods: AdminPeriod[] = ["15m", "24h", "7d", "30d", "90d"];
+const overviewPeriods = [...CALENDAR_PERIODS, ...periods];
+const usesCalendar = (tab: Tab) => tab === "overview" || tab === "traffic";
 const domains: AdminDomain[] = ["all", "tarkovstats.ru", "tarkovstats.online"];
 const EMPTY_METRICS: Metrics = { visits: 0, pageviews: 0, accountRequests: 0, newSuspicious: 0, severeRisk: 0, errors: 0 };
 
@@ -85,6 +88,10 @@ export default function AdminDashboard() {
   const searchParams = useSearchParams();
   const [tab, setTab] = useState<Tab>(() => validTab(searchParams.get("tab")));
   const [period, setPeriod] = useState<AdminPeriod>(() => periods.includes(searchParams.get("period") as AdminPeriod) ? searchParams.get("period") as AdminPeriod : "7d");
+  const [trafficPeriod, setTrafficPeriod] = useState<CalendarPeriod | AdminPeriod>(() => {
+    const current = searchParams.get("period");
+    return parseCalendarPeriod(current) ?? (periods.includes(current as AdminPeriod) ? current as AdminPeriod : "this-week");
+  });
   const [domain, setDomain] = useState<AdminDomain>(() => domains.includes(searchParams.get("domain") as AdminDomain) ? searchParams.get("domain") as AdminDomain : "all");
   const [search, setSearch] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -94,6 +101,8 @@ export default function AdminDashboard() {
   const [healthSummary, setHealthSummary] = useState<AdminReport | null>(null);
   const [reportRunning, setReportRunning] = useState(false);
   const [traffic, setTraffic] = useState<Traffic | null>(null);
+  const [calendarReport, setCalendarReport] = useState<CalendarReport | null>(null);
+  const calendar = usesCalendar(tab) ? parseCalendarPeriod(trafficPeriod) : null;
   const [accounts, setAccounts] = useState<Accounts | null>(null);
   const [showcase, setShowcase] = useState<{ groups: ShowcaseGroup[]; available: boolean } | null>(null);
   const [axis, setAxis] = useState<AxisLeagueResponse | null>(null);
@@ -120,13 +129,13 @@ export default function AdminDashboard() {
     return () => { mounted.current = false; loadRequest.current?.abort(); };
   }, []);
 
-  const updateUrl = useCallback((nextTab: Tab, nextPeriod = period, nextDomain = domain) => {
+  const updateUrl = useCallback((nextTab: Tab, nextPeriod = usesCalendar(nextTab) ? trafficPeriod : period, nextDomain = domain) => {
     const params = new URLSearchParams();
     if (nextTab !== "overview") params.set("tab", nextTab);
-    if (nextPeriod !== "7d") params.set("period", nextPeriod);
+    if (nextPeriod !== (usesCalendar(nextTab) ? "this-week" : "7d")) params.set("period", nextPeriod);
     if (nextDomain !== "all") params.set("domain", nextDomain);
     router.replace(`${pathname}${params.size ? `?${params}` : ""}`, { scroll: false });
-  }, [domain, pathname, period, router]);
+  }, [domain, pathname, period, router, trafficPeriod]);
 
   // Moderation reloads keep the form mounted while the parent holds its result.
   // The newest load owns both flags, including when it started silently.
@@ -142,9 +151,13 @@ export default function AdminDashboard() {
     if (!options?.silent) { setLoading(true); setError(""); }
     setReportRunning(tab === "health");
     let hasHealthReport = false;
-    const params = new URLSearchParams({ period, domain });
+    const params = new URLSearchParams({ period: usesCalendar(tab) ? trafficPeriod : period, domain });
     try {
-      if (tab === "overview") {
+      if (calendar) {
+        const report = await getJson<CalendarReport>(`/api/admin/calendar?${params}`, { signal: request.signal });
+        if (stale()) return;
+        setCalendarReport(report);
+      } else if (tab === "overview") {
         const nextSummary = await getJson<Summary>(`/api/admin/summary?${params}`, { signal: request.signal });
         if (stale()) return;
         setSummary(nextSummary);
@@ -200,7 +213,7 @@ export default function AdminDashboard() {
       }
     } catch { if (stale()) return; if (options?.silent || hasHealthReport) setRefreshError(t("admin.error.load")); else setError(t("admin.error.load")); }
     finally { if (!stale()) { setReloading(false); setLoading(false); setReportRunning(false); } }
-  }, [domain, mode, period, searchQuery, sort, tab, t]);
+  }, [calendar, domain, mode, period, searchQuery, sort, tab, t, trafficPeriod]);
 
   const runAudit = useCallback(async () => {
     setAuditBusy(true); setAuditError("");
@@ -237,8 +250,12 @@ export default function AdminDashboard() {
   }, [domain, refreshKey]);
 
   function chooseTab(value: Tab) { setTab(value); updateUrl(value); }
-  function choosePeriod(value: AdminPeriod) { setPeriod(value); updateUrl(tab, value, domain); }
-  function chooseDomain(value: AdminDomain) { setDomain(value); updateUrl(tab, period, value); }
+  function choosePeriod(value: string) {
+    if (usesCalendar(tab)) setTrafficPeriod(value as typeof trafficPeriod);
+    else setPeriod(value as AdminPeriod);
+    updateUrl(tab, value as AdminPeriod | typeof trafficPeriod, domain);
+  }
+  function chooseDomain(value: AdminDomain) { setDomain(value); updateUrl(tab, undefined, value); }
 
   return (
     <main className="page-frame admin-page">
@@ -259,7 +276,7 @@ export default function AdminDashboard() {
       </div>
 
       {tab !== "showcase" && tab !== "support" && tab !== "axis" && tab !== "achievements" && <section className="admin-filters" aria-label={t("admin.filters") }>
-        <label><span>{t("admin.period")}</span><select value={period} onChange={(event) => choosePeriod(event.target.value as AdminPeriod)}>{periods.map((item) => <option key={item} value={item}>{t("admin.period." + item)}</option>)}</select></label>
+        <label><span>{t("admin.period")}</span><select value={usesCalendar(tab) ? trafficPeriod : period} onChange={(event) => choosePeriod(event.target.value)}>{(usesCalendar(tab) ? overviewPeriods : periods).map((item) => <option key={item} value={item}>{t("admin.period." + item)}</option>)}</select></label>
         {tab !== "monitoring" && <label><span>{t("admin.domain")}</span><select value={domain} onChange={(event) => chooseDomain(event.target.value as AdminDomain)}>{domains.map((item) => <option key={item} value={item}>{item === "all" ? t("admin.domain.all") : item}</option>)}</select></label>}
         {(tab === "accounts" || tab === "suspicious") && <>
           <label className="admin-filter-search"><span>{t("admin.search")}</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("admin.searchPlaceholder")} /></label>
@@ -274,7 +291,8 @@ export default function AdminDashboard() {
       {!error && tab === "health" && reportRunning && <p className="admin-notice" role="status">{t("admin.health.reportRunning")}</p>}
       {!error && !loading && tab === "health" && healthSummary && <p className="admin-notice" role="status">{t("admin.health.reportGenerated", { date: formatDate(healthSummary.generatedAt, lang, t) })}</p>}
       {!error && loading && tab !== "achievements" && <AdminLoading />}
-      {!error && !loading && tab === "overview" && <Overview summary={summary} lang={lang} t={t} />}
+      {!error && !loading && calendar && calendarReport && <CalendarPanel report={calendarReport} lang={lang} t={t} />}
+      {!error && !loading && !calendar && tab === "overview" && <Overview summary={summary} lang={lang} t={t} />}
       {!error && !loading && tab === "showcase" && <ShowcasePanel groups={showcase?.groups ?? []} available={showcase?.available ?? true} t={t} lang={lang} onChange={(groups) => setShowcase({ groups, available: true })} />}
       {!error && !loading && tab === "axis" && <AdminAxisLeague data={axis} onChange={setAxis} />}
       {tab === "achievements" && <AdminAchievementTempo refreshKey={refreshKey} />}
@@ -287,12 +305,47 @@ export default function AdminDashboard() {
           onChange={({ notifications, goals }) => setSupport({ notifications, goals, available: true })}
         />
       )}
-      {!error && !loading && tab === "traffic" && <TrafficPanel key={`${period}:${domain}`} traffic={traffic} lang={lang} t={t} />}
+      {!error && !loading && !calendar && tab === "traffic" && <TrafficPanel key={`${trafficPeriod}:${domain}`} traffic={traffic} lang={lang} t={t} />}
+      {!error && !loading && (tab === "health" || tab === "accounts" ||
+        (usesCalendar(tab) && !calendar && trafficPeriod !== "15m" && trafficPeriod !== "24h")) &&
+        <p className="admin-notice">{t("admin.calendar.detailRetention")}</p>}
       {!error && !loading && (tab === "accounts" || tab === "suspicious") && <AccountsPanel data={accounts} suspicious={tab === "suspicious"} lang={lang} t={t} reload={load} onResult={setResultMessage} />}
       {!error && !loading && tab === "health" && <HealthPanel summary={healthSummary} lang={lang} t={t} audit={audit} auditBusy={auditBusy} auditError={auditError} onRunAudit={runAudit} />}
       {!error && !loading && tab === "monitoring" && <SystemMonitoringPanel data={systemMetrics} lang={lang} t={t} />}
     </main>
   );
+}
+
+function CalendarPanel({ report, lang, t }: { report: CalendarReport; lang: string; t: T }) {
+  const date = new Intl.DateTimeFormat(lang === "ru" ? "ru-RU" : "en-US", { timeZone: "Europe/Moscow", dateStyle: "medium" });
+  const number = new Intl.NumberFormat(lang === "ru" ? "ru-RU" : "en-US");
+  const labels = {
+    requests: t("admin.calendar.requests"),
+    errors: t("admin.metric.errors"),
+    pageviews: t("admin.own.pageviews"),
+  };
+  const metrics = ["requests", "errors", "pageviews"] as const;
+  return <section className="admin-stack">
+    <div className="data-panel admin-panel">
+      <h2 className="section-heading">{t("admin.period." + report.period)}</h2>
+      <p className="admin-chart-description">{date.formatRange(report.from, Math.max(report.from, report.to - 1))}</p>
+      <p className="admin-chart-description">{t("admin.calendar.updated", { date: formatDate(report.generatedAt, lang, t) })}</p>
+      <div className="admin-metrics">
+        {metrics.map((metric) => <StatCard key={metric} label={labels[metric]} value={number.format(report.days.reduce((sum, day) => sum + day[metric], 0))} />)}
+        <StatCard label={t("admin.own.visitors")} value={number.format(report.visitors)} />
+      </div>
+    </div>
+    <div className="data-panel admin-panel overflow-x-auto" role="region" tabIndex={0} aria-label={t("admin.calendar.daily")}>
+      <table className="w-full text-start tabular-nums">
+        <caption className="section-heading text-start">{t("admin.calendar.daily")}</caption>
+        <thead><tr><th scope="col" className="text-start">{t("admin.calendar.day")}</th>{metrics.map((metric) => <th scope="col" className="text-end" key={metric}>{labels[metric]}</th>)}</tr></thead>
+        <tbody>{report.days.map((day) => <tr key={day.day}>
+          <th scope="row" className="text-start font-normal">{date.format(Date.parse(day.day))}</th>
+          {metrics.map((metric) => <td className="text-end" key={metric}>{number.format(day[metric])}</td>)}
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </section>;
 }
 
 type T = (key: string, vars?: Record<string, string | number>) => string;

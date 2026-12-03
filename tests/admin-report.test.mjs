@@ -135,6 +135,34 @@ test("overview does not calculate detailed health, browser metrics, or VPS diagn
   const payload = await response.json(); assert.equal(payload.diagnostics, undefined); assert.equal(payload.health.operations.length, 0);
 });
 
+test("calendar API authenticates before reading and serves the same cached calendar totals", async (t) => {
+  const { GET } = await import("../app/api/admin/calendar/route.ts");
+  const { NextRequest } = await import("next/server.js");
+  const request = (query) => new NextRequest(`https://tarkovstats.ru/api/admin/calendar?${query}`);
+  process.env.ADMIN_REPORT_TEST_AUTH = "403";
+  assert.equal((await GET(request("period=this-month&domain=all"))).status, 403);
+  process.env.ADMIN_REPORT_TEST_AUTH = "200";
+  assert.equal((await GET(request("period=30d&domain=all"))).status, 400);
+  assert.equal((await GET(request("period=this-month&domain=secret"))).status, 400);
+  const oldPath = process.env.ADMIN_ANALYTICS_SQLITE_PATH;
+  const path = join(directory, "calendar.db");
+  process.env.ADMIN_ANALYTICS_SQLITE_PATH = path;
+  t.after(() => { process.env.ADMIN_ANALYTICS_SQLITE_PATH = oldPath; });
+  const db = new DatabaseSync(path);
+  const store = createAnalyticsStore(db);
+  store.record({ occurredAt: Date.now() - 3, host: "tarkovstats.online", operation: "player_profile", outcome: "success",
+    status: 200, latencyMs: 20 });
+  db.close();
+  const load = () => GET(request("period=this-month&domain=tarkovstats.online"));
+  const [first, second] = await Promise.all([load(), load()]);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("cache-control"), "no-store");
+  const payload = await first.json();
+  assert.equal(payload.days.reduce((total, day) => total + day.requests, 0), 1);
+  assert.deepEqual(await second.json(), payload);
+  assert.deepEqual(await (await load()).json(), payload);
+});
+
 test("traffic API guards audience data and keeps local metrics available when Cloudflare is unavailable", async () => {
   const { GET } = await import("../app/api/admin/traffic/route.ts");
   const { NextRequest } = await import("next/server.js");
