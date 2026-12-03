@@ -12,6 +12,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { diagnosticStream, stopOwnedChild, validateIsolation } from "./benchmark-rust-persistent-http.mjs";
 import { snapshotContainerResources } from "./benchmark-worker-resources.mjs";
 
+const requestPacingMs = 150;
 const route = "/api/progression/timeline";
 const backends = ["typescript", "rust"];
 const rounds = [1, 2];
@@ -153,18 +154,23 @@ async function measure(backend) {
       assert.ok(ready, "health check failed for " + port);
     }
     const url = local(native ? 3001 : 3000) + route;
+    let previousStart;
     async function sample(group, aid, hit) {
+      if (previousStart !== undefined) await pause(requestPacingMs, undefined, {signal:cancellation.signal});
       const identity=key(group.mode,group.cycle,aid);
       assert.equal(Boolean(lookup.get(identity)),hit,"unexpected durable cache state before request");
       const params=new URLSearchParams({mode:group.mode,cycle:group.cycle,aid:String(aid)});
       if (group.view==="home") params.set("view","home");
       const signal=AbortSignal.any([cancellation.signal,AbortSignal.timeout(30_000)]);
+      const throttledBefore=throttleCounters().periods;
       const started=performance.now();
+      const requestGapMs=previousStart === undefined ? null : started-previousStart;
+      previousStart=started;
       const response=await readHttp(url+"?"+params,signal,agent);
       const body=await decodeTimeline(response);
       const totalMs=performance.now()-started;
       assert.equal(response.status,200,JSON.stringify(body).slice(0,512));
-      const sample={aid,totalMs,wireBytes:response.bytes.length,status:response.status,body,encoding:response.headers["content-encoding"]??null,
+      const sample={aid,totalMs,requestGapMs,throttledPeriods:throttleCounters().periods-throttledBefore,wireBytes:response.bytes.length,status:response.status,body,encoding:response.headers["content-encoding"]??null,
         policy:["cache-control","x-statistics-stale","content-type"].map(name=>response.headers[name]??null),
         generation:response.headers["x-statistics-generated-at"]??null};
       validateSample(sample,group,aid);
@@ -194,7 +200,7 @@ async function measure(backend) {
   }
   const resources=snapshotContainerResources();
   validateIsolation(resources);
-  return {backend,revision,imageId,fixtureSha256,route,results,resources};
+  return {backend,revision,imageId,fixtureSha256,route,requestPacingMs,results,resources};
 }
 
 function summarize(output) {
@@ -210,6 +216,7 @@ function summarize(output) {
       assert.deepEqual([run.revision,run.imageId],identity);
       assert.equal(run.backend,backend);
       assert.equal(run.route,route);
+      assert.equal(run.requestPacingMs,requestPacingMs);
       assert.equal(run.fixtureSha256,fixtureSha256);
       assert.deepEqual([container.sourceRevision,container.imageId],identity);
       assert.deepEqual([container.exitCode,container.oomKilled,container.network,container.readOnly],[0,false,"none",true]);
@@ -225,6 +232,11 @@ function summarize(output) {
         assert.ok(Object.values(result.throttling).every(count => Number.isSafeInteger(count) && count >= 0));
         assert.equal(result.hits.length,20);
         assert.equal(result.misses.length,20);
+        for(const [sampleIndex,sample] of [result.prime,...result.hits,...result.misses].entries()) {
+          if (index === 0 && sampleIndex === 0) assert.equal(sample.requestGapMs,null);
+          else assert.ok(Number.isFinite(sample.requestGapMs) && sample.requestGapMs >= requestPacingMs-2);
+          assert.ok(Number.isSafeInteger(sample.throttledPeriods) && sample.throttledPeriods >= 0);
+        }
         for(const [i,sample] of result.misses.entries()) validateSample(sample,group,group.misses[i]);
         for(const sample of result.hits){
           validateSample(sample,group,group.prime);
@@ -235,7 +247,7 @@ function summarize(output) {
       const quantiles=samples=>{
         const sorted=samples.map(sample=>sample.totalMs).sort((a,b)=>a-b);
         const wireBytes=samples.map(sample=>sample.wireBytes).sort((a,b)=>a-b);
-        return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18],medianWireBytes:wireBytes[9]};
+        return {n:sorted.length,p50Ms:sorted[9],p95Ms:sorted[18],medianWireBytes:wireBytes[9],throttledSamples:samples.filter(sample=>sample.throttledPeriods>0).length};
       };
       const compare=(actual,expected)=>{
         // Compare decoded JSON. Next owns gzip and Rust negotiates Brotli.
