@@ -255,6 +255,15 @@
 	reverse_proxy @homeCoverage {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# Preserve Next's subject handling for every decoded aid key, even a
+	# bare key, empty value or duplicate. URI matching keeps the path exact.
+	@publishedLeaderboard {
+		method GET
+		expression `'{$LEADERBOARD_API_UPSTREAM:web:3000}' == 'web:3001' && {http.request.uri}.matches('^/api/leaderboard([?]|$)') && !{http.request.uri.query}.matches('(^|&)(a|%61)(i|%69)(d|%64)([=&]|$)')`
+	}
+	reverse_proxy @publishedLeaderboard {$LEADERBOARD_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# Speculative Next.js prefetch shares the real upstream counter, but stops
 	# at 8 in-flight requests so it cannot fill all 32 navigation/API slots.
 	@nextPrefetch {
@@ -310,6 +319,16 @@
 			@retryHomeCoverage path /api/home/coverage /api/home/coverage/
 			handle @retryHomeCoverage {
 				reverse_proxy {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			handle @publishedLeaderboard {
+				reverse_proxy {$LEADERBOARD_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms

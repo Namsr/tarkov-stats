@@ -59,6 +59,7 @@ LABEL org.opencontainers.image.revision=$SOURCE_REVISION
 LABEL org.tarkovstats.rust-http="seasonal-v1"
 LABEL org.tarkovstats.rust-home-showcase="v1"
 LABEL org.tarkovstats.rust-home-coverage="v1"
+LABEL org.tarkovstats.rust-leaderboard-reads="v1"
 LABEL org.tarkovstats.rust-arena-ui="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
