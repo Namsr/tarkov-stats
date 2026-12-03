@@ -117,6 +117,9 @@ impl Config {
             json_feed,
         }
     }
+    pub fn cycle_starts_at(&self, cycle: &str) -> Option<i64> {
+        (self.available_cycle.as_deref() == Some(cycle)).then_some(self.starts)
+    }
     pub fn ready(&self, cycle: &str, now: i64) -> bool {
         self.ready
             && self.cycle.as_deref() == Some(cycle)
