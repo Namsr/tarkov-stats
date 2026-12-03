@@ -9,7 +9,14 @@ const { CohortComputeWorker } = await import("../lib/cohort-worker.ts");
 const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
 async function stop(worker) {
   const children = [...new Set([...worker.children.values(), worker.child].filter(Boolean))];
-  const closed = children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise(resolve => child.once("close", resolve)));
+  const closed = children.map(child => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    // The idle worker unrefs its handles so it cannot keep a CLI alive.
+    // This test must keep them alive until the close event it awaits.
+    child.ref();
+    for (const handle of [child.channel, child.stdin, child.stdout]) handle?.ref?.();
+    return new Promise(resolve => child.once("close", resolve));
+  });
   worker.stop(); await Promise.all(closed);
 }
 const NOW = 1800000000000;
