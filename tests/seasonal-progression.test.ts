@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
 // @ts-nocheck -- node:sqlite types are not present in the project's Node 20 type package.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -366,11 +366,15 @@ test("a cross-section larger than the argument limit does not overflow the stack
   assert.equal(result.freshnessAt, 130_000);
 });
 
-test("the published Seasonal achievement baseline keeps a zero anchor and a missing anchor apart", async () => {
+test("the published Seasonal achievement baseline keeps a zero anchor and a missing anchor apart",
+  { timeout: process.platform === "win32" ? 180_000 : 60_000 }, async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "seasonal-baseline-"));
   const databasePath = join(directory, "progression.db");
   const previousPath = process.env.PROGRESSION_SQLITE_PATH;
   process.env.PROGRESSION_SQLITE_PATH = databasePath;
+  const previousBackend = process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND;
+  const previousBinary = process.env.RUST_COHORT_BIN;
+  process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND = "typescript";
   let generation = 0;
   const publish = (achievementBaseline) => {
     const db = new DatabaseSync(databasePath);
@@ -403,7 +407,62 @@ test("the published Seasonal achievement baseline keeps a zero anchor and a miss
     publish(null);
     assert.equal(await getPublishedSeasonalAchievementBaseline("s1"), null);
     assert.equal(await getPublishedSeasonalAchievementBaseline("other-cycle"), null);
+
+    const nativeExecutable = previousBinary || join(process.cwd(), "rust/cohort-worker/target/release",
+      `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`);
+    if (existsSync(nativeExecutable)) {
+      let baseline = { eligibleN: 40, seasonStartsAt: null, achievements: [row(0)] };
+      publish(baseline);
+      process.env.RUST_COHORT_BIN = nativeExecutable;
+      process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND = "rust";
+
+      // Fail a TypeScript population read so a silent fallback cannot make
+      // this test pass, while allowing metadata probes and fixture writes.
+      const prepare = DatabaseSync.prototype.prepare;
+      const blockFullRead = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+        if (sql.startsWith("SELECT g.generation, g.generated_at, g.payload")) {
+          throw new Error("test forbids fetching the full publication");
+        }
+        return prepare.call(this, sql);
+      });
+      // Exercise the real child without making OS scheduling a test condition.
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        const [first, concurrent] = await Promise.all([
+          getPublishedSeasonalAchievementBaseline("s1"), getPublishedSeasonalAchievementBaseline("s1"),
+        ]);
+        assert.equal(first?.eligibleN, 40);
+        assert.equal(first?.achievements[0]?.earlyHours, 0);
+        assert.deepEqual(concurrent, first);
+        first.achievements[0].earlyHours = 999;
+        assert.equal(concurrent.achievements[0].earlyHours, 0);
+
+        // A repair may replace the payload without touching generation or time.
+        baseline = { ...baseline, eligibleN: 41 };
+        const repair = new DatabaseSync(databasePath);
+        try {
+          repair.prepare("UPDATE progression_population_generations SET payload = ? WHERE mode = 'seasonal' AND cycle_id = 's1' AND generation = ?")
+            .run(JSON.stringify({ metrics: {}, riskBaselines: [], achievementBaseline: baseline }), generation);
+        } finally {
+          repair.close();
+        }
+        assert.equal((await getPublishedSeasonalAchievementBaseline("s1"))?.eligibleN, 41);
+      } finally {
+        t.mock.timers.reset();
+        blockFullRead.mock.restore();
+      }
+
+      // The exact same entry falls back to the existing SQLite read when the
+      // independently selected native process is unavailable.
+      process.env.RUST_COHORT_BIN = join(directory, "missing-worker");
+      publish({ ...baseline, eligibleN: 42 });
+      assert.equal((await getPublishedSeasonalAchievementBaseline("s1"))?.eligibleN, 42);
+    }
   } finally {
+    if (previousBackend === undefined) delete process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND;
+    else process.env.SEASONAL_PROFILE_ACHIEVEMENTS_BACKEND = previousBackend;
+    if (previousBinary === undefined) delete process.env.RUST_COHORT_BIN;
+    else process.env.RUST_COHORT_BIN = previousBinary;
     if (previousPath === undefined) delete process.env.PROGRESSION_SQLITE_PATH;
     else process.env.PROGRESSION_SQLITE_PATH = previousPath;
     try { rmSync(directory, { recursive: true, force: true }); } catch { /* SQLite keeps the adapter open for this process. */ }
