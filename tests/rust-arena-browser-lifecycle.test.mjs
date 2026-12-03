@@ -11,13 +11,13 @@ import { selectCiScope } from "../scripts/ci-scope.mjs";
 
 const source = await readFile(new URL("../scripts/benchmark-rust-arena-browser.mjs", import.meta.url), "utf8");
 const tree = ts.createSourceFile("benchmark.mjs", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-const names = ["requireRunning", "start", "stop", "cancel", "until", "browser", "page"];
+const names = ["requireRunning", "start", "stop", "cancel", "until", "parseChromeEndpoint", "browser", "page"];
 const functions = tree.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text)).map(statement => statement.getText(tree)).join("\n");
 assert.equal(tree.statements.filter(statement => ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text)).length, names.length);
 function lifecycle(extra = {}) {
   const context = { assert, spawn, basename, setTimeout, clearTimeout, delay, cancelled: false, results: {},
     owned: new Set(), profiles: new Set(), processLogs: [], process: { exitCode: 0 }, ...extra };
-  const api = runInNewContext(functions + "\n({start,stop,cancel,until,browser,page})", context);
+  const api = runInNewContext(functions + "\n({start,stop,cancel,until,parseChromeEndpoint,browser,page})", context);
   return { api, context };
 }
 function alive(pid) {
@@ -68,6 +68,20 @@ test("driver retains the short Chrome kill deadline and the longer fixture grace
   await api.stop(record(), false);
   await api.stop(record(), true);
   assert.deepEqual(deadlines, [10000, 60000]);
+});
+
+test("Chrome readiness waits for a complete local port and browser WebSocket path", async () => {
+  const { api } = lifecycle({ delay: async () => {} });
+  const path = "/devtools/browser/01234567-89ab-4cde-8fed-0123456789ab";
+  const snapshots = ["", "51234\n", "51234\n/devtools/browser/", "51234\n/devtools/browser/01234567", `51234\n${path}`];
+  const endpoint = await api.until(() => api.parseChromeEndpoint(snapshots.shift()), 1000, "Chrome endpoint fixture");
+  assert.equal(snapshots.length, 0);
+  assert.equal(endpoint.port, 51234);
+  assert.equal(endpoint.path, path);
+  assert.equal(api.parseChromeEndpoint(`65536\n${path}`), null);
+  assert.equal(api.parseChromeEndpoint("51234\nws://example.invalid/devtools/browser/test-id"), null);
+  assert.equal(api.parseChromeEndpoint(`51234\r\n${path}\r\n`).port, 51234);
+  assert.equal(api.parseChromeEndpoint("51234\n/devtools/browser").path, "/devtools/browser");
 });
 
 test("signal cancels synchronously, prevents new ownership, and lets main finally clean up", async () => {
