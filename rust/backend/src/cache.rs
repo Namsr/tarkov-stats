@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -192,6 +193,41 @@ impl Cache {
             reason: "protocol",
             message: "Unsupported cache job".into(),
         })?;
+        let expected_job = args.clone();
+        let checked = async move {
+            let computed = factory.await?;
+            if !validate || kind.valid(&computed.value, &args) {
+                Ok(computed)
+            } else {
+                Err(Failure {
+                    reason: "protocol",
+                    message: "Invalid asynchronous cache result".into(),
+                })
+            }
+        };
+        self.load_custom(
+            key,
+            fallback,
+            now,
+            kind.ttl_ms(),
+            move |value, restored| {
+                kind.accepted(value) && (!restored || kind.valid(value, &expected_job))
+            },
+            checked,
+        )
+        .await
+    }
+
+    pub async fn load_custom(
+        &self,
+        key: String,
+        fallback: String,
+        now: i64,
+        ttl_ms: f64,
+        accept: impl Fn(&Value, bool) -> bool + Send + Sync + 'static,
+        factory: impl Future<Output = Result<Computed, Failure>> + Send + 'static,
+    ) -> Result<Loaded, Failure> {
+        let accept = Arc::new(accept);
         let identity = format!("statistics-v1:{fallback}");
         let (entry, created) = self.entry(&identity);
         if created {
@@ -200,15 +236,14 @@ impl Cache {
             let storage = self.storage.clone();
             let identity = identity.clone();
             let cache = self.clone();
-            let expected_job = args.clone();
+            let accept = accept.clone();
             tokio::spawn(async move {
                 if let Some(value) = storage.read(identity).await
                     && let Ok(saved) = serde_json::from_value::<Saved>(value)
                     && !saved.value.is_null()
                     && saved.generated_at.is_finite()
                     && saved.expires_at.is_finite()
-                    && kind.valid(&saved.value, &expected_job)
-                    && kind.accepted(&saved.value)
+                    && accept(&saved.value, true)
                 {
                     let mut state = target.state.lock().unwrap();
                     state.bytes = serde_json::to_vec(&saved).map_or(0, |v| v.len());
@@ -268,26 +303,17 @@ impl Cache {
             let started = Instant::now();
             let job_key = key.clone();
             tokio::spawn(async move {
-                let result = factory.await.and_then(|computed| {
-                    if !validate || kind.valid(&computed.value, &args) {
-                        Ok(computed)
-                    } else {
-                        Err(Failure {
-                            reason: "protocol",
-                            message: "Invalid asynchronous cache result".into(),
-                        })
-                    }
-                });
+                let result = factory.await;
                 match &result {
                     Ok(result) => {
-                        let accepted = kind.accepted(&result.value);
+                        let accepted = accept(&result.value, false);
                         if accepted {
                             let generated_at = now + started.elapsed().as_millis() as f64;
                             let saved = Saved {
                                 key: job_key,
                                 value: result.value.clone(),
                                 generated_at,
-                                expires_at: generated_at + kind.ttl_ms(),
+                                expires_at: generated_at + ttl_ms,
                             };
                             if cache.publish(&identity, &target, id, &saved) {
                                 cache.bound();
