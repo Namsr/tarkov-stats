@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { statisticsCacheHeaders } from "@/lib/average-dynamic-cache";
-import { compressedJsonResponse } from "@/lib/compressed-json-response";
 import { homeProgressionTimeline } from "@/lib/home-progression";
 import {
   getCachedProgressionTimeline,
@@ -34,8 +33,13 @@ export async function GET(request: NextRequest) {
     }
     const timeline = request.nextUrl.searchParams.get("view") === "home"
       ? homeProgressionTimeline(result.timeline) : result.timeline;
-    return await compressedJsonResponse(request, timeline,
-      statisticsCacheHeaders({ stale: result.stale ?? false, generatedAt: result.generatedAt ?? Date.now() }));
+    // Next.js strips Content-Encoding on route-handler responses. Let its server compress the JSON.
+    return NextResponse.json(timeline, {
+      headers: {
+        ...statisticsCacheHeaders({ stale: result.stale ?? false, generatedAt: result.generatedAt ?? Date.now() }),
+        Vary: "Accept-Encoding",
+      },
+    });
   } catch (error) {
     console.error("progression timeline query failed", error);
     return errorResponse("Failed to query progression timeline", 500);

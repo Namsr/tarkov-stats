@@ -49,7 +49,7 @@ jobs:
           node-version: 22
           cache: npm
       - name: Install the Rust pilot toolchain
-        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
+        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true' || steps.scope.outputs.progression_timeline == 'true'
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
@@ -137,6 +137,12 @@ jobs:
               tests/rust-arena-seasonal.test.mjs tests/rust-arena-http.test.mjs tests/rust-seasonal-http.test.mjs)
           fi
           node --experimental-strip-types --experimental-sqlite --test "${tests[@]}"
+      - name: Run the affected progression timeline tests
+        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.progression_timeline == 'true'
+        run: |
+          npm run rust:build
+          npm run rust:backend:build
+          node --experimental-strip-types --experimental-sqlite --test tests/compressed-json-response.test.ts tests/progression-timeline.test.ts tests/rust-progression-timeline-http.test.mjs
       - name: Run the Regular risk worker tests
         if: steps.scope.outputs.full != 'true' && steps.scope.outputs.risk_test == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/risk-latency.test.mjs
