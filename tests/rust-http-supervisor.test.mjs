@@ -23,7 +23,7 @@ async function fixture(t, env = {}) {
   `);
   const child = spawn(process.execPath, [entry], { cwd: directory, windowsHide: true,
     env: { ...process.env, WEB_BACKGROUND_WORKERS: "false", RUNTIME_HEALTH_ENABLED: "false",
-      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
+      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", SEASONAL_POPULATION_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
     stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   const done = new Promise((resolve) => { child.once("close", (code, signal) => resolve({ code, signal })); });
@@ -76,6 +76,26 @@ test("population API selection is independent and requires a ready Rust process"
   assert.equal((await missing.done).code, 1);
   assert.equal(missing.events().some(event => event.event === "next_fixture_ready"), false);
   const run = await fixture(t, { PERSISTENT_POPULATION_API_UPSTREAM: "web:3001" });
+  await run.waitEvent(event => event.event === "next_fixture_ready");
+  assert.equal(run.events().filter(event => event.event === "web_critical_process_v1" && event.name === "Rust API").length, 1);
+  run.child.stdin.write("exit:0\n"); assert.equal((await run.done).code, 0);
+});
+
+test("Seasonal population selection is independent and requires a ready Rust process", { timeout: 20000 }, async t => {
+  const invalid = await fixture(t, { SEASONAL_POPULATION_API_UPSTREAM: "other:3001" });
+  assert.equal((await invalid.done).code, 1);
+  assert.match(invalid.stderr(), /SEASONAL_POPULATION_API_UPSTREAM must be/);
+  const missing = await fixture(t, { SEASONAL_POPULATION_API_UPSTREAM: "web:3001", RUST_API_BIN: resolve("missing-rust-http-server") });
+  assert.equal((await missing.done).code, 1);
+  assert.equal(missing.events().some(event => event.event === "next_fixture_ready"), false);
+  const stubDirectory = await mkdtemp(join(tmpdir(), "rust-supervisor-stub-"));
+  const stub = join(stubDirectory, "backend.cjs");
+  await writeFile(stub, `if (!process.argv[1]) {
+    const server = require("node:http").createServer((_, res) => res.end("ok"));
+    server.listen(0, "127.0.0.1", () => console.log(JSON.stringify({ event: "rust_api_ready", address: "127.0.0.1:" + server.address().port })));
+  }`);
+  t.after(async () => { assert.equal(dirname(resolve(stubDirectory)), resolve(tmpdir())); assert.ok(basename(stubDirectory).startsWith("rust-supervisor-stub-")); await rm(stubDirectory, { recursive: true, force: true }); });
+  const run = await fixture(t, { SEASONAL_POPULATION_API_UPSTREAM: "web:3001", RUST_API_BIN: process.execPath, NODE_OPTIONS: `--require="${stub.replaceAll("\\", "/")}"` });
   await run.waitEvent(event => event.event === "next_fixture_ready");
   assert.equal(run.events().filter(event => event.event === "web_critical_process_v1" && event.name === "Rust API").length, 1);
   run.child.stdin.write("exit:0\n"); assert.equal((await run.done).code, 0);
