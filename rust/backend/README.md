@@ -101,6 +101,15 @@ web-container resource budget have been checked. The frontend URLs stay the
 same. Structured request/worker events include the selected backend, phases
 and allowlisted identity fields, never cookies or arbitrary query strings.
 
+## Homepage coverage
+
+`HOME_COVERAGE_API_UPSTREAM=web:3001` selects the Rust route for
+`/api/home/coverage`. The default `web:3000` uses Next. Rust reads published
+counters and ban IDs from the existing SQLite files in read-only mode, with the
+existing null fallbacks and 60-second public cache policy. Switching the selector
+requires coordinated recreation of web and Caddy. Both the current and rollback
+images must support capability label `org.tarkovstats.rust-home-coverage=v1`.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

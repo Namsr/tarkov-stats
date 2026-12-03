@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { createSqliteModerationStore } from "../lib/admin/moderation-db.ts";
 import { getPublicIndexCoverage } from "../lib/public-index-coverage.ts";
@@ -328,4 +329,61 @@ test("the deployed coverage sampler captures once and terminates", async () => {
       { cwd: process.cwd(), env: process.env, timeout: 10_000, stdio: "pipe" });
     assert.equal((await getPublicHomeCounter()).from, 42);
   });
+});
+
+test("Rust coverage HTTP matches the TypeScript readers and keeps the configured opt-in", {
+  skip: !process.env.RUST_BACKEND_BIN && !existsSync(rustBackendBinary()) && "build the Rust backend to test coverage over HTTP",
+  timeout: 60_000,
+}, async () => {
+  const absent = {
+    SQLITE_PATH: join(directory, "native-missing-players.db"),
+    PROGRESSION_SQLITE_PATH: join(directory, "native-missing-progression.db"),
+    BANS_SQLITE_PATH: join(directory, "native-missing-bans.db"),
+  };
+  const missing = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3001" });
+  try {
+    const response = await fetch(missing.base + "/api/home/coverage", { signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { total: null, syncedAt: null, counter: null, banned: null });
+    assert.ok(Object.values(absent).every(path => !existsSync(path)));
+  } finally { await missing.stop(); }
+
+  await counterFixture(async ({ progression, players, bans, paths, archive, upstream }) => {
+    const native = await startRustBackend({ ...paths, HOME_COVERAGE_API_UPSTREAM: "web:3001" });
+    try {
+      const expected = async () => ({
+        ...await getPublicIndexCoverage(), counter: await getPublicHomeCounter(), banned: await getPublicBanCount(),
+      });
+      const read = async () => {
+        const response = await fetch(native.base + "/api/home/coverage?ignored=1", { signal: AbortSignal.timeout(3000) });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "public, max-age=60, s-maxage=60");
+        const body = await response.json();
+        assert.deepEqual(body, await expected());
+        return body;
+      };
+      assert.deepEqual(await read(), { total: 100, syncedAt: startsAt, counter: null, banned: 0 });
+      writeMeta([["row_count", 20], ["synced_at", startsAt + 1]], "pve_player_index_meta", paths.SQLITE_PATH);
+      writeMeta([["row_count", 3], ["synced_at", startsAt - 1]], "seasonal_player_index_meta", paths.PROGRESSION_SQLITE_PATH, "prior");
+      writeMeta([["row_count", 7], ["synced_at", startsAt + 1]], "seasonal_player_index_meta", paths.PROGRESSION_SQLITE_PATH, "current");
+      archive(42); upstream(42); upstream(43);
+      const counter = await captureHomeCounter(startsAt + 100);
+      assert.deepEqual(await read(), { total: 130, syncedAt: startsAt - 1, counter, banned: 2 });
+      players.exec("UPDATE pve_player_index_meta SET value='invalid' WHERE key='row_count'");
+      assert.deepEqual(await read(), { total: null, syncedAt: null, counter, banned: 2 });
+      bans.exec("DROP TABLE banned_accounts");
+      progression.exec("DROP TABLE home_coverage_counter_state");
+      assert.deepEqual(await read(), { total: null, syncedAt: null, counter: null, banned: null });
+      const head = await fetch(native.base + "/api/home/coverage", { method: "HEAD", signal: AbortSignal.timeout(3000) });
+      assert.equal(head.status, 200);
+      assert.equal(await head.text(), "");
+    } finally { await native.stop(); }
+  });
+
+  const defaultBackend = await startRustBackend({ ...absent, HOME_COVERAGE_API_UPSTREAM: "web:3000" });
+  try {
+    const response = await fetch(defaultBackend.base + "/api/home/coverage", { signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, 404);
+    await response.body?.cancel();
+  } finally { await defaultBackend.stop(); }
 });
