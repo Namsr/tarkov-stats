@@ -30,6 +30,7 @@ const persistentPopulation = new Set([
 const proxy = new Set([
   "ops/Caddyfile", "tests/caddy-overload.test.mjs", "tests/rust-http-proxy.test.mjs",
   "scripts/serve-rust-arena-benchmark.mjs", "tests/rust-arena-browser-lifecycle.test.mjs",
+  "scripts/benchmark-rust-arena-browser.mjs",
 ]);
 
 /** Unknown/shared changes fail closed to the full gate. Groups compose, so a
@@ -55,7 +56,7 @@ export function selectCiScope(paths, eventName) {
       scope.proxy = true;
       // Test-only edits run the real Caddy/fixture regressions in this group;
       // the browser image benchmark is needed when its runtime inputs change.
-      if (["ops/Caddyfile", "scripts/serve-rust-arena-benchmark.mjs"].includes(path)) {
+      if (["ops/Caddyfile", "scripts/serve-rust-arena-benchmark.mjs", "scripts/benchmark-rust-arena-browser.mjs"].includes(path)) {
         scope.arena_browser = true;
       }
     } else if (persistentPopulation.has(path)) {
