@@ -144,7 +144,7 @@ jobs:
         run: npm test
       - run: npm audit --omit=dev
       - if: steps.scope.outputs.full == 'true'
-        run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer
+        run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer ops/systemd/tarkovstats-analytics-archive.service ops/systemd/tarkovstats-analytics-archive.timer
   build:
     if: needs.checks.outputs.image == 'true'
     needs: checks

@@ -103,6 +103,8 @@ COPY --from=builder --chown=nextjs:nodejs /app/scripts/sample-home-coverage.mjs 
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/compute-average-worker.mjs ./scripts/compute-average-worker.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/compute-cohort-worker.mjs ./scripts/compute-cohort-worker.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/compute-admin-report.mjs ./scripts/compute-admin-report.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/archive-admin-analytics.mjs ./scripts/archive-admin-analytics.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/compact-admin-analytics.mjs ./scripts/compact-admin-analytics.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/compute-risk-worker.mjs ./scripts/compute-risk-worker.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-progression-population.mjs ./scripts/materialize-progression-population.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-achievement-tempo.mjs ./scripts/materialize-achievement-tempo.mjs
