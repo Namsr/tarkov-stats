@@ -100,3 +100,19 @@ Enable the proxy route only after mixed-load latency, errors and the existing
 web-container resource budget have been checked. The frontend URLs stay the
 same. Structured request/worker events include the selected backend, phases
 and allowlisted identity fields, never cookies or arbitrary query strings.
+
+## Scheduled progression aggregates
+
+Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the scheduled materializer
+environment to use the Rust command after the existing schema initialization
+and Regular normalization. The worker starts the same `RUST_API_BIN` as a
+one-shot command. Its default refresh uses TypeScript.
+
+On an initialized database, the command can also be run directly:
+
+    tarkov-backend refresh-progression-aggregates PATH MODE CYCLE [BUCKET]
+
+Omit `BUCKET` for a full scope refresh. The command prints interval and aggregate
+counts and the resulting materialization generation. Exit 75 signals a
+retryable SQLite lock. The exact SQLite comparison runs as part of
+`tests/progression-materialization.test.mjs` when the release binary is built.
