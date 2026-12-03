@@ -53,6 +53,24 @@ test("CI scopes AXIS seasons with shared store callers and composes mixed change
   }
 });
 
+test("CI runs the timeline image and its HTTP tests without unrelated benchmarks", () => {
+  const paths = ["app/api/progression/timeline/route.ts", "lib/compressed-json-response.ts",
+    "tests/compressed-json-response.test.ts", "tests/progression-timeline.test.ts",
+    "tests/rust-progression-timeline-http.test.mjs"];
+  for (const event of ["pull_request", "push"]) {
+    for (const changed of [...paths.map(path => [path]), paths]) {
+      const scope = selectCiScope(changed, event);
+      assert.equal(scope.progression_timeline, true);
+      assert.equal(scope.image, true);
+      for (const key of ["full", "benchmarks", "persistent_benchmark", "arena_browser"]) {
+        assert.equal(scope[key], false, key);
+      }
+    }
+    assert.equal(selectCiScope([...paths, "package.json"], event).full, true);
+    assert.equal(selectCiScope([...paths, "rust/backend/src/main.rs"], event).full, true);
+  }
+});
+
 test("CI selects population-only checks and expands them when the shared worker changes", () => {
   const paths = ["rust/cohort-worker/src/population.rs", "tests/rust-population.test.mjs", "tests/risk-latency.test.mjs"];
   for (const event of ["pull_request", "push"]) {
@@ -117,6 +135,11 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+run: npm test/);
   assert.match(workflow, /home_counter == 'true'\s+run: node .*tests\/public-index-coverage\.test\.ts tests\/home-showcase-mode\.test\.mjs/);
   assert.match(workflow, /ops == 'true'\s+run: node .*tests\/background-isolation\.test\.mjs tests\/deploy-wrapper\.test\.mjs/);
+  const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
+  assert.ok(timelineStep);
+  assert.match(timelineStep[1], /full != 'true' && steps\.scope\.outputs\.progression_timeline == 'true'/);
+  assert.match(timelineStep[1], /npm run rust:build[\s\S]*?npm run rust:backend:build/);
+  assert.match(timelineStep[1], /tests\/compressed-json-response\.test\.ts tests\/progression-timeline\.test\.ts tests\/rust-progression-timeline-http\.test\.mjs/);
   const axisStep = workflow.match(/- name: Run the affected AXIS season and shared store tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(axisStep);
   assert.match(axisStep[1], /full != 'true' && steps\.scope\.outputs\.axis_seasons == 'true'/);

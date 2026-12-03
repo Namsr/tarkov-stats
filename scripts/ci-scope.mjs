@@ -28,6 +28,11 @@ const persistentPopulation = new Set([
   "rust/cohort-worker/src/population.rs", "tests/rust-population.test.mjs",
   "tests/rust-persistent-http.test.mjs",
 ]);
+const progressionTimeline = new Set([
+  "app/api/progression/timeline/route.ts", "lib/compressed-json-response.ts",
+  "tests/compressed-json-response.test.ts", "tests/progression-timeline.test.ts",
+  "tests/rust-progression-timeline-http.test.mjs",
+]);
 const proxy = new Set([
   "ops/Caddyfile", "tests/caddy-overload.test.mjs", "tests/rust-http-proxy.test.mjs",
   "scripts/serve-rust-arena-benchmark.mjs", "tests/rust-arena-browser-lifecycle.test.mjs",
@@ -39,7 +44,7 @@ const proxy = new Set([
 export function selectCiScope(paths, eventName) {
   const scope = { full: false, home_counter: false, axis_seasons: false, ops: false, proxy: false,
     navigation: false, arena_browser: false, benchmarks: false, runtime_contract: false,
-    persistent_benchmark: false, cohort_worker: false, risk_test: false,
+    persistent_benchmark: false, cohort_worker: false, risk_test: false, progression_timeline: false,
     image: eventName !== "pull_request" };
   if (!["pull_request", "push"].includes(eventName) || !paths?.length) scope.full = true;
   for (const path of paths ?? []) {
@@ -47,6 +52,7 @@ export function selectCiScope(paths, eventName) {
     scope.image = true;
     if (home.has(path)) scope.home_counter = true;
     else if (axisSeasons.has(path)) scope.axis_seasons = true;
+    else if (progressionTimeline.has(path)) scope.progression_timeline = true;
     else if (runtime.has(path) || ci.has(path)) {
       scope.ops = true;
       scope.runtime_contract = true;
