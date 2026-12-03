@@ -466,6 +466,7 @@ test('scheduled population generation matches the native writer across all scope
   const referencePath = join(directory, 'reference.db');
   const nativePath = join(directory, 'native.db');
   const reference = new DatabaseSync(referencePath);
+  const previousBackend = process.env.RUST_API_BIN;
   let native;
   const scopes = [
     { mode: 'regular', cycleId: 'persistent' },
@@ -509,8 +510,10 @@ test('scheduled population generation matches the native writer across all scope
 
     if (process.env.RUST_PROGRESSION_POPULATION_PARITY !== '1') return;
     assert.match(new Intl.Collator().resolvedOptions().locale, /^(?:en|ru)(?:-|$)/i);
+    process.env.RUST_API_BIN = rustAggregateBinary;
     native = new DatabaseSync(nativePath);
-    const publish = nativePopulationPublisher(nativePath);
+    const signal = AbortSignal.timeout(90_000);
+    const publish = nativePopulationPublisher(nativePath, { signal });
     const actual = await materializeDuePopulations(native, scopes, { now, refresh, publish });
     assert.deepEqual(actual.errors, []);
     assert.deepEqual(actual.published, expected.published);
@@ -521,7 +524,7 @@ test('scheduled population generation matches the native writer across all scope
       materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now - 1));
     const beforeFailure = payload(native);
     const controller = new AbortController();
-    const cancelPublish = nativePopulationPublisher(nativePath, { signal: controller.signal });
+    const cancelPublish = nativePopulationPublisher(nativePath, { signal: AbortSignal.any([signal, controller.signal]) });
     const interrupted = cancelPublish(native, 'regular', 'persistent', now + 1);
     controller.abort(new Error('fixture interrupted'));
     await assert.rejects(interrupted, /fixture interrupted/);
@@ -549,6 +552,8 @@ test('scheduled population generation matches the native writer across all scope
       materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1));
     assert.deepEqual(payload(native), payload(reference));
   } finally {
+    if (previousBackend === undefined) delete process.env.RUST_API_BIN;
+    else process.env.RUST_API_BIN = previousBackend;
     native?.close();
     reference.close();
     rmSync(directory, { recursive: true, force: true });
