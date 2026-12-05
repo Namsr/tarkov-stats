@@ -144,7 +144,31 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   assert.ok(existsSync(rustBackendBinary()), `build the Rust backend first: ${rustBackendBinary()}`);
   assert.ok(existsSync(rustCohortBinary()), `build the Rust worker first: ${rustCohortBinary()}`);
   reference = await startTsGetAdapter(GET, NextRequest);
-  backend = await startRustBackend({ RUST_PROGRESSION_TIMELINE_ENABLED: "true" });
+  backend = await startRustBackend({ PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" });
+  const canonical = "/api/progression/timeline";
+  const raw = (path, method) => fetch(backend.base + path, { method, redirect: "manual", signal: AbortSignal.timeout(3000) });
+  const options = await raw(canonical, "OPTIONS");
+  assert.equal(options.status, 204);
+  assert.equal(options.headers.get("allow"), "GET, HEAD, OPTIONS");
+  const post = await raw(canonical, "POST");
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("allow"), null);
+  assert.equal(await post.text(), "");
+  const location = canonical + "?mode=pve";
+  for (const method of ["GET", "HEAD", "POST"]) {
+    const redirect = await raw(canonical + "/?mode=pve", method);
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get("location"), location);
+    assert.equal(redirect.headers.get("refresh"), "0;url=" + location);
+    for (const name of ["content-security-policy", "x-frame-options", "x-content-type-options",
+      "referrer-policy", "permissions-policy", "x-dns-prefetch-control", "strict-transport-security"]) {
+      assert.equal(redirect.headers.get(name), null, `${method} redirect: ${name}`);
+    }
+    assert.equal(await redirect.text(), method === "HEAD" ? "" : location);
+  }
+  const head = await raw(canonical + "?mode=regular&cycle=persistent&aid=1&view=home", "HEAD");
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
   for (const [mode, cycle] of [["seasonal", "s1"], ["regular", "persistent"], ["pve", "persistent"]]) {
     for (const view of ["", "&view=home"]) {
       const query = `mode=${mode}&cycle=${cycle}&aid=1${view}`;
@@ -216,7 +240,7 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
     }
   }
   assert.equal(saved().key, revisionKey());
-  backend = await startRustBackend({ RUST_PROGRESSION_TIMELINE_ENABLED: "true" });
+  backend = await startRustBackend({ PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" });
   const restored = await request(backend.base, cacheQuery);
   compare(restored, savedByTs, "Rust restores fresh TypeScript row");
   assert.equal(restored.headers.get("x-statistics-stale"), "0");
