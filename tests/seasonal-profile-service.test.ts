@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { resolveSeasonalProfile } from "../lib/seasonal/profile-service.ts";
+import { buildSeasonalComparisonStats } from "../lib/profile-comparison.ts";
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
 import { LEGACY_IDENTITY, normalizeCycleId } from "../types/seasonal.ts";
 import { loadSeasonalCycleConfig } from "../lib/seasonal/config.ts";
@@ -118,6 +119,10 @@ test("canonical Seasonal pipeline upserts and deduplicates capture by profile ti
 
   assert.equal(first.ok && first.capture.status, "baseline");
   assert.equal(first.ok && first.profile.lifetimePvpHours, 321);
+  assert.ok(first.ok);
+  assert.equal(buildSeasonalComparisonStats(first.profile).killedPmcPerRaid, 8 / 12);
+  const serializedProfile = JSON.parse(JSON.stringify(first.profile));
+  assert.equal(buildSeasonalComparisonStats(serializedProfile).killedPmcPerRaid, 8 / 12);
   assert.equal(duplicate.ok && duplicate.capture.status, "duplicate");
   assert.equal((await store.snapshotHistory({ mode: "seasonal", cycleId: "season-2026-01", aid: 730001 })).length, 1);
 });
@@ -153,6 +158,7 @@ test("normal profile loads use the latest stored capture without waiting for ups
   assert.equal(fallback.ok, true);
   assert.equal(upstreamCalls, 0);
   assert.equal(fallback.ok && fallback.capture.status, "stored");
+  assert.equal(fallback.ok && buildSeasonalComparisonStats(fallback.profile).killedPmcPerRaid, 8 / 12);
   assert.equal(fallback.ok && fallback.profile.profileUpdatedAt, first.ok && first.profile.profileUpdatedAt);
   assert.deepEqual(fallback.ok && fallback.profile.seasonalAchievements, [{ id: "first_raid", unlockedAt: 1_783_495_000_000 }]);
 });
@@ -170,7 +176,7 @@ test("a cached legacy parser row refreshes once even when the exact tuple remain
   const parsed = cycleDependencies.validatePayload(source, cycleDependencies.loadCycle());
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
-  const legacy = { ...parsed.profile, counters: { ...parsed.profile.counters } };
+  const legacy = { ...parsed.profile, pvpStatsVersion: 0, counters: { ...parsed.profile.counters, pmcKilledPmc: null } };
   await store.upsertProfile(legacy, 1_783_500_000_000);
   await store.captureSnapshot(legacy, 1_783_500_000_000);
 
