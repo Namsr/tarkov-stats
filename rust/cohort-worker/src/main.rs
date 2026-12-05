@@ -2,6 +2,7 @@ mod arena;
 mod baseline;
 mod population;
 mod seasonal;
+mod seasonal_achievement_baseline;
 mod seasonal_population;
 
 use rusqlite::{Connection, OpenFlags};
@@ -651,6 +652,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     }
                     result => result.map_err(|error| error.to_string()),
                 }
+            }
+            "seasonal_achievement_baseline" => {
+                seasonal_achievement_baseline::read(databases.progression_raw()?, &job.args)
             }
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
