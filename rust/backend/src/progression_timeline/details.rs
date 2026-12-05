@@ -28,11 +28,11 @@ impl<'a> Interval<'a> {
             return None;
         }
         let days = number(row, "elapsed_days")?;
-        let counters = Counters::read(row, "")?;
+        let counters = Counters::read(row, "delta_")?;
         let metrics = counters.metrics(days, true)?;
         Some(Self {
             date: row.get("local_date")?.as_str()?,
-            ended_at: coerced(row.get("ended_at"))?,
+            ended_at: coerced(row.get("observed_at"))?,
             days,
             counters,
             metrics,
@@ -144,7 +144,8 @@ pub fn details(
     static_reasons: Vec<&str>,
 ) -> Option<(Value, Value)> {
     let mut player: Vec<_> = rows.iter().filter_map(Interval::read).collect();
-    player.sort_by(|a, b| a.ended_at.total_cmp(&b.ended_at));
+    // The former details query ordered equal timestamps by local date.
+    player.sort_by(|a, b| a.ended_at.total_cmp(&b.ended_at).then(a.date.cmp(b.date)));
     let scored: Vec<_> = if let Some(population) = population {
         player
             .iter()

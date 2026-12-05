@@ -82,10 +82,15 @@ fn stage_timeline_sources(db: &Connection, scope: Scope<'_>) -> rusqlite::Result
     let mut insert = db.prepare(&format!(
         "INSERT INTO temp.population_intervals VALUES ({placeholders})"
     ))?;
-    let intervals = population_sql(storage::TIMELINE_INTERVAL_SQL, "i").replace(
-        "ORDER BY i.aid",
-        "ORDER BY ((to_s.pmc_raids - 1) / 10 + 1), i.aid",
-    );
+    let intervals = population_sql(storage::TIMELINE_INTERVAL_SQL, "i")
+        .replace(
+            "i.status = 'valid'",
+            "i.status = 'valid' AND i.pmc_raids > 0",
+        )
+        .replace(
+            "ORDER BY i.aid",
+            "ORDER BY ((to_s.pmc_raids - 1) / 10 + 1), i.aid",
+        );
     let mut select = db.prepare(&intervals)?;
     let columns = [
         "aid",

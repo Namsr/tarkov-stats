@@ -129,5 +129,9 @@ pub fn chart(row: &Row) -> Option<Metrics> {
         return None;
     }
     // The chart's baseline has no exact-kills field. Detail scoring seeds it.
-    Counters::read(row, "delta_")?.metrics(number(row, "elapsed_days")?, false)
+    let counters = Counters::read(row, "delta_")?;
+    if counters.raids <= 0.0 {
+        return None;
+    }
+    counters.metrics(number(row, "elapsed_days")?, false)
 }

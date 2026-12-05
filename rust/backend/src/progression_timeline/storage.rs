@@ -11,7 +11,6 @@ pub struct Source {
     pub profile: Row,
     pub snapshots: Vec<Row>,
     pub intervals: Vec<Row>,
-    pub detail_intervals: Vec<Row>,
     pub history: Row,
     pub counts: Row,
     pub population: Option<Row>,
@@ -93,7 +92,7 @@ pub(super) const TIMELINE_INTERVAL_SQL: &str = r#"SELECT i.aid, i.id AS point_id
   JOIN progression_snapshots to_s ON to_s.id = i.to_snapshot_id
   JOIN progression_snapshots from_s ON from_s.id = i.from_snapshot_id
   JOIN player_profiles p ON p.mode = i.mode AND p.cycle_id = i.cycle_id AND p.aid = i.aid
-  WHERE i.mode = ? AND i.cycle_id = ? AND i.aid = ? AND i.status = 'valid' AND i.pmc_raids > 0
+  WHERE i.mode = ? AND i.cycle_id = ? AND i.aid = ? AND i.status = 'valid'
   ORDER BY i.aid, i.ended_at, i.id"#;
 
 fn cell(value: ValueRef<'_>, index: usize) -> rusqlite::Result<Value> {
@@ -160,7 +159,6 @@ pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
     };
     let snapshots = all(db, TIMELINE_SNAPSHOT_SQL, request)?;
     let intervals = all(db, TIMELINE_INTERVAL_SQL, request)?;
-    let detail_intervals = all(db, DETAIL_INTERVAL_SQL, request)?;
     let history = one(db, "SELECT COUNT(*) snapshots, MIN(profile_updated_at) first_observed_at, MAX(profile_updated_at) last_observed_at FROM progression_snapshots WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
     let counts = one(db, "SELECT COUNT(*) all_intervals, SUM(CASE WHEN status='valid' AND (experience!=0 OR pmc_raids!=0 OR scav_raids!=0 OR pmc_survived!=0 OR pmc_deaths!=0 OR pmc_kills!=0 OR killed_pmc!=0) THEN 1 ELSE 0 END) changed_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 THEN 1 ELSE 0 END) raid_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND tempo_score IS NOT NULL THEN 1 ELSE 0 END) tempo_points, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND form_score IS NOT NULL THEN 1 ELSE 0 END) form_points FROM progression_intervals WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
     let population = db.query_row("SELECT g.generation,g.generated_at,g.payload FROM progression_population_current c JOIN progression_population_generations g ON g.mode=c.mode AND g.cycle_id=c.cycle_id AND g.generation=c.generation WHERE c.mode=? AND c.cycle_id=?", params![request.mode, request.cycle], row).optional()?;
@@ -168,7 +166,6 @@ pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
         profile,
         snapshots,
         intervals,
-        detail_intervals,
         history,
         counts,
         population,

@@ -145,12 +145,8 @@ pub fn full(
         series::number(&source.profile, "lifetime_pvp_hours"),
     );
     let (static_score, static_reasons) = static_risk::score(&source.profile, payload);
-    let (risk, long_term) = details::details(
-        &source.detail_intervals,
-        payload,
-        static_score,
-        static_reasons,
-    )?;
+    let (risk, long_term) =
+        details::details(&source.intervals, payload, static_score, static_reasons)?;
     let points: usize = metrics
         .values()
         .filter_map(|m| m["player"].as_array())
@@ -237,11 +233,11 @@ mod tests {
                     "pmc_kills":50,"killed_pmc":20,"series_id":2,"stats_json":"{}"}),
                 ),
             ],
-            intervals: vec![],
-            detail_intervals: vec![row(json!({
-                "aid":42,"local_date":"2026-10-02","ended_at":2,"elapsed_days":1,"status":"valid",
-                "experience":50,"pmc_raids":10,"scav_raids":0,"pmc_survived":5,"pmc_deaths":5,
-                "pmc_kills":30,"killed_pmc":11,"pmc_killed_pmc":6,
+            intervals: vec![row(json!({
+                "aid":42,"point_id":1,"local_date":"2026-10-02","observed_at":2,"elapsed_days":1,"status":"valid",
+                "pmc_raids":20,"series_id":2,"delta_experience":50,"delta_pmc_raids":10,
+                "delta_scav_raids":0,"delta_pmc_survived":5,"delta_pmc_deaths":5,
+                "delta_pmc_kills":30,"delta_killed_pmc":11,"delta_pmc_killed_pmc":6,
             }))],
             history: row(json!({"snapshots":2,"first_observed_at":1,"last_observed_at":2})),
             counts: row(json!({"all_intervals":1,"changed_intervals":1,"raid_intervals":1})),
@@ -251,6 +247,20 @@ mod tests {
         assert_eq!(warming["comparison"]["status"], "warming");
         assert_eq!(warming["risk"]["progression"], Value::Null);
         assert_eq!(warming["longTerm"]["pmcKillsPerDay"].as_f64(), Some(11.0));
+
+        source.intervals.push(row(json!({
+            "aid":42,"point_id":2,"local_date":"2026-10-03","observed_at":3,"elapsed_days":1,"status":"valid",
+            "pmc_raids":20,"series_id":2,"delta_experience":10,"delta_pmc_raids":0,
+            "delta_scav_raids":1,"delta_pmc_survived":0,"delta_pmc_deaths":0,
+            "delta_pmc_kills":0,"delta_killed_pmc":0,"delta_pmc_killed_pmc":0,
+        })));
+        let with_scav_interval = full(&request, &source, None).unwrap();
+        assert_eq!(
+            with_scav_interval["metrics"]["xp_per_day"],
+            warming["metrics"]["xp_per_day"]
+        );
+        assert_eq!(with_scav_interval["longTerm"]["intervals"], 2);
+        source.intervals.pop();
 
         let payload = json!({
             "metrics": { "xp": {
