@@ -365,8 +365,12 @@ test("daily refresh remains sequential and tries progression and achievement tem
       assert.equal(result.status, expected, result.stderr);
       const lines = result.stdout.trim().split(/\r?\n/);
       assert.deepEqual(lines.map(line => line.split(":")[0]), ["average", "progression", "tempo"]);
+      const serviceSeparator = lines[1].indexOf(" worker ");
+      assert.ok(serviceSeparator > 0, "progression runner must select the worker service");
+      const composeOptions = lines[1].slice(0, serviceSeparator);
       for (const flag of [aggregateFlag, writerFlag]) {
-        assert.match(lines[1], new RegExp(`(^| )-e ${flag}=${flags[flag] ?? "false"}( |$)`));
+        assert.match(composeOptions, new RegExp(`(^| )-e ${flag}=${flags[flag] ?? "false"}( |$)`));
+        assert.ok(!lines[1].slice(serviceSeparator).includes(flag), "flags must stay out of Node's arguments");
         for (const line of [lines[0], lines[2]]) assert.ok(!line.includes(flag));
       }
     }
