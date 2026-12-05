@@ -1,10 +1,53 @@
-use axum::http::HeaderMap;
+use axum::{body::Bytes, http::HeaderMap};
 use brotli::enc::backward_references::{BrotliEncoderMode, BrotliEncoderParams};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::HashMap, io};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+};
 
 pub const MIN_BYTES: usize = 8192;
+pub const MAX_REUSABLE_BYTES: usize = 64 * 1024;
+const MAX_WIRE_BYTES: usize = 1024 * 1024;
+const MAX_WIRE_ENTRIES: usize = 64;
+
+// Key on the actual uncompressed bytes, so a refreshed or differently shaped
+// answer cannot reuse an encoding generated for an older timeline.
+#[derive(Default)]
+pub(super) struct BrotliCache {
+    entries: HashMap<Bytes, Bytes>,
+    order: VecDeque<Bytes>,
+    bytes: usize,
+}
+
+impl BrotliCache {
+    pub fn get(&self, input: &[u8]) -> Option<Bytes> {
+        self.entries.get(input).cloned()
+    }
+
+    pub fn insert(&mut self, input: &[u8], output: Bytes) {
+        let size = input.len() + output.len();
+        if input.len() > MAX_REUSABLE_BYTES
+            || size > MAX_WIRE_BYTES
+            || self.entries.contains_key(input)
+        {
+            return;
+        }
+        while self.bytes + size > MAX_WIRE_BYTES || self.entries.len() >= MAX_WIRE_ENTRIES {
+            let oldest = self.order.pop_front().expect("bounded cache entry");
+            let removed = self
+                .entries
+                .remove(&oldest)
+                .expect("cache order matches entries");
+            self.bytes -= oldest.len() + removed.len();
+        }
+        let input = Bytes::copy_from_slice(input);
+        self.bytes += size;
+        self.order.push_back(input.clone());
+        self.entries.insert(input, output);
+    }
+}
 
 fn quality(raw: &str) -> f64 {
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
@@ -101,6 +144,38 @@ mod tests {
             headers.insert("accept-encoding", HeaderValue::from_static(raw));
             assert_eq!(prefers_brotli(&headers), expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn brotli_cache_matches_exact_inputs_and_bounds_total_bytes() {
+        let mut cache = BrotliCache::default();
+        for index in 0..MAX_WIRE_ENTRIES {
+            let input = vec![index as u8; MAX_REUSABLE_BYTES];
+            cache.insert(&input, Bytes::from_static(b"encoded"));
+        }
+        assert!(cache.bytes <= MAX_WIRE_BYTES);
+        assert!(cache.get(&[0; MAX_REUSABLE_BYTES]).is_none());
+        let last = vec![(MAX_WIRE_ENTRIES - 1) as u8; MAX_REUSABLE_BYTES];
+        assert_eq!(cache.get(&last), Some(Bytes::from_static(b"encoded")));
+        let mut changed = last;
+        changed[MAX_REUSABLE_BYTES - 1] = 0;
+        assert!(cache.get(&changed).is_none());
+        cache.insert(
+            &vec![0; MAX_REUSABLE_BYTES + 1],
+            Bytes::from_static(b"oversized"),
+        );
+        assert!(cache.get(&vec![0; MAX_REUSABLE_BYTES + 1]).is_none());
+
+        let mut small = BrotliCache::default();
+        for index in 0..=MAX_WIRE_ENTRIES {
+            small.insert(&[index as u8], Bytes::from_static(b"encoded"));
+        }
+        assert_eq!(small.entries.len(), MAX_WIRE_ENTRIES);
+        assert!(small.get(&[0]).is_none());
+        assert_eq!(
+            small.get(&[MAX_WIRE_ENTRIES as u8]),
+            Some(Bytes::from_static(b"encoded"))
+        );
     }
 
     #[test]
