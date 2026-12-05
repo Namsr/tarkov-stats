@@ -118,6 +118,7 @@ test("adapts the confirmed separate gameMode contract", async () => {
     profileUpdatedAt: 1_783_501_200_000,
     lastAccessAt: 1_783_500_000_000,
     lifetimePvpHours: 640.5,
+    pvpStatsVersion: 1,
     counters: {
       experience: 125000,
       pmcRaids: 12,
@@ -126,6 +127,7 @@ test("adapts the confirmed separate gameMode contract", async () => {
       pmcDeaths: 5,
       pmcKills: 31,
       killedPmc: 8,
+      pmcKilledPmc: 8,
     },
     staticSignals: {
       prestige: 0,
