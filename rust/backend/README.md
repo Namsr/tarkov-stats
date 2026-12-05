@@ -113,9 +113,9 @@ images must support capability label `org.tarkovstats.rust-home-coverage=v1`.
 ## Player progression timeline
 
 `PROGRESSION_TIMELINE_API_UPSTREAM=web:3001` selects the Rust reader for
-`/api/progression/timeline`. Next remains selected by default. Rust reads the
-existing progression history and durable cache. It retains the full and compact
-views and response compression. Web and Caddy must be recreated together when
+`/api/progression/timeline?view=home`. The full view continues through Next,
+which also serves the compact view by default. Rust reads the existing
+progression history and durable cache and preserves the compact response. Web and Caddy must be recreated together when
 switching. The candidate and rollback images must carry the capability label
 `org.tarkovstats.rust-progression-timeline=v1`.
 

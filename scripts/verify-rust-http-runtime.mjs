@@ -44,9 +44,9 @@ if (!arenaUi) {
     for (const method of ["GET", "HEAD", "POST"]) cases.push([method, "/api/home/coverage/?x=1"]);
   }
   if (process.env.PROGRESSION_TIMELINE_API_UPSTREAM === "web:3001") {
-    for (const method of ["GET", "HEAD", "OPTIONS", "POST"]) cases.push([method, "/api/progression/timeline"]);
-    for (const method of ["GET", "HEAD", "POST"]) cases.push([method, "/api/progression/timeline/?x=1"]);
-    cases.push(["GET", "/api/progression/timeline?mode=seasonal&cycle=native-s1&aid=1"]);
+    for (const method of ["GET", "HEAD", "OPTIONS", "POST"]) cases.push([method, "/api/progression/timeline?view=home"]);
+    for (const method of ["GET", "HEAD", "POST"]) cases.push([method, "/api/progression/timeline/?x=1&view=home"]);
+    cases.push(["GET", "/api/progression/timeline?mode=seasonal&cycle=native-s1&aid=1&view=home"]);
   }
 }
 const mismatches = [];
