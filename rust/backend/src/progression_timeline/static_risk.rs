@@ -10,7 +10,7 @@ const SIGNALS: [(&str, f64, f64, f64); 5] = [
     ("prestige", 0.22, 0.0, 1.0),
 ];
 const ACHIEVEMENT_WEIGHT: f64 = 0.18;
-const BANDS: [f64; 8] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0];
+pub(super) const BANDS: [f64; 8] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0];
 
 // Keep the seasonal event exclusions aligned with lib/cheater-score.ts.
 const EVENTS: &[&str] = &[
@@ -36,7 +36,7 @@ const EVENTS: &[&str] = &[
     "6a04f93d7a6a2b325906bb5c",
 ];
 
-fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
+pub(super) fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
     let mut result = HashMap::new();
     for row in rows {
         let (id, time) = if let Some(id) = row.as_str() {

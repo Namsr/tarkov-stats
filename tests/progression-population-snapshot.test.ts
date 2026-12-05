@@ -197,8 +197,8 @@ test("VPS delays and deprioritizes the isolated population worker", async () => 
   assert.match(worker, /: 300_000/);
   assert.match(worker, /if \(running\) return \{ skipped: true \}/);
   assert.match(worker, /setInterval\(\(\) => \{[\s\S]*materializeAchievementBaselines\("retry-check"\)[\s\S]*\}, retryIntervalMs\)/);
-  assert.match(worker, /setTimeout\(resolve, initialDelayMs\)/);
-  assert.match(worker, /await materializeProgressionPopulation\("startup"\)/);
+  assert.match(worker, /await delay\(initialDelayMs, undefined, \{ signal \}\)/);
+  assert.match(worker, /await materializeProgressionPopulation\("startup", \{ signal \}\)/);
 });
 
 test("missing population snapshot returns personal lines with an exact warming contract", async () => {

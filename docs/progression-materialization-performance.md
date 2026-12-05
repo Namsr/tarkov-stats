@@ -195,3 +195,17 @@ node --max-old-space-size=128 --experimental-strip-types scripts/benchmark-progr
 Production-файлы не читаются. Полные планы и отдельные счётчики сохраняются в
 указанном JSON. Расширение масштаба требует подходящего дискового места и RAM;
 измерения этого отчёта относятся только к указанному набору.
+
+## Проверка нативной публикации поколения
+
+В Linux-проверке соберите backend и сравните результат задания с TypeScript на двух копиях одной тестовой базы.
+
+```sh
+cargo build --locked --release --manifest-path rust/backend/Cargo.toml
+RUST_PROGRESSION_POPULATION_PARITY=1 node --experimental-strip-types --experimental-sqlite --test \
+  --test-name-pattern 'scheduled population generation' tests/progression-materialization.test.mjs
+```
+
+В существующем бенчмарке `BENCH_POPULATION_ENGINE=rust` включает нативный этап публикации. Для сравнения движков используйте `canonicalPayloadHash`, который сортирует ключи объектов и сохраняет порядок элементов массивов. Счётчики SQLite и пик RSS в отчёте относятся к процессу Node. Память дочернего процесса нужно измерять отдельно.
+
+Планировщик выбирает Rust при `RUST_PROGRESSION_POPULATION_WRITER_ENABLED=true` и запускает `RUST_API_BIN` для готовой схемы. Флаг по умолчанию выключен. `ops/materialize-publications.sh` передаёт этот флаг из окружения сервиса `tarkovstats-publications` только контейнеру прогрессии. Флаг пересчёта агрегатов задаётся отдельно. Планировщик использует TypeScript для устаревших форматов достижений, которым нужны правила преобразования или сортировки JavaScript, и для локалей, отличных от английской и русской.

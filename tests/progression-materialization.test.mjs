@@ -1,3 +1,4 @@
+import { materializeDuePopulations, nativePopulationPublisher } from '../scripts/materialize-progression-population.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync, fork } from 'node:child_process';
@@ -11,6 +12,7 @@ import { materializeSqlitePopulationSnapshot } from '../lib/seasonal/progression
 import { buildProgressionMetricSeries } from '../lib/seasonal/progression.ts';
 import { retrySqliteBusy } from '../lib/sqlite-busy-retry.ts';
 import { rustBackendBinary } from './fixtures/rust-seasonal-http.mjs';
+import { encodeStorageJson } from '../lib/storage-json.ts';
 
 function seed(db, mode='regular', cycle='persistent') {
   initializeSeasonalSchema(db);
@@ -455,6 +457,105 @@ test('native daily aggregates match the TS rows and the resulting population pub
   } finally {
     actual.close();
     expected.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('scheduled population generation matches the native writer across all scopes', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'progression-writer-parity-'));
+  const referencePath = join(directory, 'reference.db');
+  const nativePath = join(directory, 'native.db');
+  const reference = new DatabaseSync(referencePath);
+  const previousBackend = process.env.RUST_API_BIN;
+  let native;
+  const scopes = [
+    { mode: 'regular', cycleId: 'persistent' },
+    { mode: 'pve', cycleId: 'persistent' },
+    { mode: 'seasonal', cycleId: 's1' },
+    { mode: 'seasonal', cycleId: 's2' },
+  ];
+  try {
+    for (const { mode, cycleId } of scopes) seed(reference, mode, cycleId);
+    reference.exec("INSERT INTO season_cycles VALUES ('seasonal','s1',1,NULL,1,'direct_profile')");
+    reference.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE mode='pve' AND aid=1");
+    reference.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES (2,'admin_manual',1)");
+    reference.exec(`UPDATE progression_snapshots SET
+      pmc_raids = pmc_raids + CASE WHEN aid > 120 THEN 600 ELSE 0 END,
+      local_date = '2026-10-' || (20 + profile_updated_at),
+      stats_json = CASE WHEN aid % 4 = 0 THEN '{"pmcKdRatio":2,"pvpStatsKnown":true}'
+        WHEN aid % 4 = 1 THEN '{"pvpStatsKnown":false}' ELSE stats_json END,
+      achievements = CASE WHEN profile_updated_at < 3 THEN NULL WHEN aid % 4 = 0 THEN '["b","a","a"]'
+        WHEN aid % 4 = 1 THEN '[{"id":"a","unlockedAt":86400001},{"id":"a","unlockedAt":172800001}]'
+        WHEN aid % 4 = 2 THEN '[]' ELSE '[{"id":""}]' END`);
+    const compressed = encodeStorageJson(JSON.stringify({
+      pmcKilledPmc: 25, pvpStatsKnown: true, padding: 'x'.repeat(4096),
+    }));
+    assert.equal(JSON.parse(compressed).__tarkovstats_storage.codec, 'gzip-base64');
+    reference.prepare('UPDATE progression_snapshots SET stats_json = ? WHERE aid=7 AND profile_updated_at=3')
+      .run(compressed);
+    reference.exec("UPDATE progression_intervals SET elapsed_days = 0.5 + aid % 4 * 0.5");
+    for (const { mode, cycleId } of scopes) refreshSqliteProgressionAggregates(reference, mode, cycleId);
+    reference.prepare('VACUUM INTO ?').run(nativePath);
+    const refresh = () => {};
+    const now = 10 * 86_400_000;
+    const expected = await materializeDuePopulations(reference, scopes, { now, refresh });
+    assert.deepEqual(expected.errors, []);
+    assert.equal(expected.published.length, 4);
+    const regular = payload(reference);
+    assert.equal(regular.metrics.xp.overall.length, 2);
+    assert.ok(regular.average.series.tempo.overall.length);
+    assert.equal(regular.progressionPercentiles['2026-10-22'].pvpKd.length, 101);
+    assert.ok(payload(reference, 'seasonal', 's1').achievementBaseline.achievements[0].timestampOwners);
+    assert.equal(payload(reference, 'seasonal', 's2').average, null);
+
+    if (process.env.RUST_PROGRESSION_POPULATION_PARITY !== '1') return;
+    assert.match(new Intl.Collator().resolvedOptions().locale, /^(?:en|ru)(?:-|$)/i);
+    process.env.RUST_API_BIN = rustAggregateBinary;
+    native = new DatabaseSync(nativePath);
+    const signal = AbortSignal.timeout(90_000);
+    const publish = nativePopulationPublisher(nativePath, { signal });
+    const actual = await materializeDuePopulations(native, scopes, { now, refresh, publish });
+    assert.deepEqual(actual.errors, []);
+    assert.deepEqual(actual.published, expected.published);
+    for (const { mode, cycleId } of scopes) {
+      assert.deepEqual(payload(native, mode, cycleId), payload(reference, mode, cycleId), mode + '/' + cycleId);
+    }
+    assert.deepEqual(await publish(native, 'regular', 'persistent', now - 1),
+      materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now - 1));
+    const beforeFailure = payload(native);
+    const controller = new AbortController();
+    const cancelPublish = nativePopulationPublisher(nativePath, { signal: AbortSignal.any([signal, controller.signal]) });
+    const interrupted = cancelPublish(native, 'regular', 'persistent', now + 1);
+    controller.abort(new Error('fixture interrupted'));
+    await assert.rejects(interrupted, /fixture interrupted/);
+    assert.deepEqual(payload(native), beforeFailure);
+    native.exec(`CREATE TRIGGER reject_native_promotion BEFORE UPDATE ON progression_population_current
+      BEGIN SELECT RAISE(ABORT, 'fixture rejected promotion'); END`);
+    await assert.rejects(publish(native, 'regular', 'persistent', now + 1), /fixture rejected promotion/);
+    assert.deepEqual(payload(native), beforeFailure);
+    const generations = db => db.prepare(`SELECT generation, generated_at FROM progression_population_generations
+      WHERE mode='regular' AND cycle_id='persistent' ORDER BY generation`).all();
+    assert.deepEqual(generations(native), generations(reference));
+
+    native.exec("BEGIN IMMEDIATE");
+    try {
+      await assert.rejects(publish(native, 'regular', 'persistent', now + 1), { errcode: 5 });
+    } finally {
+      native.exec("ROLLBACK");
+    }
+    native.exec("DROP TRIGGER reject_native_promotion");
+    const legacy = `UPDATE progression_snapshots SET achievements='["_fixture","a"]'
+      WHERE mode='regular' AND profile_updated_at=3 AND aid=3`;
+    native.exec(legacy);
+    reference.exec(legacy);
+    assert.deepEqual(await publish(native, 'regular', 'persistent', now + 1),
+      materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1));
+    assert.deepEqual(payload(native), payload(reference));
+  } finally {
+    if (previousBackend === undefined) delete process.env.RUST_API_BIN;
+    else process.env.RUST_API_BIN = previousBackend;
+    native?.close();
+    reference.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });
