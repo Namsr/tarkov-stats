@@ -120,6 +120,15 @@ jobs:
           tests/axis-match-submission.test.mjs tests/axis-submission-storage.test.mjs
           tests/axis-discord-submission.test.mjs tests/axis-ocr-context.test.mjs
           tests/client-axis-league.test.mjs tests/auth-session.test.mjs
+      - name: Run the affected Seasonal profile tests
+        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.seasonal_profile == 'true'
+        run: >-
+          node --experimental-strip-types --experimental-sqlite --test
+          tests/seasonal-upstream.test.mjs tests/seasonal-profile-service.test.ts
+          tests/player-profile-data.test.ts tests/seasonal-profile-sync.test.mjs
+          tests/seasonal-helper-core.test.ts tests/seasonal-storage.test.ts
+          tests/seasonal-routes.test.mjs tests/operator-seasonal-json-body.test.mjs
+          tests/progression-population-snapshot.test.ts
       - name: Run the affected startup, operations and CI selector tests
         if: steps.scope.outputs.full != 'true' && steps.scope.outputs.ops == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/background-isolation.test.mjs tests/deploy-wrapper.test.mjs tests/worker-supervisor.test.mjs tests/runtime-health.test.mjs tests/test-registry.test.mjs tests/profile-challenge.test.mjs
