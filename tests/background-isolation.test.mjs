@@ -53,6 +53,24 @@ test("CI scopes AXIS seasons with shared store callers and composes mixed change
   }
 });
 
+test("CI scopes Seasonal parser changes without skipping the runtime image", () => {
+  const paths = ["lib/seasonal-upstream.ts", "tests/seasonal-profile-service.test.ts", "tests/seasonal-upstream.test.mjs"];
+  for (const event of ["pull_request", "push"]) {
+    for (const changed of [...paths.map(path => [path]), paths]) {
+      const scope = selectCiScope(changed, event);
+      assert.equal(scope.seasonal_profile, true);
+      assert.equal(scope.image, true);
+      for (const key of ["full", "benchmarks", "arena_browser", "persistent_benchmark", "runtime_contract"]) {
+        assert.equal(scope[key], false, key);
+      }
+    }
+    const mixed = selectCiScope([...paths, "ops/Caddyfile"], event);
+    for (const key of ["seasonal_profile", "image", "proxy", "arena_browser"]) assert.equal(mixed[key], true, key);
+    assert.equal(mixed.full, false);
+    assert.equal(selectCiScope([...paths, "app/api/player/profile/route.ts"], event).full, true);
+  }
+});
+
 test("CI runs the timeline image and its HTTP tests without unrelated benchmarks", () => {
   const paths = ["app/api/progression/timeline/route.ts", "lib/compressed-json-response.ts",
     "tests/compressed-json-response.test.ts", "tests/progression-timeline.test.ts",
