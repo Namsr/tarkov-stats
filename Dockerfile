@@ -1,13 +1,15 @@
 # syntax=docker/dockerfile:1
 
 # Native pilot is a separate process; the runtime contains no Rust toolchain.
-FROM rust:1.98.1-alpine AS rust-builder
+FROM rust:1.98.1-alpine AS rust-build-base
 RUN apk add --no-cache musl-dev
+
+FROM rust-build-base AS rust-builder
 WORKDIR /build
 COPY rust/cohort-worker/ ./
 RUN cargo build --release --locked
 
-FROM rust-builder AS rust-ui-builder
+FROM rust-build-base AS rust-ui-builder
 ARG TARGETARCH
 RUN rustup target add wasm32-unknown-unknown
 WORKDIR /native
@@ -26,7 +28,7 @@ RUN set -eu; case "$TARGETARCH" in \
     "/tmp/$name/wasm-bindgen" rust/ui/target/wasm32-unknown-unknown/release/tarkov_ui.wasm \
       --target web --no-typescript --out-name tarkov_ui --out-dir /native/wasm
 
-FROM rust-builder AS rust-api-builder
+FROM rust-build-base AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
 COPY rust/ui/ ./rust/ui/
