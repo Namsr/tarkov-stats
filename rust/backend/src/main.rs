@@ -44,6 +44,27 @@ fn main() {
     {
         std::process::exit(progression_aggregates::run_cli());
     }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-progression-population"))
+    {
+        match progression_timeline::population::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("Rust progression population failed: {error}");
+                let code = match error.downcast_ref::<rusqlite::Error>() {
+                    Some(rusqlite::Error::SqliteFailure(error, _)) => {
+                        match error.extended_code & 255 {
+                            code @ (5 | 6) => code,
+                            _ => 1,
+                        }
+                    }
+                    _ => 1,
+                };
+                std::process::exit(code);
+            }
+        }
+        return;
+    }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
