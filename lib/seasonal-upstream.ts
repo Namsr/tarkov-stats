@@ -237,8 +237,8 @@ function parseCounters(profile: UnknownRecord): { counters: SeasonalCounters; pv
     pmcDeaths: exactPmcDeaths ?? 0,
     pmcKills: counterValue(pmc, "Kills"),
     killedPmc: exactPmcKilledPmc ?? 0,
+    pmcKilledPmc: exactPmcKilledPmc,
   };
-  Object.defineProperty(counters, "pmcKilledPmc", { value: exactPmcKilledPmc, enumerable: false });
   return {
     counters,
     pvpStatsVersion: exactPmcRaids !== null && exactPmcDeaths !== null && exactPmcKilledPmc !== null ? 1 : 0,
@@ -546,13 +546,10 @@ export function parseSeasonalProfile(
     lastAccessAt,
     lifetimePvpHours,
     counters,
+    pvpStatsVersion,
     staticSignals: parseStaticSignals(extracted.profile),
   };
   Object.defineProperty(result, "leaderboardActivityAt", { value: leaderboardActivityAt, enumerable: false });
-  Object.defineProperty(result, "pvpStatsVersion", {
-    value: pvpStatsVersion,
-    enumerable: false,
-  });
   Object.defineProperty(result, "pvpStatsParserVersion", { value: 1, enumerable: false });
   // Keep the legacy validator's enumerable payload stable for existing callers;
   // the richer portrait is still available to the storage boundary.
