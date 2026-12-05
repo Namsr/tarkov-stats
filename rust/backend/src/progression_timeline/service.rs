@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     env,
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, Semaphore};
@@ -35,6 +35,7 @@ struct App {
     timeline_db: Arc<Mutex<Option<Connection>>>,
     pending: Arc<Semaphore>,
     brotli: Arc<Semaphore>,
+    brotli_cache: Arc<SyncMutex<encoding::BrotliCache>>,
 }
 
 pub fn router(config: Config, cache: Cache) -> Router {
@@ -58,6 +59,7 @@ pub fn router(config: Config, cache: Cache) -> Router {
             timeline_db: Arc::new(Mutex::new(None)),
             pending: Arc::new(Semaphore::new(32)),
             brotli: Arc::new(Semaphore::new(2)),
+            brotli_cache: Arc::default(),
         })
 }
 
@@ -179,12 +181,7 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-async fn response(
-    mut loaded: Loaded,
-    compact: bool,
-    headers: &HeaderMap,
-    brotli: Arc<Semaphore>,
-) -> Response {
+async fn response(mut loaded: Loaded, compact: bool, headers: &HeaderMap, app: &App) -> Response {
     let timeline = loaded
         .value
         .get_mut("timeline")
@@ -194,11 +191,24 @@ async fn response(
     } else {
         timeline.take()
     };
-    let bytes = encoding::json_bytes(&body);
-    let (bytes, compressed) =
-        if bytes.len() >= encoding::MIN_BYTES && encoding::prefers_brotli(headers) {
-            let permit = brotli.acquire_owned().await.expect("open Brotli queue");
-            let bytes = Arc::new(bytes);
+    let bytes = Bytes::from(encoding::json_bytes(&body));
+    let (bytes, compressed) = if bytes.len() >= encoding::MIN_BYTES
+        && encoding::prefers_brotli(headers)
+    {
+        let reuse =
+            loaded.cache == "hit" && !loaded.stale && bytes.len() <= encoding::MAX_REUSABLE_BYTES;
+        let cached = reuse
+            .then(|| app.brotli_cache.lock().unwrap().get(&bytes))
+            .flatten();
+        if let Some(output) = cached {
+            (output, true)
+        } else {
+            let permit = app
+                .brotli
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("open Brotli queue");
             let input = bytes.clone();
             let output = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -206,12 +216,22 @@ async fn response(
             })
             .await;
             match output {
-                Ok(Ok(output)) => (output, true),
-                _ => (Arc::unwrap_or_clone(bytes), false),
+                Ok(Ok(output)) => {
+                    let output = Bytes::from(output.into_boxed_slice());
+                    if reuse {
+                        app.brotli_cache
+                            .lock()
+                            .unwrap()
+                            .insert(&bytes, output.clone());
+                    }
+                    (output, true)
+                }
+                _ => (bytes, false),
             }
-        } else {
-            (bytes, false)
-        };
+        }
+    } else {
+        (bytes, false)
+    };
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
@@ -286,7 +306,7 @@ async fn get_timeline(
             )
             .await;
         match loaded {
-            Ok(loaded) => return response(loaded, request.home, &headers, app.brotli).await,
+            Ok(loaded) => return response(loaded, request.home, &headers, &app).await,
             Err(failure) => match failure.reason {
                 "timeline_revision" => continue,
                 "timeline_not_found" => {
