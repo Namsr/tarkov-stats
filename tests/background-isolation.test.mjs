@@ -150,7 +150,7 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
   assert.match(workflow, /else\s+node scripts\/ci-scope\.mjs/);
-  assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+run: npm test/);
+  assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+env:\s+RUST_PROGRESSION_POPULATION_PARITY: "1"\s+run: npm test/);
   assert.match(workflow, /home_counter == 'true'\s+run: node .*tests\/public-index-coverage\.test\.ts tests\/home-showcase-mode\.test\.mjs/);
   assert.match(workflow, /ops == 'true'\s+run: node .*tests\/background-isolation\.test\.mjs tests\/deploy-wrapper\.test\.mjs/);
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
@@ -363,24 +363,34 @@ test("daily refresh remains sequential and tries progression and achievement tem
     }
 `;
     const succeeds = mock.replace("return 9", "return 0");
-    for (const [name, setup, expected, enabled] of [
-      ["average-failure", mock, 1, undefined],
-      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, undefined],
-      ["success-default", succeeds, 0, undefined],
-      ["success-rust", succeeds, 0, "true"],
+    const aggregateFlag = "RUST_PROGRESSION_AGGREGATES_ENABLED";
+    const writerFlag = "RUST_PROGRESSION_POPULATION_WRITER_ENABLED";
+    for (const [name, setup, expected, flags] of [
+      ["average-failure", mock, 1, {}],
+      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, {}],
+      ["success-default", succeeds, 0, {}],
+      ["success-rust-aggregates", succeeds, 0, { [aggregateFlag]: "true" }],
+      ["success-rust-writer", succeeds, 0, { [writerFlag]: "true" }],
+      ["success-both-rust", succeeds, 0, { [aggregateFlag]: "true", [writerFlag]: "true" }],
     ]) {
       const file = join(dir, `${name}.sh`);
       await writeFile(file, setup + source.replaceAll("/usr/local/sbin/tarkovstats-run-background", "runner"));
       const env = { ...process.env };
-      if (enabled === undefined) delete env.RUST_PROGRESSION_AGGREGATES_ENABLED;
-      else env.RUST_PROGRESSION_AGGREGATES_ENABLED = enabled;
+      for (const flag of [aggregateFlag, writerFlag]) delete env[flag];
+      Object.assign(env, flags);
       const result = spawnSync(shell, [file], { env, encoding: "utf8", timeout: 10_000 });
       assert.ifError(result.error);
       assert.equal(result.status, expected, result.stderr);
       const lines = result.stdout.trim().split(/\r?\n/);
       assert.deepEqual(lines.map(line => line.split(":")[0]), ["average", "progression", "tempo"]);
-      assert.match(lines[1], new RegExp("(^| )-e RUST_PROGRESSION_AGGREGATES_ENABLED=" + (enabled ?? "false") + "( |$)"));
-      for (const line of [lines[0], lines[2]]) assert.doesNotMatch(line, /RUST_PROGRESSION_AGGREGATES_ENABLED/);
+      const serviceSeparator = lines[1].indexOf(" worker ");
+      assert.ok(serviceSeparator > 0, "progression runner must select the worker service");
+      const composeOptions = lines[1].slice(0, serviceSeparator);
+      for (const flag of [aggregateFlag, writerFlag]) {
+        assert.match(composeOptions, new RegExp(`(^| )-e ${flag}=${flags[flag] ?? "false"}( |$)`));
+        assert.ok(!lines[1].slice(serviceSeparator).includes(flag), "flags must stay out of Node's arguments");
+        for (const line of [lines[0], lines[2]]) assert.ok(!line.includes(flag));
+      }
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
