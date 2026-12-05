@@ -5,37 +5,38 @@ import { useEffect, useState } from "react";
 import { useI18n } from "@/lib/i18n/context";
 import type { GameMode } from "@/types/seasonal";
 
-export default function ProfilePortrait({ aid, mode, cycleId, nickname }: {
+export default function ProfilePortrait({ aid, mode, cycleId, nickname, archived = false }: {
   aid: number;
   mode: GameMode;
   cycleId?: string;
   nickname: string;
+  archived?: boolean;
 }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (status !== "error" || attempt >= 2) return;
+    if (archived || status !== "error" || attempt >= 2) return;
     const timer = setTimeout(() => {
       setAttempt((value) => value + 1);
       setStatus("loading");
     }, 30_000 * 2 ** attempt);
     return () => clearTimeout(timer);
-  }, [status, attempt]);
+  }, [archived, status, attempt]);
   const params = new URLSearchParams({ aid: String(aid), mode });
   if (mode === "seasonal" && cycleId) params.set("cycle", cycleId);
 
   return (
     <div className="profile-portrait" role="img" aria-label={t(
-      status === "error" ? "profile.portraitUnavailable" : "profile.portrait", { nickname },
+      archived || status === "error" ? "profile.portraitUnavailable" : "profile.portrait", { nickname },
     )}>
-      {status !== "loaded" && (
+      {(archived || status !== "loaded") && (
         <svg className="profile-portrait__placeholder" viewBox="0 0 100 100" aria-hidden="true">
           <circle cx="50" cy="36" r="18" fill="currentColor" />
           <path d="M16 100V88c0-22 15-34 34-34s34 12 34 34v12Z" fill="currentColor" />
         </svg>
       )}
-      {status !== "error" && (
+      {!archived && status !== "error" && (
         <Image
           key={attempt}
           className="profile-portrait__image"

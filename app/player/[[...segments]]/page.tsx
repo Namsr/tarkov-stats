@@ -5,7 +5,9 @@ import RegularPlayer from "@/components/RegularPlayer";
 import ModeUnavailable from "@/components/ModeUnavailable";
 import { ProfileShellLoading } from "@/components/ProfileShell";
 import SeasonalPlayer from "@/components/SeasonalPlayer";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { configuredPublicCycles, resolvePublicSeason } from "@/lib/seasonal/public-cycles";
+import { getSeasonalStore } from "@/lib/seasonal/storage";
+import { presentSeasons } from "@/lib/seasonal/presentation";
 import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
 import { parsePlayerId } from "@/lib/player-id";
@@ -16,19 +18,6 @@ import { regularProfileOverview } from "@/lib/regular-profile-overview";
 interface Props {
   params: Promise<{ segments?: string[] }>;
   searchParams: Promise<{ cycle?: string | string[]; radarDemo?: string | string[] }>;
-}
-
-function SeasonalPlayerRoute({ aid, cycleId }: { aid: number; cycleId: string }) {
-  // Level bands are presentation metadata. Keep the remote reference fetch
-  // out of the mode-switch critical path; this versioned table is also the
-  // parser's validated fallback.
-  return (
-    <SeasonalPlayer
-      aid={aid}
-      cycleId={cycleId}
-      levelBands={cumulativeLevelBands(PLAYER_LEVELS_V2026_07_22)}
-    />
-  );
 }
 
 export default async function CanonicalPlayerPage({ params, searchParams }: Props) {
@@ -56,14 +45,31 @@ export default async function CanonicalPlayerPage({ params, searchParams }: Prop
       />
     );
   }
-  const requestedCycle = Array.isArray(query.cycle) ? null : query.cycle;
-  const cycle = loadSeasonalCycleConfig();
-  if (!isSeasonalRolloutReady() || !cycle || (requestedCycle && requestedCycle !== cycle.cycleId)) {
-    return <ModeUnavailable seasonal />;
-  }
+  const configuration = configuredPublicCycles();
+  if (!configuration || Array.isArray(query.cycle)) return <ModeUnavailable seasonal />;
+  const { current, now } = configuration;
+  const store = await getSeasonalStore();
+  const previous = await store?.listPlayerCycles(parsedAid, Math.min(current.startsAt, now)) ?? [];
+  const publicCurrent = await resolvePublicSeason(current.cycleId, configuration);
+  const currentProfile = !query.cycle && previous.length > 0 && publicCurrent
+    ? await store?.getProfile({ mode: "seasonal", cycleId: current.cycleId, aid: parsedAid })
+    : null;
+  const selected = query.cycle ?? (currentProfile ? current.cycleId : previous[0]?.cycleId ?? current.cycleId);
+  const season = selected === current.cycleId
+    ? publicCurrent
+    : previous.some((cycle) => cycle.cycleId === selected) ? await resolvePublicSeason(selected, configuration) : null;
+  if (!season) return <ModeUnavailable seasonal />;
+  const seasons = publicCurrent ? [current, ...previous] : previous;
   return (
     <Suspense fallback={<ProfileShellLoading mode="seasonal" aid={parsedAid} />}>
-      <SeasonalPlayerRoute key={`seasonal:${parsedAid}:${cycle.cycleId}`} aid={parsedAid} cycleId={cycle.cycleId} />
+      <SeasonalPlayer
+        key={`seasonal:${parsedAid}:${selected}`}
+        aid={parsedAid}
+        cycleId={selected}
+        seasons={presentSeasons(seasons)}
+        liveCycleId={configuration.live ? current.cycleId : null}
+        levelBands={cumulativeLevelBands(PLAYER_LEVELS_V2026_07_22)}
+      />
     </Suspense>
   );
 }

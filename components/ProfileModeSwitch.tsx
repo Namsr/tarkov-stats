@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useI18n } from "@/lib/i18n/context";
 import { handleActiveLinkClick, isPrimaryClick } from "@/lib/active-link";
 import { useNativeRoutes } from "@/lib/native-routes-context";
@@ -23,12 +23,16 @@ export default function ProfileModeSwitch({
   aid,
   seasonalCycleId,
   onBeforeNavigate,
+  archived = false,
+  seasonPicker,
 }: {
   current: GameMode;
   page: "average" | "player";
   aid?: number;
   seasonalCycleId?: string;
   onBeforeNavigate?: (mode: GameMode) => void;
+  archived?: boolean;
+  seasonPicker?: ReactNode;
 }) {
   const { t } = useI18n();
   const { arena: nativeArena } = useNativeRoutes();
@@ -55,8 +59,8 @@ export default function ProfileModeSwitch({
   }, []);
 
   useEffect(() => {
-    if (activeSeasonalCycleId) latestSeasonalCycleId = activeSeasonalCycleId;
-  }, [activeSeasonalCycleId]);
+    if (!archived && activeSeasonalCycleId) latestSeasonalCycleId = activeSeasonalCycleId;
+  }, [activeSeasonalCycleId, archived]);
 
   useEffect(() => {
     const syncHash = () => setCurrentHash(window.location.hash);
@@ -79,13 +83,9 @@ export default function ProfileModeSwitch({
     const params = new URLSearchParams(searchParams.toString());
     if (mode === "seasonal") {
       params.delete("cycle");
-      const cycleId = seasonalCycleForNavigation(
-        current,
-        seasonalCycleId,
-        latestSeasonalCycleId,
-        searchParams.get("cycle"),
-      );
-      if (cycleId) params.set("cycle", cycleId);
+      if (current === "seasonal" && activeSeasonalCycleId && searchParams.has("cycle")) {
+        params.set("cycle", activeSeasonalCycleId);
+      }
     } else {
       params.delete("cycle");
     }
@@ -135,7 +135,7 @@ export default function ProfileModeSwitch({
   }
 
   return (
-    <nav className="mode-switch" aria-label={t("mode.selectorAria")}>
+    <nav className={seasonPicker ? "mode-switch mode-switch--with-season" : "mode-switch"} aria-label={t("mode.selectorAria")}>
       {GAME_MODES.map((mode) => {
         const href = profileHref(mode);
         const pending = pendingNavigation?.mode === mode &&
@@ -165,13 +165,16 @@ export default function ProfileModeSwitch({
           },
         };
         const label = t("fav.mode." + mode);
-        return documentNavigation ? (
+        const link = documentNavigation ? (
           <a key={mode} {...linkProps}>{label}</a>
         ) : (
           <Link key={mode} {...linkProps} prefetch scroll={false} onNavigate={onNavigate}>
             {label}
           </Link>
         );
+        return mode === "seasonal" && seasonPicker
+          ? <div key={mode} className="profile-season-mode">{link}{seasonPicker}</div>
+          : link;
       })}
     </nav>
   );

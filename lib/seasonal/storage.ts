@@ -1154,11 +1154,25 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
   initializeSeasonalSchema(db);
   const identityWhere = "mode = ? AND cycle_id = ? AND aid = ?";
   return retrySqliteStore<SeasonalStore>({
+    async listPlayerCycles(aid, before) {
+      return db.prepare(`SELECT c.cycle_id, c.starts_at, c.ends_at FROM season_cycles c
+        JOIN player_profiles p ON p.mode = c.mode AND p.cycle_id = c.cycle_id
+        WHERE c.mode = 'seasonal' AND c.enabled = 1 AND c.starts_at < ? AND p.aid = ?
+        ORDER BY c.starts_at DESC, c.cycle_id DESC`).all(before, aid)
+        .map((row: { cycle_id: string; starts_at: number; ends_at: number | null }) => ({
+          cycleId: row.cycle_id, startsAt: row.starts_at, endsAt: row.ends_at,
+        }));
+    },
     async getCycle(cycleId) {
-      const row = db.prepare("SELECT * FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?").get(cycleId) as Record<string, unknown> | undefined;
+      const row = db.prepare(`SELECT c.*, (
+        SELECT MIN(next.starts_at) FROM season_cycles next
+        WHERE next.mode = c.mode AND next.enabled = 1 AND next.starts_at > c.starts_at
+      ) AS next_start FROM season_cycles c WHERE c.mode = 'seasonal' AND c.cycle_id = ?`)
+        .get(cycleId) as Record<string, unknown> | undefined;
       return row ? {
         mode: "seasonal", cycleId: String(row.cycle_id), startsAt: Number(row.starts_at),
         endsAt: row.ends_at == null ? null : Number(row.ends_at), enabled: Number(row.enabled) === 1,
+        nextStartsAt: row.next_start == null ? null : Number(row.next_start),
         upstreamContract: row.upstream_contract == null ? null : String(row.upstream_contract) as SeasonCycle["upstreamContract"],
       } : null;
     },

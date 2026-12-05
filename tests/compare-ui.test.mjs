@@ -34,7 +34,7 @@ test("average captions render both languages, both directions, equality and zero
   }
 });
 
-async function riskPollingHarness({ score = 16, responseIdentity, responseRisk, existingRisk, mode = "seasonal", withView = true } = {}) {
+async function riskPollingHarness({ score = 16, responseIdentity, responseRisk, existingRisk, mode = "seasonal", withView = true, archived = false } = {}) {
   const source = (await readFile("components/ComparePage.tsx", "utf8")).replace(/\r\n/g, "\n");
   const start = source.indexOf("  useEffect(() => {\n    const data = state.data;");
   const end = source.indexOf("  const refresh = useCallback", start);
@@ -47,7 +47,7 @@ async function riskPollingHarness({ score = 16, responseIdentity, responseRisk, 
   let current = { aid, scopeKey, data: { profile: {}, payload } };
   const state = current, generation = { current: 1 }, timers = [], requests = [];
   let cleanup;
-  const run = new Function("useEffect", "state", "scope", "scopeKey", "aid", "requestGeneration", "record", "comparisonDossier", "storedProfile", "setState", "fetch", "setTimeout", "clearTimeout", compiled);
+  const run = new Function("useEffect", "state", "scope", "scopeKey", "aid", "requestGeneration", "record", "comparisonDossier", "storedProfile", "setState", "fetch", "setTimeout", "clearTimeout", "archived", compiled);
   run(callback => { cleanup = callback(); }, state, scope, scopeKey, aid, generation,
     value => value && typeof value === "object" ? value : null,
     (_, __, body) => ({ risk: body.viewModel?.risk ?? body.risk }),
@@ -59,7 +59,7 @@ async function riskPollingHarness({ score = 16, responseIdentity, responseRisk, 
         : responseRisk ?? (mode === "arena" ? { aid, score, overall: { score }, version: { upstream: 100 } } : { score }) }) };
     },
     callback => { timers.push(callback); return callback; },
-    timer => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); });
+    timer => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); }, archived);
   return { requests, generation, state: () => current, cleanup: () => cleanup?.(),
     tick: async () => { timers.shift()?.(); await new Promise(setImmediate); } };
 }
@@ -231,14 +231,14 @@ test("compare resolves one server-pinned scope and keeps both selections across 
     readFile("lib/comparison-adapter.ts", "utf8"),
   ]);
 
-  assert.match(page, /<ComparePage seasonalCycleId=\{seasonalCycleId\} \/>/);
+  assert.match(page, /<ComparePage seasonalCycleId=\{seasonalCycleId\} archivedCycleId=/);
   assert.match(adapter, /comparisonScopeFromSearchParams/);
   assert.match(adapter, /comparisonProfileRequestUrl/);
   assert.match(adapter, /comparisonCohortRequestUrl/);
-  assert.match(source, /comparisonScopeFromSearchParams\(searchParams, seasonalCycleId \?\? null\)/);
+  assert.match(source, /comparisonScopeFromSearchParams\(searchParams, \(archived \? archivedCycleId : seasonalCycleId\) \?\? null\)/);
   assert.match(source, /const scopeKey = scope \? `\$\{scope\.mode\}:\$\{scope\.cycleId\}:\$\{scope\.arenaMode\}` : ""/);
   assert.match(source, /<SegmentedRadio[\s\S]*name="compare-mode"/);
-  assert.match(source, /const modeOptions = GAME_MODES[\s\S]*\.filter\(\(mode\) => seasonalCycleId \|\| mode !== "seasonal"\)/);
+  assert.match(source, /const modeOptions = GAME_MODES[\s\S]*\.filter\(\(mode\) => seasonalCycleId \|\| archived \|\| mode !== "seasonal"\)/);
   assert.match(source, /params\.set\("mode", mode\)/);
   assert.match(source, /params\.set\(slot === "primary" \? "aid" : "vs", String\(aid\)\)/);
   assert.doesNotMatch(source, /params\.delete\("aid"\)|params\.delete\("vs"\)/);
@@ -260,7 +260,7 @@ test("seasonal comparison is fail-closed before profile or cohort endpoints", as
 test("seasonal stays hidden as an option without a pinned cycle while direct URLs remain fail-closed", async () => {
   const source = await readFile("components/ComparePage.tsx", "utf8");
 
-  assert.match(source, /const modeOptions = GAME_MODES\s*\.filter\(\(mode\) => seasonalCycleId \|\| mode !== "seasonal"\)/);
+  assert.match(source, /const modeOptions = GAME_MODES\s*\.filter\(\(mode\) => seasonalCycleId \|\| archived \|\| mode !== "seasonal"\)/);
   assert.match(source, /options=\{modeOptions\}/);
   assert.match(source, /const visibleMode: GameMode = GAME_MODES\.includes\(rawMode as GameMode\)/);
   assert.match(source, /value=\{scope\?\.mode \?\? visibleMode\}/);
@@ -333,8 +333,8 @@ test("each profile refresh reloads its own cohort for the new revision", async (
   assert.match(source, /revision\.current = \{ scopeKey, aid, value: nextRevision \}/);
   assert.match(source, /const currentRevision = revision\.current\?\.scopeKey === scopeKey && revision\.current\.aid === aid/);
   assert.match(source, /loadAverageJson<unknown>\(cohortRevisionRequestUrl\(scope, aid, nextRevision\), \{\s*signal: controller\.signal, forceRefresh: true, retryUnavailable: true, onUpdate: apply,/);
-  assert.match(source, /const primary = useComparisonProfile\(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController\.reload\)/);
-  assert.match(source, /const secondary = useComparisonProfile\(profileScope, profileScopeKey, secondaryAid, activeModeLabel, t, secondaryCohortController\.reload\)/);
+  assert.match(source, /const primary = useComparisonProfile\(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController\.reload, archived\)/);
+  assert.match(source, /const secondary = useComparisonProfile\(profileScope, profileScopeKey, secondaryAid, activeModeLabel, t, secondaryCohortController\.reload, archived\)/);
   assert.match(source, /if \(active\(\)\) await onRefreshedRef\.current\?\.\(next\)/);
 });
 

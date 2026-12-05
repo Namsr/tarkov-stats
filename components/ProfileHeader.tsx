@@ -23,6 +23,8 @@ export default function ProfileHeader({
   children,
   portrait,
   hideLeaderboardRank = false,
+  archived = false,
+  seasonPicker,
 }: {
   aid: number;
   mode: GameMode;
@@ -39,6 +41,8 @@ export default function ProfileHeader({
   children: ReactNode;
   portrait?: ReactNode;
   hideLeaderboardRank?: boolean;
+  archived?: boolean;
+  seasonPicker?: ReactNode;
 }) {
   const leaderboardMode = mode === "seasonal" ? "pvp-season" : mode;
   return (
@@ -52,6 +56,7 @@ export default function ProfileHeader({
               mode={mode}
               cycleId={seasonalCycleId}
               nickname={title}
+              archived={archived}
             />
           ))}
           <div className="profile-header__identity">
@@ -62,7 +67,7 @@ export default function ProfileHeader({
                   <h1 className="page-title break-words">{title}</h1>
                   <ProfilePrestige level={prestige} />
                 </div>
-                {!hideLeaderboardRank && <LeaderboardRankLink
+                {!archived && !hideLeaderboardRank && <LeaderboardRankLink
                   aid={aid}
                   mode={leaderboardMode}
                   arenaMode={leaderboardArenaMode}
@@ -83,7 +88,7 @@ export default function ProfileHeader({
       </div>
       <div className="profile-header__bar">
         <div className="profile-header__mode">
-          <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={seasonalCycleId} />
+          <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={seasonalCycleId} archived={archived} seasonPicker={seasonPicker} />
         </div>
         {activity}
       </div>

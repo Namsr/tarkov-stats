@@ -6,7 +6,7 @@ import {
   parseDimension,
 } from "@/lib/db";
 import { createRequestTiming } from "@/lib/observability/request-timing";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { querySeasonalComparisonCohort } from "@/lib/seasonal/comparison-cohort";
 import { normalizeCycleId } from "@/types/seasonal";
 import { parsePlayerId } from "@/lib/player-id";
@@ -37,17 +37,16 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ identity, error: "Invalid comparison parameters" }, { status: 400 });
   }
 
-  const cycle = loadSeasonalCycleConfig();
-  if (!isSeasonalRolloutReady() || !cycle || cycle.cycleId !== cycleId || !cycle.enabled) {
-    timing.finish({ operation: "average_cohort", mode: "seasonal", outcome: "unavailable", status: 404 });
-    return NextResponse.json({
-      identity,
-      code: "cycle_unavailable",
-      error: "Seasonal cycle is unavailable",
-    }, { status: 404, headers: { "Cache-Control": "no-store" } });
-  }
-
   try {
+    const season = await resolvePublicSeason(cycleId);
+    if (!season || (season.archiveAt === null && request.nextUrl.pathname.endsWith("/archive"))) {
+      timing.finish({ operation: "average_cohort", mode: "seasonal", outcome: "unavailable", status: 404 });
+      return NextResponse.json({
+        identity,
+        code: "cycle_unavailable",
+        error: "Seasonal cycle is unavailable",
+      }, { status: 404, headers: { "Cache-Control": "no-store" } });
+    }
     const cohortStarted = timing.now();
     const lookup = await querySeasonalComparisonCohort({
       aid,
@@ -55,6 +54,7 @@ export async function GET(request: NextRequest) {
       dimension,
       statistic,
       period,
+      now: season.archiveAt ?? undefined,
       revision: /^[a-zA-Z0-9-]{1,64}$/.test(request.nextUrl.searchParams.get("revision") ?? "")
         ? request.nextUrl.searchParams.get("revision")! : undefined,
     });

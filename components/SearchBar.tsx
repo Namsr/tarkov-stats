@@ -81,7 +81,7 @@ export default function SearchBar({ autoFocus = false, landing = false, onSelect
 
   function profileHref(aid: number, profile: PlayerSearchProfileResult): string {
     const base = `/player/${appRouteMode(profile.mode)}/${aid}`;
-    return profile.mode === "seasonal"
+    return fixedMode && profile.mode === "seasonal"
       ? `${base}?cycle=${encodeURIComponent(profile.cycleId)}`
       : base;
   }

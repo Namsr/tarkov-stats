@@ -130,6 +130,7 @@ function useComparisonProfile(
   modeLabel: string,
   t: Translate,
   onRefreshed?: (profile: StoredProfile) => Promise<void> | void,
+  archived = false,
 ) {
   const [state, setState] = useState<ProfileLoadState>(() => ({
     scopeKey,
@@ -200,7 +201,7 @@ function useComparisonProfile(
 
   useEffect(() => {
     const data = state.data;
-    if (!scope || aid === null || !data || state.scopeKey !== scopeKey || state.aid !== aid
+    if (archived || !scope || aid === null || !data || state.scopeKey !== scopeKey || state.aid !== aid
       || (scope.mode === "arena" ? record(data.payload)?.risk : comparisonDossier(scope, aid, data.payload)?.risk)) return;
     const controller = new AbortController();
     const generation = requestGeneration.current;
@@ -238,7 +239,7 @@ function useComparisonProfile(
       }
     })();
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [aid, scope, scopeKey, state.aid, state.data, state.scopeKey]);
+  }, [aid, archived, scope, scopeKey, state.aid, state.data, state.scopeKey]);
 
   const refresh = useCallback(async (): Promise<RefreshCheckResult> => {
     if (!scope || aid === null) throw new Error(t("compare.profileLoadError", { mode: modeLabel }));
@@ -279,7 +280,7 @@ function useComparisonProfile(
   return { state, refresh };
 }
 
-function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, aid: number | null, t: Translate) {
+function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, aid: number | null, t: Translate, archived: boolean) {
   const [state, setState] = useState<CohortLoadState>(() => ({
     scopeKey,
     aid,
@@ -316,7 +317,9 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
     const currentRevision = revision.current?.scopeKey === scopeKey && revision.current.aid === aid
       ? revision.current.value
       : null;
-    const requestUrl = currentRevision
+    const requestUrl = archived
+      ? comparisonCohortRequestUrl(scope, aid).replace("/api/seasonal/cohort?", "/api/seasonal/cohort/archive?")
+      : currentRevision
       ? cohortRevisionRequestUrl(scope, aid, currentRevision)
       : comparisonCohortRequestUrl(scope, aid);
     setState({ scopeKey, aid, data: null, loading: true, error: "" });
@@ -341,7 +344,7 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
       activeController.current = null;
       controller.abort();
     };
-  }, [aid, scope, scopeKey, t]);
+  }, [aid, archived, scope, scopeKey, t]);
 
   const reload = useCallback(async (profile: StoredProfile) => {
     if (!scope || aid === null) return;
@@ -375,7 +378,10 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
   return { state, reload };
 }
 
-export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: string | null }) {
+export default function ComparePage({ seasonalCycleId, archivedCycleId }: {
+  seasonalCycleId?: string | null;
+  archivedCycleId?: string | null;
+}) {
   const { t, lang } = useI18n();
   const { favorites, authStatus, loading: favoritesLoading } = useFavorites();
   const frameRef = useRef<HTMLElement>(null);
@@ -391,9 +397,10 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
   }, []);
   const router = useRouter();
   const searchParams = useSearchParams();
+  const archived = archivedCycleId != null && searchParams.get("mode") === "seasonal" && searchParams.get("cycle") === archivedCycleId;
   const resolution = useMemo(
-    () => comparisonScopeFromSearchParams(searchParams, seasonalCycleId ?? null),
-    [searchParams, seasonalCycleId],
+    () => comparisonScopeFromSearchParams(searchParams, (archived ? archivedCycleId : seasonalCycleId) ?? null),
+    [archived, archivedCycleId, searchParams, seasonalCycleId],
   );
   const scope = resolution.status === "available" ? resolution.scope : null;
   const scopeKey = scope ? `${scope.mode}:${scope.cycleId}:${scope.arenaMode}` : "";
@@ -416,7 +423,7 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     return t("fav.mode.seasonal");
   };
   const modeOptions = GAME_MODES
-    .filter((mode) => seasonalCycleId || mode !== "seasonal")
+    .filter((mode) => seasonalCycleId || archived || mode !== "seasonal")
     .map((mode) => ({ value: mode, label: modeLabel(mode) }));
   const activeModeLabel = modeLabel(scope?.mode ?? visibleMode);
   const primaryAid = parseAid(searchParams.get("aid"));
@@ -435,10 +442,10 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     }
     if (scope) saveComparisonSelection({ scope, primary: primaryAid, secondary: secondaryAid });
   }, [primaryAid, secondaryAid, scope, searchParams, seasonalCycleId]);
-  const cohortController = useComparisonCohort(scope, scopeKey, primaryAid, t);
-  const primary = useComparisonProfile(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController.reload);
-  const secondaryCohortController = useComparisonCohort(scope, scopeKey, secondaryAid, t);
-  const secondary = useComparisonProfile(profileScope, profileScopeKey, secondaryAid, activeModeLabel, t, secondaryCohortController.reload);
+  const cohortController = useComparisonCohort(scope, scopeKey, primaryAid, t, archived);
+  const primary = useComparisonProfile(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController.reload, archived);
+  const secondaryCohortController = useComparisonCohort(scope, scopeKey, secondaryAid, t, archived);
+  const secondary = useComparisonProfile(profileScope, profileScopeKey, secondaryAid, activeModeLabel, t, secondaryCohortController.reload, archived);
   const cohortState = cohortController.state;
   const primaryCurrent = primary.state.scopeKey === profileScopeKey && primary.state.aid === primaryAid ? primary.state : null;
   const secondaryCurrent = secondary.state.scopeKey === profileScopeKey && secondary.state.aid === secondaryAid ? secondary.state : null;
@@ -530,7 +537,7 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     return (
       <article className="comparison-identity" aria-busy={loading || undefined}>
         <div className="comparison-identity__person">
-          {aid !== null && <ProfilePortrait key={`${profileScopeKey}:${aid}`} aid={aid} mode={scope.mode} cycleId={scope.cycleId} nickname={name || `#${aid}`} />}
+          {aid !== null && <ProfilePortrait key={`${profileScopeKey}:${aid}`} aid={aid} mode={scope.mode} cycleId={scope.cycleId} nickname={name || `#${aid}`} archived={archived} />}
           <div className="min-w-0">
             <p className="section-kicker">{label}</p>
             <h2 className="mt-2 break-words text-xl font-bold text-[var(--foreground)]">{name || t("compare.choosePlayer")}</h2>
@@ -552,7 +559,7 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
         </div>
         {aid !== null && (
           <div className="comparison-identity__actions">
-            <RefreshButton
+            {!archived && <RefreshButton
               key={`${slot}:${profileScopeKey}:${aid}`}
               aid={aid}
               mode={scope.mode}
@@ -560,7 +567,7 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
               missing={current?.missing}
               direct
               onCheck={refresh}
-            />
+            />}
             <Link prefetch={false} href={profileHref(scope, aid)} className="ghost-button">
               {t("compare.fullProfile")}
             </Link>

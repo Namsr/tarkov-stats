@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { resolveSeasonalProfile } from "../lib/seasonal/profile-service.ts";
+import { readArchivedSeasonalProfile, resolveSeasonalProfile } from "../lib/seasonal/profile-service.ts";
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
 import { LEGACY_IDENTITY, normalizeCycleId } from "../types/seasonal.ts";
 import { loadSeasonalCycleConfig } from "../lib/seasonal/config.ts";
@@ -56,6 +56,22 @@ test("Seasonal profile fails closed without a confirmed network adapter", async 
     status: 503,
     error: "Seasonal upstream endpoint is not configured",
   });
+});
+
+test("an archive read returns the exact stored season without repairing its snapshot", async () => {
+  const identity = { mode: "seasonal", cycleId: "season-2026-01", aid: 42 };
+  const profile = { ...identity, snapshotCount: 0 };
+  const store = {
+    getProfile: async (requested) => {
+      assert.deepEqual(requested, identity);
+      return profile;
+    },
+    captureSnapshot: () => assert.fail("archive writes a snapshot"),
+  };
+  assert.deepEqual(await readArchivedSeasonalProfile(identity, async () => store), {
+    ok: true, profile, capture: { inserted: false, status: "stored" },
+  });
+  assert.equal((await readArchivedSeasonalProfile(identity, async () => ({ getProfile: async () => null }))).status, 404);
 });
 
 test("JSON collector may use a valid disabled cycle without exposing public Seasonal", async () => {
