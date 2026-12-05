@@ -1,4 +1,5 @@
 mod arena;
+mod baseline;
 mod population;
 mod seasonal;
 mod seasonal_population;
@@ -633,6 +634,23 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "baseline" => {
+                let query = baseline::Query::parse(&job.mode, &job.args)?;
+                let Ok(db) = databases.players() else {
+                    return Ok(Value::Null);
+                };
+                match baseline::compute(db, &query) {
+                    Err(rusqlite::Error::SqliteFailure(error, Some(message)))
+                        if error.extended_code == rusqlite::ffi::SQLITE_ERROR
+                            && (message.starts_with("no such table:")
+                                || message.starts_with("no such column:")) =>
+                    {
+                        // Node owns schema initialization and compatibility migrations.
+                        Ok(Value::Null)
+                    }
+                    result => result.map_err(|error| error.to_string()),
+                }
             }
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
