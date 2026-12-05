@@ -7,8 +7,8 @@ import RefreshButton, { type RefreshCheckResult } from "@/components/RefreshButt
 import { useI18n } from "@/lib/i18n/context";
 import { appRouteMode, type GameMode } from "@/types/seasonal";
 
-export default function ProfileActions({ aid, mode, cycleId, nickname }: {
-  aid: number; mode: GameMode; cycleId: string; nickname?: string;
+export default function ProfileActions({ aid, mode, cycleId, nickname, hideReport }: {
+  aid: number; mode: GameMode; cycleId: string; nickname?: string; hideReport?: boolean;
 }) {
   const { t } = useI18n();
   const [message, setMessage] = useState("");
@@ -21,7 +21,7 @@ export default function ProfileActions({ aid, mode, cycleId, nickname }: {
     } catch { setMessage(t("profile.shareFailed")); }
   }
   return <div className="profile-actions">
-    <CheaterReportButton aid={aid} mode={mode} cycle={cycleId} />
+    {!hideReport && <CheaterReportButton aid={aid} mode={mode} cycle={cycleId} />}
     <FavoriteButton aid={aid} nickname={nickname} identity={{ mode, cycleId }} iconOnly />
     <div className="profile-action">
       <button type="button" className="ghost-button profile-icon-button" aria-label={t("profile.share")} title={t("profile.share")} onClick={() => void share()}>
@@ -34,7 +34,7 @@ export default function ProfileActions({ aid, mode, cycleId, nickname }: {
 
 export function ProfileActivity({ aid, mode, updatedAt, lastPlayedAt, onCheck }: {
   aid: number; mode: GameMode; updatedAt?: number | null; lastPlayedAt?: number | null;
-  onCheck: () => Promise<RefreshCheckResult>;
+  onCheck?: () => Promise<RefreshCheckResult>;
 }) {
   const { t, lang } = useI18n();
   const formatter = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Moscow" });
@@ -44,6 +44,6 @@ export function ProfileActivity({ aid, mode, updatedAt, lastPlayedAt, onCheck }:
         typeof value === "number" && Number.isFinite(value) && value > 0
           ? <time key={key} dateTime={new Date(value).toISOString()}>{t(String(key), { date: formatter.format(value) })}</time> : null)}
     </div>
-    <RefreshButton key={`${mode}:${aid}`} aid={aid} mode={mode} updatedAt={updatedAt} onCheck={onCheck} />
+    {onCheck && <RefreshButton key={`${mode}:${aid}`} aid={aid} mode={mode} updatedAt={updatedAt} onCheck={onCheck} />}
   </div>;
 }

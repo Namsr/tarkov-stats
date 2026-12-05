@@ -378,7 +378,7 @@ test("a language switch does not re-request the profile or discard a refresh", a
   // never read. `refreshProfile` keeps its own generation check, so the callback here
   // only needs the plain `t` to stay a useCallback.
   assert.doesNotMatch(seasonal, /\}, \[aid, cycleId, lang, profileRequestUrl, t\]\);/);
-  assert.match(seasonal, /\}, \[aid, cycleId, profileRequestUrl\]\);/);
+  assert.match(seasonal, /\}, \[aid, archived, cycleId, profileRequestUrl\]\);/);
   assert.match(seasonal, /const translate = useRef\(t\);/);
   assert.match(seasonal, /useEffect\(\(\) => \{\s*\n\s*translate\.current = t;\s*\n\s*\}, \[t\]\);/);
   assert.equal((seasonal.match(/translate\.current\("seasonal\.profileUnavailable"\)/g) ?? []).length, 3);
@@ -411,7 +411,7 @@ test("a language switch does not re-request the profile or discard a refresh", a
   // was the remaining half of the report: every EN/RU toggle re-ran a fetch that
   // the route answers with `max-age=60`, so it was a cached re-parse at best.
   assert.doesNotMatch(radar, /\}, \[aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic, t\]\);/);
-  assert.match(radar, /\}, \[aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic\]\);/);
+  assert.match(radar, /\}, \[aid, archived, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic\]\);/);
   // The favorite effect answered from the 5-minute response cache, so no request
   // went out — but it blanks the loaded favorite and flips favoriteLoading on
   // first, which is what made the comparison card flash "loading" on a toggle.
@@ -708,7 +708,7 @@ test("profile mode switch stays below profile actions and is available before pr
   assert.match(shell, /seasonalCycleId=\{mode === "seasonal" \? cycleId : undefined\}/);
   assert.match(header, /seasonalCycleId=\{seasonalCycleId\}/);
   assert.match(modes, /const activeSeasonalCycleId = seasonalCycleForNavigation\(current, seasonalCycleId, null, null\)/);
-  assert.match(modes, /if \(activeSeasonalCycleId\) latestSeasonalCycleId = activeSeasonalCycleId/);
+  assert.match(modes, /if \(!archived && activeSeasonalCycleId\) latestSeasonalCycleId = activeSeasonalCycleId/);
   assert.match(modes, /if \(mode === "seasonal"\) \{\s*params\.delete\("cycle"\)/);
   assert.match(modes, /seasonalCycleForNavigation\([\s\S]*latestSeasonalCycleId,[\s\S]*searchParams\.get\("cycle"\)/);
   assert.doesNotMatch(shell, /seasonalCycleId=\{cycleId\}/);
@@ -794,9 +794,9 @@ test("profile mode switching is available during loading and capture is post-res
   assert.match(radar, /comparisonCohortMetricValue\(cohort\.strategy, average \?\? \{ value: null, count: 0 \}\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\(mode, cycleId\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\("seasonal", cycleId\)/);
-  assert.match(route, /if \(result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
-  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (result.ok && !seasonalRiskIsFresh)"));
-  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal"\)\.catch/);
+  assert.match(route, /if \(!archived && result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
+  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (!archived && result.ok && !seasonalRiskIsFresh)"));
+  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal", \{ staleOnly: archived \}\)\.catch/);
   assert.doesNotMatch(route, /getCachedAchievements\("seasonal"\)/);
   assert.match(route, /metadata\.get\(achievement\.id\)/);
   assert.match(route, /buildWeaponMasteryRows\(viewModel\.mastering\.items, masteryReferences\)/);
@@ -1122,7 +1122,7 @@ test("Seasonal missing profiles keep the shell and refresh after returning", asy
   assert.match(seasonal, /const unknownValue = t\("common\.unknown"\)/);
   assert.match(seasonal, /overviewCards=\{overviewLabels\.map\(\(label\) => \(\{ label, value: unknownValue \}\)\)\}/);
   assert.match(shell, /Array\.from\(\{ length: 4 \}\)/);
-  assert.match(seasonal, /<SeasonalProfileActions[\s\S]*?missing[\s\S]*?onCheck=\{refreshProfile\}/);
+  assert.match(seasonal, /<SeasonalProfileActions[\s\S]*?missing[\s\S]*?onCheck=\{archived \? undefined : refreshProfile\}/);
   assert.match(seasonal, /refresh: "1"/);
   assert.match(seasonal, /<ProfileActivity[\s\S]*updatedAt=\{profile.profileUpdatedAt\}/);
   assert.match(seasonal, /setProgressionRefreshRevision\(\(current\) => current \+ 1\)/);
@@ -1335,13 +1335,11 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(score, /statsKnown === false/);
 });
 
-test("progression APIs keep Seasonal queries on the configured active cycle", async () => {
+test("progression APIs require a public Seasonal cycle", async () => {
   const legacy = await readFile("app/api/seasonal/progression/route.ts", "utf8");
-  assert.match(legacy, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
-  // `/api/progression` used to be the third gate; `/api/progression/timeline` is the
-  // route the profile UI actually calls, so it has to hold the same line.
+  assert.match(legacy, /!await resolvePublicSeason\(input\.cycleId\)/);
   const timeline = await readFile("app/api/progression/timeline/route.ts", "utf8");
-  assert.match(timeline, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
+  assert.match(timeline, /!await resolvePublicSeason\(input\.cycleId\)/);
 });
 
 test("profile charts reserve space and keep point inspection accessible", async () => {

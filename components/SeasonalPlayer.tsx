@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import ProfileShell, { ProfileErrorNotice, ProfileShellLoading } from "@/components/ProfileShell";
+import ProfileSeasonPicker from "@/components/ProfileSeasonPicker";
 import PlayerRadarComparison from "@/components/PlayerRadarComparison";
 import ProfileAchievements from "@/components/ProfileAchievements";
 import ProfileSkills, { hasVisibleSkills } from "@/components/ProfileSkills";
@@ -18,6 +19,7 @@ import { useI18n } from "@/lib/i18n/context";
 import { isReload } from "@/lib/is-reload";
 import { levelAtExperience, seasonalKdRatio, type LevelBand } from "@/lib/seasonal/ui";
 import type { SeasonalProfile, SeasonalStats } from "@/types/seasonal";
+import type { SeasonPresentation } from "@/lib/seasonal/presentation";
 import type { PublicRiskView, SeasonalAchievementView } from "@/types/profile-view";
 import { upsertRecentPlayer } from "@/lib/recent-players";
 import {
@@ -131,12 +133,12 @@ function SeasonalProfileActions({
   nickname?: string;
   stale?: boolean;
   missing?: boolean;
-  onCheck: () => Promise<RefreshCheckResult>;
+  onCheck?: () => Promise<RefreshCheckResult>;
 }) {
   const { t } = useI18n();
   return (
     <div className="profile-actions-grid">
-      <div className="profile-action-stack">
+      {onCheck && <div className="profile-action-stack">
         <RefreshButton
           key={`${aid}:seasonal:${cycleId}`}
           aid={aid}
@@ -147,9 +149,9 @@ function SeasonalProfileActions({
           className="whitespace-nowrap"
         />
         {stale && <p className="max-w-56 text-xs font-medium leading-snug text-[var(--danger)]">{t("player.refreshStaleMessage")}</p>}
-      </div>
+      </div>}
       <FavoriteButton aid={aid} nickname={nickname} identity={{ mode: "seasonal", cycleId }} />
-      <CheaterReportButton aid={aid} mode="seasonal" cycle={cycleId} />
+      {onCheck && <CheaterReportButton aid={aid} mode="seasonal" cycle={cycleId} />}
     </div>
   );
 }
@@ -196,12 +198,17 @@ export default function SeasonalPlayer({
   aid,
   cycleId,
   levelBands,
+  seasons,
+  liveCycleId,
 }: {
   aid: number;
   cycleId: string;
   levelBands: LevelBand[];
+  seasons: SeasonPresentation[];
+  liveCycleId: string | null;
 }) {
   const { t } = useI18n();
+  const archived = cycleId !== liveCycleId;
   const profileRequestUrl = `/api/player/profile?${new URLSearchParams({
     aid: String(aid),
     mode: "seasonal",
@@ -271,7 +278,7 @@ export default function SeasonalPlayer({
     setProgressionRisk(null);
     setModeUnavailable(false);
     setProgressionRefreshRevision(0);
-    setForceProgressionRefresh(isReload());
+    setForceProgressionRefresh(!archived && isReload());
     if (!cachedProfile) {
       // Keep the header nickname while the profile itself resets. Reading the
       // previous profile here keeps the reset a pure `setProfile(null)`; doing it
@@ -304,7 +311,7 @@ export default function SeasonalPlayer({
         if (cancelled || generation !== requestGeneration.current) return null;
         const initialRisk = body.viewModel?.risk ?? body.risk ?? null;
         setServerRisk(initialRisk);
-        if (initialRisk == null) {
+        if (!archived && initialRisk == null) {
           void pollSeasonalRisk({
             aid,
             cycleId,
@@ -343,7 +350,7 @@ export default function SeasonalPlayer({
     // it would re-run this reset every time a new profile arrives.
     // `t` is read through `translate` so a language switch cannot re-run this effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aid, cycleId, profileRequestUrl]);
+  }, [aid, archived, cycleId, profileRequestUrl]);
 
   const refreshProfile = useCallback(() => {
     if (refreshPromise.current) return refreshPromise.current;
@@ -420,10 +427,11 @@ export default function SeasonalPlayer({
     return request;
   }, [aid, cycleId, profile, t]);
 
-  if (loading) return <ProfileShellLoading mode="seasonal" aid={aid} title={displayNickname} />;
+  if (loading || seasons.length === 0) return <ProfileShellLoading mode="seasonal" aid={aid} title={displayNickname} />;
 
   const unknownValue = t("common.unknown");
   const overviewLabels = [t("player.hoursPlayed"), t("player.pmcKd"), t("seasonal.pmcSurvival"), t("player.pmcRaids")];
+  const seasonPicker = <ProfileSeasonPicker seasons={seasons} cycleId={cycleId} />;
 
   if (modeUnavailable || !profile) {
     return (
@@ -431,16 +439,18 @@ export default function SeasonalPlayer({
         aid={aid}
         mode="seasonal"
         cycleId={cycleId}
+        archived={archived}
         kicker={t("seasonal.profileKicker", { cycle: cycleId, aid })}
         title={displayNickname}
         leaderboardRevision={`${cycleId}:${progressionRefreshRevision}`}
-        actions={<SeasonalProfileActions aid={aid} cycleId={cycleId} nickname={displayNickname} missing={modeUnavailable} onCheck={refreshProfile} />}
+        seasonPicker={seasonPicker}
+        actions={<SeasonalProfileActions aid={aid} cycleId={cycleId} nickname={displayNickname} missing={modeUnavailable} onCheck={archived ? undefined : refreshProfile} />}
         overviewCards={overviewLabels.map((label) => ({ label, value: unknownValue }))}
         progression={undefined}
         risk={undefined}
         comparison={undefined}
         statistics={undefined}
-        statusNotice={<ProfileErrorNotice>{error || t(modeUnavailable ? "player.modeUnavailable" : "seasonal.profileUnavailable")}</ProfileErrorNotice>}
+        statusNotice={<ProfileErrorNotice>{error || t(modeUnavailable ? "seasonal.profileSeasonEmpty" : "seasonal.profileUnavailable")}</ProfileErrorNotice>}
       />
     );
   }
@@ -490,18 +500,20 @@ export default function SeasonalPlayer({
       aid={aid}
       mode="seasonal"
       cycleId={cycleId}
+      archived={archived}
       kicker={`#${aid}`}
       title={profile.nickname}
       prestige={stats.prestige}
       leaderboardRevision={`${cycleId}:${profile.profileUpdatedAt}:${progressionRefreshRevision}`}
+      seasonPicker={seasonPicker}
       meta={
         <div className="profile-header__meta">
           <span>{t("player.sideLabel", { side: profile.side ?? unknownValue })}</span>
           {stats.level != null && <span>{t("profile.levelValue", { n: stats.level })}</span>}
         </div>
       }
-      actions={<ProfilePrimaryActions aid={aid} mode="seasonal" cycleId={cycleId} nickname={profile.nickname} />}
-      activity={<ProfileActivity aid={aid} mode="seasonal" updatedAt={profile.profileUpdatedAt} lastPlayedAt={profile.lastAccessAt} onCheck={refreshProfile} />}
+      actions={<ProfilePrimaryActions aid={aid} mode="seasonal" cycleId={cycleId} nickname={profile.nickname} hideReport={archived} />}
+      activity={<ProfileActivity aid={aid} mode="seasonal" updatedAt={profile.profileUpdatedAt} lastPlayedAt={profile.lastAccessAt} onCheck={archived ? undefined : refreshProfile} />}
       statusNotice={error && <ProfileErrorNotice>{error}</ProfileErrorNotice>}
       overviewCards={[
         { label: t("player.pmcKd"), value: displayNumber(stats.pmcKdRatio, 2, unknownValue) },
@@ -518,10 +530,11 @@ export default function SeasonalPlayer({
         profileUpdatedAt={profile.profileUpdatedAt}
         refreshRevision={progressionRefreshRevision}
         forceRefresh={forceProgressionRefresh}
+        archived={archived}
         onRiskChange={setProgressionRisk}
       />}
       risk={<div className="profile-risk"><h2 className="section-heading">{t("cheater.heading")}</h2><div className="profile-risk__reading"><CheaterScore compact risk={serverRisk ?? progressionRisk} mode="seasonal" cycleId={cycleId} /><p>{t("cheater.disclaimer")}</p></div></div>}
-      comparison={<PlayerRadarComparison aid={aid} nickname={profile.nickname} stats={comparisonStats} mode="seasonal" cycleId={cycleId} />}
+      comparison={<PlayerRadarComparison aid={aid} nickname={profile.nickname} stats={comparisonStats} mode="seasonal" cycleId={cycleId} archived={archived} />}
       statistics={statistics}
       achievements={
         <ProfileAchievements

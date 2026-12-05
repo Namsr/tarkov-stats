@@ -395,7 +395,8 @@ export interface ProgressionTimelineResponse {
 }
 
 export interface SeasonalStore {
-  getCycle(cycleId: CycleId): Promise<SeasonCycle | null>;
+  listPlayerCycles(aid: number, before: number): Promise<Array<Pick<SeasonCycle, "cycleId" | "startsAt" | "endsAt">>>;
+  getCycle(cycleId: CycleId): Promise<(SeasonCycle & { nextStartsAt: number | null }) | null>;
   getProfile(identity: ProfileIdentity): Promise<PlayerProfileRecord | null>;
   upsertProfile(profile: SeasonalProfile, observedAt?: number): Promise<PlayerProfileRecord>;
   captureSnapshot(profile: SeasonalProfile, capturedAt?: number): Promise<CaptureSnapshotResult>;

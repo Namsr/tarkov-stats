@@ -1,4 +1,4 @@
-import type { SeasonalProfile, SeasonalStore, SeasonCycle } from "../../types/seasonal";
+import type { ProfileIdentity, SeasonalProfile, SeasonalStore, SeasonCycle } from "../../types/seasonal";
 
 export interface SeasonalProfileDependencies {
   loadCycle: () => SeasonCycle | null;
@@ -30,6 +30,24 @@ export type SeasonalProfileResult =
       capture: { inserted: boolean; status: string };
     }
   | { ok: false; status: 404 | 409 | 502 | 503; error: string };
+
+export async function readArchivedSeasonalProfile(
+  identity: ProfileIdentity,
+  getStore: SeasonalProfileDependencies["getStore"],
+): Promise<SeasonalProfileResult> {
+  try {
+    const store = await getStore();
+    if (store) {
+      const profile = await store.getProfile(identity);
+      return profile
+        ? { ok: true, profile, capture: { inserted: false, status: "stored" } }
+        : { ok: false, status: 404, error: "Seasonal profile not found" };
+    }
+  } catch (error) {
+    console.error("archived seasonal profile read failed", error);
+  }
+  return { ok: false, status: 503, error: "Seasonal profile storage unavailable" };
+}
 
 /**
  * Canonical Seasonal profile pipeline. The network adapter is deliberately

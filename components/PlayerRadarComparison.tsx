@@ -101,6 +101,7 @@ interface Props {
   cycleId?: string;
   demo?: boolean;
   nickname?: string;
+  archived?: boolean;
 }
 
 interface MetricDefinition {
@@ -283,7 +284,7 @@ function valuesFromStats(stats: ComparisonStats): Record<MetricKey, number | nul
   ) as Record<MetricKey, number | null>;
 }
 
-export default function PlayerRadarComparison({ aid, stats, mode = "regular", cycleId = "persistent", demo = false, nickname }: Props) {
+export default function PlayerRadarComparison({ aid, stats, mode = "regular", cycleId = "persistent", demo = false, nickname, archived = false }: Props) {
   const { t, lang } = useI18n();
   const favoriteHintId = useId();
   const pathname = usePathname();
@@ -358,7 +359,9 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     }
     setCohortLoading(true);
     setCohortError(false);
-    const endpoint = mode === "seasonal" ? "/api/seasonal/cohort" : "/api/average/cohort";
+    const endpoint = mode === "seasonal"
+      ? archived ? "/api/seasonal/cohort/archive" : "/api/seasonal/cohort"
+      : "/api/average/cohort";
     const apply = (payload: CohortResponse) => {
         if (payload.identity && (
           (payload.identity.aid != null && payload.identity.aid !== aid) ||
@@ -390,7 +393,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     return () => controller.abort();
     // `t` is read through `translate` so a language switch cannot re-run this effect
     // and re-request the cohort with unchanged parameters.
-  }, [aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic]);
+  }, [aid, archived, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic]);
 
   function changeStatistic(next: AverageStatistic) {
     if (next === statistic) return;

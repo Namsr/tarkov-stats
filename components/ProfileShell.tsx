@@ -107,6 +107,8 @@ export default function ProfileShell({
   mastering,
   skills,
   statusNotice,
+  archived,
+  seasonPicker,
 }: {
   aid: number;
   mode: ProfileShellMode;
@@ -127,6 +129,8 @@ export default function ProfileShell({
   mastering?: ReactNode;
   skills?: ReactNode;
   statusNotice?: ReactNode;
+  archived?: boolean;
+  seasonPicker?: ReactNode;
 }) {
   const { t } = useI18n();
   const baseSectionIds = achievements === undefined
@@ -169,6 +173,8 @@ export default function ProfileShell({
         meta={meta}
         actions={actions}
         activity={activity}
+        archived={archived}
+        seasonPicker={seasonPicker}
       >
         <ProfileSectionNav label={t("profile.sectionNav")} items={sectionLinks.filter((item) => item.id !== "overview")} />
         <ProfileMetrics items={overviewCards} />

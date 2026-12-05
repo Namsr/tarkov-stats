@@ -16,7 +16,10 @@ registerHooks({
       }` )}` };
     if (specifier === "@/lib/seasonal/config") return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(`
       export const isSeasonalRolloutReady = () => globalThis.__homeProgressionRoute.ready;
-      export const loadSeasonalCycleConfig = () => ({ cycleId: "s1" });` )}` };
+      export const loadSeasonalCycleConfig = () => ({ cycleId: "s1", startsAt: 2000, endsAt: null, enabled: true });` )}` };
+    if (specifier === "@/lib/seasonal/storage") return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(`
+      export const getSeasonalStore = async () => ({ getCycle: async (id) => id === "s0"
+        ? { cycleId: "s0", startsAt: 1000, endsAt: 2000, enabled: true } : null });` )}` };
     if (specifier.startsWith("@/")) return { shortCircuit: true, url: pathToFileURL(resolve(`${specifier.slice(2)}.ts`)).href };
     return nextResolve(specifier, context);
   },
@@ -28,8 +31,7 @@ const request = (query) => new NextRequest(`http://localhost/api/progression/tim
 });
 
 test("timeline route preserves the default contract and serves compact personal history for home", async () => {
-  for (const mode of ["regular", "pve", "seasonal"]) {
-    const cycleId = mode === "seasonal" ? "s1" : "persistent";
+  for (const [mode, cycleId] of [["regular", "persistent"], ["pve", "persistent"], ["seasonal", "s1"], ["seasonal", "s0"]]) {
     const point = { pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000, pointId: "1", n: 1 };
     const series = { player: [point], nearby: [point], overall: [point] };
     const timeline = { identity: { aid: 42, mode, cycleId }, metrics: { xp: series, survival: series, ai_kd: series },

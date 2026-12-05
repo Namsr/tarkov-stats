@@ -24,16 +24,13 @@ test("the unthrottled general progression route stays removed", async () => {
   assert.equal(await exists("app/api/progression/route.ts"), false);
 });
 
-test("every direct Seasonal page and API entry point uses the full rollout gate", async () => {
+test("Seasonal entry points use a public read gate or the full live rollout gate", async () => {
   const populationAverage = await readFile("app/population/[mode]/page.tsx", "utf8");
   assert.match(populationAverage, /@\/app\/average\/\[mode\]\/page/);
 
   const directEntries = [
-    "app/player/[[...segments]]/page.tsx",
     "app/average/[mode]/page.tsx",
-    "app/api/player/profile/route.ts",
     "app/api/player/risk/route.ts",
-    "app/api/seasonal/progression/route.ts",
     "app/api/operator/seasonal/ban/route.ts",
     "app/api/operator/seasonal/profile/route.ts",
     "app/api/operator/seasonal/run/route.ts",
@@ -42,6 +39,14 @@ test("every direct Seasonal page and API entry point uses the full rollout gate"
   ];
   for (const path of directEntries) {
     assert.match(await readFile(path, "utf8"), /isSeasonalRolloutReady\(\)/, path);
+  }
+  for (const path of [
+    "app/player/[[...segments]]/page.tsx",
+    "app/api/player/profile/route.ts",
+    "app/api/seasonal/progression/route.ts",
+    "app/api/seasonal/cohort/route.ts",
+  ]) {
+    assert.match(await readFile(path, "utf8"), /await resolvePublicSeason\(/, path);
   }
 
   const profileSync = await readFile("app/api/operator/seasonal/profile-sync/route.ts", "utf8");

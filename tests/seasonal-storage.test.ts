@@ -8,6 +8,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalStore, initializeSeasonalSchema, moscowDate, SEASONAL_SCHEMA, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
+import { presentSeasons } from "../lib/seasonal/presentation.ts";
 import { reissueEditedTriggers, sqliteTrigger } from "../lib/sqlite-trigger-ddl.ts";
 import {
   FAVORITE_INSERT_SQL,
@@ -26,6 +27,39 @@ function profile(cycleId: string, updated: number, experience: number): Seasonal
     staticSignals: { prestige: 2, longestWinStreak: 17, achievementIds: ["ach-b", "ach-a"] },
   };
 }
+
+test("the player archive lists earlier published seasons with player data in newest-first order", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = createSqliteSeasonalStore(db);
+    for (const [cycleId, startsAt, enabled, aid] of [
+      ["old", 100, true, 42], ["recent", 200, true, 42], ["other-player", 300, true, 43],
+      ["unpublished", 400, false, 42], ["current", 500, true, 42], ["future", 600, true, 42],
+    ]) {
+      upsertSqliteSeasonCycle(db, { mode: "seasonal", cycleId, startsAt, endsAt: null, enabled, upstreamContract: null });
+      await store.upsertProfile({ ...profile(cycleId, startsAt + 1, 200), aid });
+    }
+    assert.deepEqual(await store.listPlayerCycles(42, 500), [
+      { cycleId: "recent", startsAt: 200, endsAt: null }, { cycleId: "old", startsAt: 100, endsAt: null },
+    ]);
+    assert.deepEqual(await store.listPlayerCycles(99, 500), []);
+    assert.equal((await store.getCycle("recent"))?.nextStartsAt, 300);
+    assert.equal((await store.getCycle("other-player"))?.nextStartsAt, 500);
+  } finally {
+    db.close();
+  }
+});
+
+test("the season picker uses catalog dates for Kord Breach and cycle dates for Untar Control", () => {
+  const first = { cycleId: "kord-breach-s1", startsAt: 1000, endsAt: null };
+  const second = { cycleId: "untar-control-s2", startsAt: 2000, endsAt: null };
+  const [kord, untar] = presentSeasons([first, second], "");
+  assert.equal(kord.name, "Kord Breach");
+  assert.equal(moscowDate(kord.startsAt), "2026-08-03");
+  assert.equal(moscowDate(kord.endsAt), "2026-12-07");
+  assert.equal(first.endsAt, null);
+  assert.deepEqual(untar, { ...second, name: "Untar Control", nameRu: null, theme: "frost" });
+});
 
 function addFavorite(
   db: DatabaseSync,

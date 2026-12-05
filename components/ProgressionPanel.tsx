@@ -91,6 +91,7 @@ export default function ProgressionPanel({
   profileUpdatedAt,
   refreshRevision = 0,
   forceRefresh = false,
+  archived = false,
 }: {
   aid: number;
   hours: number;
@@ -102,6 +103,7 @@ export default function ProgressionPanel({
   profileUpdatedAt?: number | null;
   refreshRevision?: number;
   forceRefresh?: boolean;
+  archived?: boolean;
 }) {
   const { t } = useI18n();
   const {
@@ -373,7 +375,7 @@ export default function ProgressionPanel({
     {error && <div className="profile-chart-notice"><p role="status">{t(mode === "pve" ? "progression.unavailable.pve" : "progression.unavailable")}</p><button type="button" className="profile-text-button" onClick={() => { retryKey.current = mainIdentityKey; setAttempt((value) => value + 1); }}>{t("leaderboard.retry")}</button></div>}
     {!loading && <>
       {history && !history.ready && !hasPoints && <p className="profile-chart-notice" role="status">{t("progression.collecting")}</p>}
-      {data && <ProgressionTimelineChart key={mainIdentityKey} data={data} title={t("progression.timeline.title")} comparison={activeSecondary && secondaryHasPoints ? activeSecondary : undefined} />}
+      {data && <ProgressionTimelineChart key={mainIdentityKey} data={data} title={t("progression.timeline.title")} archived={archived} comparison={activeSecondary && secondaryHasPoints ? activeSecondary : undefined} />}
       {history && <CompactDetails summary={t("progression.dataDetails")} className="profile-progress-details">
         <div className="seasonal-chart__meta">
           <span>{t(history.ready ? "progression.ready" : "progression.collecting")}</span>

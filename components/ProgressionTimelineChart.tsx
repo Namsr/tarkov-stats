@@ -8,7 +8,7 @@ import { chartPointAtPointer } from "@/lib/chart-interaction";
 import { useChartWidth } from "@/components/home/useChartWidth";
 import { profileChartTicks, profileProgressionSegments, profileProgressionTime, type ProfileProgressMetric } from "@/lib/profile-progression";
 import { cumulativeLevelBands, levelAtExperience } from "@/lib/seasonal/ui";
-import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
+import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/player-levels";
 import type { ProgressionAverageResponse, ProgressionPoint, ProgressionTimelineResponse } from "@/types/seasonal";
 
 const LEVEL_BANDS = cumulativeLevelBands(PLAYER_LEVELS_V2026_07_22);
@@ -21,6 +21,7 @@ type ProgressionTimelineChartProps = {
   variant?: "profile" | "compare";
   primaryLabel?: string;
   comparisonLabel?: string;
+  archived?: boolean;
 };
 
 export default function ProgressionTimelineChart({
@@ -30,6 +31,7 @@ export default function ProgressionTimelineChart({
   variant = "profile",
   primaryLabel,
   comparisonLabel,
+  archived = false,
 }: ProgressionTimelineChartProps) {
   const { t, lang } = useI18n();
   const [metric, setMetric] = useState<ProfileProgressMetric>("level");
@@ -57,7 +59,8 @@ export default function ProgressionTimelineChart({
     const pointsFrom = (body: ProgressionAverageResponse) =>
       body.mode === data.identity.mode && body.cycleId === data.identity.cycleId && Array.isArray(body.series?.cumulative?.overall)
         ? body.series.cumulative.overall : null;
-    loadAverageJson<ProgressionAverageResponse>(`/api/progression/average?${params}`, {
+    const endpoint = archived ? "/api/seasonal/progression/average" : "/api/progression/average";
+    loadAverageJson<ProgressionAverageResponse>(`${endpoint}?${params}`, {
       signal: controller.signal, retryUnavailable: true,
       onUpdate: (body) => {
         const points = pointsFrom(body);
@@ -71,7 +74,7 @@ export default function ProgressionTimelineChart({
       .then((points) => { if (points && !controller.signal.aborted) setFallback({ key: fallbackKey, points }); })
       .catch(() => undefined);
     return () => controller.abort();
-  }, [data.identity.mode, data.identity.cycleId, fallbackKey, needsFallback, variant]);
+  }, [archived, data.identity.mode, data.identity.cycleId, fallbackKey, needsFallback, variant]);
 
   const overallLabel = t(data.identity.mode === "pve" ? "progression.series.overall.pve" : "progression.series.overall");
   const playerLabel = variant === "compare" && primaryLabel?.trim() ? primaryLabel.trim() : t("radar.series.player");

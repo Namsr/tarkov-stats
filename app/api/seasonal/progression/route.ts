@@ -4,7 +4,7 @@ import {
   getCachedProgressionBundle,
 } from "@/lib/seasonal/progression-cache";
 import { parseProgressionRequest } from "@/lib/seasonal/progression";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 
 export const runtime = "nodejs";
 
@@ -16,15 +16,12 @@ function errorResponse(error: string, status: number) {
 }
 
 export async function GET(request: NextRequest) {
-  if (!isSeasonalRolloutReady()) {
-    return errorResponse("Seasonal progression unavailable", 404);
-  }
   const input = parseProgressionRequest(request.nextUrl.searchParams, "seasonal");
   if (!input) return errorResponse("Invalid progression request", 400);
-  if (loadSeasonalCycleConfig()?.cycleId !== input.cycleId) {
-    return errorResponse("Seasonal progression unavailable", 404);
-  }
   try {
+    if (!await resolvePublicSeason(input.cycleId)) {
+      return errorResponse("Seasonal progression unavailable", 404);
+    }
     const result = await getCachedProgressionBundle(input.mode, input.cycleId, input.aid);
     if (result.status === "unavailable") {
       return errorResponse("Progression unavailable", 503);

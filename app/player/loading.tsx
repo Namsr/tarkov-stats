@@ -6,7 +6,7 @@ import RegularPlayer from "@/components/RegularPlayer";
 import { ArenaProfileLoading } from "@/components/ArenaPlayer";
 import SeasonalPlayer from "@/components/SeasonalPlayer";
 import { parsePlayerId } from "@/lib/player-id";
-import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
+import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/player-levels";
 import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { gameModeFromAppRoute, normalizeCycleId } from "@/types/seasonal";
 
@@ -38,6 +38,8 @@ export default function Loading() {
         key={`seasonal:${aid}:${cycleId}`}
         aid={aid}
         cycleId={cycleId}
+        seasons={[]}
+        liveCycleId={null}
         levelBands={cumulativeLevelBands(PLAYER_LEVELS_V2026_07_22)}
       />
     );
