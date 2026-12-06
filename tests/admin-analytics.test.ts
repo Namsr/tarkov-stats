@@ -3,15 +3,108 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
+import { calendarRange } from "../lib/admin/analytics-calendar.ts";
+import { archiveAnalyticsBatch, readCalendarReport } from "../lib/admin/analytics-rollup.ts";
 
 const DAY = 86_400_000;
+
+test("calendar periods use complete Moscow weeks and months", () => {
+  const now = Date.parse("2026-02-01T22:30:00Z");
+  assert.deepEqual(calendarRange("last-week", now), {
+    from: Date.parse("2026-01-25T21:00:00Z"), to: Date.parse("2026-02-01T21:00:00Z"),
+  });
+  assert.deepEqual(calendarRange("last-month", now), {
+    from: Date.parse("2025-12-31T21:00:00Z"), to: Date.parse("2026-01-31T21:00:00Z"),
+  });
+  assert.deepEqual(calendarRange("this-week", now), { from: Date.parse("2026-02-01T21:00:00Z"), to: now });
+});
+
+test("archiving conserves calendar totals and deduplicates visitors across days and domains", (t) => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const store = createAnalyticsStore(db);
+  const now = Date.parse("2026-12-03T11:00:00Z");
+  const online = "tarkovstats.online";
+  const ru = "tarkovstats.ru";
+  for (const [daysAgo, host, outcome, status, latencyMs] of [
+    [6, online, "success", 200, 20], [5, online, "not_found", 404, 5],
+    [5, online, "rate_limited", 429, 5], [5, online, "error", 503, 5],
+    [5, ru, "success", 200, 1500], [1, ru, "success", 200, 30],
+  ]) {
+    store.record({ occurredAt: now - daysAgo * DAY, operation: "player_profile", host, outcome, status, latencyMs });
+  }
+  for (const [daysAgo, host, visitorId] of [[6, online, "a"], [6, online, "a"], [5, online, "a"], [5, ru, "a"], [5, ru, "b"], [1, ru, "a"]]) {
+    store.recordPageview({ occurredAt: now - daysAgo * DAY, path: "/", host, visitorId });
+  }
+  const before = ["last-week", "this-week"].flatMap((period) =>
+    [online, ru, "all"].map((host) => readCalendarReport(db, period, host, now)));
+  assert.equal(before[2].visitors, 2);
+  assert.equal(before[2].days.reduce((sum, day) => sum + day.pageviews, 0), 5);
+  assert.equal(before[2].days.reduce((sum, day) => sum + day.errors, 0), 2);
+  for (let i = 0; i < 6; i++) archiveAnalyticsBatch(db, now, 1);
+  assert.deepEqual(archiveAnalyticsBatch(db, now, 1), { requests: 0, pageviews: 0 });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_events").get().n, 3);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM page_views").get().n, 1);
+  const after = ["last-week", "this-week"].flatMap((period) =>
+    [online, ru, "all"].map((host) => readCalendarReport(db, period, host, now)));
+  assert.deepEqual(after, before);
+  assert.equal(archiveAnalyticsBatch(db, now + 15 * DAY).requests, 3);
+  assert.equal(readCalendarReport(db, "last-month", "all", now + 32 * DAY).days
+    .reduce((sum, day) => sum + day.requests, 0), 1);
+});
+
+test("an archive failure rolls back totals and both source event tables", (t) => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const store = createAnalyticsStore(db);
+  const now = Date.parse("2026-12-03T11:00:00Z");
+  store.record({ occurredAt: now - 7 * DAY, operation: "player_profile", outcome: "success", status: 200, latencyMs: 1 });
+  store.recordPageview({ occurredAt: now - 7 * DAY, path: "/", visitorId: "a" });
+  db.exec("CREATE TRIGGER reject_archive BEFORE INSERT ON analytics_visitor_days BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  assert.throws(() => archiveAnalyticsBatch(db, now), /fixture failure/);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_events").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM page_views").get().n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM analytics_request_days").get().n, 0);
+  db.exec("DROP TRIGGER reject_archive");
+  assert.deepEqual(archiveAnalyticsBatch(db, now), { requests: 1, pageviews: 1 });
+});
+
+test("compaction returns file space and preserves the verified calendar report", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "analytics-compact-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const source = join(directory, "source.db");
+  const output = join(directory, "compact.db");
+  const db = new DatabaseSync(source);
+  const store = createAnalyticsStore(db);
+  const now = Date.parse("2026-12-03T11:00:00Z");
+  db.exec("BEGIN");
+  for (let i = 0; i < 2048; i++) {
+    store.record({ occurredAt: now - 5 * DAY, operation: "player_profile", host: "tarkovstats.online",
+      outcome: "success", status: 200, latencyMs: 1, nickname: String(i).repeat(100) });
+  }
+  db.exec("COMMIT");
+  const expected = readCalendarReport(db, "last-week", "all", now);
+  archiveAnalyticsBatch(db, now, 2048);
+  db.close();
+  const sourceSize = statSync(source).size;
+  const result = spawnSync(process.execPath, ["--experimental-sqlite", "scripts/compact-admin-analytics.mjs",
+    "--offline-source", source, "--output", output], { encoding: "utf8", timeout: 8000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(statSync(source).size, sourceSize);
+  assert.ok(statSync(output).size < sourceSize / 2);
+  const compact = new DatabaseSync(output);
+  try {
+    assert.deepEqual(readCalendarReport(compact, "last-week", "all", now), expected);
+    assert.equal(compact.prepare("PRAGMA auto_vacuum").get().auto_vacuum, 2);
+  } finally {
+    compact.close();
+  }
+});
 
 test("cold analytics storage fails soft without a long HTTP stall under an exclusive lock", () => {
   const directory = mkdtempSync(join(tmpdir(), "analytics-busy-"));

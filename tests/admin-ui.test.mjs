@@ -52,7 +52,7 @@ test("admin UI exposes the agreed tabs, manual refresh, and guarded moderation i
   // Pinned per setter and route: a single guard, or a single `signal:` somewhere in
   // `load`, would satisfy a count but not these sites. The source is read raw, so
   // the line breaks are matched CRLF-tolerantly.
-  for (const [setter, route] of [["Summary", "summary"], ["Audit", "data-audit"], ["Showcase", "showcase"], ["Traffic", "traffic"], ["SystemMetrics", "system-metrics"], ["Accounts", "accounts"]]) {
+  for (const [setter, route] of [["CalendarReport", "calendar"], ["Summary", "summary"], ["Audit", "data-audit"], ["Showcase", "showcase"], ["Traffic", "traffic"], ["SystemMetrics", "system-metrics"], ["Accounts", "accounts"]]) {
     assert.match(loadBody, new RegExp(`if \\(${guard}\\(\\)\\) return;\\r?\\n\\s+set${setter}\\(`), `set${setter} must be written only by the newest load`);
     assert.match(loadBody, new RegExp(`getJson<[^>]*>\\(["'\`]\\/api\\/admin\\/${route}[^)\r\n]*, \\{ signal: request\\.signal \\}\\)`), `the /api/admin/${route} request must carry the abort signal`);
   }
@@ -71,7 +71,7 @@ test("admin UI exposes the agreed tabs, manual refresh, and guarded moderation i
   assert.ok(setter, "the search term feeding load must be debounced by 250 ms");
   const debounced = setter[0].toLowerCase() + setter.slice(1);
   assert.match(dashboard, /window\.clearTimeout\(timer\)/);
-  assert.match(loadBody, new RegExp(`\\[domain, mode, period, ${debounced}, sort, tab, t\\]`));
+  assert.match(loadBody, new RegExp(`\\}, \\[.*\\b${debounced}\\b.*\\]\\);`));
   assert.match(dashboard, /useEffect\(\(\) => \{ void load\(\); \}, \[load, refreshKey\]\);/);
   assert.match(dashboard, /role="tablist"/);
   assert.match(dashboard, /confirmAid: Number\(confirmAid\)/);

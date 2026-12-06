@@ -3,6 +3,8 @@ import { bucketMilliseconds, periodMilliseconds } from "./types.ts";
 import { PAGEVIEW_SESSION_GAP_MS } from "./pageviews.ts";
 import { createBrowserPerformanceStore, type BrowserPerformanceSummary } from "./browser-performance-db.ts";
 import type { BrowserSample } from "../observability/browser-performance.ts";
+import { ANALYTICS_ROLLUP_SCHEMA, MOSCOW_DAY_SQL } from "./analytics-rollup.ts";
+import { moscowDayStart } from "./analytics-calendar.ts";
 
 export type RequestOutcome = "success" | "error" | "invalid" | "not_found" | "rate_limited" | "unavailable";
 
@@ -633,6 +635,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
   }
   attachProgressionDatabase(db, options.progressionDbPath);
   db.exec(ADMIN_ANALYTICS_SCHEMA);
+  db.exec(ANALYTICS_ROLLUP_SCHEMA);
   ensureRequestDiagnosticColumns(db);
   removeExactAuthTimestamps(db);
   ensureAudienceHistory(db);
@@ -721,15 +724,20 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
               AND COALESCE(first_at, CAST(strftime('%s', first_day) AS INTEGER) * 1000) < ?${hostFilter})
             OR EXISTS(SELECT 1 FROM page_views p WHERE p.visitor_id = a.visitor_id
               AND occurred_at < ?${hostFilter}) AS is_returning,
-            (SELECT COUNT(DISTINCT strftime('%Y-%m-%d', occurred_at / 1000.0, 'unixepoch', '+3 hours'))
-              FROM page_views p WHERE p.visitor_id = a.visitor_id
-                AND occurred_at >= ? AND occurred_at < ?${hostFilter}) >= 3 AS regular
+            (SELECT COUNT(*) FROM (
+              SELECT ${MOSCOW_DAY_SQL} AS day
+              FROM page_views p WHERE p.visitor_id = a.visitor_id AND occurred_at >= ? AND occurred_at < ?${hostFilter}
+              UNION
+              SELECT day FROM analytics_visitor_days v WHERE v.visitor_id = a.visitor_id
+                AND day >= ? AND last_at >= ? AND day < ?${hostFilter}
+            )) >= 3 AS regular
           FROM active a
         ) SELECT COUNT(*) AS visitors, COALESCE(SUM(is_returning), 0) AS returning_visitors,
           COALESCE(SUM(sessions >= 2), 0) AS repeat_visitors,
           COALESCE(SUM(regular), 0) AS regular_visitors FROM classified`)
         .get(...wide.args, PAGEVIEW_SESSION_GAP_MS, from, PAGEVIEW_SESSION_GAP_MS, from, from, ...hostArgs,
-          from, ...hostArgs, now - 30 * 86_400_000, now, ...hostArgs);
+          from, ...hostArgs, now - 30 * 86_400_000, now, ...hostArgs,
+          moscowDayStart(now - 30 * 86_400_000), now - 30 * 86_400_000, now, ...hostArgs);
       const visitors = Number(row.visitors);
       const returningVisitors = Number(row.returning_visitors);
       return { visitors, newVisitors: visitors - returningVisitors, returningVisitors,
