@@ -446,11 +446,15 @@ test('Caddy rejects excess HTTP/2 requests across sites and releases timed-out s
   assert.equal(received, before, 'overflow must never reach the backend');
   assert.equal(peak, 32, 'both domains must share the upstream budget');
   t.diagnostic('64 excess requests rejected without reaching the backend');
+  const sessionHeaders = { cookie: 'theme=dark; session=testHeader.testPayload.testSignature; lang=ru' };
   const immediateReadStarted = Date.now();
   const ordinaryAdminResponses = await Promise.all([
-    request('/admin', 'tarkovstats.online'),
-    request('/admin', 'tarkovstats.ru', 'POST'),
-    request('/admin', 'tarkovstats.ru', 'GET', undefined, prefetchHeaders),
+    request('/admin', 'tarkovstats.online', 'GET', undefined, sessionHeaders),
+    request('/admin', 'tarkovstats.ru', 'POST', undefined, sessionHeaders),
+    request('/admin', 'tarkovstats.ru', 'GET', undefined, { ...prefetchHeaders, ...sessionHeaders }),
+    request('/admin', 'tarkovstats.ru', 'GET', undefined, { cookie: '' }),
+    request('/admin', 'tarkovstats.ru'),
+    request('/admin', 'tarkovstats.ru', 'GET', undefined, { cookie: 'other_session=testHeader.testPayload.testSignature' }),
     request('/api/admin/system-metrics', 'tarkovstats.ru'),
   ]);
   assert.ok(ordinaryAdminResponses.every((response) => response.status === 503));
@@ -458,15 +462,15 @@ test('Caddy rejects excess HTTP/2 requests across sites and releases timed-out s
   assert.equal(received, before);
 
   const adminOverloadStarted = Date.now();
-  const adminOverflow = await request('/admin?domain=tarkovstats.ru');
+  const adminOverflow = await request('/admin?domain=tarkovstats.ru', 'tarkovstats.ru', 'GET', undefined, sessionHeaders);
   assert.equal(adminOverflow.status, 503, 'sustained overload still fails');
   assert.ok(Date.now() - adminOverloadStarted >= 1800 && Date.now() - adminOverloadStarted < 4000,
     'an overloaded admin page waits only briefly for capacity');
   assert.equal(received, before, 'a timed-out admission attempt must not reach the application');
 
   const adminReads = [
-    request('/admin?domain=tarkovstats.ru'),
-    request('/admin/', 'www.tarkovstats.ru', 'HEAD'),
+    request('/admin?domain=tarkovstats.ru', 'tarkovstats.ru', 'GET', undefined, sessionHeaders),
+    request('/admin/', 'www.tarkovstats.ru', 'HEAD', undefined, sessionHeaders),
   ];
   await delay(250);
   assert.equal(received, before, 'waiting admin reads must still honor the shared limit');
@@ -480,7 +484,7 @@ test('Caddy rejects excess HTTP/2 requests across sites and releases timed-out s
   assert.ok((await Promise.all(pending)).every((r) => r.status === 200));
   assert.equal((await request()).status, 200, 'capacity returns without a restart');
   const beforeAdminFailure = received;
-  const adminFailure = await request('/admin?fixture=application-503');
+  const adminFailure = await request('/admin?fixture=application-503', 'tarkovstats.ru', 'GET', undefined, sessionHeaders);
   assert.equal(adminFailure.status, 503);
   assert.equal(adminFailure.body, 'application unavailable');
   assert.equal(received, beforeAdminFailure + 1, 'a 503 returned by the application must not be retried');

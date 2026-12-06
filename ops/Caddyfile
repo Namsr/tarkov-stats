@@ -280,12 +280,14 @@
 	}
 	handle_errors {
 		import response_headers
-		# Briefly wait for a slot only when a .ru admin page read was never sent
-		# upstream. The same 32-request limit still applies during the wait.
+		# Briefly wait for a slot for .ru admin page reads that carry the session
+		# cookie and never reached the backend. Next still validates the session.
+		# Use the same 32-request threshold during the wait.
 		@adminOverload {
 			host tarkovstats.ru www.tarkovstats.ru
 			method GET HEAD
 			path /admin /admin/
+			header_regexp Cookie (?:^|;[[:blank:]]*)session=[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+(?:;|$)
 			expression `{err.status_code} == 503 && {err.message} == 'no upstreams available' && !header({'RSC':'1', 'Next-Router-Prefetch':'1'})`
 		}
 		handle @adminOverload {
