@@ -143,7 +143,12 @@ test("population API routing is independent and preserves first-mode semantics",
 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "rust-population-proxy-"));
   let failing = false, nextCount = 0, nativeCount = 0;
-  const next = http.createServer((req, res) => { nextCount++; res.end(JSON.stringify({ backend: "next", path: req.url })); });
+  const heldNext = [];
+  const next = http.createServer((req, res) => {
+    nextCount++;
+    if (req.url === "/saturate-next-prefetch") { heldNext.push(res); return; }
+    res.end(JSON.stringify({ backend: "next", path: req.url }));
+  });
   const native = http.createServer((req, res) => { nativeCount++; res.writeHead(failing ? 503 : 200); res.end(JSON.stringify({ backend: "rust", path: req.url })); });
   const nextPort = await listen(next), rustPort = await listen(native);
   const probe = http.createServer(), port = await listen(probe); await close(probe);
@@ -155,6 +160,7 @@ test("population API routing is independent and preserves first-mode semantics",
   const file = join(directory, "Caddyfile"); await writeFile(file, config);
   const env = { ...process.env };
   delete env.HOME_COVERAGE_API_UPSTREAM;
+  delete env.ARENA_COHORT_API_UPSTREAM;
   const child = spawn(caddy, ["run", "--config", file, "--adapter", "caddyfile"], {
     cwd: directory, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
     env: { ...env, PERSISTENT_POPULATION_API_UPSTREAM: `127.0.0.1:${rustPort}`,
@@ -164,7 +170,7 @@ test("population API routing is independent and preserves first-mode semantics",
   });
   let logs = ""; child.stderr.on("data", value => { logs = (logs + value).slice(-16000); });
   const stopped = once(child, "close");
-  t.after(async () => { child.kill(); await stopped; await close(next); await close(native);
+  t.after(async () => { for (const res of heldNext) res.destroy(); child.kill(); await stopped; await close(next); await close(native);
     assert.equal(dirname(resolve(directory)), resolve(tmpdir())); assert.ok(basename(directory).startsWith("rust-population-proxy-"));
     await rm(directory, { recursive: true, force: true }); });
   const deadline = Date.now() + 15000;
@@ -172,6 +178,10 @@ test("population API routing is independent and preserves first-mode semantics",
   for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
     const response = await request(port, "/api/home/coverage", host);
     assert.equal(JSON.parse(response.body).backend, "next", "coverage defaults to Next");
+    for (const path of ["/api/average/cohort?mode=arena", "/api/average/cohort/?m%6Fde=%61rena&mode=pve", "/api/average/cohort/batch?mode=arena"]) {
+      const cohort = await request(port, path, host);
+      assert.deepEqual(JSON.parse(cohort.body), { backend: "next", path });
+    }
   }
   const families = ["/api/average", "/api/average/metrics", "/api/average/achievements", "/api/progression/average"];
   for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
@@ -191,6 +201,21 @@ test("population API routing is independent and preserves first-mode semantics",
   const before = nextCount, nativeBefore = nativeCount; failing = true;
   assert.equal((await request(port, "/api/average?mode=pve")).status, 503);
   assert.equal(nextCount, before); assert.equal(nativeCount, nativeBefore + 1);
+
+  const prefetch = { RSC: "1", "Next-Router-Prefetch": "1" };
+  const parked = Array.from({ length: 8 }, () => request(port, "/saturate-next-prefetch", "tarkovstats.ru", prefetch));
+  while (heldNext.length !== 8) { assert.ok(Date.now() < deadline, "prefetch admission did not fill"); await delay(10); }
+  const arena = "/api/average/cohort/?mode=arena";
+  assert.equal((await request(port, arena, "tarkovstats.online", prefetch)).status, 503);
+  assert.deepEqual(JSON.parse((await request(port, arena, "tarkovstats.online")).body), { backend: "next", path: arena });
+  for (const res of heldNext) res.end("released");
+  await Promise.all(parked);
+  await close(next);
+  const resumed = new Promise((resolve, reject) => setTimeout(() => listen(next, nextPort).then(resolve, reject), 650));
+  const recovered = await request(port, arena, "tarkovstats.online");
+  await resumed;
+  assert.deepEqual(JSON.parse(recovered.body), { backend: "next", path: arena });
+  assert.equal(nativeCount, nativeBefore + 1, "disabled Arena must not be sent to native after a refused Next dial");
 });
 
 test("Seasonal population selector is independent, bounded and never falls back", {

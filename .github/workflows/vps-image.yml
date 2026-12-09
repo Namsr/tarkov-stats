@@ -143,7 +143,7 @@ jobs:
           tests=(tests/rust-population.test.mjs tests/rust-persistent-http.test.mjs)
           if [[ "$SHARED_WORKER_CHANGED" == true ]]; then
             tests+=(tests/native-compute-worker.test.mjs tests/rust-cohort.test.mjs
-              tests/rust-arena-seasonal.test.mjs tests/rust-arena-http.test.mjs tests/rust-seasonal-http.test.mjs)
+              tests/rust-arena-seasonal.test.mjs tests/rust-arena-http.test.mjs tests/rust-arena-cohort-http.test.mjs tests/rust-seasonal-http.test.mjs)
           fi
           node --experimental-strip-types --experimental-sqlite --test "${tests[@]}"
       - name: Run the affected progression timeline tests
