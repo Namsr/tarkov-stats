@@ -65,17 +65,24 @@ test("risk owner cache invalidates on committed inputs, ignores unrelated writes
     assert.equal(riskPopulationRevision(db, "regular"), revision);
     read();
     assert.equal(observations.at(-1)?.cacheHits, 2);
-    for (const sql of [
-      "UPDATE regular_risk_achievement_owners SET hours = 99 WHERE aid = 1",
-      "INSERT INTO excluded_players VALUES (2)",
-      "UPDATE excluded_players SET aid = 3 WHERE aid = 2",
-      "DELETE FROM excluded_players WHERE aid = 3",
-      "DELETE FROM players WHERE aid = 1",
-      "INSERT INTO players VALUES (1, 10, '[]')",
-    ]) {
+    for (const [sql, misses] of [
+      ["UPDATE regular_risk_achievement_owners SET hours = 99 WHERE aid = 1", 2],
+      ["INSERT INTO excluded_players VALUES (2)", 1],
+      ["UPDATE excluded_players SET aid = 3 WHERE aid = 2", 2],
+      ["DELETE FROM excluded_players WHERE aid = 3", 1],
+      ["DELETE FROM players WHERE aid = 1", 2],
+      ["INSERT INTO players VALUES (1, 10, '[]')", 2],
+      ["UPDATE players SET aid = 400 WHERE aid = 2", 1],
+      ["UPDATE players SET aid = 2 WHERE aid = 400", 1],
+      ["INSERT INTO players VALUES (500, 101, '[]')", 0],
+      ["INSERT INTO regular_risk_achievement_owners VALUES (500, 'unrelated', 101)", 0],
+      ["UPDATE regular_risk_achievement_owners SET ach_id = 'a' WHERE aid = 500", 1],
+      ["UPDATE regular_risk_achievement_owners SET ach_id = 'b' WHERE aid = 500", 2],
+    ] as const) {
       db.exec(sql);
       read();
-      assert.equal(observations.at(-1)?.cacheMisses, 2, sql);
+      assert.equal(observations.at(-1)?.cacheMisses, misses, sql);
+      assert.equal(observations.at(-1)?.cacheHits, 2 - misses, sql);
       assertSameOwners(db, ["a", "b"], 1);
     }
     db.exec("BEGIN; UPDATE regular_risk_achievement_owners SET hours = 1000");
@@ -112,6 +119,14 @@ test("risk population revisions track external commits, rollbacks and repaired t
     assertSameOwners(db, ["a"], 1);
     writer.exec("DROP TRIGGER risk_regular_excluded_players_insert; INSERT INTO excluded_players VALUES (2)");
     initializeRiskPopulationRevision(db, "regular");
+    assertSameOwners(db, ["a"], 1);
+    writer.exec("DROP TRIGGER risk_owner_revisions_excluded_players_delete; DELETE FROM excluded_players WHERE aid = 2");
+    assertSameOwners(db, ["a"], 1); // Partial granular schema falls back to the existing global revision.
+    initializeRiskPopulationRevision(db, "regular");
+    assertSameOwners(db, ["a"], 1);
+    writer.exec("INSERT INTO excluded_players VALUES (2), (3)");
+    assertSameOwners(db, ["a"], 1);
+    writer.exec("DELETE FROM excluded_players");
     assertSameOwners(db, ["a"], 1);
     const repaired = riskPopulationRevision(db, "regular");
     initializeRiskPopulationRevision(db, "regular");
