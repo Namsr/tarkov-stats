@@ -64,6 +64,7 @@ pub enum Kind {
     Seasonal,
     SeasonalAverage,
     SeasonalMetrics,
+    ArenaCohort,
     ArenaPopulation,
     PersistentAverage,
     PersistentMetrics,
@@ -76,6 +77,7 @@ impl Kind {
             "seasonal" => Some(Self::Seasonal),
             "seasonal_average" => Some(Self::SeasonalAverage),
             "seasonal_metrics" => Some(Self::SeasonalMetrics),
+            "arena" => Some(Self::ArenaCohort),
             "arena_population" => Some(Self::ArenaPopulation),
             "persistent_average" => Some(Self::PersistentAverage),
             "persistent_metrics" => Some(Self::PersistentMetrics),
@@ -89,6 +91,7 @@ impl Kind {
             Self::Seasonal => "seasonal",
             Self::SeasonalAverage => "seasonal_average",
             Self::SeasonalMetrics => "seasonal_metrics",
+            Self::ArenaCohort => "arena",
             Self::ArenaPopulation => "arena_population",
             Self::PersistentAverage => "persistent_average",
             Self::PersistentMetrics => "persistent_metrics",
@@ -100,7 +103,8 @@ impl Kind {
         match self {
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
-            Self::ArenaPopulation
+            Self::ArenaCohort
+            | Self::ArenaPopulation
             | Self::PersistentAverage
             | Self::PersistentMetrics
             | Self::SeasonalAverage
@@ -121,6 +125,7 @@ impl Kind {
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
             Self::SeasonalMetrics => crate::seasonal_population::valid_cached(value, job, true),
+            Self::ArenaCohort => crate::arena_cohort::valid_result(value, &job["args"]),
             Self::ArenaPopulation => value.is_null() || crate::arena::valid_result(value, input),
             Self::PersistentAverage => crate::persistent::valid_average(value, job),
             Self::PersistentMetrics => crate::persistent::valid_metrics(value, job),
@@ -141,9 +146,10 @@ impl Kind {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
             }
-            Self::ArenaPopulation | Self::PersistentMetrics | Self::SeasonalMetrics => {
-                !value.is_null()
-            }
+            Self::ArenaCohort
+            | Self::ArenaPopulation
+            | Self::PersistentMetrics
+            | Self::SeasonalMetrics => !value.is_null(),
             Self::SeasonalAverage => value.get("status").and_then(Value::as_str) == Some("ready"),
             Self::AchievementBaseline => {
                 value.get("storage").and_then(Value::as_str) == Some("sqlite")
