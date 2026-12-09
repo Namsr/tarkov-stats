@@ -347,32 +347,47 @@ fn read_population(
 fn selected_percent(db: &Connection, input: &Input, cutoff: i64) -> Result<Option<u32>, String> {
     let (table, _) = input.mode.source();
     let (eligible, mut sql_parameters) = eligibility(input, cutoff);
-    let wide_range = range_clause(sql_parameters.len() + 1);
-    append_range(&mut sql_parameters, input, 30);
-    let first_count = sql_parameters.len() + 1;
-    let clauses = PERCENTAGES.iter().enumerate().map(|(index, _)| {
-        let first = first_count + index * 4;
-        format!("SUM(CASE WHEN hours >= ?{first} AND hours <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{} THEN 1 ELSE 0 END)", first + 1, first + 2, first + 3)
-    }).collect::<Vec<_>>().join(", ");
-    let sql = format!("SELECT {clauses} FROM {table} WHERE {eligible}{wide_range}");
-    for percent in PERCENTAGES {
+    let widest = PERCENTAGES[PERCENTAGES.len() - 1];
+    let broad = range_clause(sql_parameters.len() + 1);
+    append_range(&mut sql_parameters, input, widest);
+    let mut cases = String::new();
+    for (class, percent) in PERCENTAGES
+        .into_iter()
+        .enumerate()
+        .take(PERCENTAGES.len() - 1)
+    {
+        let start = sql_parameters.len() + 1;
+        cases.push_str(&format!(
+            " WHEN hours >= ?{start} AND hours <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{} THEN {class}",
+            start + 1, start + 2, start + 3
+        ));
         append_range(&mut sql_parameters, input, percent);
     }
-    let mut statement = db.prepare_cached(&sql).map_err(|e| e.to_string())?;
-    let counts = statement
-        .query_row(rusqlite::params_from_iter(sql_parameters), |row| {
-            let mut counts = [0; 4];
-            for (index, count) in counts.iter_mut().enumerate() {
-                *count = row.get::<_, Option<i64>>(index)?.unwrap_or(0);
-            }
-            Ok(counts)
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(PERCENTAGES
-        .into_iter()
-        .zip(counts)
-        .find(|(_, count)| *count >= TARGET as i64)
-        .map(|(percent, _)| percent))
+    // Classify each eligible row by its smallest window. SQLite's CASE skips
+    // wider checks after a match. The narrow class wins as soon as it reaches
+    // the threshold; a sparse request still scans the widest window once.
+    let other = PERCENTAGES.len() - 1;
+    let sql = format!("SELECT CASE{cases} ELSE {other} END FROM {table} WHERE {eligible}{broad}");
+    let mut statement = db.prepare_cached(&sql).map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(sql_parameters))
+        .map_err(|error| error.to_string())?;
+    let mut counts = [0usize; PERCENTAGES.len()];
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let class: u8 = row.get(0).map_err(|error| error.to_string())?;
+        counts[usize::from(class)] += 1;
+        if counts[0] == TARGET {
+            return Ok(Some(PERCENTAGES[0]));
+        }
+    }
+    let mut accumulated = 0;
+    for (percent, count) in PERCENTAGES.into_iter().zip(counts) {
+        accumulated += count;
+        if accumulated >= TARGET {
+            return Ok(Some(percent));
+        }
+    }
+    Ok(None)
 }
 
 fn average(sorted: &[f64], median: bool) -> Option<f64> {
@@ -818,6 +833,43 @@ mod tests {
         let population = read_population(&db, &input(), 50, Some(10)).unwrap();
         assert_eq!(population.n, 21);
         assert_eq!(selected_percent(&db, &input(), 200).unwrap(), None);
+    }
+
+    #[test]
+    fn exact_threshold_and_larger_windows_keep_order_in_both_modes() {
+        let db = database();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            let (table, _) = mode.source();
+            for aid in 2..=20 {
+                let sql = if mode == Mode::Regular {
+                    format!(
+                        "INSERT INTO {table}(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at) VALUES (?1,110,110,1,100)"
+                    )
+                } else {
+                    format!(
+                        "INSERT INTO {table}(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at) VALUES ('pve',?1,110,110,0,100)"
+                    )
+                };
+                db.execute(&sql, [aid]).unwrap();
+            }
+            assert_eq!(selected_percent(&db, &input, 50).unwrap(), None);
+            let add = if mode == Mode::Regular {
+                format!(
+                    "INSERT INTO {table}(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at) VALUES (21,?1,?1,1,100)"
+                )
+            } else {
+                format!(
+                    "INSERT INTO {table}(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at) VALUES ('pve',21,?1,?1,0,100)"
+                )
+            };
+            for (bounds, expected) in [(110, 10), (115, 15), (120, 20), (130, 30)] {
+                db.execute(&add, [bounds]).unwrap();
+                assert_eq!(selected_percent(&db, &input, 50).unwrap(), Some(expected));
+                db.execute(&format!("DELETE FROM {table} WHERE aid = 21"), [])
+                    .unwrap();
+            }
+        }
     }
 
     #[test]
