@@ -262,7 +262,7 @@
 	}
 	@progressionTimeline {
 		path /api/progression/timeline /api/progression/timeline/
-		expression `{timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
+		expression `'{$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000}' != 'web:3000' && {timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
 	}
 	reverse_proxy @progressionTimeline {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
 		import web_upstream 32
@@ -332,7 +332,7 @@
 			}
 			@retryProgressionTimeline {
 				path /api/progression/timeline /api/progression/timeline/
-				expression `{timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
+				expression `'{$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000}' != 'web:3000' && {timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
 			}
 			handle @retryProgressionTimeline {
 				reverse_proxy {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {

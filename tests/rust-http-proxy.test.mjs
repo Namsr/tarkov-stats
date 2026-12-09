@@ -148,7 +148,12 @@ test("population API routing is independent and preserves first-mode semantics",
 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "rust-population-proxy-"));
   let failing = false, nextCount = 0, nativeCount = 0;
-  const next = http.createServer((req, res) => { nextCount++; res.end(JSON.stringify({ backend: "next", path: req.url })); });
+  const heldPrefetches = [];
+  const next = http.createServer((req, res) => {
+    nextCount++;
+    if (req.url === "/saturate-next-prefetch") { heldPrefetches.push(res); return; }
+    res.end(JSON.stringify({ backend: "next", path: req.url }));
+  });
   const native = http.createServer((req, res) => { nativeCount++; res.writeHead(failing ? 503 : 200); res.end(JSON.stringify({ backend: "rust", path: req.url })); });
   const nextPort = await listen(next), rustPort = await listen(native);
   const probe = http.createServer(), port = await listen(probe); await close(probe);
@@ -170,7 +175,7 @@ test("population API routing is independent and preserves first-mode semantics",
   });
   let logs = ""; child.stderr.on("data", value => { logs = (logs + value).slice(-16000); });
   const stopped = once(child, "close");
-  t.after(async () => { child.kill(); await stopped; await close(next); await close(native);
+  t.after(async () => { for (const res of heldPrefetches) res.destroy(); child.kill(); await stopped; await close(next); await close(native);
     assert.equal(dirname(resolve(directory)), resolve(tmpdir())); assert.ok(basename(directory).startsWith("rust-population-proxy-"));
     await rm(directory, { recursive: true, force: true }); });
   const deadline = Date.now() + 15000;
@@ -198,6 +203,20 @@ test("population API routing is independent and preserves first-mode semantics",
   const before = nextCount, nativeBefore = nativeCount; failing = true;
   assert.equal((await request(port, "/api/average?mode=pve")).status, 503);
   assert.equal(nextCount, before); assert.equal(nativeCount, nativeBefore + 1);
+
+  const prefetch = { RSC: "1", "Next-Router-Prefetch": "1" };
+  const parked = Array.from({ length: 8 }, () => request(port, "/saturate-next-prefetch", "tarkovstats.ru", prefetch));
+  try {
+    while (heldPrefetches.length !== 8) { assert.ok(Date.now() < deadline, "prefetch admission did not fill"); await delay(10); }
+    const compact = "/api/progression/timeline?%76iew=%68%6Fme&view=full";
+    for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
+      assert.equal((await request(port, compact, host, prefetch)).status, 503);
+      assert.deepEqual(JSON.parse((await request(port, compact, host)).body), { backend: "next", path: compact });
+    }
+  } finally {
+    for (const res of heldPrefetches) res.end("released");
+    await Promise.all(parked);
+  }
 });
 
 test("Seasonal population selector is independent, bounded and never falls back", {
