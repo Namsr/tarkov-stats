@@ -1,4 +1,4 @@
-//! Decode the profile JSON envelope before calculating cumulative K/D.
+//! Decode and verify the shared profile JSON storage envelope.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::bufread::GzDecoder;
 use serde_json::{Map, Value};
@@ -20,7 +20,7 @@ const KEYS: &[&str] = &[
     "leaderboardActivityAt",
 ];
 
-fn decode(raw: &str) -> Option<Map<String, Value>> {
+pub fn decode(raw: &str) -> Option<Map<String, Value>> {
     let value: Value = serde_json::from_str(raw).ok()?;
     let object = value.as_object()?;
     if object
@@ -107,14 +107,6 @@ fn decode(raw: &str) -> Option<Map<String, Value>> {
     Some(result.clone())
 }
 
-// TypeScript catches malformed, corrupt or non-object stored stats and uses {}.
-pub fn snapshot_stats(value: Option<&Value>) -> Map<String, Value> {
-    value
-        .and_then(Value::as_str)
-        .and_then(decode)
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,14 +120,11 @@ mod tests {
         let mut value = serde_json::json!({"__tarkovstats_storage": {"magic":"tarkovstats-json", "version":1,
             "codec":"gzip-base64", "sha256":format!("{:x}", Sha256::digest(raw)),
             "data":STANDARD.encode(encoder.finish().unwrap())}, "pmcKilledPmc":7, "pvpStatsKnown":true});
-        assert_eq!(
-            snapshot_stats(Some(&Value::String(value.to_string())))["pmcKilledPmc"],
-            7
-        );
+        assert_eq!(decode(&value.to_string()).unwrap()["pmcKilledPmc"], 7);
         let mut corrupted = value.clone();
         corrupted["__tarkovstats_storage"]["sha256"] = Value::String("0".repeat(64));
-        assert!(snapshot_stats(Some(&Value::String(corrupted.to_string()))).is_empty());
+        assert!(decode(&corrupted.to_string()).is_none());
         value["pmcKilledPmc"] = Value::from(8);
-        assert!(snapshot_stats(Some(&Value::String(value.to_string()))).is_empty());
+        assert!(decode(&value.to_string()).is_none());
     }
 }

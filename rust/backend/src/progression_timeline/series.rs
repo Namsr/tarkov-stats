@@ -1,7 +1,15 @@
 //! Pure personal metric construction from captured SQLite rows.
-use super::{interval, stats_json::snapshot_stats, storage::Row};
+use super::{interval, stats_json, storage::Row};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+
+// Stored timeline metrics retain the empty-object fallback for corrupt data.
+fn snapshot_stats(value: Option<&Value>) -> Map<String, Value> {
+    value
+        .and_then(Value::as_str)
+        .and_then(stats_json::decode)
+        .unwrap_or_default()
+}
 
 pub const METRICS: &[&str] = &[
     "xp",

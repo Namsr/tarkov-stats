@@ -204,6 +204,25 @@ async function cohortResponse(request: NextRequest, timing: ReturnType<typeof cr
     try {
       const identityKey = JSON.stringify(["cohort", "persistent", mode, aid, statistic, period]);
       const loaded = await loadDynamicAverage(identityKey, async () => {
+        if (process.env.PERSISTENT_COHORT_SNAPSHOT_BACKEND === "rust") {
+          const nativeStarted = timing.now();
+          calculating = true;
+          try {
+            const result = await computeCohortInBackground({
+              kind: "persistent_snapshot", mode, args: [aid, statistic, period],
+            }, (phases) => { queueMs = phases.queueMs; workerMs = phases.workerMs; });
+            if (result?.identity?.aid === aid && result.identity.mode === mode && result.identity.cycleId === "persistent") {
+              source = "stored";
+              cohortMs = timing.elapsedMs(nativeStarted);
+              return result;
+            }
+          } catch {
+            // Missing/old workers or a failed read must not change the public
+            // result. The enclosing dynamic-cache deadline still applies.
+          }
+          calculating = false;
+          queueMs = workerMs = undefined;
+        }
         const storeOpenStarted = timing.now();
         const [progressionStore, store] = await Promise.all([getProgressionStore(mode), getStore(mode)]);
         storeOpenMs = timing.elapsedMs(storeOpenStarted);
