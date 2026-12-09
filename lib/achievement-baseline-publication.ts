@@ -2,7 +2,7 @@ import { ACHIEVEMENT_UNLOCK_P1_MIN_SAMPLE, firstFiniteHours } from "./achievemen
 import { performance } from "node:perf_hooks";
 import { logSampledTiming } from "./observability/sample-rate.ts";
 import { riskPopulationRevision } from "./risk-population-revision.ts";
-import { readRegularRiskOwnerRevisions } from "./regular-risk-owner-revision.ts";
+import { readRegularRiskOwnerRevisions, rebuildWithOwnerRevisionInvalidation } from "./regular-risk-owner-revision.ts";
 
 export type PublishedAchievementMode = "regular" | "pve";
 
@@ -56,12 +56,14 @@ export function materializeRegularRiskAchievementOwners(
   db.exec("CREATE INDEX IF NOT EXISTS idx_players_risk_identity ON players(aid)");
   db.exec("SAVEPOINT publish_regular_risk_owners");
   try {
-    db.exec(`DELETE FROM regular_risk_achievement_owners;
-      INSERT OR IGNORE INTO regular_risk_achievement_owners(aid, ach_id, hours)
-      SELECT p.aid, je.value, p.hours FROM players p,
-        json_each(CASE WHEN json_valid(p.achievements) THEN p.achievements ELSE '[]' END) je
-      WHERE p.hours > 0 AND p.hours < 1e100 AND je.type = 'text' AND length(je.value) > 0
-        AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`);
+    rebuildWithOwnerRevisionInvalidation(db, () => {
+      db.exec(`DELETE FROM regular_risk_achievement_owners;
+        INSERT OR IGNORE INTO regular_risk_achievement_owners(aid, ach_id, hours)
+        SELECT p.aid, je.value, p.hours FROM players p,
+          json_each(CASE WHEN json_valid(p.achievements) THEN p.achievements ELSE '[]' END) je
+        WHERE p.hours > 0 AND p.hours < 1e100 AND je.type = 'text' AND length(je.value) > 0
+          AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`);
+    });
     const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM players p
       WHERE NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`).get()?.n ?? 0);
     db.prepare(`INSERT INTO regular_risk_reference_state(id, generated_at, total) VALUES (1, ?, ?)

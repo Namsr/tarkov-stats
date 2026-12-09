@@ -8,6 +8,7 @@ import { initializeRiskPopulationRevision, riskPopulationRevision } from "../lib
 
 import {
   materializeAchievementBaseline,
+  materializeRegularRiskAchievementOwners,
   readPublishedAchievementBaseline,
   readRegularRiskAchievementBaseline,
 } from "../lib/achievement-baseline-publication.ts";
@@ -117,6 +118,18 @@ test("risk population revisions track external commits, rollbacks and repaired t
     writer.exec("UPDATE regular_risk_achievement_owners SET hours = 90 WHERE aid = 2");
     assert.notEqual(riskPopulationRevision(db, "regular"), before);
     assertSameOwners(db, ["a"], 1);
+    writer.exec("BEGIN; UPDATE players SET hours = 120 WHERE aid = 2");
+    materializeRegularRiskAchievementOwners(writer, 1);
+    assert.equal(readRegularRiskAchievementBaseline(db, ["a"], 1).achievements[0]?.meanHours, 60);
+    writer.exec("ROLLBACK");
+    assert.equal(readRegularRiskAchievementBaseline(db, ["a"], 1).achievements[0]?.meanHours, 60);
+    writer.exec("UPDATE players SET hours = 120 WHERE aid = 2");
+    materializeRegularRiskAchievementOwners(writer, 1);
+    assert.equal(readRegularRiskAchievementBaseline(db, ["a"], 1).achievements[0]?.meanHours, 75);
+    writer.exec("DELETE FROM regular_risk_achievement_owners WHERE aid = 3");
+    assert.equal(readRegularRiskAchievementBaseline(db, ["a"], 1).achievements[0]?.meanHours, 120);
+    writer.exec("INSERT INTO regular_risk_achievement_owners VALUES (3, 'a', 30)");
+    assert.equal(readRegularRiskAchievementBaseline(db, ["a"], 1).achievements[0]?.meanHours, 75);
     writer.exec("DROP TRIGGER risk_regular_excluded_players_insert; INSERT INTO excluded_players VALUES (2)");
     initializeRiskPopulationRevision(db, "regular");
     assertSameOwners(db, ["a"], 1);

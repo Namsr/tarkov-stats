@@ -53,6 +53,23 @@ export function initializeRegularRiskOwnerRevisions(db: TriggerDatabase): void {
   reissueEditedTriggers(db, triggers);
 }
 
+// The caller wraps the full replacement in a savepoint. Other connections
+// see the owner rows and the reinstated triggers together at commit. The DDL
+// bumps schema_version, invalidating every cached summary after the rebuild.
+export function rebuildWithOwnerRevisionInvalidation(db: TriggerDatabase, rebuild: () => void): void {
+  const definition = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?");
+  const restore: string[] = [];
+  for (const event of ["insert", "delete"]) {
+    const name = `risk_owner_revisions_regular_risk_achievement_owners_${event}`;
+    const row = definition.get(name) as { sql: string } | undefined;
+    if (!row) continue;
+    db.exec(`DROP TRIGGER ${name}`);
+    restore.push(row.sql);
+  }
+  rebuild();
+  for (const sql of restore) db.exec(sql);
+}
+
 export function readRegularRiskOwnerRevisions(db: { prepare(sql: string): {
   get(...params: unknown[]): unknown;
   all?(...params: unknown[]): Record<string, unknown>[];
