@@ -3,6 +3,7 @@ mod baseline;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
+mod seasonal_achievement_baseline;
 mod seasonal_population;
 #[path = "../../shared/stats_json.rs"]
 mod stats_json;
@@ -669,6 +670,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     }
                     result => result.map_err(|error| error.to_string()),
                 }
+            }
+            "seasonal_achievement_baseline" => {
+                seasonal_achievement_baseline::read(databases.progression_raw()?, &job.args)
             }
             "persistent_snapshot" => {
                 let Some(input) = persistent_snapshot::read(databases, job)? else {
