@@ -1,7 +1,10 @@
 mod arena;
+mod persistent_snapshot;
 mod population;
 mod seasonal;
 mod seasonal_population;
+#[path = "../../shared/stats_json.rs"]
+mod stats_json;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -648,6 +651,12 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "persistent_snapshot" => {
+                let Some(input) = persistent_snapshot::read(databases, job)? else {
+                    return Ok(Value::Null);
+                };
+                compute(databases.population(input.mode.as_str())?, &input)
             }
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;

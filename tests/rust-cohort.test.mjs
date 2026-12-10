@@ -461,4 +461,98 @@ test("Rust persistent cohorts preserve TypeScript results on the same SQLite dat
     }
   });
 
+  await t.test("persistent cohort API keeps exact replies with Rust snapshot reads and Next fallback", async (t) => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { seedRouteOwners } = await import("./fixtures/rust-cohort-data.mjs");
+    const { encodeStorageJson } = await import("../lib/storage-json.ts");
+    const { resetDynamicAverageCacheForTests } = await import("../lib/average-dynamic-cache.ts");
+    const { GET } = await import("../app/api/average/cohort/route.ts");
+    const { NextRequest } = await import("next/server");
+    const keys = ["REGULAR_COHORT_BACKEND", "PVE_COHORT_BACKEND", "PERSISTENT_COHORT_SNAPSHOT_BACKEND",
+      "RUST_COHORT_BIN", "AVERAGE_PUBLICATIONS_ENABLED", "STORAGE_JSON_COMPRESSION"];
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const progress = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+    t.after(() => {
+      progress.close();
+      stopCohortWorkersForTests();
+      resetDynamicAverageCacheForTests();
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    });
+    fixture.clear();
+    const [regular, pve] = ["regular", "pve"];
+    for (const mode of [regular, pve]) {
+      fixture.seed(Array.from({ length: 24 }, (_, i) => ({ aid: i + 2, hours: 1000, pmc_raids: 500 })), Date.now(), mode);
+    }
+    const aid = 8000;
+    process.env.AVERAGE_PUBLICATIONS_ENABLED = "false";
+    process.env.STORAGE_JSON_COMPRESSION = "false";
+    process.env.RUST_COHORT_BIN = binary;
+    process.env.REGULAR_COHORT_BACKEND = "typescript";
+    process.env.PVE_COHORT_BACKEND = "typescript";
+    await seedRouteOwners(aid, 1, regular);
+    await seedRouteOwners(aid, 1, pve);
+    const pveRow = progress.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='pve' AND aid=?").get(aid);
+    const encoded = encodeStorageJson({ ...JSON.parse(pveRow.stats_json), hoursPlayed: 1500,
+      pvpStatsKnown: false, pvpStatsVersion: 0, syntheticPadding: "fixture".repeat(1000) });
+    assert.match(encoded, /"magic":"tarkovstats-json"/);
+    progress.prepare("UPDATE progression_snapshots SET stats_json=? WHERE mode='pve' AND aid=?").run(encoded, aid);
+    const records = t.mock.method(console, "info", (raw) => {
+      try { jobs.push(JSON.parse(raw)); } catch { /* non-JSON diagnostic */ }
+    });
+    const jobs = [];
+    const computed = () => jobs.filter((job) => job.event === "cohort_job_v1")
+      .map((job) => [job.kind, job.backend]);
+    async function request(mode, owner = aid) {
+      const response = await GET(new NextRequest(`http://local/api/average/cohort?mode=${mode}&aid=${owner}&statistic=median`));
+      return { status: response.status, cache: response.headers.get("cache-control"),
+        stale: response.headers.get("x-statistics-stale"), body: await response.json() };
+    }
+    try {
+      for (const mode of [regular, pve]) {
+        delete process.env.PERSISTENT_COHORT_SNAPSHOT_BACKEND;
+        resetDynamicAverageCacheForTests();
+        jobs.length = 0;
+        const expected = await request(mode);
+        assert.equal(expected.status, 200);
+        assert.deepEqual(computed(), [["persistent", "typescript"]]);
+        resetDynamicAverageCacheForTests();
+        jobs.length = 0;
+        process.env.PERSISTENT_COHORT_SNAPSHOT_BACKEND = "rust";
+        const actual = await request(mode);
+        assert.deepEqual({ ...actual, body: undefined }, { ...expected, body: undefined });
+        assertCohortParity(actual.body, expected.body, mode);
+        assert.equal(actual.body.center, mode === regular ? 1000 : 1500);
+        assert.deepEqual(computed(), [["persistent_snapshot", "rust"]]);
+        jobs.length = 0;
+        assert.deepEqual(await request(mode), actual);
+        assert.deepEqual(computed(), [], "cache hit must not launch another worker");
+      }
+
+      // An unreadable newest snapshot leaves TypeScript free to read the older one.
+      const columns = progress.prepare("PRAGMA table_info(progression_snapshots)").all()
+        .map((column) => column.name).filter((name) => name !== "id");
+      const latest = columns.map((column) => column === "profile_updated_at" ? "profile_updated_at + 1"
+        : column === "stats_json" ? "'{bad'" : column);
+      progress.prepare(`INSERT INTO progression_snapshots (${columns.join(",")})
+        SELECT ${latest.join(",")} FROM progression_snapshots WHERE mode='regular' AND aid=?`).run(aid);
+      resetDynamicAverageCacheForTests();
+      jobs.length = 0;
+      const fallback = await request(regular);
+      assert.equal(fallback.status, 200);
+      assert.equal(fallback.body.center, 1000);
+      assert.deepEqual(computed(), [["persistent_snapshot", "rust"], ["persistent", "typescript"]]);
+
+      stopCohortWorkersForTests();
+      process.env.RUST_COHORT_BIN = join(fixture.directory, "absent-snapshot-worker");
+      resetDynamicAverageCacheForTests();
+      jobs.length = 0;
+      assert.deepEqual(await request(regular), fallback);
+      assert.deepEqual(computed(), [["persistent_snapshot", "rust"], ["persistent", "typescript"]]);
+    } finally {
+      records.mock.restore();
+    }
+  });
+
 });
