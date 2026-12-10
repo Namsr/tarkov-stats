@@ -370,5 +370,30 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
     return finish(snap, { meta: metadata(config, snap, sort, counts), top, around, subject });
   }
 
-  return { snapshot, readRank, readPage, excluded };
+  /** Indexed place and denominator for a published order, with live exclusions. */
+  function readPublishedMetricRank(config: LeaderboardScopeConfig, aid: number, sort: Exclude<LeaderboardSort, "primary">,
+    expectedGeneration: number, expectedGeneratedAt: number): { place: number; population: number } | null {
+    if (excluded(config, aid)) return null;
+    const row = db.prepare(`SELECT target.ordinal AS place, (
+        SELECT last.ordinal FROM leaderboard_order last
+        WHERE last.scope = c.scope AND last.generation = c.generation AND last.sort = ?
+        ORDER BY last.ordinal DESC LIMIT 1
+      ) AS population
+      FROM leaderboard_current c JOIN leaderboard_order target
+        ON target.scope = c.scope AND target.generation = c.generation AND target.sort = ? AND target.aid = ?
+      WHERE c.scope = ? AND c.generation = ? AND c.generated_at = ?`)
+      .get(sort, sort, aid, config.scope, expectedGeneration, expectedGeneratedAt);
+    if (!row || row.place == null || row.population == null) return null;
+    const bans = bannedOrdinals(config, expectedGeneration, sort);
+    const place = Number(row.place) - countAtOrBefore(bans, Number(row.place));
+    const population = Number(row.population) - bans.length;
+    // Incremental publications can replace a generation in-place. Avoid
+    // mixing the previous ordinal with the new set of live exclusions/order.
+    if (!db.prepare("SELECT 1 FROM leaderboard_current WHERE scope=? AND generation=? AND generated_at=?")
+      .get(config.scope, expectedGeneration, expectedGeneratedAt)) return null;
+    return Number.isSafeInteger(place) && Number.isSafeInteger(population) && place > 0 && population >= place
+      ? { place, population } : null;
+  }
+
+  return { snapshot, readRank, readPage, excluded, readPublishedMetricRank };
 }

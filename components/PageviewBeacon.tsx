@@ -25,14 +25,14 @@ function getVisitorId(): string | null {
  * First-party pageview beacon for our own traffic counter.
  * Sends one hit per visited path (including client-side navigation):
  * anonymous visitor id + path + referrer host only, no query strings.
- * Skips /admin, Do Not Track users and servers that answer from non-canonical hosts.
+ * Skips /admin, the OBS renderer, Do Not Track users and servers that answer from non-canonical hosts.
  */
 export default function PageviewBeacon() {
   const pathname = usePathname();
   const lastSent = useRef("");
 
   useEffect(() => {
-    if (!pathname || pathname === "/admin" || pathname.startsWith("/admin/")) return;
+    if (!pathname || pathname === "/obs-overlay" || pathname === "/admin" || pathname.startsWith("/admin/")) return;
     if (typeof navigator !== "undefined" && navigator.doNotTrack === "1") return;
     // Guard against React StrictMode double-invocation and duplicate navigations.
     if (lastSent.current === pathname) return;

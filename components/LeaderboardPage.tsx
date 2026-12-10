@@ -6,6 +6,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import LeaderboardTable from "@/components/LeaderboardTable";
 import { LeaderboardPreviewProvider } from "@/components/LeaderboardPreview";
 import { useI18n } from "@/lib/i18n/context";
+import { LEADERBOARD_SORTS, leaderboardPillKey, leaderboardSorts } from "@/lib/leaderboard/display";
 import { ARENA_MODE_KEYS, type ArenaModeKey } from "@/types/arena";
 import type {
   LeaderboardErrorResponse,
@@ -15,7 +16,6 @@ import type {
 } from "@/types/leaderboard";
 
 const MODES: LeaderboardMode[] = ["regular", "pve", "arena", "pvp-season"];
-const SORTS: LeaderboardSort[] = ["primary", "score", "kd", "killsPerMatch", "kills", "hours"];
 
 // Fail fast and retry on the client instead of hanging until Caddy's 20s
 // response_header_timeout turns the request into a 504 with no recovery UI.
@@ -38,7 +38,7 @@ function queryArenaMode(value: string | null): ArenaModeKey {
 }
 
 function querySort(value: string | null): LeaderboardSort {
-  return SORTS.find((sort) => sort === value) ?? "primary";
+  return LEADERBOARD_SORTS.find((sort) => sort === value) ?? "primary";
 }
 
 function queryDir(value: string | null): "desc" | "asc" {
@@ -259,15 +259,7 @@ export default function LeaderboardPage() {
 
   const locale = lang === "ru" ? "ru-RU" : "en-US";
   const focused = aid != null;
-  const isBlastGang = mode === "arena" && arenaMode === "blastGang";
-  function pillLabel(key: LeaderboardSort): string {
-    if (key === "score") return t("leaderboard.pills.score");
-    if (key === "primary") return isBlastGang ? t("leaderboard.column.bestArp") : mode === "arena" && arenaMode === "lastHero" ? t("leaderboard.pills.perMatch") : t("leaderboard.pills.score");
-    if (key === "kd") return t("leaderboard.pills.kd");
-    if (key === "killsPerMatch") return mode === "arena" ? t("leaderboard.pills.perMatch") : t("leaderboard.pills.perRaid");
-    if (key === "kills") return t("leaderboard.pills.kills");
-    return t("leaderboard.pills.hours");
-  }
+  const pillLabel = (sort: LeaderboardSort) => t(leaderboardPillKey(sort, mode, arenaMode));
   const modeLabels: Record<LeaderboardMode, string> = {
     regular: t("fav.mode.regular"),
     pve: t("fav.mode.pve"),
@@ -347,7 +339,7 @@ export default function LeaderboardPage() {
                 <span aria-hidden="true" className={`leaderboard-jump-toggle__arrow${jumpDir === "top" ? "" : " is-dim"}`}>↑</span>
                 <span aria-hidden="true" className={`leaderboard-jump-toggle__arrow${jumpDir === "end" ? "" : " is-dim"}`}>↓</span>
               </button>
-              {SORTS.filter((key) => (key !== "score" || hasAlternatePrimary) && (key !== "primary" || !isLastHero)).map((key) => (
+              {leaderboardSorts(mode, arenaMode).map((key) => (
                 <Fragment key={key}>
                   {key === "kills" && <span aria-hidden="true" className="leaderboard-sort-pills__break" />}
                   <button type="button" className="leaderboard-sort-pill" aria-label={`${pillLabel(key)}: ${t(sort === key && direction === "desc" ? "leaderboard.sort.ascending" : "leaderboard.sort.descending")}`} aria-pressed={sort === key} onClick={() => handleSortClick(key)}>

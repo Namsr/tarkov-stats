@@ -7,6 +7,7 @@ import { useFavorites } from "@/lib/favorites/context";
 import FavoritesList from "@/components/FavoritesList";
 import FavoritesCompare from "@/components/FavoritesCompare";
 import StatCard from "@/components/StatCard";
+import { ObsOverlayEditor } from "@/components/obs-overlay/ObsOverlayEditor";
 import ArenaAccountCard from "@/components/ArenaAccountCard";
 import { isReload } from "@/lib/is-reload";
 import type { ParsedPlayerStats } from "@/types/tarkov";
@@ -131,7 +132,10 @@ export default function ProfilePage() {
           {accountId && <code className="axis-profile-access" aria-label={t("profile.accountId")}>{accountId}</code>}
         </div>
         </div>
-        {isAdmin && <Link href="/admin" className="tactical-button">{t("profile.admin")}</Link>}
+        <div className="flex flex-wrap gap-2">
+          {accountId && <a href="#obs-overlay" className="ghost-button">{t("overlay.editor.title")}</a>}
+          {isAdmin && <Link href="/admin" className="tactical-button">{t("profile.admin")}</Link>}
+        </div>
       </div>
 
       {statsError && <p className="text-[var(--danger)] text-sm">{statsError}</p>}
@@ -194,6 +198,7 @@ export default function ProfilePage() {
           </section>
         </>
       )}
+      {accountId && <ObsOverlayEditor storageScope={`account:${accountId}`} players={favorites} />}
     </main>
   );
 }
