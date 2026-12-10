@@ -2,6 +2,7 @@ import { ACHIEVEMENT_UNLOCK_P1_MIN_SAMPLE, firstFiniteHours } from "./achievemen
 import { performance } from "node:perf_hooks";
 import { logSampledTiming } from "./observability/sample-rate.ts";
 import { riskPopulationRevision } from "./risk-population-revision.ts";
+import { readRegularRiskOwnerRevisions, rebuildWithOwnerRevisionInvalidation } from "./regular-risk-owner-revision.ts";
 
 export type PublishedAchievementMode = "regular" | "pve";
 
@@ -55,12 +56,14 @@ export function materializeRegularRiskAchievementOwners(
   db.exec("CREATE INDEX IF NOT EXISTS idx_players_risk_identity ON players(aid)");
   db.exec("SAVEPOINT publish_regular_risk_owners");
   try {
-    db.exec(`DELETE FROM regular_risk_achievement_owners;
-      INSERT OR IGNORE INTO regular_risk_achievement_owners(aid, ach_id, hours)
-      SELECT p.aid, je.value, p.hours FROM players p,
-        json_each(CASE WHEN json_valid(p.achievements) THEN p.achievements ELSE '[]' END) je
-      WHERE p.hours > 0 AND p.hours < 1e100 AND je.type = 'text' AND length(je.value) > 0
-        AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`);
+    rebuildWithOwnerRevisionInvalidation(db, () => {
+      db.exec(`DELETE FROM regular_risk_achievement_owners;
+        INSERT OR IGNORE INTO regular_risk_achievement_owners(aid, ach_id, hours)
+        SELECT p.aid, je.value, p.hours FROM players p,
+          json_each(CASE WHEN json_valid(p.achievements) THEN p.achievements ELSE '[]' END) je
+        WHERE p.hours > 0 AND p.hours < 1e100 AND je.type = 'text' AND length(je.value) > 0
+          AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`);
+    });
     const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM players p
       WHERE NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = p.aid)`).get()?.n ?? 0);
     db.prepare(`INSERT INTO regular_risk_reference_state(id, generated_at, total) VALUES (1, ?, ?)
@@ -87,7 +90,7 @@ export interface RegularRiskAchievementTiming {
 }
 
 type OwnerBoundary = { hours: number; aid: number };
-type OwnerSummary = { n: number; mean: number; square: number; lower?: OwnerBoundary; upper?: OwnerBoundary };
+type OwnerSummary = { revision: number; n: number; mean: number; square: number; lower?: OwnerBoundary; upper?: OwnerBoundary };
 const ownerSummaries = new WeakMap<object, { revision: string; entries: Map<string, OwnerSummary> }>();
 const MAX_OWNER_SUMMARIES = 512;
 
@@ -131,7 +134,8 @@ export function readRegularRiskAchievementBaseline(
           WHERE p.aid = regular_risk_achievement_owners.aid)
         AND aid NOT IN (SELECT aid FROM excluded_players)`;
     const where = `WHERE ach_id = ? AND aid != ? AND ${eligibility}`;
-    const revision = snapshot ? riskPopulationRevision(db, "regular") : null;
+    const preciseRevisions = snapshot ? readRegularRiskOwnerRevisions(db, ids) : null;
+    const revision = preciseRevisions?.schema ?? (snapshot ? riskPopulationRevision(db, "regular") : null);
     if (revision !== null && typeof db.prepare("SELECT 1").all === "function") {
       let cache = ownerSummaries.get(db);
       if (!cache || cache.revision !== revision) {
@@ -150,10 +154,11 @@ export function readRegularRiskAchievementBaseline(
       timing.cacheMisses = 0;
       timing.metadataMs = performance.now() - started;
       for (const id of ids) {
+        const ownerRevision = preciseRevisions?.entries.get(id) ?? 0;
         let summary = cache.entries.get(id);
-        if (summary) {
+        cache.entries.delete(id);
+        if (summary?.revision === ownerRevision) {
           timing.cacheHits++;
-          cache.entries.delete(id);
         } else {
           timing.cacheMisses++;
           const row = measured("aggregateMs", () => aggregateAll.get(id));
@@ -162,7 +167,7 @@ export function readRegularRiskAchievementBaseline(
           // boundary rows instead of retaining/sorting the entire population.
           const rank = Math.max(0, Math.ceil((n - 1) * 0.2) - 1);
           const boundaries = n ? measured("percentileMs", () => boundary.all!(id, rank)) as OwnerBoundary[] : [];
-          summary = { n, mean: Number(row?.mean ?? 0), square: Number(row?.square ?? 0),
+          summary = { revision: ownerRevision, n, mean: Number(row?.mean ?? 0), square: Number(row?.square ?? 0),
             lower: boundaries[0], upper: boundaries[1] };
         }
         cache.entries.set(id, summary);

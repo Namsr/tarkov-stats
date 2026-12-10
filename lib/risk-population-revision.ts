@@ -1,4 +1,5 @@
 import { reissueEditedTriggers, sqliteTrigger, type TriggerDatabase } from "./sqlite-trigger-ddl.ts";
+import { initializeRegularRiskOwnerRevisions } from "./regular-risk-owner-revision.ts";
 
 type Source = { table: string; columns: readonly string[]; seasonal?: boolean };
 
@@ -51,6 +52,7 @@ END;`);
     }
   }
   reissueEditedTriggers(db, triggers);
+  if (scope === "regular") initializeRegularRiskOwnerRevisions(db);
 }
 
 export function riskPopulationRevision(db: Pick<TriggerDatabase, "prepare">, scope: keyof typeof SOURCES): string | null {
