@@ -107,7 +107,12 @@ try {
       sourceTransaction = true;
       const window = leaderboardChangeWindow(source, mode, cursor.changeId, cycleId);
       const bans = exclusionFingerprint(source, cycleId);
-      const tabs = mode === "arena" ? arenaTabCounts(source) : null;
+      const tabsByPeriod = new Map();
+      for (const config of modeConfigs) {
+        if (config.arenaPeriod && !tabsByPeriod.has(config.arenaPeriod)) {
+          tabsByPeriod.set(config.arenaPeriod, arenaTabCounts(source, config));
+        }
+      }
       for (let index = 0; index < modeConfigs.length; index += 1) {
         const config = modeConfigs[index];
         const startedAt = Date.now();
@@ -129,7 +134,7 @@ try {
         }
         const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans };
         const metadata = { formulaVersion: LEADERBOARD_FORMULA_VERSION, params,
-          meta: { arenaTabs: config.mode === "arena" ? tabs : null } };
+          meta: { arenaTabs: tabsByPeriod.get(config.arenaPeriod) ?? null } };
         const finalScope = index === modeConfigs.length - 1;
         const sourceCursor = finalScope ? { mode: cursorMode, changeId: window.cutoff } : undefined;
         let result;

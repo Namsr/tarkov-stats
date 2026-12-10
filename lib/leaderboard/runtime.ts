@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- node:sqlite is loaded dynamically because the project's Node types predate it. */
 import type { LeaderboardSort } from "@/types/leaderboard";
-import { leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
+import { ARENA_LEADERBOARD_MODES, leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
 import { materializeCandidate, type MaterializedCandidate } from "./materialize.ts";
 import { leaderboardPublicationsEnabled, openLeaderboardDatabase } from "./publication.ts";
 import { createLeaderboardReader } from "./service.ts";
@@ -80,11 +80,13 @@ export function parseLeaderboardRequest(searchParams: URLSearchParams): {
   const mode = searchParams.get("mode") ?? "regular";
   if (mode !== "regular" && mode !== "pve" && mode !== "arena" && mode !== "pvp-season") throw new Error("invalid mode");
   const arenaModeRaw = searchParams.get("arenaMode") ?? (mode === "arena" ? "blastGang" : null);
-  const arenaModes = ["teamFight", "lastHero", "checkpoint", "blastGang", "shootOutDuo"] as const;
-  const arenaMode = mode === "arena" && arenaModes.includes(arenaModeRaw as typeof arenaModes[number])
-    ? arenaModeRaw as typeof arenaModes[number] : null;
+  const arenaMode = mode === "arena" ? ARENA_LEADERBOARD_MODES.find((entry) => entry === arenaModeRaw) ?? null : null;
   if ((mode === "arena") !== (arenaMode != null)) throw new Error("arenaMode is required only for Arena");
-  const config = leaderboardScope(mode, arenaMode);
+  const arenaPeriod = searchParams.get("arenaPeriod");
+  if (arenaPeriod != null && (mode !== "arena" || (arenaPeriod !== "before-pve" && arenaPeriod !== "after-pve"))) {
+    throw new Error("invalid arena period");
+  }
+  const config = leaderboardScope(mode, arenaMode, arenaPeriod ?? undefined);
   if (!config) throw new Error("unsupported leaderboard scope");
   const cycle = searchParams.get("cycle");
   if (cycle != null && !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(cycle)) throw new Error("invalid cycle");

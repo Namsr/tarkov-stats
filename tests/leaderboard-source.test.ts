@@ -3,6 +3,22 @@ import test from "node:test";
 const { DatabaseSync } = await import("node:sqlite");
 const { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } = await import("../lib/leaderboard/source.ts");
 const { parseLeaderboardRequest } = await import("../lib/leaderboard/runtime.ts");
+const { ARENA_PVE_SCAN_CUTOFF_MS } = await import("../lib/leaderboard/config.ts");
+
+test("Arena requests resolve a specific PvE period and use a fixed Moscow cutoff", () => {
+  const defaultScope = parseLeaderboardRequest(new URLSearchParams("mode=arena&arenaMode=shootOutDuo")).config;
+  const before = parseLeaderboardRequest(new URLSearchParams("mode=arena&arenaMode=shootOutDuo&arenaPeriod=before-pve")).config;
+  const after = parseLeaderboardRequest(new URLSearchParams("mode=arena&arenaMode=shootOutDuo&arenaPeriod=after-pve")).config;
+  assert.equal(ARENA_PVE_SCAN_CUTOFF_MS, Date.parse("2026-12-10T12:00:00Z"));
+  assert.equal(before.arenaPeriod, "before-pve");
+  assert.equal(after.arenaPeriod, "after-pve");
+  assert.equal(defaultScope.scope, after.scope);
+  assert.equal(after.arenaScanCutoffMs, ARENA_PVE_SCAN_CUTOFF_MS);
+  assert.notEqual(before.scope, after.scope);
+  for (const query of ["mode=arena&arenaPeriod=other", "mode=pve&arenaPeriod=after-pve"]) {
+    assert.throws(() => parseLeaderboardRequest(new URLSearchParams(query)), /invalid arena period/);
+  }
+});
 
 test("leaderboard requests validate kills sorting and its direction", () => {
   assert.equal(parseLeaderboardRequest(new URLSearchParams("sort=kills")).sort, "kills");

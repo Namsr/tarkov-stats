@@ -110,6 +110,7 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
     const meta = JSON.parse(String(row.meta_json));
     const saved = JSON.parse(String(row.params_json));
     if (saved.mode !== config.mode || saved.arenaMode !== config.arenaMode || saved.cycleId !== config.cycleId ||
+        saved.arenaPeriod !== config.arenaPeriod || saved.arenaScanCutoffMs !== config.arenaScanCutoffMs ||
         saved.minimumSample !== config.minimumSample || saved.activityCutoffMs !== config.activityCutoffMs ||
         saved.arpSeasonId !== config.arpSeasonId || saved.arpSourceConfirmed !== config.arpSourceConfirmed) return null;
     return { scope: config.scope, generation: Number(row.generation), generatedAt: Number(row.generated_at),
@@ -167,7 +168,7 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
   function metadata(config: LeaderboardScopeConfig, snap: Snapshot, sort: LeaderboardSort,
     counts: { ranked: number; group: number }): LeaderboardMeta {
     const tabs = snap.tabs?.map((tab) => {
-      const tabConfig = leaderboardScope("arena", tab.mode);
+      const tabConfig = leaderboardScope("arena", tab.mode, config.arenaPeriod);
       if (!tabConfig) return tab;
       const removed = db.prepare(`SELECT COUNT(*) count FROM (${excludedAidSql(tabConfig)}) x
         CROSS JOIN leaderboard_current c
@@ -178,6 +179,7 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
     }) ?? null;
     return { generation: snap.generation, generatedAt: snap.generatedAt, formulaVersion: snap.formulaVersion,
       publicationStatus: snap.status, mode: config.mode, arenaMode: config.arenaMode, cycleId: config.cycleId, sort,
+      arenaPeriod: config.arenaPeriod,
       primaryMetric: config.primaryMetric, rankedCount: counts.ranked, groupCount: counts.group,
       arenaTabs: tabs };
   }

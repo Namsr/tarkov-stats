@@ -1,6 +1,7 @@
 import type { ArenaModeKey } from "@/types/arena";
 
 export type LeaderboardMode = "regular" | "pve" | "arena" | "pvp-season";
+export type ArenaLeaderboardPeriod = "before-pve" | "after-pve";
 export type LeaderboardPrimaryMetric = "performance" | "arp" | "killsPerMatch";
 export type LeaderboardSort = "primary" | "score" | "kd" | "killsPerMatch" | "kills" | "hours";
 export type LeaderboardSubjectStatus =
@@ -62,6 +63,7 @@ export interface LeaderboardMeta {
   /** Active server-configured PvP season; null for persistent modes and Arena. */
   cycleId: string | null;
   arenaMode: ArenaModeKey | null;
+  arenaPeriod?: ArenaLeaderboardPeriod;
   sort: LeaderboardSort;
   primaryMetric: LeaderboardPrimaryMetric;
   /** Counts reflect live exclusions, not only the published snapshot. */
