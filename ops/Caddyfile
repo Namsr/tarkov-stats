@@ -263,6 +263,18 @@
 	reverse_proxy @homeCoverage {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# The compact timeline has a measured p95 improvement under sustained load.
+	map {http.request.uri.query} {timeline_first_view} {
+		~(^|&)(v|%76)(i|%69)(e|%65)(w|%77)(=([^&]*))?(&|$) "${7}"
+		default ""
+	}
+	@progressionTimeline {
+		path /api/progression/timeline /api/progression/timeline/
+		expression `'{$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000}' != 'web:3000' && {timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
+	}
+	reverse_proxy @progressionTimeline {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# Speculative Next.js prefetch shares the real upstream counter, but stops
 	# at 8 in-flight requests so it cannot fill all 32 navigation/API slots.
 	@nextPrefetch {
@@ -318,6 +330,20 @@
 			@retryHomeCoverage path /api/home/coverage /api/home/coverage/
 			handle @retryHomeCoverage {
 				reverse_proxy {$HOME_COVERAGE_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryProgressionTimeline {
+				path /api/progression/timeline /api/progression/timeline/
+				expression `'{$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000}' != 'web:3000' && {timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
+			}
+			handle @retryProgressionTimeline {
+				reverse_proxy {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms

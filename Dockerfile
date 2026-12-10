@@ -65,6 +65,7 @@ LABEL org.tarkovstats.rust-arena-ui="v1"
 LABEL org.tarkovstats.rust-arena-cohort-api="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
+LABEL org.tarkovstats.rust-progression-timeline="v1"
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
 ENV NODE_ENV=production
