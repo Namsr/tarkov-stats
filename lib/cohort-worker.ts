@@ -29,6 +29,7 @@ export class CohortComputeWorker extends ComputeWorker<[CohortJob], CohortResult
 export function cohortComputeBackend(job: CohortJob, backend?: string): "rust" | "typescript" {
   let configured: string | undefined;
   switch (job.kind) {
+    case "persistent_snapshot": return "rust";
     case "persistent":
       if (job.mode !== "regular" && job.mode !== "pve") return "typescript";
       configured = job.mode === "pve" ? process.env.PVE_COHORT_BACKEND : process.env.REGULAR_COHORT_BACKEND;
