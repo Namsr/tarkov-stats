@@ -2,7 +2,9 @@
 // limiter/trusted-header configuration and all durable handles match runtime.
 import "./rust-cohort-data.mjs";
 import { startTsGetAdapter } from "./rust-seasonal-http.mjs";
-const { GET } = await import("../../app/api/average/route.ts");
+const { GET } = process.env.ARENA_COHORT_HTTP_REFERENCE === "true"
+  ? await import("../../app/api/average/cohort/route.ts")
+  : await import("../../app/api/average/route.ts");
 const { NextRequest } = await import("next/server");
 const { stopCohortWorkersForTests } = await import("../../lib/cohort-worker.ts");
 const server = await startTsGetAdapter(GET, NextRequest);

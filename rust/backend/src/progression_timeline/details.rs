@@ -5,7 +5,7 @@ use super::{
 };
 use serde_json::{Value, json};
 
-const ANOMALIES: [(&str, &str, f64); 6] = [
+pub(super) const ANOMALIES: [(&str, &str, f64); 6] = [
     ("killedPmcPerRaid", "pmc_kills_per_raid", 0.25),
     ("pvpKd", "pvp_kd", 0.25),
     ("survivalRate", "survival_rate", 0.15),
@@ -39,16 +39,27 @@ impl<'a> Interval<'a> {
         })
     }
     fn values(&self) -> [Option<f64>; ANOMALIES.len()] {
-        let m = &self.metrics;
-        [
-            m.pvp_raid,
-            Some(m.pvp_kd),
-            m.survival,
-            m.xp_raid,
-            m.all_kills_raid,
-            Some(m.raids_day),
-        ]
+        anomaly_values(&self.metrics)
     }
+}
+
+fn anomaly_values(metrics: &Metrics) -> [Option<f64>; ANOMALIES.len()] {
+    [
+        metrics.pvp_raid,
+        Some(metrics.pvp_kd),
+        metrics.survival,
+        metrics.xp_raid,
+        metrics.all_kills_raid,
+        Some(metrics.raids_day),
+    ]
+}
+
+pub(super) fn population_values(row: &Row) -> Option<[Option<f64>; ANOMALIES.len()]> {
+    if row.get("status").and_then(Value::as_str) != Some("valid") {
+        return None;
+    }
+    let metrics = Counters::read(row, "")?.metrics(number(row, "elapsed_days")?, true)?;
+    Some(anomaly_values(&metrics))
 }
 
 fn percentile(value: f64, mut population: Vec<f64>) -> f64 {

@@ -219,6 +219,14 @@
 	reverse_proxy @arenaAverage {$ARENA_UI_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# A disabled native selector must not bypass the existing Next prefetch gate.
+	@arenaCohort {
+		path /api/average/cohort /api/average/cohort/
+		expression `'{$ARENA_COHORT_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
+	}
+	reverse_proxy @arenaCohort {$ARENA_COHORT_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	@arenaDocument path /population/arena /population/arena/ /average/arena /average/arena/ /_rust/arena/*
 	reverse_proxy @arenaDocument {$ARENA_UI_UPSTREAM:web:3000} {
 		import web_upstream 32
@@ -350,6 +358,20 @@
 			}
 			handle @retryArenaAverage {
 				reverse_proxy {$ARENA_UI_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryArenaCohort {
+				path /api/average/cohort /api/average/cohort/
+				expression `'{$ARENA_COHORT_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
+			}
+			handle @retryArenaCohort {
+				reverse_proxy {$ARENA_COHORT_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms

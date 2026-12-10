@@ -1,8 +1,9 @@
-import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import { promisify } from "node:util";
 import { materializeRegularProgression, PERSISTENT_MATERIALIZATION_VERSION } from "../lib/regular-progression.ts";
 import { refreshSqliteProgressionAggregates } from "../lib/seasonal/daily-aggregates.ts";
 import {
@@ -30,34 +31,35 @@ const playersDatabasePath = process.env.SQLITE_PATH || "/data/players.db";
 let running = false;
 const execFileAsync = promisify(execFile);
 
-async function refreshRustProgressionAggregates(_db, mode, cycleId) {
-  const binary = process.env.RUST_API_BIN || resolve("rust/backend/target/release",
+function rustBackendExecutable() {
+  return process.env.RUST_API_BIN || resolve("rust/backend/target/release",
     process.platform === "win32" ? "tarkov-backend.exe" : "tarkov-backend");
-  const operation = execFileAsync(binary, ["refresh-progression-aggregates", databasePath, mode, cycleId],
-    { windowsHide: true });
-  let stopping;
+}
+
+async function runRustProgressionCommand(executable, args, signal) {
+  signal?.throwIfAborted();
+  const operation = execFileAsync(executable, args, { windowsHide: true });
   let killTimer;
-  const stop = (signal) => {
-    if (stopping) return;
-    stopping = signal;
-    operation.child.kill(signal);
+  const stop = () => {
+    operation.child.kill("SIGTERM");
     killTimer = setTimeout(() => operation.child.kill("SIGKILL"), 5000);
     killTimer.unref();
   };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  signal?.addEventListener("abort", stop, { once: true });
   try {
-    await operation;
+    // execFile settles after the child closes, so its SQLite locks are gone.
+    const { stdout } = await operation;
+    signal?.throwIfAborted();
+    return stdout;
   } catch (error) {
-    // The CLI reserves exit 75 for SQLite BUSY and LOCKED, including extended codes.
-    if (error.code === 75) error.errcode = 5;
+    signal?.throwIfAborted();
+    if (error.code === 5 || error.code === 6 || error.code === 75) {
+      error.errcode = error.code === 75 ? 5 : error.code;
+    }
     throw error;
   } finally {
     clearTimeout(killTimer);
-    process.off("SIGTERM", stop);
-    process.off("SIGINT", stop);
-    // execFile settles after the direct child has closed.
-    if (stopping) process.exit(stopping === "SIGINT" ? 130 : 143);
+    signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -124,14 +126,34 @@ function materializeAchievementBaselines(reason) {
   }
 }
 
+const compatibleAchievementOrder = /^(?:en|ru)(?:-|$)/i.test(new Intl.Collator().resolvedOptions().locale);
+
+export function nativePopulationPublisher(databasePath, { signal } = {}) {
+  const executable = rustBackendExecutable();
+  return async (db, mode, cycleId, now) => {
+    signal?.throwIfAborted();
+    if (!compatibleAchievementOrder) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    const stdout = await runRustProgressionCommand(executable, [
+      "materialize-progression-population", databasePath, mode, cycleId, String(now),
+    ], signal);
+    const result = JSON.parse(stdout);
+    if (result?.fallback === true) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    if (!Number.isSafeInteger(result?.generation) || !Number.isSafeInteger(result?.generatedAt)) {
+      throw new Error("Rust progression population returned an invalid generation");
+    }
+    return result;
+  };
+}
+
 export async function materializeDuePopulations(db, scopes, {
   now = Date.now(), refresh, refreshAggregates = refreshSqliteProgressionAggregates,
-  publish = materializeSqlitePopulationSnapshot,
+  publish = materializeSqlitePopulationSnapshot, signal,
 } = {}) {
   const published = [];
   const errors = [];
   const phases = [];
   for (const { mode, cycleId } of scopes) {
+    if (signal?.aborted) break;
     const current = db.prepare(`SELECT c.generated_at,
       CASE WHEN json_valid(g.payload) THEN json_type(g.payload, '$.average') END AS average_type
       FROM progression_population_current c JOIN progression_population_generations g
@@ -164,6 +186,7 @@ export async function materializeDuePopulations(db, scopes, {
         for (const { aid } of aids) {
           // A stale WAL read snapshot must be rolled back and retried. Keep
           // already committed players instead of restarting the whole scope.
+          signal?.throwIfAborted();
           await retrySqliteBusy(() => materializeRegularProgression(db, Number(aid), { refreshAggregates: false }));
           phase.normalizedPlayers += 1;
         }
@@ -178,10 +201,14 @@ export async function materializeDuePopulations(db, scopes, {
       const publishStarted = Date.now();
       activePhase = "publishMs";
       phaseStarted = publishStarted;
-      published.push({ mode, cycleId, ...await retrySqliteBusy(() => publish(db, mode, cycleId, now)) });
+      published.push({ mode, cycleId, ...await retrySqliteBusy(() => {
+        signal?.throwIfAborted();
+        return publish(db, mode, cycleId, now);
+      }) });
       phase.publishMs = Date.now() - publishStarted;
     } catch (error) {
       phase[activePhase] = Date.now() - phaseStarted;
+      if (signal?.aborted) break;
       errors.push({ mode, cycleId, error: error instanceof Error ? error.message : String(error) });
     } finally {
       phases.push({ ...phase, totalMs: Date.now() - startedAt });
@@ -190,8 +217,9 @@ export async function materializeDuePopulations(db, scopes, {
   return { published, errors, phases };
 }
 
-export async function materializeProgressionPopulation(reason = "manual") {
+export async function materializeProgressionPopulation(reason = "manual", { signal } = {}) {
   if (running) return { skipped: true };
+  if (signal?.aborted) return { skipped: true };
   running = true;
   const startedAt = Date.now();
   let db;
@@ -211,8 +239,12 @@ export async function materializeProgressionPopulation(reason = "manual") {
       ...cycles.map((cycleId) => ({ mode: "seasonal", cycleId })),
     ], {
       refreshAggregates: process.env.RUST_PROGRESSION_AGGREGATES_ENABLED === "true"
-        ? refreshRustProgressionAggregates
+        ? (_db, mode, cycleId) => runRustProgressionCommand(rustBackendExecutable(),
+          ["refresh-progression-aggregates", databasePath, mode, cycleId], signal)
         : refreshSqliteProgressionAggregates,
+      signal,
+      publish: process.env.RUST_PROGRESSION_POPULATION_WRITER_ENABLED === "true"
+        ? nativePopulationPublisher(databasePath, { signal }) : undefined,
     });
     if (result.published.length || result.errors.length) {
       console.log(`progression population checked (${reason}) in ${Date.now() - startedAt}ms`, result);
@@ -231,16 +263,36 @@ if (process.argv[1]?.replaceAll("\\", "/").endsWith("/scripts/materialize-progre
   // Population sorts can exceed the worker's /tmp tmpfs; use the writable data volume.
   process.env.SQLITE_TMPDIR ||= dirname(playersDatabasePath);
   const once = process.env.PROGRESSION_MATERIALIZE_ONCE === "true";
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timers = [];
+  const stop = (name, code) => {
+    if (signal.aborted) return;
+    process.exitCode = code;
+    controller.abort(new Error("Progression materialization interrupted by " + name));
+    timers.forEach(clearInterval);
+  };
+  process.on("SIGINT", () => stop("SIGINT", 130));
+  process.on("SIGTERM", () => stop("SIGTERM", 143));
+
   const baselines = materializeAchievementBaselines("startup");
-  if (!once && initialDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
-  const populations = await materializeProgressionPopulation("startup");
-  if (once) {
-    if (baselines.error || baselines.errors?.length || populations.error || populations.errors?.length) {
-      process.exitCode = 1;
+  if (!once && initialDelayMs > 0) {
+    try {
+      await delay(initialDelayMs, undefined, { signal });
+    } catch (error) {
+      if (!signal.aborted) throw error;
     }
-  } else {
-    // Failed publications retain their old generation and remain due.
-    setInterval(() => { void materializeAchievementBaselines("retry-check"); }, retryIntervalMs);
-    setInterval(() => { void materializeProgressionPopulation("retry-check"); }, retryIntervalMs);
+  }
+  const populations = await materializeProgressionPopulation("startup", { signal });
+  if (!signal.aborted) {
+    if (once) {
+      if (baselines.error || baselines.errors?.length || populations.error || populations.errors?.length) {
+        process.exitCode = 1;
+      }
+    } else {
+      // Failed publications retain their old generation and remain due.
+      timers.push(setInterval(() => { void materializeAchievementBaselines("retry-check"); }, retryIntervalMs));
+      timers.push(setInterval(() => { void materializeProgressionPopulation("retry-check", { signal }); }, retryIntervalMs));
+    }
   }
 }

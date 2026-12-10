@@ -18,21 +18,24 @@ pub struct App {
     pub cache: Cache,
     pub storage: Storage,
 }
-struct Timing {
+pub(crate) struct Timing {
+    mode: &'static str,
+    host: Option<String>,
     started: Instant,
-    aid: Option<i64>,
+    pub(crate) aid: Option<i64>,
     cycle: Option<String>,
     request_id: Option<String>,
 }
 #[derive(Default)]
-struct Report {
-    status: u16,
-    outcome: &'static str,
-    source: Option<&'static str>,
-    cache: Option<&'static str>,
-    storage: Option<&'static str>,
-    cohort_ms: Option<u64>,
-    phases: Option<(u64, u64)>,
+pub(crate) struct Report {
+    pub(crate) status: u16,
+    pub(crate) outcome: &'static str,
+    pub(crate) source: Option<&'static str>,
+    pub(crate) cache: Option<&'static str>,
+    pub(crate) storage: Option<&'static str>,
+    pub(crate) cohort_ms: Option<u64>,
+    pub(crate) phases: Option<(u64, u64)>,
+    pub(crate) failure: Option<&'static str>,
 }
 fn uuid(value: &str) -> bool {
     value.len() == 36
@@ -45,7 +48,30 @@ fn uuid(value: &str) -> bool {
         })
 }
 impl Timing {
-    fn finish(
+    pub(crate) fn new(mode: &'static str, headers: &HeaderMap) -> Self {
+        Self {
+            mode,
+            started: Instant::now(),
+            aid: None,
+            cycle: None,
+            host: (mode == "arena")
+                .then(|| {
+                    headers
+                        .get("x-forwarded-host")
+                        .or_else(|| headers.get("host"))
+                })
+                .flatten()
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::arena::normalized_host),
+            request_id: headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| uuid(v))
+                .map(str::to_string),
+        }
+    }
+
+    pub(crate) fn finish(
         &self,
         app: &App,
         report: Report,
@@ -59,17 +85,20 @@ impl Timing {
             Some("request")
         } else if report.storage == Some("unavailable") {
             Some("storage")
-        } else if report.outcome == "unavailable" {
+        } else if report.outcome == "unavailable"
+            || report.failure.is_some_and(|r| r != "calculation_error")
+        {
             Some("dependency")
         } else {
             Some("application")
         };
-        let mut event = json!({"event":"request_timing_v1","entry":"api","at":crate::now_ms(),"pid":std::process::id(),"operation":"average_cohort","mode":"seasonal","aid":self.aid,"aid_state":if self.aid.is_some(){"valid"}else{"missing"},"outcome":report.outcome,"status":report.status,"total_ms":self.started.elapsed().as_millis()as u64});
+        let mut event = json!({"event":"request_timing_v1","entry":"api","at":crate::now_ms(),"pid":std::process::id(),"operation":"average_cohort","mode":self.mode,"aid":self.aid,"aid_state":if self.aid.is_some(){"valid"}else{"missing"},"outcome":report.outcome,"status":report.status,"total_ms":self.started.elapsed().as_millis()as u64});
         if self.started.elapsed().as_millis() >= 1000 {
             event["slow"] = json!(true)
         }
         for (key, value) in [
             ("cycle", self.cycle.as_deref()),
+            ("host", self.host.as_deref()),
             ("request_id", self.request_id.as_deref()),
             ("source", report.source),
             ("cache", report.cache),
@@ -81,10 +110,10 @@ impl Timing {
             }
         }
         if stage.is_some() {
-            event["error_code"] = json!(format!(
-                "average_cohort_{}_{}",
-                report.outcome, report.status
-            ));
+            event["error_code"] = json!(match report.failure {
+                Some(reason) => format!("average_cohort_{reason}"),
+                None => format!("average_cohort_{}_{}", report.outcome, report.status),
+            });
         }
         if let Some(cohort) = report.cohort_ms {
             event["cohort_ms"] = json!(cohort)
@@ -93,13 +122,37 @@ impl Timing {
             event["queue_ms"] = json!(queue);
             event["worker_ms"] = json!(worker);
         }
-        crate::log_json(&event);
+        let total_ms = self.started.elapsed().as_millis() as u64;
+        if self.mode != "arena"
+            || report.status >= 500
+            || total_ms >= 1000
+            || crate::arena::sampled()
+        {
+            crate::log_json(&event);
+        }
         app.storage.event(event);
         let mut response = (
             StatusCode::from_u16(report.status).expect("known status"),
             Json(body),
         )
             .into_response();
+        if self.mode == "arena" {
+            let (queue, worker) = report.phases.unwrap_or_default();
+            let mut phases = [
+                ("cohort", report.cohort_ms.unwrap_or_default()),
+                ("queue", queue),
+                ("worker", worker),
+            ]
+            .into_iter()
+            .filter(|(_, ms)| *ms > 0)
+            .map(|(name, ms)| format!("{name};dur={ms}"))
+            .collect::<Vec<_>>();
+            phases.push(format!("total;dur={total_ms}"));
+            response.headers_mut().insert(
+                "server-timing",
+                HeaderValue::from_str(&phases.join(", ")).unwrap(),
+            );
+        }
         if no_store {
             response
                 .headers_mut()
@@ -129,16 +182,7 @@ pub async fn cohort(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let mut timing = Timing {
-        started: Instant::now(),
-        aid: None,
-        cycle: None,
-        request_id: headers
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| uuid(v))
-            .map(str::to_string),
-    };
+    let mut timing = Timing::new("seasonal", &headers);
     let params = config::query(raw.as_deref().unwrap_or(""));
     let get = |key: &str| params.get(key).map(String::as_str);
     let aid = config::player_id(get("aid").unwrap_or(""));
@@ -295,6 +339,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/home/showcase/"
             | "/api/home/coverage/"
             | "/api/average/"
+            | "/api/average/cohort/"
             | "/api/average/metrics/"
             | "/api/progression/average/"
             | "/api/progression/timeline/"

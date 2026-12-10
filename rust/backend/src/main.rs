@@ -1,5 +1,6 @@
 pub mod achievements;
 pub mod arena;
+mod arena_cohort;
 mod axis_stats;
 mod cache;
 mod compute;
@@ -43,6 +44,27 @@ fn main() {
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
         std::process::exit(progression_aggregates::run_cli());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-progression-population"))
+    {
+        match progression_timeline::population::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("Rust progression population failed: {error}");
+                let code = match error.downcast_ref::<rusqlite::Error>() {
+                    Some(rusqlite::Error::SqliteFailure(error, _)) => {
+                        match error.extended_code & 255 {
+                            code @ (5 | 6) => code,
+                            _ => 1,
+                        }
+                    }
+                    _ => 1,
+                };
+                std::process::exit(code);
+            }
+        }
+        return;
     }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
@@ -93,7 +115,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "/healthz",
             get(|| async { Json(json!({"status":"ok","service":"rust-api"})) }),
         )
-        .with_state(state)
+        .with_state(state.clone())
         .merge(
             Router::new()
                 .route(
@@ -152,6 +174,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
+        app.merge(arena_cohort::router(state))
+    } else {
+        app
+    };
     let app = if env::var("HOME_COVERAGE_API_UPSTREAM").as_deref() == Ok("web:3001") {
         app.merge(home_coverage::router())
     } else {

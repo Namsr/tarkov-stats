@@ -20,6 +20,9 @@ const ci = new Set([
 const axisSeasons = new Set([
   "lib/axis-seasons.ts", "lib/admin/axis-league-db.ts", "tests/axis-league.test.mjs",
 ]);
+const seasonalProfile = new Set([
+  "lib/seasonal-upstream.ts", "tests/seasonal-profile-service.test.ts", "tests/seasonal-upstream.test.mjs",
+]);
 const navigation = new Set([
   "components/AverageNavButton.tsx", "components/AxisLeaguePage.tsx", "components/FaqWidget.tsx",
   "components/LeaderboardPage.tsx", "components/SiteFooter.tsx", "components/SiteHeader.tsx",
@@ -42,7 +45,7 @@ const proxy = new Set([
 /** Unknown/shared changes fail closed to the full gate. Groups compose, so a
  * mixed PR runs the union of its checks rather than qualifying as one exception. */
 export function selectCiScope(paths, eventName) {
-  const scope = { full: false, home_counter: false, axis_seasons: false, ops: false, proxy: false,
+  const scope = { full: false, home_counter: false, axis_seasons: false, seasonal_profile: false, ops: false, proxy: false,
     navigation: false, arena_browser: false, benchmarks: false, runtime_contract: false,
     persistent_benchmark: false, cohort_worker: false, risk_test: false, progression_timeline: false,
     image: eventName !== "pull_request" };
@@ -52,6 +55,7 @@ export function selectCiScope(paths, eventName) {
     scope.image = true;
     if (home.has(path)) scope.home_counter = true;
     else if (axisSeasons.has(path)) scope.axis_seasons = true;
+    else if (seasonalProfile.has(path)) scope.seasonal_profile = true;
     else if (progressionTimeline.has(path)) scope.progression_timeline = true;
     else if (runtime.has(path) || ci.has(path)) {
       scope.ops = true;

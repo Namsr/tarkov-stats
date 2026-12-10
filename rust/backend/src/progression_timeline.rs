@@ -1,9 +1,11 @@
 mod details;
 mod encoding;
 mod interval;
+pub(crate) mod population;
 mod series;
 mod service;
 mod static_risk;
+#[path = "../../shared/stats_json.rs"]
 mod stats_json;
 mod storage;
 
