@@ -5,6 +5,7 @@ FROM rust:1.98.1-alpine AS rust-builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY rust/cohort-worker/ ./
+COPY rust/shared/ /shared/
 RUN cargo build --release --locked
 
 FROM rust-builder AS rust-ui-builder
@@ -29,6 +30,7 @@ RUN set -eu; case "$TARGETARCH" in \
 FROM rust-builder AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
+COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
@@ -60,6 +62,7 @@ LABEL org.tarkovstats.rust-http="seasonal-v1"
 LABEL org.tarkovstats.rust-home-showcase="v1"
 LABEL org.tarkovstats.rust-home-coverage="v1"
 LABEL org.tarkovstats.rust-arena-ui="v1"
+LABEL org.tarkovstats.rust-arena-cohort-api="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
 RUN apk add --no-cache ca-certificates

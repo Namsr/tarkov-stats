@@ -132,6 +132,13 @@ configuration read does not use the cohort/analytics write queue. Activation
 requires coordinated web/Caddy recreation and a rollback image labeled
 `org.tarkovstats.rust-home-showcase=v1`. See the [home endpoint contract](docs/rust-home-showcase.md).
 
+`ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
+(`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
+other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch
+still runs on Next; it and native HTTP share durable keys, not their in-memory
+cache or worker queue. Change web and Caddy together and use compatible images
+(label `org.tarkovstats.rust-arena-cohort-api=v1`) for both deploy and rollback.
+
 The Arena population dashboard now has a Rust SSR/WebAssembly implementation,
 including its native `/api/average?mode=arena` data path and shared public shell.
 `ARENA_UI_UPSTREAM=web:3000|web:3001` selects the complete route boundary; Next

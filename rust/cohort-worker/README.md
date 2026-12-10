@@ -101,3 +101,14 @@ differs from TypeScript's first-ever lazy creation of an empty database. Failed
 opens/readiness checks are not retained, so a later external initialization is
 visible without restarting. Errors after established readiness remain errors.
 The players and progression handles fail independently.
+
+## Persistent snapshot opt-in
+
+Set `PERSISTENT_COHORT_SNAPSHOT_BACKEND=rust` in the Next web process to read
+the newest stored Regular/PvE subject snapshot and compute its cohort in one
+native worker job. The HTTP handler keeps its existing cache and response
+contract. Missing, unsupported or corrupt snapshots, unavailable storage and
+worker failures fall back to the existing Next path, which can read an older
+snapshot or fetch upstream. Other cohort selectors and production defaults
+are unchanged. Remove the flag to disable; verify parity and cache-miss
+latency in Linux before enabling in production.
