@@ -3,7 +3,7 @@ import { setPriority } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export type ComputeWorkerOptions<Args extends unknown[] = unknown[]> = {
+export type ComputeWorkerOptions<Args extends unknown[] = unknown[], Result = unknown> = {
   name: string;
   entry: string;
   /** Optional native worker speaking version 1 JSONL over stdin/stdout. */
@@ -11,6 +11,8 @@ export type ComputeWorkerOptions<Args extends unknown[] = unknown[]> = {
   executableArgs?: readonly string[];
   /** Select a transport per job while retaining one shared FIFO/deadline. */
   executableForArgs?: (args: Args) => string | undefined;
+  /** Retry a native compatibility result in Node without leaving the FIFO or renewing the deadline. */
+  retryOnNode?: (args: Args, result: Result) => boolean;
   timeoutMs?: number;
   maxPending?: number;
   /** Optional end-to-end budget, including time waiting in the FIFO. */
@@ -27,7 +29,8 @@ type Job<Args extends unknown[], Result> = {
   deadline?: ReturnType<typeof setTimeout>;
   queuedAt: number;
   dispatchedAt?: number;
-  observe?: (timing: { queueMs: number; workerMs?: number }) => void;
+  nodeFallback?: true;
+  observe?: (timing: { queueMs: number; workerMs?: number; nodeFallback?: true }) => void;
 };
 type Reply<Result> = { id: number } & ({ result: Result } | { error: string });
 
@@ -49,9 +52,9 @@ export class ComputeWorker<Args extends unknown[], Result> {
   private timer?: ReturnType<typeof setTimeout>;
   private jobs: Job<Args, Result>[] = [];
   private nextId = 0;
-  private readonly options: ComputeWorkerOptions<Args>;
+  private readonly options: ComputeWorkerOptions<Args, Result>;
 
-  constructor(options: ComputeWorkerOptions<Args>) {
+  constructor(options: ComputeWorkerOptions<Args, Result>) {
     this.options = options;
   }
 
@@ -97,7 +100,8 @@ export class ComputeWorker<Args extends unknown[], Result> {
     const now = performance.now();
     try {
       job.observe?.({ queueMs: Math.round((job.dispatchedAt ?? now) - job.queuedAt),
-        ...(!completed || job.dispatchedAt === undefined ? {} : { workerMs: Math.round(now - job.dispatchedAt) }) });
+        ...(!completed || job.dispatchedAt === undefined ? {} : { workerMs: Math.round(now - job.dispatchedAt) }),
+        ...(job.nodeFallback ? { nodeFallback: true } : {}) });
     } catch { /* Diagnostics must not interfere with job completion. */ }
   }
 
@@ -143,10 +147,17 @@ export class ComputeWorker<Args extends unknown[], Result> {
     }
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    const job = this.jobs.shift()!;
+    const job = this.jobs[0]!;
+    const reply = message as Reply<Result>;
+    if (this.nativeChildren.has(child) && "result" in reply && this.options.retryOnNode?.(job.args, reply.result)) {
+      job.nodeFallback = true;
+      this.reference(child, false);
+      this.dispatch();
+      return;
+    }
+    this.jobs.shift();
     if (job.deadline) clearTimeout(job.deadline);
     this.measure(job);
-    const reply = message as Reply<Result>;
     if ("error" in reply) job.reject(new Error(reply.error));
     else job.resolve(reply.result);
     this.reference(child, false);
@@ -165,7 +176,9 @@ export class ComputeWorker<Args extends unknown[], Result> {
     }
     if (this.jobs.length === 0) return;
     try {
-      const executable = this.options.executableForArgs?.(this.jobs[0].args) ?? this.options.executable;
+      const job = this.jobs[0];
+      const executable = job.nodeFallback ? undefined :
+        this.options.executableForArgs?.(job.args) ?? this.options.executable;
       const native = executable !== undefined;
       const key = native ? executable : "node-ipc";
       this.child = this.children.get(key);
@@ -229,7 +242,7 @@ export class ComputeWorker<Args extends unknown[], Result> {
       }, this.options.timeoutMs ?? 60_000);
       this.timer.unref();
       const { id, args } = this.jobs[0];
-      this.jobs[0].dispatchedAt = performance.now();
+      this.jobs[0].dispatchedAt ??= performance.now();
       this.measure(this.jobs[0], false);
       const sent = (error: Error | null | undefined) => {
         if (error && this.child === child) this.fail(this.unavailable(error.message, "worker_io"));

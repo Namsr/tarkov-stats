@@ -3,7 +3,8 @@ import { createInterface } from "node:readline";
 function receive({ id, args: [action] }) {
   const send = (reply) => process.send ? process.send(reply) : process.stdout.write(`${JSON.stringify(reply)}\n`);
   if (action === "crash") process.exit(17);
-  if (action === "stall") return;
+  if (action === "stall" || (action === "fallback-stall" && process.send)) return;
+  if ((action === "fallback" || action === "fallback-stall") && !process.send) return send({ id, result: null });
   if (action === "invalid") return process.stdout.write("invalid json\n");
   if (action === "wrong_id") return send({ id: id + 1, result: true });
   if (action === "oversize") return process.stdout.write("x".repeat(140 * 1024));
