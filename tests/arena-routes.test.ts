@@ -141,14 +141,14 @@ function profileRequest(aid, refresh = false, wait = false) {
 test("Arena risk polling reads the background result and rejects stale evaluations without fetching upstream", async (t) => {
   const aid = 1265971;
   t.after(() => {
-    for (const table of ["arena_mode_stats", "arena_mode_stats_history", "arena_risk_evaluations"]) {
+    for (const table of ["arena_mode_stats", "arena_mode_stats_history", "arena_risk_evaluations", "excluded_players"]) {
       db.prepare(`DELETE FROM ${table} WHERE aid = ?`).run(aid);
     }
   });
   const updated = 1790132374435;
   await storeArenaProfile(upstreamArenaProfile(aid, updated, "walker-BD1"));
   const request = () => new NextRequest(`http://local/api/player/risk?aid=${aid}&mode=arena`, {
-    headers: { "x-forwarded-for": "198.51.100.91" },
+    headers: { "x-real-ip": "198.51.100.91" },
   });
   await withFetch(() => { throw new Error("risk polling must not fetch upstream"); }, async () => {
     const initial = await getProfile(profileRequest(aid));
@@ -165,6 +165,19 @@ test("Arena risk polling reads the background result and rejects stale evaluatio
       risk: computed,
     });
 
+    const expectMissing = async () => {
+      const response = await getRisk(request());
+      assert.equal(response.headers.get("X-Risk-Status"), "missing");
+      assert.equal((await response.json()).risk, null);
+    };
+    db.prepare("UPDATE arena_mode_stats SET raw_json=? WHERE aid=? AND arena_mode='overall'").run("invalid raw profile", aid);
+    assert.deepEqual((await (await getRisk(request())).json()).risk, computed);
+    db.prepare("INSERT INTO excluded_players (aid, reason, created_at) VALUES (?, ?, ?)").run(aid, "fixture", updated);
+    await expectMissing();
+    db.prepare("DELETE FROM excluded_players WHERE aid=?").run(aid);
+    db.prepare("UPDATE arena_risk_evaluations SET risk_json=? WHERE aid=?").run("invalid risk result", aid);
+    await expectMissing();
+
     const stale = structuredClone(computed);
     stale.freshness.evaluatedAt = Date.now() - 6 * 60 * 60 * 1000;
     db.prepare("UPDATE arena_risk_evaluations SET risk_json = ? WHERE aid = ?").run(JSON.stringify(stale), aid);
@@ -177,7 +190,14 @@ test("Arena risk polling reads the background result and rejects stale evaluatio
 
     db.prepare("UPDATE arena_risk_evaluations SET risk_json = ? WHERE aid = ?").run(JSON.stringify(computed), aid);
     await storeArenaProfile(upstreamArenaProfile(aid, updated + 1, "walker-BD1"));
-    assert.equal((await (await getRisk(request())).json()).risk, null);
+    await expectMissing();
+
+    const refreshed = structuredClone(computed);
+    refreshed.version.upstream = updated + 1;
+    db.prepare("UPDATE arena_risk_evaluations SET risk_json=? WHERE aid=?").run(JSON.stringify(refreshed), aid);
+    assert.deepEqual((await (await getRisk(request())).json()).risk, refreshed);
+    db.prepare("DELETE FROM arena_mode_stats WHERE aid=? AND arena_mode='shootOutDuo'").run(aid);
+    await expectMissing();
   });
 });
 

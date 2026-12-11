@@ -808,17 +808,42 @@ function riskOverallFromSummary(target: Row, summary: RiskSamples | undefined): 
 }
 
 /** Display-only Arena anomaly score. It never calls generic moderation storage. */
+function storedArenaRisk(raw: unknown, aid: number): ArenaProfileRisk | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const parsed = JSON.parse(raw) as ArenaProfileRisk;
+  return parsed && typeof parsed === "object" && Number(parsed.aid) === aid ? parsed : null;
+}
+
 export async function getStoredArenaProfileRisk(aid: number): Promise<ArenaProfileRisk | null> {
   if (!Number.isSafeInteger(aid) || aid <= 0) throw new Error("invalid arena account id");
   const backend = await getArenaBackend();
   if (!backend) return null;
   try {
     const rows = await all(backend, "SELECT risk_json FROM arena_risk_evaluations WHERE aid = ?", [aid]);
-    const raw = rows[0]?.risk_json;
-    if (typeof raw !== "string" || !raw) return null;
-    const parsed = JSON.parse(raw) as ArenaProfileRisk;
-    if (!parsed || typeof parsed !== "object" || Number(parsed.aid) !== aid) return null;
-    return parsed;
+    return storedArenaRisk(rows[0]?.risk_json, aid);
+  } catch {
+    return null;
+  }
+}
+
+/** A risk poll needs snapshot completeness and its version, not the full Arena profile. */
+export async function getFreshStoredArenaProfileRisk(aid: number): Promise<ArenaProfileRisk | null> {
+  if (!Number.isSafeInteger(aid) || aid <= 0) throw new Error("invalid arena account id");
+  const backend = await getArenaBackend();
+  if (!backend) return null;
+  try {
+    const modes = ARENA_MODE_KEYS.map(() => "?").join(", ");
+    const row = backend.db.prepare(`SELECT overall.upstream_version, risk.risk_json
+      FROM arena_risk_evaluations risk JOIN arena_mode_stats overall
+        ON overall.aid=risk.aid AND overall.arena_mode='overall'
+      WHERE risk.aid=?
+        AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=risk.aid)
+        AND (SELECT COUNT(*) FROM arena_mode_stats modes
+          WHERE modes.aid=risk.aid AND modes.arena_mode IN (${modes}))=?`)
+      .get(aid, ...ARENA_MODE_KEYS, ARENA_MODE_KEYS.length) as Row | undefined;
+    if (!row) return null;
+    const risk = storedArenaRisk(row.risk_json, aid);
+    return isArenaProfileRiskFresh(risk, numberOrNull(row.upstream_version) ?? 0) ? risk : null;
   } catch {
     return null;
   }
