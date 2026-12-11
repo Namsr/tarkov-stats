@@ -1,4 +1,4 @@
-use super::{TimelineRequest, encoding, full, home, parse, storage};
+use super::{TimelineRequest, encoding, full, parse, series, storage};
 use crate::{
     cache::{Cache, Loaded},
     compute::{Computed, Failure},
@@ -22,6 +22,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+const HOME_CACHE_VERSION: &str = "progression-timeline-home-v1";
 const CACHE_VERSION: &str = "progression-timeline-v2";
 const CACHE_TTL_MS: f64 = 18_000_000.0;
 const PATH: &str = "/api/progression/timeline";
@@ -111,6 +112,11 @@ async fn read<T: Send + 'static>(
     .map_err(unavailable)?
 }
 
+enum Input {
+    Full(Box<storage::Source>),
+    Home(Vec<storage::Row>),
+}
+
 async fn compute(
     app: App,
     request: TimelineRequest,
@@ -138,7 +144,11 @@ async fn compute(
                 message: "Timeline revision changed".into(),
             }));
         }
-        let source = storage::read(&tx, &identity)?;
+        let source = if identity.home {
+            storage::home(&tx, &identity)?.map(Input::Home)
+        } else {
+            storage::read(&tx, &identity)?.map(|source| Input::Full(Box::new(source)))
+        };
         tx.commit()?;
         Ok(source.ok_or_else(|| Failure {
             reason: "timeline_not_found",
@@ -151,10 +161,16 @@ async fn compute(
     // The blocking task owns both permits, even if the request times out while it runs.
     tokio::task::spawn_blocking(move || {
         let _permits = (assembly, _permit);
-        let timeline = full(&request, &result, starts_at).ok_or_else(|| Failure {
-            reason: "timeline_query",
-            message: "Invalid timeline details".into(),
-        })?;
+        let timeline = match result {
+            Input::Home(snapshots) => json!({
+                "identity": {"aid": request.aid, "mode": request.mode, "cycleId": request.cycle},
+                "metrics": series::home(&snapshots)
+            }),
+            Input::Full(source) => full(&request, &source, starts_at).ok_or_else(|| Failure {
+                reason: "timeline_query",
+                message: "Invalid timeline details".into(),
+            })?,
+        };
         Ok(Computed {
             value: json!({"status":"ready","timeline":timeline}),
             queue_ms: started.duration_since(queued).as_millis() as u64,
@@ -173,9 +189,18 @@ fn valid(value: &Value, request: &TimelineRequest) -> bool {
         && identity["cycleId"].as_str() == Some(request.cycle.as_str())
         && identity["aid"].as_u64() == Some(request.aid)
         && timeline["metrics"].is_object()
-        && timeline["history"].is_object()
-        && timeline["risk"].is_object()
-        && timeline["longTerm"].is_object()
+        && if request.home {
+            timeline["metrics"].as_object().is_some_and(|metrics| {
+                metrics.iter().all(|(name, series)| {
+                    matches!(name.as_str(), "xp" | "pvp_kd" | "survival")
+                        && series["player"].is_array()
+                })
+            })
+        } else {
+            timeline["history"].is_object()
+                && timeline["risk"].is_object()
+                && timeline["longTerm"].is_object()
+        }
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -187,22 +212,8 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-async fn response(
-    mut loaded: Loaded,
-    compact: bool,
-    headers: &HeaderMap,
-    brotli: Arc<Semaphore>,
-) -> Response {
-    let timeline = loaded
-        .value
-        .get_mut("timeline")
-        .expect("validated timeline");
-    let body = if compact {
-        home(timeline)
-    } else {
-        timeline.take()
-    };
-    let bytes = encoding::json_bytes(&body);
+async fn response(mut loaded: Loaded, headers: &HeaderMap, brotli: Arc<Semaphore>) -> Response {
+    let bytes = encoding::json_bytes(&loaded.value["timeline"].take());
     let (bytes, compressed) =
         if bytes.len() >= encoding::MIN_BYTES && encoding::prefers_brotli(headers) {
             let permit = brotli.acquire_owned().await.expect("open Brotli queue");
@@ -256,9 +267,13 @@ async fn get_timeline(
     if request.mode == "seasonal" && !app.config.ready(&request.cycle, crate::now_ms()) {
         return error(StatusCode::NOT_FOUND, "Seasonal progression unavailable");
     }
-    let fallback =
-        serde_json::to_string(&(CACHE_VERSION, &request.mode, &request.cycle, request.aid))
-            .expect("cache identity JSON");
+    let version = if request.home {
+        HOME_CACHE_VERSION
+    } else {
+        CACHE_VERSION
+    };
+    let fallback = serde_json::to_string(&(version, &request.mode, &request.cycle, request.aid))
+        .expect("cache identity JSON");
     for _ in 0..3 {
         let identity = request.clone();
         let revisions = read(
@@ -269,7 +284,7 @@ async fn get_timeline(
         .await
         .unwrap_or_default();
         let key = serde_json::to_string(&(
-            CACHE_VERSION,
+            version,
             &request.mode,
             &request.cycle,
             request.aid,
@@ -294,7 +309,7 @@ async fn get_timeline(
             )
             .await;
         match loaded {
-            Ok(loaded) => return response(loaded, request.home, &headers, app.brotli).await,
+            Ok(loaded) => return response(loaded, &headers, app.brotli).await,
             Err(failure) => match failure.reason {
                 "timeline_revision" => continue,
                 "timeline_not_found" => {

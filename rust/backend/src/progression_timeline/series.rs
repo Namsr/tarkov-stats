@@ -170,12 +170,27 @@ fn point(p: &Point<'_>, metric: &str, rate: bool) -> Value {
     out.insert("confidence".into(), json!(confidence));
     Value::Object(out)
 }
+const HOME_METRICS: &[&str] = &["xp", "pvp_kd", "survival"];
+
+pub fn home(snapshots: &[Row]) -> Map<String, Value> {
+    select(snapshots, &[], HOME_METRICS, true)
+}
+
 /// Each metric exists only when it has at least one valid personal source row.
 pub fn personal(snapshots: &[Row], intervals: &[Row]) -> Map<String, Value> {
+    select(snapshots, intervals, METRICS, false)
+}
+
+fn select(
+    snapshots: &[Row],
+    intervals: &[Row],
+    metrics: &[&str],
+    compact: bool,
+) -> Map<String, Value> {
     let mut result = Map::new();
     let rates: Vec<_> = intervals.iter().map(interval::chart).collect();
     let pvp_kills: Vec<_> = snapshots.iter().map(snapshot_pvp_kills).collect();
-    for metric in METRICS {
+    for metric in metrics {
         let rate = !matches!(*metric, "xp" | "survival" | "pvp_kd" | "ai_kd");
         let mut rows: Vec<Point<'_>> = Vec::new();
         let mut indices = HashMap::new();
@@ -234,6 +249,18 @@ pub fn personal(snapshots: &[Row], intervals: &[Row]) -> Map<String, Value> {
                 .total_cmp(&b.series)
                 .then(a.observed.total_cmp(&b.observed))
         });
+        if compact {
+            let series = rows.last().expect("nonempty personal series").series;
+            let points = rows.iter().filter(|p| p.series == series).map(|p| {
+                let mut out = json!({"pmcRaids": p.raids, "value": p.value, "seriesId": p.series, "observedAt": p.observed});
+                if let Some(level) = number(p.row, "level") {
+                    out["level"] = json!(level.floor().max(0.0));
+                }
+                out
+            }).collect::<Vec<_>>();
+            result.insert((*metric).into(), json!({"player": points}));
+            continue;
+        }
         result.insert(
             (*metric).into(),
             json!({"player":rows.iter().map(|p| point(p,metric,rate)).collect::<Vec<_>>(),
