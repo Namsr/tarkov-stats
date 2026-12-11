@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -39,6 +39,7 @@ struct App {
     home_assembly: Arc<Semaphore>,
     full_assembly: Arc<Semaphore>,
     brotli: Arc<Semaphore>,
+    compressed: Arc<encoding::CompressedBodies>,
 }
 
 pub fn router(config: Config, cache: Cache) -> Router {
@@ -67,6 +68,7 @@ pub fn router(config: Config, cache: Cache) -> Router {
             home_assembly: Arc::new(Semaphore::new(2)),
             full_assembly: Arc::new(Semaphore::new(2)),
             brotli: Arc::new(Semaphore::new(2)),
+            compressed: Arc::default(),
         })
 }
 
@@ -232,26 +234,45 @@ fn error(status: StatusCode, message: &str) -> Response {
 async fn response(
     loaded: Loaded<Arc<Value>>,
     headers: &HeaderMap,
-    brotli: Arc<Semaphore>,
+    app: &App,
+    full: bool,
 ) -> Response {
-    let bytes = encoding::json_bytes(&loaded.value["timeline"]);
-    let (bytes, compressed) =
-        if bytes.len() >= encoding::MIN_BYTES && encoding::prefers_brotli(headers) {
-            let permit = brotli.acquire_owned().await.expect("open Brotli queue");
-            let bytes = Arc::new(bytes);
-            let input = bytes.clone();
-            let output = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                encoding::compress(&input)
-            })
-            .await;
-            match output {
-                Ok(Ok(output)) => (output, true),
-                _ => (Arc::unwrap_or_clone(bytes), false),
-            }
-        } else {
+    let offered = encoding::prefers_brotli(headers);
+    let memo = (full && offered).then_some(&app.compressed);
+    let (bytes, compressed) = if let Some(bytes) = memo.and_then(|cache| cache.get(&loaded.value)) {
+        (bytes, true)
+    } else {
+        let bytes = Bytes::from(encoding::json_bytes(&loaded.value["timeline"]));
+        if bytes.len() < encoding::MIN_BYTES || !offered {
             (bytes, false)
-        };
+        } else {
+            let permit = app
+                .brotli
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("open Brotli queue");
+            if let Some(encoded) = memo.and_then(|cache| cache.get(&loaded.value)) {
+                (encoded, true)
+            } else {
+                let input = bytes.clone();
+                let owner = memo.map(|cache| (cache.clone(), loaded.value.clone()));
+                match tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let _permit = permit;
+                    let encoded = Bytes::from(encoding::compress(&input)?.into_boxed_slice());
+                    if let Some((cache, payload)) = owner {
+                        cache.put(&payload, encoded.clone());
+                    }
+                    Ok(encoded)
+                })
+                .await
+                {
+                    Ok(Ok(encoded)) => (encoded, true),
+                    _ => (bytes, false),
+                }
+            }
+        }
+    };
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
@@ -330,7 +351,7 @@ async fn get_timeline(
             )
             .await;
         match loaded {
-            Ok(loaded) => return response(loaded, &headers, app.brotli).await,
+            Ok(loaded) => return response(loaded, &headers, &app, !request.home).await,
             Err(failure) => match failure.reason {
                 "timeline_revision" => continue,
                 "timeline_not_found" => {
