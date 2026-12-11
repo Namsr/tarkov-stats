@@ -695,6 +695,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 arena::average(db, &input)
             }
+            "persistent_publication" => {
+                population::publication(databases.population(&job.mode)?, &job.mode, &job.args)
+            }
             "persistent_average" => {
                 let input = population::parse_average(&job.mode, &job.args)?;
                 let Ok(db) = databases.population(&job.mode) else {
