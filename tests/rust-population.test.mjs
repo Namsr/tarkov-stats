@@ -72,6 +72,19 @@ test("native persistent population and metric batches match actual TS SQLite cal
     for(const job of [{kind:"persistent_average",mode:"arena",args:args()},{kind:"persistent_average",mode:"pve",args:args({dimension:"bad"})},{kind:"persistent_average",mode:"pve",args:args({min:-1})},{kind:"persistent_average",mode:"pve",args:args({min:5,max:1})},{kind:"persistent_average",mode:"pve",args:args().slice(0,-1)},{kind:"persistent_metrics",mode:"pve",args:["bad","all"]},{kind:"persistent_metrics",mode:"pve",args:["median","all","extra"]}])await assert.rejects(worker.compute(job));
     await average(); await metrics();
   });
+  await t.test("a missing readonly storage path never creates a SQLite file", async () => {
+    const old=process.env.SQLITE_PATH;const path=join(fixture.directory,"missing-readonly.db");process.env.SQLITE_PATH=path;const missing=new CohortComputeWorker({executable:binary});try{const result=await missing.compute({kind:"persistent_average",mode:"pve",args:args()});assert.equal(result.storage,"unavailable");assert.equal(result.body.averages,null);assert.equal(await missing.compute({kind:"persistent_metrics",mode:"pve",args:["median","all"]}),null);assert.equal(existsSync(path),false);
+      writeFileSync(path, "");
+      assert.equal((await missing.compute({kind:"persistent_average",mode:"pve",args:args()})).storage,"unavailable");
+      const repaired=new DatabaseSync(path);
+      try { const schema=fixture.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name IN('players','mode_players','excluded_players')").all().map(row=>row.sql).join(";"); repaired.exec(schema); } finally { repaired.close(); }
+      const healthy=await missing.compute({kind:"persistent_average",mode:"pve",args:args()});assert.equal(healthy.storage,"sqlite");assert.equal(healthy.body.total,0);assert.equal(healthy.body.averages.n,0);
+      assert.equal((await missing.compute({kind:"persistent_metrics",mode:"pve",args:["median","all"]})).mode,"pve");
+    }finally{missing.stop();process.env.SQLITE_PATH=old;}
+  });
+  await t.test("SQL errors after readiness reject rather than returning unavailable; subsequent work still succeeds", async () => {
+    fixture.db.exec("ALTER TABLE players RENAME COLUMN kd_ratio TO temporarily_missing_metric");try{await assert.rejects(worker.compute({kind:"persistent_average",mode:"regular",args:args()}));}finally{fixture.db.exec("ALTER TABLE players RENAME COLUMN temporarily_missing_metric TO kd_ratio");}await average("regular");await metrics("regular");
+  });
   await t.test("scheduled PvP/PvE averages preserve every variant and keep a failed scope unchanged", () => {
     fixture.clear();
     const now = Date.now();
@@ -121,19 +134,6 @@ test("native persistent population and metric batches match actual TS SQLite cal
       assert.deepEqual(read("pve"), lastPve);
       assert.ok(read("regular")[0].generation > lastPvp[0].generation);
     } finally { db.close(); }
-  });
-  await t.test("a missing readonly storage path never creates a SQLite file", async () => {
-    const old=process.env.SQLITE_PATH;const path=join(fixture.directory,"missing-readonly.db");process.env.SQLITE_PATH=path;const missing=new CohortComputeWorker({executable:binary});try{const result=await missing.compute({kind:"persistent_average",mode:"pve",args:args()});assert.equal(result.storage,"unavailable");assert.equal(result.body.averages,null);assert.equal(await missing.compute({kind:"persistent_metrics",mode:"pve",args:["median","all"]}),null);assert.equal(existsSync(path),false);
-      writeFileSync(path, "");
-      assert.equal((await missing.compute({kind:"persistent_average",mode:"pve",args:args()})).storage,"unavailable");
-      const repaired=new DatabaseSync(path);
-      try { const schema=fixture.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name IN('players','mode_players','excluded_players')").all().map(row=>row.sql).join(";"); repaired.exec(schema); } finally { repaired.close(); }
-      const healthy=await missing.compute({kind:"persistent_average",mode:"pve",args:args()});assert.equal(healthy.storage,"sqlite");assert.equal(healthy.body.total,0);assert.equal(healthy.body.averages.n,0);
-      assert.equal((await missing.compute({kind:"persistent_metrics",mode:"pve",args:["median","all"]})).mode,"pve");
-    }finally{missing.stop();process.env.SQLITE_PATH=old;}
-  });
-  await t.test("SQL errors after readiness reject rather than returning unavailable; subsequent work still succeeds", async () => {
-    fixture.db.exec("ALTER TABLE players RENAME COLUMN kd_ratio TO temporarily_missing_metric");try{await assert.rejects(worker.compute({kind:"persistent_average",mode:"regular",args:args()}));}finally{fixture.db.exec("ALTER TABLE players RENAME COLUMN temporarily_missing_metric TO kd_ratio");}await average("regular");await metrics("regular");
   });
   assert.equal(POPULATION_COLUMNS.length,17);
 });
