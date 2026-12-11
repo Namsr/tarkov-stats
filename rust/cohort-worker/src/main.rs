@@ -654,6 +654,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
             }
+            "stored_pvp_snapshot" => persistent_snapshot::stored_pvp(databases, &job.args),
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
                 let Ok(db) = databases.players() else {

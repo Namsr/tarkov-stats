@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { registerHooks } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { createCohortFixture, rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 
 // The store-served closures are reached from three call sites with two different
 // labels. The short-circuit never calls upstream, so it is a hit. The two
@@ -144,4 +149,65 @@ test("no player profile error response is cacheable", async () => {
   for (const [, status, headers] of responses) {
     assert.equal(headers, "noStore", `status ${status} must not be cacheable`);
   }
+});
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    // Real NextRequest/NextResponse; collect the scheduled after() callbacks
+    // without starting external refresh or background risk writes in this fixture.
+    if (specifier === "next/server") return { shortCircuit: true,
+      url: pathToFileURL(resolve("tests/fixtures/favorite-stats-next-shim.mjs")).href };
+    return nextResolve(specifier, context);
+  },
+});
+
+test("stored PvP GET matches Next while keeping corrupt/oversized snapshots on the legacy reader", async t => {
+  const fixture = await createCohortFixture("rust-stored-pvp-");
+  const { ComputeWorker } = await import("../lib/compute-worker.ts");
+  const { getProgressionStore, readLatestRegularSnapshot } = await import("../lib/progression-db.ts");
+  const { state } = await import("./fixtures/favorite-stats-shim.mjs");
+  const { GET } = await import("../app/api/player/profile/route.ts");
+  const { NextRequest } = await import("next/server");
+  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved");
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw Error("fixture denies all upstream fetch"); });
+  t.after(() => {
+    for (const worker of new Set(calls.mock.calls.map(call => call.this))) worker.stop();
+    fixture.db.close();
+  });
+  const newest = Date.now() - 1000;
+  const store = await getProgressionStore("regular");
+  assert.ok(store);
+  for (const aid of [31, 32, 33]) {
+    const stats = { nickname: "Synthetic", side: "Usec", level: 25, prestige: 0, experience: 10000,
+      hoursPlayed: 1000, totalRaids: 30, pmcRaids: 30, scavRaids: 0, survivedRaids: 15, pmcSurvived: 15,
+      deaths: 15, pmcDeaths: 15, totalKills: 30, pmcKills: 30, killedPmc: 15, pvpStatsKnown: true,
+      pvpStatsVersion: 1, pvpStatsParserVersion: 100, profileUpdatedAt: newest, padding: "fixture".repeat(aid === 33 ? 20000 : 500) };
+    const result = await store.recordSnapshot({ aid, stats, achievementIds: ["proof"], capturedAt: newest, upstreamUpdatedAt: newest });
+    assert.ok(result.inserted);
+  }
+  const progression = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  t.after(() => progression.close());
+  progression.exec(`INSERT INTO progression_snapshots
+    (mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,achievements,stats_json)
+    VALUES('regular','persistent',32,${newest+1},${newest+1},${newest+1},'2026-01-01','[]','bad json')`);
+  const binary = rustCohortBinary();
+  process.env.RUST_COHORT_BIN = binary;
+  async function read(aid, backend) {
+    process.env.STORED_PVP_PROFILE_BACKEND = backend;
+    const response = await GET(new NextRequest("http://local/api/player/profile?mode=regular&aid=" + aid));
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  for (const aid of [31, 32, 33]) {
+    const expected = await read(aid, "typescript");
+    assert.equal(expected.capture.status, "stored");
+    const count = calls.mock.callCount();
+    assert.deepEqual(await read(aid, "rust"), expected);
+    const native = calls.mock.calls.slice(count).find(call => call.arguments[0][0].kind === "stored_pvp_snapshot");
+    assert.ok(native);
+    assert.equal((await native.result)?.aid ?? null, aid === 31 ? aid : null);
+    assert.deepEqual((await readLatestRegularSnapshot(aid))?.stats, expected.stats);
+  }
+  assert.ok(state.afters.length);
+  assert.ok(fetch.mock.calls.every(call => !String(call.arguments[0]).includes("/profile/")), "never query upstream profiles");
 });
