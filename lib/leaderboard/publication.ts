@@ -152,13 +152,13 @@ function reassignOrdinals(db: any, scope: string, generation: number, sorts: Ite
   db.exec("DROP TABLE leaderboard_rank_work");
 }
 
-type RankedOrder = PublishedOrder & { ordinal: number };
+type CandidateOrder = PublishedOrder & { ordinal?: number };
 
 export function publishLeaderboardScope(
   db: any,
   scope: string,
   metadata: GenerationMetadata,
-  members: Iterable<PublishedMember | { member: PublishedMember; orders: RankedOrder[] }>,
+  members: Iterable<PublishedMember | { member: PublishedMember; orders: CandidateOrder[] }>,
   orders: Iterable<PublishedOrder>,
   startedAt: number,
   generatedAt?: number,
@@ -185,18 +185,21 @@ export function publishLeaderboardScope(
        source_fingerprint,status,score,primary_rank,stats_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
     const insertOrder = db.prepare(`INSERT INTO leaderboard_order
       (scope,generation,sort,aid,ordinal,k1,k2,k3,k4,k5,stable_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    const unrankedSorts = new Set<string>();
     for (const entry of members) {
       const member = "member" in entry ? entry.member : entry;
-      const rankedOrders = "member" in entry ? entry.orders : [];
-      const primary = rankedOrders.find((order) => order.sort === "primary")?.ordinal ?? null;
+      const candidateOrders = "member" in entry ? entry.orders : [];
+      const primary = candidateOrders.find((order) => order.sort === "primary")?.ordinal ?? null;
       if (member.status === "ranked") rankedCount += 1;
       if (member.status === "insufficient_sample") groupCount += 1;
       insertMember.run(scope, generation, member.aid, member.nickname, member.sourceUpdatedAt, member.sourceRevision,
         member.parserVersion, member.metricVersion, member.sourceFingerprint, member.status,
         member.score, primary, JSON.stringify(member.stats));
-      for (const order of rankedOrders) insertOrder.run(scope, generation, order.sort, order.aid, order.ordinal, ...order.key);
+      for (const order of candidateOrders) {
+        if (order.ordinal == null) unrankedSorts.add(order.sort);
+        insertOrder.run(scope, generation, order.sort, order.aid, order.ordinal ?? null, ...order.key);
+      }
     }
-    const unrankedSorts = new Set<string>();
     for (const order of orders) {
       insertOrder.run(scope, generation, order.sort, order.aid, null, ...order.key);
       unrankedSorts.add(order.sort);
