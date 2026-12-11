@@ -3,6 +3,23 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub(super) fn read(db: &Connection, mode: &str, args: &[Value]) -> Result<Value, String> {
+    let (query, values) = match (mode, args) {
+        ("seasonal", [cycle, query]) => {
+            let cycle = cycle
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes().enumerate().all(|(i, b)| {
+                            b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'.' | b'_' | b'-'))
+                        })
+                })
+                .ok_or("Invalid Seasonal cycle")?;
+            (query, vec![Sql::from(cycle.to_string())])
+        }
+        ("regular" | "pve" | "arena", [query]) => (query, vec![]),
+        _ => return Err("Invalid nickname search identity".into()),
+    };
     let (index, profiles, index_mode, profile_mode) = match mode {
         "regular" => ("player_index", "players", "", ""),
         "pve" => (
@@ -17,10 +34,13 @@ pub(super) fn read(db: &Connection, mode: &str, args: &[Value]) -> Result<Value,
             "i.mode = 'arena' AND ",
             " AND p.mode = 'arena'",
         ),
+        "seasonal" => (
+            "seasonal_player_index",
+            "player_profiles",
+            "i.cycle_id = ? AND ",
+            " AND p.mode='seasonal' AND p.cycle_id=i.cycle_id",
+        ),
         _ => return Err("Invalid nickname index mode".into()),
-    };
-    let [query] = args else {
-        return Err("Expected one nickname index query".into());
     };
     let sql = |predicate: &str| {
         format!(
@@ -37,7 +57,7 @@ pub(super) fn read(db: &Connection, mode: &str, args: &[Value]) -> Result<Value,
         .prepare_cached(&format!(
             "SELECT 1 FROM {index} i WHERE {index_mode}1=1 LIMIT 1"
         ))
-        .and_then(|mut s| s.exists([]))
+        .and_then(|mut s| s.exists(params_from_iter(&values)))
         .map_err(|e| e.to_string())?
     {
         return Ok(Value::Null);
@@ -45,10 +65,10 @@ pub(super) fn read(db: &Connection, mode: &str, args: &[Value]) -> Result<Value,
 
     let mut seen = HashSet::new();
     let mut results = Vec::new();
-    let mut collect = |statement: &str, values: &[Sql]| -> Result<(), String> {
+    let mut collect = |statement: &str, query_args: &[Sql]| -> Result<(), String> {
         let mut stmt = tx.prepare_cached(statement).map_err(|e| e.to_string())?;
         let mut rows = stmt
-            .query(params_from_iter(values))
+            .query(params_from_iter(values.iter().chain(query_args)))
             .map_err(|e| e.to_string())?;
         while results.len() < 12 {
             let Some(row) = rows.next().map_err(|e| e.to_string())? else {
@@ -104,4 +124,44 @@ pub(super) fn read(db: &Connection, mode: &str, args: &[Value]) -> Result<Value,
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(json!(results))
+}
+
+// At most four local index reads in one IPC frame; misses and legacy schema
+// remain per-mode fallbacks in Next.
+pub(super) fn batch(databases: &mut crate::Databases, args: &[Value]) -> Result<Value, String> {
+    let [modes, cycle, query] = args else {
+        return Err("Invalid nickname batch".into());
+    };
+    let modes = modes
+        .as_array()
+        .filter(|m| !m.is_empty() && m.len() <= 4)
+        .ok_or("Invalid nickname modes")?;
+    let mut rows = serde_json::Map::new();
+    for mode in modes {
+        let mode = mode
+            .as_str()
+            .filter(|m| matches!(*m, "regular" | "pve" | "arena" | "seasonal"))
+            .ok_or("Invalid nickname mode")?;
+        if rows.contains_key(mode) {
+            return Err("Duplicate nickname mode".into());
+        }
+        let value = if mode == "seasonal" {
+            databases
+                .progression_raw()
+                .and_then(|db| read(db, mode, &[cycle.clone(), query.clone()]))
+        } else {
+            databases
+                .players()
+                .and_then(|db| read(db, mode, std::slice::from_ref(query)))
+        };
+        rows.insert(mode.into(), value.unwrap_or(Value::Null));
+    }
+    let results = Value::Object(rows);
+    Ok(
+        if serde_json::to_vec(&results).is_ok_and(|b| b.len() <= 96 * 1024) {
+            results
+        } else {
+            Value::Null
+        },
+    )
 }
