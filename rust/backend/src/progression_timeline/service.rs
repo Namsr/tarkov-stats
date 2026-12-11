@@ -33,6 +33,7 @@ struct App {
     cache: Cache,
     database_path: Arc<str>,
     revision_db: Arc<Mutex<Option<Connection>>>,
+    home_db: Arc<Mutex<Option<Connection>>>,
     timeline_db: Arc<Mutex<Option<Connection>>>,
     pending: Arc<Semaphore>,
     full_pending: Arc<Semaphore>,
@@ -60,6 +61,7 @@ pub fn router(config: Config, cache: Cache) -> Router {
             cache,
             database_path: path.into(),
             revision_db: Arc::new(Mutex::new(None)),
+            home_db: Arc::new(Mutex::new(None)),
             timeline_db: Arc::new(Mutex::new(None)),
             // Compact requests can borrow the whole original queue; a full
             // burst cannot use the last eight places or the compact assembly slots.
@@ -155,7 +157,14 @@ async fn compute(
     .map_err(unavailable)?;
     let started = Instant::now();
     let identity = request.clone();
-    let result = read(app.timeline_db, app.database_path, move |db| {
+    // Home and full reads use separate, lazily opened read-only connections.
+    // A long full query cannot hold the SQLite slot reserved for compact views.
+    let connection = if request.home {
+        app.home_db
+    } else {
+        app.timeline_db
+    };
+    let result = read(connection, app.database_path, move |db| {
         let tx = db.transaction()?;
         if storage::revisions(&tx, &identity)? != expected {
             return Ok(Err(Failure {
