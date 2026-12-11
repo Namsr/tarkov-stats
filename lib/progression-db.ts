@@ -193,6 +193,8 @@ async function getSqliteDb(): Promise<any | null> {
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const sqlite = (await import("node:sqlite" as string)) as any;
+    // Another first caller may have opened the shared connection during import.
+    if (sqliteDb) return sqliteDb;
     const db = new sqlite.DatabaseSync(progressionDatabasePath());
     db.exec("PRAGMA busy_timeout = 250");
     // Initialize before caching, so a failed schema init cannot leave a
@@ -312,11 +314,20 @@ export function createSqliteProgressionStore(
   });
 }
 
+// Store construction initializes the schema. Keep one per mode rather than
+// repeating that work for every capture, profile read or risk poll.
+const persistentStores = new Map<PersistentProgressionMode, ProgressionStore>();
+
 export async function getProgressionStore(
   mode: PersistentProgressionMode = "regular",
 ): Promise<ProgressionStore | null> {
   const db = await getSqliteDb();
-  return db ? createSqliteProgressionStore(db, mode) : null;
+  if (!db) return null;
+  const existing = persistentStores.get(mode);
+  if (existing) return existing;
+  const store = createSqliteProgressionStore(db, mode);
+  persistentStores.set(mode, store);
+  return store;
 }
 
 export async function captureSnapshot(
