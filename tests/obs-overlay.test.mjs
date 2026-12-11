@@ -140,3 +140,44 @@ test("requires a real rank denominator and formats top-percent without rounding 
   assert.equal(formatOverlayRank({ place: 1, population: 100_000 }, "percentile", "ru"), "\u0422\u043e\u043f <0,01%");
   assert.equal(formatOverlayRank({ place: 235, population: 1_000 }, "place", "en"), "#235");
 });
+
+test("value-only cards, ordered blank intervals and logo duration survive copying the OBS link", () => {
+  const config = normalizeOverlayConfig({
+    player: { aid: 123 },
+    cards: [
+      { id: "kd", mode: "regular", sort: "kd", display: "none", durationSeconds: 600 },
+      { id: "pause", mode: "pause", durationSeconds: 600, sort: "kd", target: { aid: 10 } },
+      { id: "hours", mode: "pve", sort: "hours", durationSeconds: 15 },
+    ],
+    brandDurationSeconds: 75,
+  });
+  assert.equal(config.cards[0].display, "none");
+  assert.deepEqual(config.cards[1], { id: "pause", mode: "pause", durationSeconds: 600 });
+  assert.deepEqual(buildOverlayCycle(config, new Set(["kd"])), [
+    { id: "kd", durationSeconds: 60 },
+    { id: "pause", durationSeconds: 600 },
+    { id: "brand", durationSeconds: 75 },
+  ]);
+  assert.deepEqual(buildOverlayCycle(config, new Set()), [
+    { id: "pause", durationSeconds: 600 }, { id: "brand", durationSeconds: 75 },
+  ]);
+  const url = new URL(overlayPath(config), "http://localhost:3000");
+  assert.deepEqual(parseOverlayConfig(url.searchParams.get("config")), config);
+});
+
+test("blank and brand times are bounded independently; existing links still show the logo for 10 seconds", () => {
+  assert.equal(normalizeOverlayConfig({ brandDurationSeconds: 1 }).brandDurationSeconds, 10);
+  assert.equal(normalizeOverlayConfig({ brandDurationSeconds: 601 }).brandDurationSeconds, 600);
+  assert.equal(normalizeOverlayConfig({ brandDurationSeconds: "600" }).brandDurationSeconds, 10);
+  const config = parseOverlayConfig(JSON.stringify({
+    cards: [
+      { id: "a", mode: "pause", durationSeconds: 0 },
+      { id: "b", mode: "pause", durationSeconds: 999 },
+      { id: "old", mode: "regular", display: "place" },
+    ],
+  }));
+  assert.deepEqual(buildOverlayCycle(config), [
+    { id: "a", durationSeconds: 1 }, { id: "b", durationSeconds: 600 },
+    { id: "old", durationSeconds: 9 }, { id: "brand", durationSeconds: 10 },
+  ]);
+});

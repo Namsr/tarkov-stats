@@ -12,6 +12,7 @@ import {
   overlayMetricKey,
   overlayTargetForPlayer,
   type OverlayCard,
+  type OverlayMetricCard,
   type OverlayConfig,
   type OverlayStage,
   type OverlayStats,
@@ -33,6 +34,7 @@ const symbols: Record<LeaderboardSort, string> = {
 };
 
 function requestFor(card: OverlayCard, config: OverlayConfig, liveReference: boolean): string | null {
+  if (card.mode === "pause") return null;
   const target = overlayTargetForPlayer(config.player, card.mode);
   if (!target) {
     if (!liveReference) return null;
@@ -100,9 +102,9 @@ function useOverlaySnapshots(requestKey: string) {
   return { snapshot, ready: requests.every((url) => snapshot.has(url)) };
 }
 
-type CardPresentation = { card: OverlayCard; label: string; value: string; detail: string };
+type CardPresentation = { card: OverlayMetricCard; label: string; value: string; detail: string | null };
 
-function present(card: OverlayCard, locale: OverlayConfig["locale"], stats: OverlayStats): CardPresentation | null {
+function present(card: OverlayMetricCard, locale: OverlayConfig["locale"], stats: OverlayStats): CardPresentation | null {
   const strings = copy[locale];
   const dict = messagesFor(locale);
   const scope = card.mode === "arena" ? dict["arena.mode." + card.arenaMode] : dict["fav.mode." + card.mode];
@@ -114,11 +116,14 @@ function present(card: OverlayCard, locale: OverlayConfig["locale"], stats: Over
   const source = stats.ranks?.[card.sort];
   const rank = normalizeOverlayRank(source?.place, source?.population);
   const place = rank?.place ?? stats.observedPlaces?.[card.sort];
-  if (typeof place !== "number" || !Number.isSafeInteger(place) || place < 1) return null;
   const integer = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
-  const detail = card.display === "percentile" && rank
-    ? formatOverlayRank(rank, card.display, locale)
-    : `${strings.place}: ${integer.format(place)}`;
+  let detail: string | null = null;
+  if (card.display !== "none") {
+    if (typeof place !== "number" || !Number.isSafeInteger(place) || place < 1) return null;
+    detail = card.display === "percentile" && rank
+      ? formatOverlayRank(rank, card.display, locale)
+      : `${strings.place}: ${integer.format(place)}`;
+  }
   if (card.sort === "kd" && typeof stats.kdDeathlessKills === "number" &&
       Number.isSafeInteger(stats.kdDeathlessKills) && stats.kdDeathlessKills > 0) {
     return { card, label, value: `${integer.format(stats.kdDeathlessKills)}/0`, detail };
@@ -172,9 +177,9 @@ function Playback({ config, cards }: { config: OverlayConfig; cards: ReadonlyMap
       </div>
       <div className="obs-stage-content">
         <div className="obs-stage-label" title={item.label}>{item.label}</div>
-        <div className="obs-stage-value-row">
+        <div className="obs-stage-value-row" data-obs-value-only={item.detail === null || undefined}>
           <span className="obs-stage-value" title={item.value}>{item.value}</span>
-          <span className="obs-stage-rank" title={item.detail}>{item.detail}</span>
+          {item.detail !== null && <span className="obs-stage-rank" title={item.detail}>{item.detail}</span>}
         </div>
       </div>
     </div>
@@ -190,7 +195,7 @@ function OverlayFeed({ config, playbackKey, liveReference }: { config: OverlayCo
     const result = new Map<string, CardPresentation>();
     for (const { card, request } of assignments) {
       const stats = request ? snapshot.get(request)?.data : null;
-      const item = stats ? present(card, config.locale, stats) : null;
+      const item = stats && card.mode !== "pause" ? present(card, config.locale, stats) : null;
       if (item) result.set(card.id, item);
     }
     return result;

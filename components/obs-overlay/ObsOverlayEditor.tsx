@@ -7,15 +7,19 @@ import { ARENA_MODE_KEYS } from "@/types/arena";
 import {
   DEFAULT_OVERLAY_CONFIG,
   MAX_OVERLAY_CARDS,
+  MAX_OVERLAY_EXTENDED_SECONDS,
+  MIN_OVERLAY_BRAND_SECONDS,
   OVERLAY_MODES,
   OVERLAY_PRESETS,
   makeOverlayCard,
+  makeOverlayPause,
   normalizeOverlayConfig,
   overlayLeaderboardSorts,
   overlayMetricKey,
   overlayPath,
   resolveOverlayPlayer,
   type OverlayConfig,
+  type OverlayMetricCard,
   type OverlayPlayer,
   type OverlayTarget,
 } from "@/lib/obs-overlay";
@@ -59,7 +63,8 @@ const colorLabels: Record<OverlayColor, string> = {
 };
 const colorFields = Object.keys(colorLabels) as OverlayColor[];
 const fonts = Object.keys(fontLabels) as Appearance["font"][];
-const modeLabels: Record<OverlayTarget["mode"], string> = {
+const modeLabels: Record<Card["mode"], string> = {
+  pause: "overlay.editor.pause",
   regular: "fav.mode.regular",
   pve: "fav.mode.pve",
   arena: "fav.mode.arena",
@@ -144,7 +149,7 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
   const [origin, setOrigin] = useState("");
   const [status, setStatus] = useState<"copied" | "select" | "unsaved" | null>(null);
   const [replay, setReplay] = useState(0);
-  const [addMode, setAddMode] = useState<OverlayTarget["mode"]>("regular");
+  const [addMode, setAddMode] = useState<Card["mode"]>("regular");
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
@@ -180,18 +185,24 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
     change({ ...config, appearance: { ...config.appearance, ...patch } });
   }
 
-  function updateCard(id: string, patch: Partial<Omit<Card, "id">>) {
-    change({ ...config, cards: config.cards.map((card) => card.id === id ? { ...card, ...patch } : card) });
+  function updateCard(id: string, patch: Partial<Omit<OverlayMetricCard, "id">>) {
+    change({
+      ...config,
+      cards: config.cards.map((card) => {
+        if (card.id !== id) return card;
+        if (card.mode !== "pause") return { ...card, ...patch };
+        return { ...card, durationSeconds: patch.durationSeconds ?? card.durationSeconds };
+      }),
+    });
   }
 
   function addCard() {
     if (config.cards.length >= MAX_OVERLAY_CARDS) return;
+    const prefix = addMode === "pause" ? "pause-" : "rank-";
     let suffix = 1;
-    while (config.cards.some((card) => card.id === "rank-" + suffix)) suffix += 1;
-    const card = makeOverlayCard({
-      id: "rank-" + suffix,
-      mode: addMode,
-    });
+    while (config.cards.some((card) => card.id === prefix + suffix)) suffix += 1;
+    const id = prefix + suffix;
+    const card = addMode === "pause" ? makeOverlayPause(id) : makeOverlayCard({ id, mode: addMode });
     change({ ...config, cards: [...config.cards, card] });
     announce(t("overlay.editor.cardAdded", { mode: t(modeLabels[card.mode]) }));
     requestAnimationFrame(() => gripRefs.current.get(card.id)?.focus());
@@ -350,8 +361,9 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
               </div>
               <ol className={styles.list} ref={listRef}>
                 {config.cards.map((card, index) => {
-                  const name = t("overlay.editor.rankCardTitle", { n: index + 1 });
-                  const sorts = overlayLeaderboardSorts(card.mode, card.arenaMode);
+                  const pause = card.mode === "pause";
+                  const name = t(pause ? "overlay.editor.pauseCardTitle" : "overlay.editor.rankCardTitle", { n: index + 1 });
+                  const sorts = pause ? [] : overlayLeaderboardSorts(card.mode, card.arenaMode);
                   const shift = !dragView ? undefined
                     : index > dragView.from && index <= dragView.over ? "up"
                     : index < dragView.from && index >= dragView.over ? "down" : undefined;
@@ -404,47 +416,53 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
                         </div>
                       </div>
                       <div className={styles.cardFields}>
-                        <label className={styles.field}>
-                          <span>{t("overlay.editor.gameMode")}</span>
-                          <select value={card.mode} onChange={(event) => {
-                            const mode = OVERLAY_MODES.find((choice) => choice === event.currentTarget.value);
-                            if (mode) updateCard(card.id, { mode });
-                          }}>
-                            {OVERLAY_MODES.map((mode) => <option key={mode} value={mode}>{t(modeLabels[mode])}</option>)}
-                          </select>
-                        </label>
-                        {card.mode === "arena" && (
+                        {!pause && <>
                           <label className={styles.field}>
-                            <span>{t("leaderboard.arenaModes")}</span>
-                            <select value={card.arenaMode} onChange={(event) => {
-                              const arenaMode = ARENA_MODE_KEYS.find((mode) => mode === event.currentTarget.value);
-                              if (arenaMode) updateCard(card.id, { arenaMode });
+                            <span>{t("overlay.editor.gameMode")}</span>
+                            <select value={card.mode} onChange={(event) => {
+                              const mode = OVERLAY_MODES.find((choice) => choice === event.currentTarget.value);
+                              if (mode) updateCard(card.id, { mode });
                             }}>
-                              {ARENA_MODE_KEYS.map((mode) => <option key={mode} value={mode}>{t("arena.mode." + mode)}</option>)}
+                              {OVERLAY_MODES.map((mode) => <option key={mode} value={mode}>{t(modeLabels[mode])}</option>)}
                             </select>
                           </label>
-                        )}
-                        <label className={styles.field}>
-                          <span>{t("overlay.editor.rankMetric")}</span>
-                          <select value={card.sort} onChange={(event) => {
-                            const sort = sorts.find((option) => option === event.currentTarget.value);
-                            if (sort) updateCard(card.id, { sort });
-                          }}>
-                            {sorts.map((sort) => (
-                              <option key={sort} value={sort}>{t(overlayMetricKey(sort, card.mode, card.arenaMode))}</option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className={styles.field}>
-                          <span>{t("overlay.editor.metricFormat")}</span>
-                          <select value={card.display}
-                            onChange={(event) => updateCard(card.id, { display: event.currentTarget.value === "percentile" ? "percentile" : "place" })}>
-                            <option value="place">{t("overlay.editor.displayPlace")}</option>
-                            <option value="percentile">{t("overlay.editor.displayPercentile")}</option>
-                          </select>
-                        </label>
+                          {card.mode === "arena" && (
+                            <label className={styles.field}>
+                              <span>{t("leaderboard.arenaModes")}</span>
+                              <select value={card.arenaMode} onChange={(event) => {
+                                const arenaMode = ARENA_MODE_KEYS.find((mode) => mode === event.currentTarget.value);
+                                if (arenaMode) updateCard(card.id, { arenaMode });
+                              }}>
+                                {ARENA_MODE_KEYS.map((mode) => <option key={mode} value={mode}>{t("arena.mode." + mode)}</option>)}
+                              </select>
+                            </label>
+                          )}
+                          <label className={styles.field}>
+                            <span>{t("overlay.editor.rankMetric")}</span>
+                            <select value={card.sort} onChange={(event) => {
+                              const sort = sorts.find((option) => option === event.currentTarget.value);
+                              if (sort) updateCard(card.id, { sort });
+                            }}>
+                              {sorts.map((sort) => (
+                                <option key={sort} value={sort}>{t(overlayMetricKey(sort, card.mode, card.arenaMode))}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className={styles.field}>
+                            <span>{t("overlay.editor.metricFormat")}</span>
+                            <select value={card.display}
+                              onChange={(event) => {
+                                const display = event.currentTarget.value;
+                                if (display === "place" || display === "percentile" || display === "none") updateCard(card.id, { display });
+                              }}>
+                              <option value="place">{t("overlay.editor.displayPlace")}</option>
+                              <option value="percentile">{t("overlay.editor.displayPercentile")}</option>
+                              <option value="none">{t("overlay.editor.displayNone")}</option>
+                            </select>
+                          </label>
+                        </>}
                         <NumberField label={t("overlay.editor.duration")} ariaLabel={t("overlay.editor.durationFor", { card: name })}
-                          value={card.durationSeconds} min={1} max={60}
+                          value={card.durationSeconds} min={1} max={pause ? MAX_OVERLAY_EXTENDED_SECONDS : 60}
                           update={(durationSeconds) => updateCard(card.id, { durationSeconds })} />
                       </div>
                     </li>
@@ -458,10 +476,12 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
                   <span>{t("overlay.editor.newCardMode")}</span>
                   <select value={addMode} disabled={config.cards.length >= MAX_OVERLAY_CARDS}
                     onChange={(event) => {
-                      const mode = OVERLAY_MODES.find((choice) => choice === event.currentTarget.value);
+                      const selected = event.currentTarget.value;
+                      const mode = selected === "pause" ? selected : OVERLAY_MODES.find((choice) => choice === selected);
                       if (mode) setAddMode(mode);
                     }}>
                     {OVERLAY_MODES.map((mode) => <option key={mode} value={mode}>{t(modeLabels[mode])}</option>)}
+                    <option value="pause">{t("overlay.editor.pause")}</option>
                   </select>
                 </label>
                 <button ref={addButtonRef} className={styles.smallButton} type="button" onClick={addCard}
@@ -469,7 +489,9 @@ function Editor({ storageScope, players, liveReference }: Required<Props>) {
               </div>
               <div className={styles.footerCue}>
                 <span>{t("overlay.editor.alwaysLast")} · <code>TARKOVSTATS.ONLINE</code></span>
-                <strong>{t("overlay.editor.tenSeconds")}</strong>
+                <NumberField label={t("overlay.editor.duration")} ariaLabel={t("overlay.editor.durationFor", { card: "TARKOVSTATS.ONLINE" })}
+                  value={config.brandDurationSeconds} min={MIN_OVERLAY_BRAND_SECONDS} max={MAX_OVERLAY_EXTENDED_SECONDS}
+                  update={(brandDurationSeconds) => change({ ...config, brandDurationSeconds })} />
               </div>
             </div>
 

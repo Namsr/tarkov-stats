@@ -159,6 +159,8 @@ body:has([data-obs-standalone]) > :not(#main-content, script, style, link) {
   column-gap: .48em;
 }
 
+.obs-stage-value-row[data-obs-value-only] { grid-template-columns: minmax(0, 1fr); }
+
 .obs-stage-value {
   font-size: var(--obs-value-size, 1.35em);
   font-weight: 800;

@@ -35,19 +35,22 @@ export function overlayMetricKey(sort: LeaderboardSort, mode: OverlayTarget["mod
 
 export type OverlayPlayer = { aid: number };
 
-export type OverlayCard = {
+export type OverlayMetricCard = {
   id: string;
   mode: OverlayTarget["mode"];
   arenaMode: ArenaModeKey;
   durationSeconds: number;
-  display: "place" | "percentile";
+  display: "place" | "percentile" | "none";
   sort: LeaderboardSort;
 };
+export type OverlayPauseCard = { id: string; mode: "pause"; durationSeconds: number };
+export type OverlayCard = OverlayMetricCard | OverlayPauseCard;
 export type OverlayConfig = {
   locale: "ru" | "en";
   player: OverlayPlayer | null;
   cards: OverlayCard[];
   appearance: OverlayAppearance;
+  brandDurationSeconds: number;
 };
 export type OverlayRank = { place: number; population: number };
 export type OverlayStats = {
@@ -60,7 +63,8 @@ export type OverlayStats = {
   observedPlaces?: Partial<Record<LeaderboardSort, number>>;
 };
 
-export const OVERLAY_BRAND_SECONDS = 10;
+export const MIN_OVERLAY_BRAND_SECONDS = 10;
+export const MAX_OVERLAY_EXTENDED_SECONDS = 600;
 export const MAX_OVERLAY_CARDS = 8;
 const MAX_CONFIG_LENGTH = 3_000;
 const MODES = new Set<string>(OVERLAY_MODES);
@@ -139,7 +143,7 @@ export function overlayTargetForPlayer(player: OverlayPlayer | null, mode: Overl
   return player ? { aid: player.aid, mode } : null;
 }
 
-export function makeOverlayCard(partial: Partial<OverlayCard> = {}): OverlayCard {
+export function makeOverlayCard(partial: Partial<OverlayMetricCard> = {}): OverlayMetricCard {
   const mode = option(partial.mode, OVERLAY_MODES) ?? "regular";
   const arenaMode = mode === "arena"
     ? option(partial.arenaMode, ARENA_MODE_KEYS) ?? DEFAULT_OVERLAY_ARENA_MODE
@@ -151,8 +155,16 @@ export function makeOverlayCard(partial: Partial<OverlayCard> = {}): OverlayCard
     mode,
     arenaMode,
     durationSeconds: bounded(partial.durationSeconds, 9, 1, 60),
-    display: partial.display === "percentile" ? "percentile" : "place",
+    display: option(partial.display, ["place", "percentile", "none"]) ?? "place",
     sort,
+  };
+}
+
+export function makeOverlayPause(id: string, durationSeconds?: number): OverlayPauseCard {
+  return {
+    id: validCardId(id) ? id : "pause",
+    mode: "pause",
+    durationSeconds: bounded(durationSeconds, 60, 1, MAX_OVERLAY_EXTENDED_SECONDS),
   };
 }
 
@@ -160,6 +172,7 @@ export const DEFAULT_OVERLAY_CONFIG: OverlayConfig = {
   locale: "en",
   appearance: DEFAULT_OVERLAY_APPEARANCE,
   player: null,
+  brandDurationSeconds: MIN_OVERLAY_BRAND_SECONDS,
   cards: [makeOverlayCard()],
 };
 
@@ -187,9 +200,11 @@ export function normalizeOverlayConfig(input: unknown): OverlayConfig {
   } else {
     const seen = new Set<string>();
     for (const row of rows) {
-      if (!validCardId(row.id) || !option(row.mode, OVERLAY_MODES) || seen.has(row.id)) continue;
+      if (!validCardId(row.id) || (row.mode !== "pause" && !option(row.mode, OVERLAY_MODES)) || seen.has(row.id)) continue;
       seen.add(row.id);
-      cards.push(makeOverlayCard({ ...row, id: row.id }));
+      cards.push(row.mode === "pause"
+        ? makeOverlayPause(row.id, typeof row.durationSeconds === "number" ? row.durationSeconds : undefined)
+        : makeOverlayCard({ ...row, id: row.id }));
       if (cards.length >= MAX_OVERLAY_CARDS) break;
     }
   }
@@ -197,6 +212,8 @@ export function normalizeOverlayConfig(input: unknown): OverlayConfig {
     locale: value.locale === "ru" ? "ru" : "en",
     player,
     appearance: normalizeAppearance(value.appearance),
+    brandDurationSeconds: bounded(value.brandDurationSeconds, MIN_OVERLAY_BRAND_SECONDS,
+      MIN_OVERLAY_BRAND_SECONDS, MAX_OVERLAY_EXTENDED_SECONDS),
     cards,
   };
 }
@@ -230,7 +247,7 @@ export function normalizeOverlayRank(place: unknown, population: unknown): Overl
   return { place, population };
 }
 
-export function formatOverlayRank(rank: OverlayRank, display: OverlayCard["display"], locale: OverlayConfig["locale"]): string {
+export function formatOverlayRank(rank: OverlayRank, display: Exclude<OverlayMetricCard["display"], "none">, locale: OverlayConfig["locale"]): string {
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
   if (display !== "percentile") return `#${number.format(rank.place)}`;
   const top = locale === "ru" ? "Топ" : "Top";
@@ -248,8 +265,8 @@ export type OverlayStage = {
 
 export function buildOverlayCycle(config: OverlayConfig, available?: ReadonlySet<string>): OverlayStage[] {
   return [
-    ...config.cards.filter((card) => !available || available.has(card.id))
+    ...config.cards.filter((card) => card.mode === "pause" || !available || available.has(card.id))
       .map(({ id, durationSeconds }) => ({ id, durationSeconds })),
-    { id: "brand", durationSeconds: OVERLAY_BRAND_SECONDS },
+    { id: "brand", durationSeconds: config.brandDurationSeconds },
   ];
 }
