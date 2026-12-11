@@ -271,4 +271,14 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   const rolledBack = await request(reference.base, cacheQuery);
   compare(rolledBack, fresh, "TypeScript restores fresh Rust row");
   assert.equal(rolledBack.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
+
+  await t.test("compact route reads snapshots independently of full interval storage", async () => {
+    const query = "mode=regular&cycle=persistent&aid=25";
+    const expected = await request(reference.base, `${query}&view=home`);
+    assert.equal(expected.status, 200);
+    db.exec("DROP TABLE progression_intervals");
+    compare(await request(backend.base, `${query}&view=home`), expected, "compact route without intervals");
+    assert.equal((await request(backend.base, query.replace("aid=25", "aid=26"))).status, 503);
+  });
+
 });

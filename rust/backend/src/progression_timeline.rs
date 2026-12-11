@@ -188,6 +188,7 @@ pub fn full(
     }))
 }
 
+#[cfg(test)]
 pub fn home(timeline: &Value) -> Value {
     let mut metrics = Map::new();
     for key in ["xp", "pvp_kd", "survival"] {
