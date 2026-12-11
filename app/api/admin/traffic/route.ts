@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
 import { getAnalyticsStore, type AuthSummary, type AudienceSummary, type VisitorEngagement } from "@/lib/admin/analytics-db";
 import { fetchCloudflareTraffic } from "@/lib/admin/cloudflare-analytics";
-import { ADMIN_NO_STORE_HEADERS, parseAdminDomain, parseAdminPeriod } from "@/lib/admin/types";
+import { ADMIN_NO_STORE_HEADERS, hasEventDetails, parseAdminDomain, parseAdminPeriod } from "@/lib/admin/types";
 
 export const runtime = "nodejs";
 
@@ -20,7 +20,7 @@ export async function GET(request: NextRequest) {
   if (store) {
     try {
       Object.assign(local, {
-        engagement: store.visitorEngagement(period, domain, now),
+        engagement: hasEventDetails(period) ? store.visitorEngagement(period, domain, now) : null,
         auth: store.authSummary(period, now),
         audience: store.audienceSummary(period, domain, now),
       });

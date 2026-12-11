@@ -222,7 +222,22 @@ export interface OwnTraffic {
   referrers: OwnRank[];
 }
 
+export interface MonthlyArchive {
+  month: string;
+  firstMs: number;
+  lastMs: number;
+  pageviews: number;
+  requests: number;
+  successes: number;
+  serverErrors: number;
+  rateLimited: number;
+  notFound: number;
+  cacheHits: number;
+  averageMs: number | null;
+}
+
 export interface AnalyticsStore {
+  monthlyArchive(domain: AdminDomain): MonthlyArchive[] | null;
   recordBrowserPerformance(host: string, path: string, samples: BrowserSample[], now?: number): void;
   browserPerformanceSummary(period: AdminPeriod, domain: AdminDomain, now?: number): BrowserPerformanceSummary;
   record(event: RequestEvent): void;
@@ -639,6 +654,20 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
   ensureVisitorFirstTimes(db);
   const browser = createBrowserPerformanceStore(db);
   return {
+    monthlyArchive(domain) {
+      // The retention job owns this table. Older installations may not have it.
+      if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='analytics_monthly'").get()) return null;
+      return db.prepare(`SELECT month, min(first_ms) AS firstMs, max(last_ms) AS lastMs,
+        coalesce(sum(events) FILTER (WHERE kind='page_views'),0) AS pageviews,
+        coalesce(sum(events) FILTER (WHERE kind='request_events'),0) AS requests,
+        sum(successes) AS successes, sum(server_errors) AS serverErrors,
+        sum(rate_limited) AS rateLimited, sum(not_found) AS notFound, sum(cache_hits) AS cacheHits,
+        round(1.0 * sum(latency_sum_ms) / nullif(sum(events) FILTER (WHERE kind='request_events'),0),1) AS averageMs
+        FROM main.analytics_monthly
+        WHERE (kind='page_views' OR (kind='request_events' AND operation!='risk_evaluation'))
+          AND (?='all' OR host=?)
+        GROUP BY month ORDER BY month DESC`).all(domain, domain);
+    },
     recordBrowserPerformance(host, path, samples, now = Date.now()) {
       browser.record(host, path, samples, now);
       const lastCleanup = Number(db.prepare("SELECT value FROM analytics_meta WHERE key = 'last_cleanup_at'").get()?.value ?? 0);
@@ -729,7 +758,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
           COALESCE(SUM(sessions >= 2), 0) AS repeat_visitors,
           COALESCE(SUM(regular), 0) AS regular_visitors FROM classified`)
         .get(...wide.args, PAGEVIEW_SESSION_GAP_MS, from, PAGEVIEW_SESSION_GAP_MS, from, from, ...hostArgs,
-          from, ...hostArgs, now - 30 * 86_400_000, now, ...hostArgs);
+          from, ...hostArgs, now - 14 * 86_400_000, now, ...hostArgs);
       const visitors = Number(row.visitors);
       const returningVisitors = Number(row.returning_visitors);
       return { visitors, newVisitors: visitors - returningVisitors, returningVisitors,

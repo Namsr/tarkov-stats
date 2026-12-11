@@ -1,5 +1,9 @@
 export const ADMIN_PERIODS = ["15m", "24h", "7d", "30d", "90d"] as const;
 export type AdminPeriod = (typeof ADMIN_PERIODS)[number];
+// Current and previous windows must both fit in 14 days of detailed events.
+export function hasEventDetails(period: AdminPeriod): boolean {
+  return period === "15m" || period === "24h" || period === "7d";
+}
 export type AdminDomain = "all" | "tarkovstats.ru" | "tarkovstats.online";
 
 export const ADMIN_DOMAINS = ["tarkovstats.ru", "tarkovstats.online"] as const;

@@ -126,7 +126,7 @@ test("engagement separates first-time, returning, repeat and regular visitors at
   visit(store, "new-repeat", from);
   visit(store, "new-repeat", from + 10 * 60_000); // same session
   visit(store, "new-repeat", from + 41 * 60_000); // second session
-  visit(store, "old-regular", NOW - 20 * DAY);
+  visit(store, "old-regular", NOW - 14 * DAY);
   visit(store, "old-regular", NOW - 10 * DAY);
   visit(store, "old-regular", NOW - 60_000);
   visit(store, "continued", from - 10 * 60_000);
@@ -163,7 +163,7 @@ test("engagement respects domain history, retention, empty ranges and 15-minute 
   });
 });
 
-test("regular visitors use distinct MSK days within the last 30 days and must be active in the selected period", () => {
+test("regular visitors use distinct MSK days within the last 14 days and must be active in the selected period", () => {
   const store = createAnalyticsStore(new DatabaseSync(":memory:"));
   const midnight = Date.parse("2026-09-21T21:00:00Z");
   visit(store, "regular", midnight - 1);
@@ -172,7 +172,7 @@ test("regular visitors use distinct MSK days within the last 30 days and must be
   visit(store, "same-day", NOW - 60_000);
   visit(store, "same-day", NOW - 120_000);
   visit(store, "same-day", NOW - 180_000);
-  for (const offset of [31, 32, 33]) visit(store, "too-old", NOW - offset * DAY);
+  for (const offset of [15, 16, 17]) visit(store, "too-old", NOW - offset * DAY);
   visit(store, "too-old", NOW - 60_000);
   for (const offset of [3, 4, 5]) visit(store, "inactive", NOW - offset * DAY);
   assert.equal(store.visitorEngagement("24h", "all", NOW).regularVisitors, 1);

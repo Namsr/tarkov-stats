@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
 import { getAnalyticsStore } from "@/lib/admin/analytics-db";
 import { fetchCloudflareTrafficRange } from "@/lib/admin/cloudflare-analytics";
-import { ADMIN_NO_STORE_HEADERS, parseAdminDomain, parseAdminPeriod, periodMilliseconds } from "@/lib/admin/types";
+import { ADMIN_NO_STORE_HEADERS, hasEventDetails, parseAdminDomain, parseAdminPeriod, periodMilliseconds } from "@/lib/admin/types";
 import { getSuspiciousSummary } from "@/lib/admin/moderation-db";
 
 export const runtime = "nodejs";
@@ -22,25 +22,26 @@ export async function GET(request: NextRequest) {
     fetchCloudflareTrafficRange(now - duration * 2, now - duration, domain),
     getSuspiciousSummary().catch(() => null),
   ]);
-  const local = store?.summary(period, domain, now, false) ?? null;
-  const previousLocal = store?.summary(period, domain, now - duration, false) ?? null;
-  const own = store?.pageviewSummary(period, domain, now) ?? null;
-  const previousOwn = store?.pageviewSummary(period, domain, now - duration, false) ?? null;
+  const detailed = hasEventDetails(period) ? store : null;
+  const local = detailed?.summary(period, domain, now, false) ?? null;
+  const previousLocal = detailed?.summary(period, domain, now - duration, false) ?? null;
+  const own = detailed?.pageviewSummary(period, domain, now) ?? null;
+  const previousOwn = detailed?.pageviewSummary(period, domain, now - duration, false) ?? null;
   const metrics = {
     visits: traffic.visits,
     pageviews: traffic.pageviews,
-    accountRequests: local?.accountRequests ?? 0,
+    accountRequests: local?.accountRequests ?? null,
     newSuspicious: suspicious?.new ?? 0,
     severeRisk: suspicious?.severe ?? 0,
-    errors: local?.errors ?? 0,
+    errors: local?.errors ?? null,
   };
   const previous = {
     visits: previousTraffic.visits,
     pageviews: previousTraffic.pageviews,
-    accountRequests: previousLocal?.accountRequests ?? 0,
+    accountRequests: previousLocal?.accountRequests ?? null,
     newSuspicious: 0,
     severeRisk: 0,
-    errors: previousLocal?.errors ?? 0,
+    errors: previousLocal?.errors ?? null,
   };
   return NextResponse.json({
     generatedAt: now,
@@ -53,7 +54,7 @@ export async function GET(request: NextRequest) {
     previousOwn,
     health: local?.health ?? null,
     freshness: local?.freshness ?? null,
-    auth: local?.auth ?? null,
+    auth: local?.auth ?? store?.authSummary(period, now) ?? null,
     audience: store?.audienceSummary(period, domain, now) ?? null,
     suspicious,
     storageAvailable: Boolean(store),

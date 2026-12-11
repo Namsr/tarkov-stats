@@ -135,6 +135,57 @@ test("overview does not calculate detailed health, browser metrics, or VPS diagn
   const payload = await response.json(); assert.equal(payload.diagnostics, undefined); assert.equal(payload.health.operations.length, 0);
 });
 
+test("archive only returns monthly totals to admins and separates domains and background timings", async () => {
+  const { GET } = await import("../app/api/admin/archive/route.ts");
+  const { NextRequest } = await import("next/server.js");
+  const request = domain => GET(new NextRequest("https://tarkovstats.ru/api/admin/archive?domain=" + domain));
+  for (const status of [401, 403]) {
+    process.env.ADMIN_REPORT_TEST_AUTH = String(status);
+    const response = await request("all");
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+  process.env.ADMIN_REPORT_TEST_AUTH = "200";
+  assert.equal((await request("bad")).status, 400);
+  assert.deepEqual(await (await request("all")).json(), { months: null });
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = createAnalyticsStore(db);
+    db.exec(`CREATE TABLE analytics_monthly(month,kind,host,operation,mode,events,successes,server_errors,
+      not_found,rate_limited,cache_hits,latency_sum_ms,first_ms,last_ms);
+      INSERT INTO analytics_monthly VALUES
+      ('2026-10','request_events','tarkovstats.ru','player_profile','regular',2,1,1,0,0,1,90,10,20),
+      ('2026-10','request_events','tarkovstats.online','player_search','',1,0,0,1,0,0,30,9,25),
+      ('2026-10','request_events','tarkovstats.ru','risk_evaluation','regular',80,70,10,0,0,0,800,1,55),
+      ('2026-11','page_views','tarkovstats.online','','',4,0,0,0,0,0,0,90,95)`);
+    const [views, api] = store.monthlyArchive("all");
+    assert.equal(views.pageviews, 4);
+    assert.equal(views.averageMs, null);
+    assert.deepEqual({ ...api }, { month: "2026-10", firstMs: 9, lastMs: 25, pageviews: 0,
+      requests: 3, successes: 1, serverErrors: 1, rateLimited: 0, notFound: 1, cacheHits: 1, averageMs: 40 });
+    const ru = store.monthlyArchive("tarkovstats.ru");
+    assert.equal(ru.length, 1);
+    assert.equal(ru[0].averageMs, 45);
+  } finally { db.close(); }
+});
+
+test("long periods keep audience history without reporting partial local totals", async () => {
+  const { GET } = await import("../app/api/admin/summary/route.ts");
+  const traffic = await import("../app/api/admin/traffic/route.ts");
+  const { NextRequest } = await import("next/server.js");
+  process.env.ADMIN_REPORT_TEST_AUTH = "200";
+  for (const period of ["30d", "90d"]) {
+    const request = new NextRequest("https://tarkovstats.ru/api/admin/summary?period=" + period);
+    const summary = await (await GET(request)).json();
+    assert.equal(summary.own, null);
+    assert.equal(summary.previousOwn, null);
+    assert.equal(summary.metrics.errors, null);
+    assert.equal(summary.previous.accountRequests, null);
+    assert.ok(summary.auth && summary.audience);
+    assert.equal((await (await traffic.GET(request)).json()).engagement, null);
+  }
+});
+
 test("traffic API guards audience data and keeps local metrics available when Cloudflare is unavailable", async () => {
   const { GET } = await import("../app/api/admin/traffic/route.ts");
   const { NextRequest } = await import("next/server.js");
