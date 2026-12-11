@@ -154,3 +154,83 @@ function checkNativeMode(scope) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("the Rust full-build path crosses the IPC row limit without restarting global ranks", {
+  skip: !existsSync(binary) && "Build the release Rust worker with npm run rust:build",
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "rust-leaderboard-large-cli-"));
+  const sourcePath = join(dir, "players.db");
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`
+      CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+      CREATE TABLE players(aid INTEGER PRIMARY KEY,nickname TEXT,profile_updated_at INTEGER,fetched_at INTEGER,
+        pmc_killed_pmc INTEGER,pmc_deaths INTEGER,pmc_raids INTEGER,hours REAL,last_played_at INTEGER,
+        pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER);
+      CREATE TABLE mode_players AS SELECT 'pve' mode, players.*, '{}' AS stats_json FROM players WHERE 0;
+      CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kills INTEGER,deaths INTEGER,
+        kills_per_match REAL,upstream_version INTEGER,parser_version INTEGER,raw_json TEXT,fetched_at INTEGER,best_arp INTEGER,
+        PRIMARY KEY(aid,arena_mode));
+      WITH RECURSIVE ids(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM ids WHERE aid<200001)
+      INSERT INTO players SELECT aid,'P'||aid,1,200,10+aid%50,4+aid%40,20,100+aid%100,
+        CASE WHEN aid%401=0 OR aid IN (1,200001) THEN 200 ELSE 99 END,1,1,0 FROM ids;`);
+    const run = (backend, executable = binary, args = []) => spawnSync(process.execPath,
+      ["--experimental-strip-types", "scripts/materialize-leaderboards.mjs", ...args], {
+        encoding: "utf8", env: { ...process.env, SQLITE_PATH: sourcePath, LEADERBOARD_SQLITE_PATH: join(dir, backend + ".db"),
+          SEASONAL_ENABLED: "false", LEADERBOARD_ACTIVITY_CUTOFF_MS: "100", LEADERBOARD_REGULAR_BACKEND: backend,
+          LEADERBOARD_PVE_BACKEND: "node", LEADERBOARD_ARENA_BACKEND: "node", LEADERBOARD_RUST_BIN: executable },
+      });
+    function read(backend) {
+      const cli = run(backend);
+      assert.equal(cli.status, 0, cli.stderr);
+      const full = cli.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((line) => line.scope === "regular");
+      assert.equal(full.kind, "full");
+      if (backend === "rust") assert.equal(full.backend, "rust");
+      const db = new DatabaseSync(join(dir, backend + ".db"), { readOnly: true });
+      try {
+        const members = db.prepare("SELECT COUNT(*) count FROM leaderboard_members WHERE scope='regular' AND generation=?");
+        assert.equal(members.get(full.generation).count, 200001, "full builds cannot omit a row beyond the old limit");
+        return {
+          full,
+          orders: db.prepare(`SELECT sort,aid,ordinal,k1,k2,k3,k4,k5,stable_key FROM leaderboard_order
+            WHERE scope='regular' AND generation=? ORDER BY sort,ordinal`).all(full.generation),
+          cursor: db.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='regular'").get(),
+        };
+      } finally {
+        db.close();
+      }
+    }
+    const ts = read("node");
+    const rs = read("rust");
+    assert.equal(rs.full.rankedCount, 500);
+    assert.equal(rs.full.rankedCount, ts.full.rankedCount);
+    assert.deepEqual(new Set(rs.orders.map(({ sort }) => sort)), new Set(["primary", "score", "kd", "killsPerMatch", "kills", "hours"]));
+    assert.equal(rs.orders.length, ts.orders.length);
+    for (const [index, row] of rs.orders.entries()) {
+      const { k1, ...rest } = row;
+      const { k1: expected, ...reference } = ts.orders[index];
+      assert.deepEqual(rest, reference);
+      if (row.sort === "primary" || row.sort === "score") {
+        assert.ok(Math.abs(k1 - expected) <= Math.max(1, expected) * 1e-14);
+      } else assert.equal(k1, expected);
+    }
+    const primary = rs.orders.filter(({ sort }) => sort === "primary");
+    const first = primary.find(({ aid }) => aid === 1);
+    const last = primary.find(({ aid }) => aid === 200001);
+    assert.equal(first.k1, last.k1);
+    assert.ok(first.ordinal < last.ordinal, "equal scores from different batches share the same global tie-break");
+    const failed = run("rust", join(dir, "missing-worker"), ["--full"]);
+    assert.equal(failed.status, 1, "a missing Rust worker must not fall back to Node");
+    assert.match(failed.stderr, /Rust leaderboard batch failed/);
+    const db = new DatabaseSync(join(dir, "rust.db"), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT generation FROM leaderboard_current WHERE scope='regular'").get().generation, rs.full.generation);
+      assert.deepEqual(db.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='regular'").get(), rs.cursor);
+    } finally {
+      db.close();
+    }
+  } finally {
+    source.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

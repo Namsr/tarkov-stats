@@ -73,6 +73,33 @@ function fullIterables(source, config, formula) {
   };
 }
 
+const NATIVE_BATCH_ROWS = 8_192;
+
+function* fullNativeCandidates(source, config, formula, onCompute) {
+  const context = { config, formula };
+  function candidates(rows, assignRanks) {
+    const started = performance.now();
+    const result = nativeCandidates(rows, context, assignRanks);
+    onCompute(performance.now() - started);
+    return result;
+  }
+  let rows = [];
+  let chunked = false;
+  for (const row of leaderboardSourceRows(source, config)) {
+    if (rows.length === (chunked ? NATIVE_BATCH_ROWS : MAX_NATIVE_ROWS)) {
+      // Places computed independently by the worker would restart in each batch.
+      // Let SQLite assign ordinals globally once this exceeds the fast path.
+      chunked = true;
+      for (let at = 0; at < rows.length; at += NATIVE_BATCH_ROWS) {
+        yield* candidates(rows.slice(at, at + NATIVE_BATCH_ROWS), false);
+      }
+      rows = [];
+    }
+    rows.push(row);
+  }
+  if (rows.length) yield* candidates(rows, !chunked);
+}
+
 let players;
 let progression;
 let publication;
@@ -143,18 +170,14 @@ try {
         const finalScope = index === modeConfigs.length - 1;
         const sourceCursor = finalScope ? { mode: cursorMode, changeId: window.cutoff } : undefined;
         let result;
-        let nativeComputeMs;
+        let nativeComputeMs = 0;
         if (full) {
           let iterables;
           if (native) {
-            const rows = [];
-            for (const row of leaderboardSourceRows(source, config)) {
-              if (rows.length >= MAX_NATIVE_ROWS) throw new Error("Rust leaderboard batch exceeds row limit");
-              rows.push(row);
-            }
-            const start = performance.now();
-            iterables = { members: nativeCandidates(rows, { config, formula }, true), orders: [] };
-            nativeComputeMs = Math.round(performance.now() - start);
+            iterables = {
+              members: fullNativeCandidates(source, config, formula, (duration) => { nativeComputeMs += duration; }),
+              orders: [],
+            };
           } else {
             iterables = fullIterables(source, config, formula);
           }
@@ -164,10 +187,9 @@ try {
         } else {
           const candidates = native ? Array.from((function* () {
             // Keep incremental IPC bounded, including after a large profile import.
-            const size = 8_192;
-            for (let i = 0; i < window.changes.length; i += size) {
+            for (let i = 0; i < window.changes.length; i += NATIVE_BATCH_ROWS) {
               const rows = [];
-              for (const { aid } of window.changes.slice(i, i + size)) {
+              for (const { aid } of window.changes.slice(i, i + NATIVE_BATCH_ROWS)) {
                 const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
                 if (next.done) yield { aid, member: null, orders: [] };
                 else rows.push(next.value);
@@ -185,7 +207,7 @@ try {
             current.generation, metadata, candidates, startedAt, sourceCursor, current.generatedAt) };
         }
         console.log(JSON.stringify({ scope: config.scope, fullReason, sourceChanges: window.changes.length,
-          durationMs: Date.now() - startedAt, ...(native ? { backend, nativeComputeMs } : {}), ...result }));
+          durationMs: Date.now() - startedAt, ...(native ? { backend, ...(full ? { nativeComputeMs: Math.round(nativeComputeMs) } : {}) } : {}), ...result }));
       }
       source.exec("COMMIT");
       sourceTransaction = false;
