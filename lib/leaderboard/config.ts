@@ -1,8 +1,9 @@
 import type { ArenaModeKey } from "@/types/arena";
-import type { LeaderboardMode, LeaderboardPrimaryMetric } from "@/types/leaderboard";
+import type { ArenaLeaderboardPeriod, LeaderboardMode, LeaderboardPrimaryMetric } from "@/types/leaderboard";
 import { loadSeasonalCycleConfig } from "../seasonal/config.ts";
 
 export const LEADERBOARD_ACTIVITY_CUTOFF_MS = Date.parse("2025-11-15T00:00:00+03:00");
+export const ARENA_PVE_SCAN_CUTOFF_MS = Date.parse("2026-12-10T15:00:00+03:00");
 export const ARENA_LEADERBOARD_MODES: readonly ArenaModeKey[] = [
   "blastGang", "teamFight", "lastHero", "checkpoint", "shootOutDuo",
 ];
@@ -11,6 +12,8 @@ export interface LeaderboardScopeConfig {
   scope: string;
   mode: LeaderboardMode;
   arenaMode: ArenaModeKey | null;
+  arenaPeriod?: ArenaLeaderboardPeriod;
+  arenaScanCutoffMs?: number;
   cycleId: string | null;
   primaryMetric: LeaderboardPrimaryMetric;
   minimumSample: number;
@@ -53,12 +56,16 @@ export function leaderboardScopeConfigs(): LeaderboardScopeConfig[] {
       scope: arenaMode === "blastGang" ? `arena:${arenaMode}:${seasonId}` : `arena:${arenaMode}`,
       mode: "arena", cycleId: null,
       arenaMode,
+      arenaPeriod: "before-pve",
+      arenaScanCutoffMs: ARENA_PVE_SCAN_CUTOFF_MS,
       primaryMetric: arenaMode === "blastGang" ? "arp" : arenaMode === "lastHero" ? "killsPerMatch" : "performance",
       minimumSample: arenaMode === "lastHero" ? lastHeroMinimum : arenaMinimum,
       activityCutoffMs: arenaCutoff,
       arpSeasonId: arenaMode === "blastGang" ? seasonId : null,
       arpSourceConfirmed: arenaMode === "blastGang" && confirmed,
-    })),
+    })).flatMap((before): LeaderboardScopeConfig[] => [
+      before, { ...before, scope: `${before.scope}:after-pve`, arenaPeriod: "after-pve" },
+    ]),
     ...(seasonal?.enabled ? [{
       scope: `seasonal:${seasonal.cycleId}`, mode: "pvp-season" as const, arenaMode: null,
       cycleId: seasonal.cycleId, primaryMetric: "performance" as const,
@@ -68,12 +75,16 @@ export function leaderboardScopeConfigs(): LeaderboardScopeConfig[] {
   ];
 }
 
-export function leaderboardScope(mode: LeaderboardMode, arenaMode: ArenaModeKey | null): LeaderboardScopeConfig | null {
-  return leaderboardScopeConfigs().find((entry) => entry.mode === mode && entry.arenaMode === arenaMode) ?? null;
+export function leaderboardScope(mode: LeaderboardMode, arenaMode: ArenaModeKey | null,
+  period?: ArenaLeaderboardPeriod): LeaderboardScopeConfig | null {
+  const arenaPeriod = mode === "arena" ? period ?? "after-pve" : undefined;
+  return leaderboardScopeConfigs().find((entry) =>
+    entry.mode === mode && entry.arenaMode === arenaMode && entry.arenaPeriod === arenaPeriod) ?? null;
 }
 
 export function leaderboardConfigChanged(saved: SavedLeaderboardParams | null | undefined, config: LeaderboardScopeConfig): boolean {
   return !saved || saved.scope !== config.scope || saved.mode !== config.mode || saved.arenaMode !== config.arenaMode ||
+    saved.arenaPeriod !== config.arenaPeriod || saved.arenaScanCutoffMs !== config.arenaScanCutoffMs ||
     saved.cycleId !== config.cycleId ||
     saved.primaryMetric !== config.primaryMetric || saved.minimumSample !== config.minimumSample ||
     saved.activityCutoffMs !== config.activityCutoffMs || saved.arpSeasonId !== config.arpSeasonId ||

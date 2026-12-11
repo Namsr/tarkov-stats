@@ -158,7 +158,7 @@ test("leaderboard sort pills replace the select and support direction toggle", a
   assert.match(page, /key !== "primary" \|\| !isLastHero/);
   assert.match(page, /requestedSort === "primary" && isLastHero \? "killsPerMatch"/);
   assert.match(page, /leaderboard\.pills\.score/);
-  assert.match(page, /leaderboard\.column\.bestArp/);
+  assert.match(page, /isBlastGang \? t\("leaderboard\.pills\.arp"\)/);
   assert.match(page, /leaderboard-sort-pills__break/);
   assert.match(page, /leaderboard\.pills\.kills/);
   assert.doesNotMatch(page, /leaderboard\.pills\.place/);
@@ -185,7 +185,7 @@ test("leaderboard switches sorts smoothly without a skeleton flash", async () =>
   assert.doesNotMatch(page, /router\.push/);
   assert.match(page, /const aid = positiveAid\(searchParams\.get/);
   assert.match(page, /history\.pushState/);
-  assert.match(page, /loading \? result\?\.data : null/);
+  assert.match(page, /loading && periodMatches \? previous : null/);
   assert.match(page, /leaderboard-switching/);
   // No remount key on the lists: rows keep DOM nodes, updates swap instantly.
   assert.doesNotMatch(page, /visible\.meta\.sort-\$\{direction\}/);
@@ -382,6 +382,11 @@ test("preview ownership closes other providers, cancels pending opens and releas
   first.enter(target("reduced motion"), true); reducedMotion = true;
   first.close();
   assert.equal(first.state.states[1], null, "reduced motion skips delayed unmount");
+  const requestCount = requests.length;
+  first.enter({ ...target("archived"), snapshot: { kills: 12, deaths: 4, kd: 3 } }, true);
+  assert.equal(first.state.states[2].metrics[0].value, 3);
+  assert.equal(first.state.states[2].totals[0].value, 12);
+  assert.equal(requests.length, requestCount, "an archived row uses its own statistics");
   for (const instance of [first, third]) instance.state.cleanups.forEach((cleanup) => cleanup());
   assert.equal(timers.size, 0);
   assert.ok(requests.every((signal) => signal.aborted));

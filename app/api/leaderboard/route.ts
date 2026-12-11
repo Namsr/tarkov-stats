@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
   }
   if (!response) return NextResponse.json<LeaderboardErrorResponse>({ code: "leaderboard_unavailable",
     error: "Leaderboard has not been published" }, { status: 503, headers: { ...noStore, "Retry-After": "300" } });
-  if (parsed.aid != null && !response.subject) return NextResponse.json<LeaderboardErrorResponse>({
+  if (parsed.aid != null && !response.subject && !request.nextUrl.searchParams.has("arenaPeriod")) return NextResponse.json<LeaderboardErrorResponse>({
     code: "leaderboard_subject_not_found", error: "Player is not present in this leaderboard",
   }, { status: 404, headers: noStore });
   return NextResponse.json(response, { headers: noStore });

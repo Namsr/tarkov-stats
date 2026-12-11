@@ -167,6 +167,7 @@ export default function LeaderboardTable({
               const profileParams = new URLSearchParams();
               if (meta.mode === "arena" && meta.arenaMode) {
                 focusParams.set("arenaMode", meta.arenaMode);
+                if (meta.arenaPeriod) focusParams.set("arenaPeriod", meta.arenaPeriod);
                 profileParams.set("arenaMode", meta.arenaMode);
               }
               if (meta.mode === "pvp-season" && meta.cycleId) {
@@ -191,7 +192,8 @@ export default function LeaderboardTable({
                   </td>
                   <th scope="row">
                     <span className="leaderboard-player">
-                      <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-player__name" />
+                      <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-player__name"
+                        snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
                       {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
                     </span>
                     {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}
@@ -216,6 +218,7 @@ export default function LeaderboardTable({
           const profileParams = new URLSearchParams();
           if (meta.mode === "arena" && meta.arenaMode) {
             focusParams.set("arenaMode", meta.arenaMode);
+            if (meta.arenaPeriod) focusParams.set("arenaPeriod", meta.arenaPeriod);
             profileParams.set("arenaMode", meta.arenaMode);
           }
           if (meta.mode === "pvp-season" && meta.cycleId) {
@@ -239,7 +242,8 @@ export default function LeaderboardTable({
             >
               <div className="leaderboard-card__top">
                 <span className="leaderboard-card__player">
-                  <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-card__name" />
+                  <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-card__name"
+                    snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
                   {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
                 </span>
                 {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}

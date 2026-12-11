@@ -7,10 +7,10 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { useI18n } from "@/lib/i18n/context";
 import ProfilePortrait from "@/components/ProfilePortrait";
 import { AXIS_PREVIEW_DELAY_MS, LEADERBOARD_PREVIEW_DELAY_MS, LEADERBOARD_PREVIEW_CLOSE_MS, previewRatio } from "@/lib/leaderboard-preview";
-import type { LeaderboardMeta } from "@/types/leaderboard";
+import type { LeaderboardMeta, LeaderboardStats } from "@/types/leaderboard";
 import type { LeaderboardPreview } from "@/types/leaderboard-preview";
 
-type Target = { id: string; aid: number | null; nickname: string; href: string | null; portrait?: ReactNode; details?: ReactNode; element: HTMLAnchorElement; focus?: boolean };
+type Target = { id: string; aid: number | null; nickname: string; href: string | null; portrait?: ReactNode; details?: ReactNode; snapshot?: LeaderboardStats; element: HTMLAnchorElement; focus?: boolean };
 type PreviewContext = { id: string; active: string | null; enter: (target: Target, immediate?: boolean) => void; leave: (sourceId?: string) => void; close: (restore?: boolean) => void };
 const Context = createContext<PreviewContext | null>(null);
 // Bounded session cache; closing cancels an in-flight request and never stores partial results.
@@ -72,6 +72,19 @@ export function LeaderboardPreviewProvider({ meta, children, detailsLabel, detai
 
   const loadPreview = useCallback((next: Target) => {
     if (next.aid == null || controller.current && !controller.current.signal.aborted) return;
+    if (next.snapshot) {
+      const { hours, raidsOrMatches, bestArp, kd, killsPerMatch, kills, deaths } = next.snapshot;
+      setData({ mode: meta.mode, cycleId: meta.cycleId, arenaMode: meta.arenaMode, aid: next.aid,
+        nickname: next.nickname, side: null, level: null, prestige: null, updatedAt: null, hours, raids: raidsOrMatches,
+        bestArp, metrics: [
+          { label: "arena.metric.kd_ratio", value: kd, average: null, digits: 2 },
+          { label: "arena.metric.kills_per_match", value: killsPerMatch, average: null, digits: 1 },
+        ], totals: [
+          { label: "arena.counter.kills", value: kills },
+          { label: "arena.counter.deaths", value: deaths },
+        ] });
+      return;
+    }
     const params = new URLSearchParams({ aid: String(next.aid), mode: meta.mode });
     if (meta.cycleId) params.set("cycle", meta.cycleId);
     if (meta.arenaMode) params.set("arenaMode", meta.arenaMode);
@@ -285,22 +298,23 @@ export function LeaderboardPreviewProvider({ meta, children, detailsLabel, detai
   </Context.Provider>;
 }
 
-export function LeaderboardPreviewLink({ aid, nickname, href, className, portrait, details, children }: { aid: number | null; nickname: string; href: string | null; className: string; portrait?: ReactNode; details?: ReactNode; children?: ReactNode }) {
+export function LeaderboardPreviewLink({ aid, nickname, href, className, portrait, details, snapshot, children }: { aid: number | null; nickname: string; href: string | null; className: string; portrait?: ReactNode; details?: ReactNode; snapshot?: LeaderboardStats; children?: ReactNode }) {
   const context = useContext(Context);
   const linkId = useId();
   const pointerType = useRef("mouse");
+  const target = { id: linkId, aid, nickname, href, portrait, details, snapshot };
   return <Link href={href ?? "#"} role={href ? undefined : "button"} prefetch={false} className={className} aria-haspopup="dialog"
     aria-expanded={context?.active === linkId} aria-controls={context?.active === linkId ? context.id : undefined}
     onPointerDown={(event) => { pointerType.current = event.pointerType; }}
-    onPointerEnter={(event) => { if (event.pointerType === "mouse" && finePointer()) context?.enter({ id: linkId, aid, nickname, href, portrait, details, element: event.currentTarget }); }}
+    onPointerEnter={(event) => { if (event.pointerType === "mouse" && finePointer()) context?.enter({ ...target, element: event.currentTarget }); }}
     onPointerLeave={() => { if (finePointer()) context?.leave(linkId); }}
-    onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) context?.enter({ id: linkId, aid, nickname, href, portrait, details, element: event.currentTarget }); }}
+    onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) context?.enter({ ...target, element: event.currentTarget }); }}
     onBlur={() => { if (finePointer()) context?.leave(linkId); }}
     onClick={(event) => {
       if (href && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
-      if (!href || pointerType.current === "touch" || !finePointer()) { event.preventDefault(); context?.enter({ id: linkId, aid, nickname, href, portrait, details, element: event.currentTarget, focus: true }, true); }
+      if (!href || pointerType.current === "touch" || !finePointer()) { event.preventDefault(); context?.enter({ ...target, element: event.currentTarget, focus: true }, true); }
       else context?.close();
-    }} onKeyDown={(event) => { if (event.key === "ArrowDown" || !href && event.key === " ") { event.preventDefault(); context?.enter({ id: linkId, aid, nickname, href, portrait, details, element: event.currentTarget, focus: true }, true); } }}>
+    }} onKeyDown={(event) => { if (event.key === "ArrowDown" || !href && event.key === " ") { event.preventDefault(); context?.enter({ ...target, element: event.currentTarget, focus: true }, true); } }}>
     {children ?? (nickname || `#${aid}`)}
   </Link>;
 }

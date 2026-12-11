@@ -8,6 +8,7 @@ import { LeaderboardPreviewProvider } from "@/components/LeaderboardPreview";
 import { useI18n } from "@/lib/i18n/context";
 import { ARENA_MODE_KEYS, type ArenaModeKey } from "@/types/arena";
 import type {
+  ArenaLeaderboardPeriod,
   LeaderboardErrorResponse,
   LeaderboardMode,
   LeaderboardPageResponse,
@@ -15,6 +16,7 @@ import type {
 } from "@/types/leaderboard";
 
 const MODES: LeaderboardMode[] = ["regular", "pve", "arena", "pvp-season"];
+const ARENA_PERIODS: ArenaLeaderboardPeriod[] = ["before-pve", "after-pve"];
 const SORTS: LeaderboardSort[] = ["primary", "score", "kd", "killsPerMatch", "kills", "hours"];
 
 // Fail fast and retry on the client instead of hanging until Caddy's 20s
@@ -57,6 +59,7 @@ export default function LeaderboardPage() {
   const searchParams = useSearchParams();
   const mode = queryMode(searchParams.get("mode"));
   const arenaMode = queryArenaMode(searchParams.get("arenaMode"));
+  const arenaPeriod = searchParams.get("arenaPeriod") === "before-pve" ? "before-pve" : "after-pve";
   const hasAlternatePrimary = mode === "arena" && (arenaMode === "blastGang" || arenaMode === "lastHero");
   // LastHero's primary order duplicates the per-match order (both rank by
   // kills per match), so the primary pill would render a second "per match".
@@ -86,14 +89,19 @@ export default function LeaderboardPage() {
 
   const requestUrl = useMemo(() => {
     const params = new URLSearchParams({ mode, sort, dir: direction });
-    if (mode === "arena") params.set("arenaMode", arenaMode);
+    if (mode === "arena") {
+      params.set("arenaMode", arenaMode);
+      params.set("arenaPeriod", arenaPeriod);
+    }
     if (mode === "pvp-season" && cycle) params.set("cycle", cycle);
     if (aid != null) params.set("aid", String(aid));
     return `/api/leaderboard?${params}`;
-  }, [aid, arenaMode, cycle, mode, sort, direction]);
+  }, [aid, arenaMode, arenaPeriod, cycle, mode, sort, direction]);
   const data = result?.key === requestUrl ? result.data : null;
   const loading = result?.key !== requestUrl;
-  const visible = data ?? (loading ? result?.data : null);
+  const previous = result?.data;
+  const periodMatches = mode !== "arena" || previous?.meta.arenaPeriod === arenaPeriod;
+  const visible = data ?? (loading && periodMatches ? previous : null);
   const switching = loading && visible != null;
   const failed = failedUrl === requestUrl;
 
@@ -140,6 +148,7 @@ export default function LeaderboardPage() {
   function updateQuery(next: {
     mode?: LeaderboardMode;
     arenaMode?: ArenaModeKey;
+    arenaPeriod?: ArenaLeaderboardPeriod;
     sort?: LeaderboardSort;
     dir?: "desc" | "asc";
     aid?: number | null;
@@ -149,7 +158,10 @@ export default function LeaderboardPage() {
     const params = new URLSearchParams();
     params.set("mode", nextMode);
     const nextSort = next.sort ?? sort;
-    if (nextMode === "arena") params.set("arenaMode", next.arenaMode ?? arenaMode);
+    if (nextMode === "arena") {
+      params.set("arenaMode", next.arenaMode ?? arenaMode);
+      params.set("arenaPeriod", next.arenaPeriod ?? arenaPeriod);
+    }
     const nextCycle = next.cycle === undefined ? visible?.meta.cycleId ?? cycle : next.cycle;
     if (nextMode === "pvp-season" && nextCycle) params.set("cycle", nextCycle);
     if (nextSort !== "primary") params.set("sort", nextSort);
@@ -262,7 +274,7 @@ export default function LeaderboardPage() {
   const isBlastGang = mode === "arena" && arenaMode === "blastGang";
   function pillLabel(key: LeaderboardSort): string {
     if (key === "score") return t("leaderboard.pills.score");
-    if (key === "primary") return isBlastGang ? t("leaderboard.column.bestArp") : mode === "arena" && arenaMode === "lastHero" ? t("leaderboard.pills.perMatch") : t("leaderboard.pills.score");
+    if (key === "primary") return isBlastGang ? t("leaderboard.pills.arp") : mode === "arena" && arenaMode === "lastHero" ? t("leaderboard.pills.perMatch") : t("leaderboard.pills.score");
     if (key === "kd") return t("leaderboard.pills.kd");
     if (key === "killsPerMatch") return mode === "arena" ? t("leaderboard.pills.perMatch") : t("leaderboard.pills.perRaid");
     if (key === "kills") return t("leaderboard.pills.kills");
@@ -293,6 +305,8 @@ export default function LeaderboardPage() {
   const publicationKey = visible && visible.meta.publicationStatus !== "ready"
     ? `leaderboard.publication.${visible.meta.publicationStatus}`
     : null;
+  const arenaTabs = visible?.meta.arenaTabs ?? (["blastGang", ...ARENA_MODE_KEYS.filter((key) => key !== "blastGang")] as const)
+    .map((key) => ({ mode: key, knownMatchProfiles: null }));
 
   return (
     <main className={`page-frame leaderboard-page${focused ? " leaderboard-page--focused" : ""}`}>
@@ -303,19 +317,36 @@ export default function LeaderboardPage() {
 
       <section className="leaderboard-controls data-panel" aria-label={t("leaderboard.settings") }>
         <div className="leaderboard-mode-switch" role="group" aria-label={t("leaderboard.mode") }>
-          {MODES.map((item) => (
+          {MODES.map((item) => item === "arena" ? (
+            <div key={item} className="leaderboard-mode-switch__arena" data-expanded={mode === "arena"}>
+              <button type="button" aria-pressed={mode === "arena"} onClick={() => changeMode(item)}>
+                {modeLabels[item]}
+              </button>
+              <div className="leaderboard-arena-period" inert={mode !== "arena"}>
+                <div className="leaderboard-arena-period__choices" role="radiogroup" aria-label={t("leaderboard.arenaPeriod")}>
+                  {ARENA_PERIODS.map((period) => (
+                    <label key={period}>
+                      <input type="radio" name="arenaPeriod" value={period} checked={arenaPeriod === period}
+                        onChange={() => { setMobileList("top"); updateQuery({ arenaPeriod: period }); }} />
+                      <span>{period === "before-pve" ? t("leaderboard.arenaPeriod.before-pve") : t("leaderboard.arenaPeriod.after-pve")}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
             <button key={item} type="button" aria-pressed={mode === item} onClick={() => changeMode(item)}>
               {modeLabels[item]}
             </button>
           ))}
         </div>
 
-        {mode === "arena" && visible?.meta.arenaTabs && (
+        {mode === "arena" && (
           <div className="leaderboard-arena-tabs" role="group" aria-label={t("leaderboard.arenaModes") }>
-            {visible.meta.arenaTabs.map((tab) => (
+            {arenaTabs.map((tab) => (
               <button key={tab.mode} type="button" aria-pressed={arenaMode === tab.mode} onClick={() => changeArenaMode(tab.mode)}>
                 <span>{arenaModeLabels[tab.mode]}</span>
-                <small>{t("leaderboard.knownProfiles", { n: tab.knownMatchProfiles.toLocaleString(locale) })}</small>
+                {tab.knownMatchProfiles != null && <small>{t("leaderboard.knownProfiles", { n: tab.knownMatchProfiles.toLocaleString(locale) })}</small>}
               </button>
             ))}
           </div>
@@ -324,8 +355,11 @@ export default function LeaderboardPage() {
       </section>
 
       {publicationKey && <p className="leaderboard-publication" role="status">{t(publicationKey)}</p>}
+      {data && mode === "arena" && focused && !data.subject && (
+        <p className="leaderboard-publication" role="status">{t("leaderboard.subject.notInPeriod")}</p>
+      )}
 
-      {loading && !visible && <LeaderboardLoading />}
+      {loading && !visible && !failed && <LeaderboardLoading />}
       {failed && (
         <div className="data-panel leaderboard-state" role="alert">
           <p>{t("leaderboard.error")}</p>
@@ -366,7 +400,7 @@ export default function LeaderboardPage() {
 
           {focused && visible.around && (
             <div className="leaderboard-mobile-lists" role="group" aria-label={t("leaderboard.mobileLists") }>
-              <button type="button" aria-pressed={mobileList === "top"} onClick={() => setMobileList("top")}>{t(direction === "asc" ? "leaderboard.ascendingList" : "leaderboard.top100")}</button>
+              <button type="button" aria-pressed={mobileList === "top"} onClick={() => setMobileList("top")}>{t("leaderboard.top100")}</button>
               <button type="button" aria-pressed={mobileList === "around"} onClick={() => setMobileList("around")}>{t("leaderboard.aroundPlayer")}</button>
             </div>
           )}
@@ -374,11 +408,11 @@ export default function LeaderboardPage() {
           {/* No key here on purpose: rows keep their DOM nodes across sorts,
               so updates swap instantly instead of flashing. The entrance
               cascade (lb-rise) plays once on first mount. */}
-          <LeaderboardPreviewProvider key={`${visible.meta.mode}:${visible.meta.cycleId}:${visible.meta.arenaMode}:${visible.meta.generation}`} meta={visible.meta}>
+          <LeaderboardPreviewProvider key={`${visible.meta.mode}:${visible.meta.cycleId}:${visible.meta.arenaMode}:${visible.meta.arenaPeriod}:${visible.meta.generation}`} meta={visible.meta}>
           <div className={`leaderboard-lists${focused ? " leaderboard-lists--focused" : ""}${visible.around ? " leaderboard-lists--has-around" : ""}`} data-mobile-list={mobileList}>
             <LeaderboardTable
               id="leaderboard-top"
-              title={t(direction === "asc" ? "leaderboard.ascendingList" : focused ? "leaderboard.top100" : "leaderboard.top500")}
+              title={t(focused ? "leaderboard.top100" : "leaderboard.top500")}
               rows={orderedTop}
               meta={visible.meta}
               direction={direction}

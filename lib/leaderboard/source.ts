@@ -1,9 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- node:sqlite is loaded dynamically because the project's Node types predate it. */
 import type { ArenaModeKey } from "@/types/arena";
 import type { ArenaLeaderboardTab } from "@/types/leaderboard";
-import type { LeaderboardScopeConfig } from "./config";
+import { ARENA_LEADERBOARD_MODES, type LeaderboardScopeConfig } from "./config.ts";
 import type { LeaderboardSourceRow } from "./materialize";
-import { decodeStorageJson } from "../storage-json.ts";
+import { createArenaHistoryPayloadReader } from "../arena/history-payloads.ts";
 
 function columns(db: any, table: string): Set<string> {
   return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((row: any) => String(row.name)));
@@ -29,9 +29,9 @@ function integerOrNull(value: unknown): number | null {
   return number != null && Number.isSafeInteger(number) ? number : null;
 }
 
-function bestArpFromRaw(value: unknown): number | null {
+function bestArpFromRaw(value: unknown, readPayload: (value: unknown) => string): number | null {
   try {
-    const raw = decodeStorageJson<Record<string, any>>(String(value));
+    const raw = JSON.parse(readPayload(value));
     const counters = raw?.sourceCounters?.Counters ?? raw?.sourceCounters;
     if (Array.isArray(counters?.Items)) {
       const item = counters.Items.find((entry: any) =>
@@ -82,29 +82,66 @@ function standardRows(db: any, config: LeaderboardScopeConfig, aid?: number): It
   };
 }
 
+function arenaSnapshots(db: any, config?: Pick<LeaderboardScopeConfig, "arenaPeriod" | "arenaScanCutoffMs">) {
+  const cutoff = config?.arenaScanCutoffMs;
+  const period = cutoff == null ? undefined : config?.arenaPeriod;
+  const history = period === "before-pve" ? columns(db, "arena_mode_stats_history") : new Set<string>();
+  const snapshot = (alias: "mode_stats" | "overall") => {
+    const archived = `${alias}_archived`;
+    const hasHistory = history.size > 0;
+    return {
+      join: hasHistory ? `LEFT JOIN arena_mode_stats_history ${archived} ON ${archived}.rowid=(
+        SELECT h.rowid FROM arena_mode_stats_history h
+        WHERE ${alias}.fetched_at >= $cutoff AND h.aid=${alias}.aid AND h.arena_mode=${alias}.arena_mode
+          AND h.fetched_at < $cutoff
+        ORDER BY h.upstream_version DESC, h.parser_version DESC LIMIT 1)` : "",
+      field: (name: string) => hasHistory
+        ? `CASE WHEN ${alias}.fetched_at < $cutoff THEN ${alias}.${name}
+            ELSE ${history.has(name) ? `${archived}.${name}` : "NULL"} END`
+        : `${alias}.${name}`,
+      eligible: period === "after-pve" ? `${alias}.fetched_at >= $cutoff`
+        : period === "before-pve" ? `(${alias}.fetched_at < $cutoff${hasHistory ? ` OR ${archived}.rowid IS NOT NULL` : ""})`
+        : "1=1",
+    };
+  };
+  const mode = snapshot("mode_stats");
+  const overall = snapshot("overall");
+  return {
+    mode, overall,
+    params: period == null ? [] : [{ $cutoff: cutoff }],
+    from: `FROM arena_mode_stats mode_stats
+      JOIN arena_mode_stats overall ON overall.aid=mode_stats.aid AND overall.arena_mode='overall'
+      ${mode.join} ${overall.join}`,
+    eligible: `${mode.eligible} AND ${overall.eligible}
+      AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=mode_stats.aid)`,
+  };
+}
+
 function arenaRows(db: any, config: LeaderboardScopeConfig, aid?: number): Iterable<LeaderboardSourceRow> {
   const cols = columns(db, "arena_mode_stats");
-  const best = cols.has("best_arp") ? "overall.best_arp" : "NULL";
-  const current = cols.has("current_arp") ? "overall.current_arp" : "NULL";
+  const snapshots = arenaSnapshots(db, config);
+  const { mode, overall } = snapshots;
+  const best = cols.has("best_arp") ? overall.field("best_arp") : "NULL";
+  const current = cols.has("current_arp") ? overall.field("current_arp") : "NULL";
   const gameplayColumn = ["gameplay_activity_at", "last_played_at"].find((name) => cols.has(name));
-  const gameplay = gameplayColumn ? `mode_stats.${gameplayColumn}` : "NULL";
+  const gameplay = gameplayColumn ? mode.field(gameplayColumn) : "NULL";
   const revision = changeRevision(db, "arena");
   const sourceRevision = revision ? `${revision}mode_stats.aid)` : "0";
   const sql = `SELECT mode_stats.aid,COALESCE(p.nickname,'Unknown') nickname,
-      mode_stats.upstream_version,mode_stats.parser_version,mode_stats.fetched_at,
-      ${gameplay} gameplay_activity_at,mode_stats.games_count,mode_stats.kills,mode_stats.deaths,
-      overall.hours,mode_stats.kills_per_match,${best} best_arp,overall.raw_json best_arp_raw,${current} current_arp,
+      ${mode.field("upstream_version")} upstream_version,${mode.field("parser_version")} parser_version,
+      ${mode.field("fetched_at")} fetched_at,${gameplay} gameplay_activity_at,
+      ${mode.field("games_count")} games_count,${mode.field("kills")} kills,${mode.field("deaths")} deaths,
+      ${overall.field("hours")} hours,${best} best_arp,${overall.field("raw_json")} best_arp_raw,${current} current_arp,
       COALESCE(${sourceRevision},0) source_revision
-    FROM arena_mode_stats mode_stats
-    JOIN arena_mode_stats overall ON overall.aid=mode_stats.aid AND overall.arena_mode='overall'
+    ${snapshots.from}
     LEFT JOIN mode_players p ON p.mode='arena' AND p.aid=mode_stats.aid
-    WHERE mode_stats.arena_mode=?
-      AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=mode_stats.aid)
+    WHERE mode_stats.arena_mode=? AND ${snapshots.eligible}
       ${aid == null ? "" : "AND mode_stats.aid=?"}
     ORDER BY mode_stats.aid`;
   return {
     *[Symbol.iterator]() {
-      for (const row of db.prepare(sql).iterate(config.arenaMode, ...(aid == null ? [] : [aid]))) {
+      const readPayload = createArenaHistoryPayloadReader(db);
+      for (const row of db.prepare(sql).iterate(...snapshots.params, config.arenaMode, ...(aid == null ? [] : [aid]))) {
         const gameplayAt = numberOrNull(row.gameplay_activity_at);
         const fetchedAt = numberOrNull(row.fetched_at);
         yield {
@@ -116,7 +153,7 @@ function arenaRows(db: any, config: LeaderboardScopeConfig, aid?: number): Itera
           activitySource: gameplayAt != null ? "gameplay_date" : fetchedAt != null ? "profile_check" : null,
           matches: integerOrNull(row.games_count), kills: integerOrNull(row.kills), deaths: integerOrNull(row.deaths),
           hours: numberOrNull(row.hours), currentArp: numberOrNull(row.current_arp),
-          bestArp: numberOrNull(row.best_arp) ?? bestArpFromRaw(row.best_arp_raw), prestige: null,
+          bestArp: numberOrNull(row.best_arp) ?? bestArpFromRaw(row.best_arp_raw, readPayload), prestige: null,
         } satisfies LeaderboardSourceRow;
       }
     },
@@ -179,15 +216,15 @@ export function leaderboardSourceRows(db: any, config: LeaderboardScopeConfig, a
   return standardRows(db, config, aid);
 }
 
-export function arenaTabCounts(db: any): ArenaLeaderboardTab[] {
+export function arenaTabCounts(db: any, config?: Pick<LeaderboardScopeConfig, "arenaPeriod" | "arenaScanCutoffMs">): ArenaLeaderboardTab[] {
+  const snapshots = arenaSnapshots(db, config);
   const result = new Map<ArenaModeKey, number>();
-  for (const row of db.prepare(`SELECT arena_mode,COUNT(DISTINCT aid) count FROM arena_mode_stats s
-    WHERE arena_mode<>'overall' AND games_count IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=s.aid) GROUP BY arena_mode`).all()) {
+  for (const row of db.prepare(`SELECT mode_stats.arena_mode,COUNT(*) count ${snapshots.from}
+    WHERE mode_stats.arena_mode<>'overall' AND ${snapshots.mode.field("games_count")} IS NOT NULL
+      AND ${snapshots.eligible} GROUP BY mode_stats.arena_mode`).all(...snapshots.params)) {
     result.set(String(row.arena_mode) as ArenaModeKey, Number(row.count) || 0);
   }
-  const modes: ArenaModeKey[] = ["blastGang", "teamFight", "lastHero", "checkpoint", "shootOutDuo"];
-  return modes.map((mode) => ({ mode, knownMatchProfiles: result.get(mode) ?? 0 })).sort((left, right) =>
+  return ARENA_LEADERBOARD_MODES.map((mode) => ({ mode, knownMatchProfiles: result.get(mode) ?? 0 })).sort((left, right) =>
     left.mode === "blastGang" ? -1 : right.mode === "blastGang" ? 1
       : right.knownMatchProfiles - left.knownMatchProfiles || left.mode.localeCompare(right.mode));
 }
