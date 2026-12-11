@@ -212,8 +212,12 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-async fn response(mut loaded: Loaded, headers: &HeaderMap, brotli: Arc<Semaphore>) -> Response {
-    let bytes = encoding::json_bytes(&loaded.value["timeline"].take());
+async fn response(
+    loaded: Loaded<Arc<Value>>,
+    headers: &HeaderMap,
+    brotli: Arc<Semaphore>,
+) -> Response {
+    let bytes = encoding::json_bytes(&loaded.value["timeline"]);
     let (bytes, compressed) =
         if bytes.len() >= encoding::MIN_BYTES && encoding::prefers_brotli(headers) {
             let permit = brotli.acquire_owned().await.expect("open Brotli queue");
@@ -295,7 +299,7 @@ async fn get_timeline(
         let accepted = request.clone();
         let loaded = app
             .cache
-            .load_custom(
+            .load_shared_custom(
                 key,
                 fallback.clone(),
                 crate::now_ms(),
