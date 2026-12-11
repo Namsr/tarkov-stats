@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
@@ -93,6 +93,31 @@ export function materializeDueAchievementBaselines(db, { now = Date.now(), publi
   return { published, errors, phases };
 }
 
+export function nativeAchievementEstimate(mode, path = playersDatabasePath) {
+  const binary = process.env.RUST_COHORT_BIN || resolve("rust/cohort-worker/target/release",
+    `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`);
+  const input = JSON.stringify({ version: 1, id: 1, args: [{ kind: "achievement_publication", mode, args: [] }] }) + "\n";
+  const result = spawnSync(binary, [], {
+    input, encoding: "utf8", timeout: 120_000, maxBuffer: 1024 * 1024,
+    env: { ...process.env, SQLITE_PATH: path },
+  });
+  if (result.error || result.status !== 0) return null;
+  try {
+    const reply = JSON.parse(result.stdout);
+    const candidate = reply.id === 1 ? reply.result : null;
+    if (!candidate || candidate.mode !== mode || !Number.isSafeInteger(candidate.total)
+      || candidate.total < 0 || !Array.isArray(candidate.achievements)) return null;
+    const unique = new Set();
+    for (const row of candidate.achievements) {
+      if (typeof row?.ach_id !== "string" || !row.ach_id || unique.has(row.ach_id) || !Number.isSafeInteger(row.owners)
+        || row.owners < 1 || row.owners > candidate.total
+        || ![row.meanHours, row.stdHours, row.earlyHours, row.unlockHours].every(value => Number.isFinite(value) && value >= 0)) return null;
+      unique.add(row.ach_id);
+    }
+    return candidate;
+  } catch { return null; }
+}
+
 function materializeAchievementBaselines(reason) {
   const startedAt = Date.now();
   let db;
@@ -109,7 +134,11 @@ function materializeAchievementBaselines(reason) {
       riskBackfillMs = Date.now() - backfillStarted;
       if (riskRows) console.log("regular risk references backfilled", { updated: riskRows });
     }
-    const result = materializeDueAchievementBaselines(db);
+    const result = materializeDueAchievementBaselines(db, {
+      publish: process.env.ACHIEVEMENT_PUBLICATION_BACKEND === "rust"
+        ? (db, mode, now) => materializeAchievementBaseline(db, mode, now, nativeAchievementEstimate(mode))
+        : undefined,
+    });
     const published = result.published.map(({ mode, generation, generatedAt, total, achievements }) => ({
       mode, generation, generatedAt, total, achievements: achievements.length,
     }));

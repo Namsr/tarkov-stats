@@ -1,3 +1,4 @@
+mod achievement_publication;
 mod arena;
 mod baseline;
 mod persistent_snapshot;
@@ -653,6 +654,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "achievement_publication" if job.args.is_empty() => {
+                achievement_publication::calculate(databases.players()?, &job.mode)
             }
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
