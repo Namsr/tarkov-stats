@@ -21,14 +21,21 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 struct Saved {
     key: String,
-    value: Value,
+    value: Arc<Value>,
     generated_at: f64,
     expires_at: f64,
 }
+#[derive(Clone)]
+struct SharedComputation {
+    value: Arc<Value>,
+    queue_ms: u64,
+    worker_ms: u64,
+}
+
 struct Pending {
     key: String,
     id: u64,
-    reply: watch::Receiver<Option<Result<Computed, Failure>>>,
+    reply: watch::Receiver<Option<Result<SharedComputation, Failure>>>,
 }
 struct EntryState {
     saved: Option<Saved>,
@@ -52,8 +59,8 @@ pub struct Cache {
     worker: Worker,
     timeout: Duration,
 }
-pub struct Loaded {
-    pub value: Value,
+pub struct Loaded<T = Value> {
+    pub value: T,
     pub cache: &'static str,
     pub stale: bool,
     pub generated_at: f64,
@@ -245,6 +252,27 @@ impl Cache {
         accept: impl Fn(&Value, bool) -> bool + Send + Sync + 'static,
         factory: impl Future<Output = Result<Computed, Failure>> + Send + 'static,
     ) -> Result<Loaded, Failure> {
+        let loaded = self
+            .load_shared_custom(key, fallback, now, ttl_ms, accept, factory)
+            .await?;
+        Ok(Loaded {
+            value: Arc::unwrap_or_clone(loaded.value),
+            cache: loaded.cache,
+            stale: loaded.stale,
+            generated_at: loaded.generated_at,
+            phases: loaded.phases,
+        })
+    }
+
+    pub async fn load_shared_custom(
+        &self,
+        key: String,
+        fallback: String,
+        now: i64,
+        ttl_ms: f64,
+        accept: impl Fn(&Value, bool) -> bool + Send + Sync + 'static,
+        factory: impl Future<Output = Result<Computed, Failure>> + Send + 'static,
+    ) -> Result<Loaded<Arc<Value>>, Failure> {
         let accept = Arc::new(accept);
         let identity = format!("statistics-v1:{fallback}");
         let (entry, created) = self.entry(&identity);
@@ -321,7 +349,11 @@ impl Cache {
             let started = Instant::now();
             let job_key = key.clone();
             tokio::spawn(async move {
-                let result = factory.await;
+                let result = factory.await.map(|computed| SharedComputation {
+                    value: Arc::new(computed.value),
+                    queue_ms: computed.queue_ms,
+                    worker_ms: computed.worker_ms,
+                });
                 match &result {
                     Ok(result) => {
                         let accepted = accept(&result.value, false);
@@ -483,7 +515,7 @@ mod tests {
         });
         let saved = Saved {
             key: "old-revision".into(),
-            value: serde_json::json!({"old":true}),
+            value: Arc::new(serde_json::json!({"old":true})),
             generated_at: 100.0,
             expires_at: 200.0,
         };
@@ -520,10 +552,26 @@ mod tests {
         };
         let key = "achievement-baseline:pve".to_string();
         let (one, two) = tokio::join!(
-            cache.load_with(key.clone(), key.clone(), job.clone(), 1000, factory()),
-            cache.load_with(key.clone(), key.clone(), job.clone(), 1000, factory())
+            cache.load_shared_custom(
+                key.clone(),
+                key.clone(),
+                1000,
+                300000.0,
+                |_, _| true,
+                factory()
+            ),
+            cache.load_shared_custom(
+                key.clone(),
+                key.clone(),
+                1000,
+                300000.0,
+                |_, _| true,
+                factory()
+            )
         );
-        assert_eq!(one.unwrap().value, two.unwrap().value);
+        let first = one.unwrap();
+        let second = two.unwrap();
+        assert!(Arc::ptr_eq(&first.value, &second.value));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             cache
