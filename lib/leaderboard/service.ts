@@ -72,27 +72,38 @@ function statsWithPrestige(value: unknown): LeaderboardStats {
 export function createLeaderboardReader(db: any, exclusionTable = "players_db.excluded_players",
   seasonalExclusionTable = "progression_db.excluded_players",
   seasonalProfilesTable = "progression_db.player_profiles") {
-  function excludedAidSql(config: LeaderboardScopeConfig): string {
-    const sources = [`SELECT aid FROM ${exclusionTable}`];
+  function exclusionSources(config: LeaderboardScopeConfig): { table: string; filter?: string }[] {
+    const sources: { table: string; filter?: string }[] = [{ table: exclusionTable }];
     if (config.mode === "pvp-season" && config.cycleId) {
       const cycle = config.cycleId.replaceAll("'", "''");
-      sources.push(`SELECT aid FROM ${seasonalExclusionTable}`);
-      sources.push(`SELECT aid FROM ${seasonalProfilesTable} WHERE mode='seasonal'
-        AND cycle_id='${cycle}' AND confirmed_banned=1`);
+      sources.push({ table: seasonalExclusionTable });
+      sources.push({ table: seasonalProfilesTable, filter: `mode='seasonal' AND cycle_id='${cycle}' AND confirmed_banned=1` });
     }
-    return sources.join(" UNION ");
+    return sources;
   }
 
-  function excludedSql(config: LeaderboardScopeConfig, alias: string): string {
-    return `EXISTS (SELECT 1 FROM (${excludedAidSql(config)}) x WHERE x.aid=${alias}.aid)`;
+  function excludedAidSql(config: LeaderboardScopeConfig): string {
+    // Enumerating bans for rank subtraction needs a deduplicated set.
+    return exclusionSources(config).map(({ table, filter }) =>
+      `SELECT aid FROM ${table}${filter ? ` WHERE ${filter}` : ""}`).join(" UNION ");
+  }
+
+  function excludedSql(config: LeaderboardScopeConfig, aid: string): string {
+    if (config.mode !== "pvp-season" || !config.cycleId) {
+      return `EXISTS (SELECT 1 FROM ${exclusionTable} WHERE aid=${aid})`;
+    }
+    // A point lookup doesn't need a full UNION. Preserve keyed searches for
+    // seasonal sources instead of rebuilding that set for each candidate row.
+    return `(${exclusionSources(config).map(({ table, filter }) =>
+      `EXISTS (SELECT 1 FROM ${table} WHERE aid=${aid}${filter ? ` AND ${filter}` : ""})`).join(" OR ")})`;
   }
 
   function eligibleSql(config: LeaderboardScopeConfig, alias: string): string {
-    return `NOT ${excludedSql(config, alias)}`;
+    return `NOT ${excludedSql(config, `${alias}.aid`)}`;
   }
 
   function excluded(config: LeaderboardScopeConfig, aid: number): boolean {
-    return Boolean(db.prepare(`SELECT 1 FROM (${excludedAidSql(config)}) x WHERE x.aid=? LIMIT 1`).get(aid));
+    return Boolean(db.prepare(`SELECT 1 WHERE ${excludedSql(config, "?1")}`).get(aid));
   }
 
   function snapshot(config: LeaderboardScopeConfig, now = Date.now(), expectedGeneration?: number,
@@ -261,8 +272,8 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
       o.k1 pk1,o.k2 pk2,o.k3 pk3,o.k4 pk4,o.k5 pk5,o.stable_key pstable_key
       FROM leaderboard_order o JOIN leaderboard_members m ON m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid
       WHERE o.scope=? AND o.generation=? AND o.sort='primary' AND o.aid=? AND ${eligibleSql(config, "o")}`).get(config.scope, snap.generation, aid) as OrderRow;
-    const subject = primary ? rowFrom(primary, aid, bannedOrdinals(config, snap.generation, "primary"),
-      bannedOrdinals(config, snap.generation, "primary"), null, null, counts.ranked + 1)
+    const primaryBans = primary ? bannedOrdinals(config, snap.generation, "primary") : [];
+    const subject = primary ? rowFrom(primary, aid, primaryBans, primaryBans, null, null, counts.ranked + 1)
       : { aid, nickname: String(previous.nickname), position: null, primaryRank: null,
         groupStart: previous.status === "insufficient_sample" ? counts.ranked + 1 : null,
         status: previous.status, score: previous.score, stats: statsWithPrestige(JSON.parse(String(previous.stats_json))), selected: true };
