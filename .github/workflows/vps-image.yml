@@ -453,7 +453,7 @@ jobs:
           test "$CHECKS" = success
           test "$IMAGE" = success
           test -n "$SUITES"
-          if [[ "$SUITES" == '[]' ]]; then
+          if [ "$SUITES" = '[]' ]; then
             test "$BENCHMARK" = skipped
           else
             test "$BENCHMARK" = success
