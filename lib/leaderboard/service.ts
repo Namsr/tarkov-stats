@@ -38,6 +38,13 @@ interface OrderRow extends Record<string, unknown> {
   pk1: number | null; pk2: number | null; pk3: number | null; pk4: number | null; pk5: number | null; pstable_key: number | null;
 }
 
+type TopRows = { ranked: number; group: number; top: LeaderboardRow[] };
+type SavedTop = { scope: string; generation: number; generatedAt: number; rows: TopRows };
+type SavedTopPages = { exclusions: string; pages: Map<string, SavedTop> };
+const DEFAULT_TOP_BAN_LIMIT = 8192;
+const DEFAULT_TOP_PAGE_BYTES = 384 * 1024;
+const savedTopPages = new WeakMap<object, SavedTopPages>();
+
 const EMPTY_STATS: LeaderboardStats = {
   raidsOrMatches: null, kills: null, deaths: null, kd: null, deathless: false,
   killsPerMatch: null, hours: null, prestige: null, arp: null, currentArp: null, bestArp: null, arpSource: null,
@@ -280,12 +287,73 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
     return finish(snap, { meta: metadata(config, snap, "primary", counts), subject });
   }
 
+  function buildDefaultTop(config: LeaderboardScopeConfig, snap: Snapshot): TopRows {
+    // The default page has no personalized overlay or alternate sort. One
+    // pass over the live bans supplies both counts and the primary ordinals.
+    const exclusions = db.prepare(`SELECT m.status, o.ordinal FROM ${exclusionTable} e
+      LEFT JOIN leaderboard_members m ON m.scope=?1 AND m.generation=?2 AND m.aid=e.aid
+      LEFT JOIN leaderboard_order o ON o.scope=?1 AND o.generation=?2 AND o.aid=e.aid AND o.sort='primary'`)
+      .all(config.scope, snap.generation);
+    let { rankedCount: ranked, groupCount: group } = snap;
+    const bans: number[] = [];
+    for (const row of exclusions) {
+      if (row.status === "ranked") ranked--;
+      if (row.status === "insufficient_sample") group--;
+      if (row.ordinal !== null) bans.push(Number(row.ordinal));
+    }
+    bans.sort((a, b) => a - b);
+    ranked = Math.max(0, ranked);
+    group = Math.max(0, group);
+    const rows = db.prepare(`SELECT o.aid, o.ordinal, m.nickname, m.status, m.score, m.stats_json, o.ordinal AS primary_ordinal
+      FROM leaderboard_order o JOIN leaderboard_members m ON m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid
+      WHERE o.scope=? AND o.generation=? AND o.sort='primary'
+      AND NOT EXISTS (SELECT 1 FROM ${exclusionTable} e WHERE e.aid=o.aid)
+      ORDER BY o.ordinal LIMIT 500`).all(config.scope, snap.generation) as OrderRow[];
+    return { ranked, group, top: rows.map(row => rowFrom(row, null, bans, bans, null, null, ranked + 1)) };
+  }
+
+  function readDefaultTop(config: LeaderboardScopeConfig, snap: Snapshot): LeaderboardPageResponse | null {
+    let rows: TopRows;
+    db.exec("SAVEPOINT read_default_leaderboard_top");
+    try {
+      if (!unchanged(snap)) return null;
+      // Compare the exact live set, not a TTL or a potentially colliding hash.
+      // This and the cold page see the same snapshot of the attached database.
+      const banned = db.prepare(`SELECT COUNT(*) AS n, GROUP_CONCAT(aid, ',') AS ids
+        FROM (SELECT aid FROM ${exclusionTable} ORDER BY aid LIMIT ?)`).get(DEFAULT_TOP_BAN_LIMIT + 1);
+      const key = Number(banned.n) <= DEFAULT_TOP_BAN_LIMIT
+        ? `${exclusionTable}:${String(banned.ids ?? "")}` : null;
+      let memo = savedTopPages.get(db);
+      if (key !== null && memo?.exclusions !== key) {
+        memo = { exclusions: key, pages: new Map() };
+        savedTopPages.set(db, memo);
+      }
+      const cached = key === null ? undefined : memo?.pages.get(config.mode);
+      if (cached?.scope === config.scope && cached.generation === snap.generation && cached.generatedAt === snap.generatedAt) {
+        rows = cached.rows;
+      } else {
+        rows = buildDefaultTop(config, snap);
+        if (key !== null && Buffer.byteLength(JSON.stringify(rows), "utf8") <= DEFAULT_TOP_PAGE_BYTES) {
+          memo?.pages.set(config.mode, { scope: config.scope, generation: snap.generation, generatedAt: snap.generatedAt, rows });
+        }
+      }
+    } finally {
+      db.exec("RELEASE read_default_leaderboard_top");
+    }
+    // Publication status comes from the current read, not from the cache.
+    return finish(snap, { meta: metadata(config, snap, "primary", rows), top: rows.top, around: null, subject: null });
+  }
+
   function readPage(config: LeaderboardScopeConfig, sort: LeaderboardSort, aid: number | null,
     topLimit: number, candidate?: MaterializedCandidate | null, now = Date.now(),
     expectedGeneration?: number, expectedGeneratedAt?: number, direction: "desc" | "asc" = "desc"): LeaderboardPageResponse | null {
     const ordinalDirection = direction === "asc" ? "DESC" : "ASC";
     const snap = snapshot(config, now, expectedGeneration, expectedGeneratedAt);
     if (!snap) return null;
+    if (aid == null && sort === "primary" && direction === "desc" && topLimit === 500 &&
+      (config.mode === "regular" || config.mode === "pve")) {
+      return readDefaultTop(config, snap);
+    }
     if (aid != null && excluded(config, aid)) {
       const counts = liveCounts(config, snap);
       const topRows = selectedRows(config, snap.generation, sort, "1=1", [], Math.min(500, Math.max(1, topLimit)), ordinalDirection);
