@@ -432,3 +432,52 @@ test("saving a Seasonal profile restores only its cycle from the reserve", async
     }
   } finally { db.close(); }
 });
+
+test("native nickname reads preserve the real GET, mode hydration and legacy fallback", async t => {
+  const prior = { ...process.env };
+  const { ComputeWorker } = await import("../lib/compute-worker.ts");
+  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved");
+  const db = new DatabaseSync(process.env.SQLITE_PATH);
+  t.after(() => {
+    db.close();
+    for (const instance of new Set(calls.mock.calls.map(call => call.this))) instance.stop();
+    for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+    Object.assign(process.env, prior);
+  });
+  process.env.SEASONAL_ENABLED = "false";
+  for (const [mode, table] of [["regular", "player_index"], ["pve", "pve_player_index"], ["arena", "arena_player_index"]]) {
+    const suffix = mode === "regular" ? "" : "mode, ";
+    const prefix = mode === "regular" ? "" : `'${mode}', `;
+    const insert = db.prepare(`INSERT INTO ${table} (${suffix} aid,nickname,nickname_lower,synced_at) VALUES (${prefix} ?,?,?,1)`);
+    for (let aid = 100; aid < 124; aid++) {
+      const name = aid === 100 ? (mode === "regular" ? "Raven" : "ChangedName") : "Raven_" + aid;
+      insert.run(aid, name, name.toLowerCase());
+    }
+  }
+  db.exec("INSERT INTO excluded_players (aid,reason,created_at) VALUES (101,'fixture',1)");
+  const query = async (mode, name, backend) => {
+    process.env.PLAYER_INDEX_BACKEND = backend;
+    const params = new URLSearchParams({ mode, name });
+    const result = await GET(new NextRequest(`http://local/api/player/search?${params}`, { headers: { "x-real-ip": "198.51.100.26" } }));
+    return [result.status, result.headers.get("cache-control"), await result.json()];
+  };
+  for (const mode of ["all", "regular", "pve", "arena"]) for (const name of [" RaVeN ", "raven_", "unmatched"]) {
+    const expected = await query(mode, name, "typescript");
+    const count = calls.mock.callCount();
+    assert.deepEqual(await query(mode, name, "rust"), expected);
+    assert.ok(calls.mock.callCount() > count);
+    for (const call of calls.mock.calls.slice(count)) assert.ok(call.this.nativeChildren.has(call.this.child));
+    if (mode === "all" && name === " RaVeN ") {
+      assert.equal(expected[2].length, 12);
+      assert.equal(expected[2][0].aid, 100);
+      assert.ok(expected[2][0].profiles.some(profile => profile.name === "ChangedName"));
+      assert.ok(!expected[2].some(player => player.aid === 101));
+    }
+  }
+  // With the current index empty, the real previous index must remain visible.
+  db.exec("CREATE TABLE arena_player_index_previous AS SELECT * FROM arena_player_index");
+  db.exec("DELETE FROM arena_player_index");
+  const previous = await query("arena", "Raven", "typescript");
+  assert.ok(previous[2].length);
+  assert.deepEqual(await query("arena", "Raven", "rust"), previous);
+});

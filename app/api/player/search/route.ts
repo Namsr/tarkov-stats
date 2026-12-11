@@ -5,6 +5,7 @@ import {
   type PlayerIndexResult,
 } from "@/lib/db";
 import { getRateLimitHeaders } from "@/lib/rate-limiter";
+import { readNativeNicknameIndex } from "@/lib/nickname-index-worker";
 import { getClientIp } from "@/lib/client-ip";
 import { createRequestTiming } from "@/lib/observability/request-timing";
 import { groupPlayerSearchResults, type PlayerSearchIndexMatch } from "@/lib/player-search";
@@ -29,9 +30,13 @@ async function searchPersistentMode(
   nickname: string,
   aids?: readonly number[],
 ): Promise<{ available: boolean; matches: PlayerSearchIndexMatch[] }> {
-  const index = await getPlayerIndexStore(mode);
-  if (!index || !(await index.isReady())) return { available: false, matches: [] };
-  const rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
+  if (aids?.length === 0) return { available: true, matches: [] };
+  let rows = await readNativeNicknameIndex(mode, aids ?? nickname);
+  if (rows === null) {
+    const index = await getPlayerIndexStore(mode);
+    if (!index || !(await index.isReady())) return { available: false, matches: [] };
+    rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
+  }
   return {
     available: true,
     matches: rows.map((row: PlayerIndexResult) => ({
