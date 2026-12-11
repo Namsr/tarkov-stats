@@ -61,6 +61,18 @@ function scopes() {
 }
 
 async function regularPayloads(mode) {
+  if (process.env.PERSISTENT_PUBLICATION_BACKEND === "rust") {
+    const variants = new Map(Object.entries(await nativePublication("persistent_publication", [MAX_HISTOGRAM_BINS, Date.now()], mode)));
+    if (variants.size !== statistics.length * periods.length) throw new Error("Incomplete persistent batch");
+    for (const statistic of statistics) for (const period of periods) {
+      const body = variants.get(standardAverageVariant(statistic, period));
+      if (body?.mode !== mode || body.cycleId !== "persistent" || body.dimension !== "hours" ||
+          body.metric !== "players" || body.statistic !== statistic || body.period !== period) {
+        throw new Error("Unexpected persistent publication identity");
+      }
+    }
+    return variants;
+  }
   const payloads = new Map();
   for (const statistic of statistics) {
     for (const period of periods) {
@@ -72,7 +84,7 @@ async function regularPayloads(mode) {
   return payloads;
 }
 
-async function nativePublication(kind, args) {
+async function nativePublication(kind, args, mode) {
   // A dedicated offline worker cannot starve the website's comparison FIFO.
   const worker = new ComputeWorker({
     name: kind,
@@ -81,7 +93,7 @@ async function nativePublication(kind, args) {
     timeoutMs: 120_000,
   });
   try {
-    return await worker.compute({ kind, args });
+    return await worker.compute({ kind, args, mode });
   } finally {
     worker.stop();
   }
