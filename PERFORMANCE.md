@@ -52,15 +52,16 @@
 - Поиск уже использует нормализованные точные/диапазонные запросы и индексированные идентификаторы; счётчик покрытия читает метаданные вместо подсчёта многомиллионной таблицы. Средние данные и профили имеют сохранённые публикации/снимки и фоновые обновления. Для дальнейших изменений БД нужны производственные планы запросов, задержки и конкуренция записи; этот аудит не подтверждает необходимость нового индекса или переписывания этих путей.
 - Реальный сетевой waterfall, покрытие JavaScript/CSS, время гидратации и взаимодействий нужно измерить в доступном браузере при одинаковых условиях до/после. Локальные короткие ответы HTML не подтверждают ускорение VPS или мобильной сети.
 
-### Native Regular PvP leaderboard rebuild (opt-in)
+### Native PvP and PvE leaderboard rebuilds (opt-in)
 
-`LEADERBOARD_REGULAR_BACKEND=rust` enables the bundled worker for Regular PvP only.
+`LEADERBOARD_REGULAR_BACKEND=rust` and `LEADERBOARD_PVE_BACKEND=rust` independently
+enable the bundled worker for Regular PvP and PvE.
 It calculates scores and assigns all six ordering ordinals on full rebuilds; incremental
 runs calculate changed scores in Rust and retain the existing SQLite ordinal update.
 Public readers, reference calibration, membership filters, schema and the other modes
-stay unchanged. Switching back or forth forces a new Regular generation.
+stay unchanged. Switching back or forth forces a new generation for that mode.
 The native full batch accepts at most 200,000 source rows. An unavailable worker, invalid
-result, or exceeded limit fails the job without publishing a partial Regular generation;
+result, or exceeded limit fails the job without publishing a partial generation for that mode;
 remove the flag to use the default Node/SQLite path. Keep the flag off until benchmarking
 a production-size copy. Cross-platform floating point can differ in the last bits.
 

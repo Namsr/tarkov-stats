@@ -11,13 +11,26 @@ const fields = ["killsWeight", "kdWeight", "killsPerMatchWeight", "smoothing",
   "referenceTotalKills", "referenceKillsPerMatch", "referenceDeathsPerMatch"];
 export const MAX_NATIVE_ROWS = 200_000;
 
-/** Only regular PvP performance boards; keeps eligibility and source snapshot in the caller. */
+function nativeBackendEnv(mode) {
+  switch (mode) {
+    case "regular": return "LEADERBOARD_REGULAR_BACKEND";
+    case "pve": return "LEADERBOARD_PVE_BACKEND";
+    default: return null;
+  }
+}
+
+export function usesNativeLeaderboard(config) {
+  const selector = nativeBackendEnv(config.mode);
+  return config.primaryMetric === "performance" && selector != null && process.env[selector] === "rust";
+}
+
+/** Performance boards only; eligibility and the source snapshot stay with the caller. */
 export function nativeCandidates(rows, context, assignRanks) {
-  if (rows.length === 0) return [];
   const { config, formula } = context;
-  if (config.mode !== "regular" || config.primaryMetric !== "performance" || rows.length > MAX_NATIVE_ROWS) {
+  if (nativeBackendEnv(config.mode) == null || config.primaryMetric !== "performance" || rows.length > MAX_NATIVE_ROWS) {
     throw new Error("Unsupported Rust leaderboard batch");
   }
+  if (rows.length === 0) return [];
   const header = [1, config.minimumSample, Number(assignRanks), ...fields.map((key) => formula?.[key])];
   const input = Buffer.allocUnsafe((header.length + rows.length * 6) * 8);
   let offset = 0;

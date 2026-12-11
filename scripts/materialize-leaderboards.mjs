@@ -23,7 +23,7 @@ import {
   publishLeaderboardScope,
   updateLeaderboardScope,
 } from "../lib/leaderboard/publication.ts";
-import { MAX_NATIVE_ROWS, nativeCandidates } from "./leaderboard-native.mjs";
+import { MAX_NATIVE_ROWS, nativeCandidates, usesNativeLeaderboard } from "./leaderboard-native.mjs";
 import { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 
 const USAGE = "Usage: materialize-leaderboards.mjs [--full|--recalibrate]";
@@ -119,7 +119,7 @@ try {
         const startedAt = Date.now();
         beginLeaderboardPublication(publication, config.scope, startedAt);
         const current = currents.get(config.scope);
-        const native = config.mode === "regular" && process.env.LEADERBOARD_REGULAR_BACKEND === "rust";
+        const native = usesNativeLeaderboard(config);
         const backend = native ? "rust" : "node";
         const backendChanged = Boolean(current && (current.params.backend ?? "node") !== backend);
         const fullReason = (backendChanged ? "backend" : null) ?? leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,

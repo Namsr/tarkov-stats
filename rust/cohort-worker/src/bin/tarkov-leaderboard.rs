@@ -109,7 +109,7 @@ fn run(input: &[u8]) -> io::Result<Vec<u8>> {
         };
         let keys = [
             value,
-            f64::NAN, // Regular PvP primary and score share the same order.
+            f64::NAN, // Performance boards share primary and score order.
             kd,
             if sample && raids > 0.0 {
                 kills / raids
