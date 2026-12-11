@@ -54,6 +54,51 @@ function assertOrdinalIndexEnforces() {
     .run("regular", 100, "primary", 900_001, 900_001), /UNIQUE constraint failed/);
 }
 
+test("ordinary PvP and PvE top pages keep the same live-ban ranks as the personalized reader", () => {
+  for (const mode of ["regular", "pve"] as const) {
+    const scope = { ...config, mode, scope: mode };
+    const local = new DatabaseSync(":memory:");
+    try {
+      local.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+      publication.initializeLeaderboardSchema(local);
+      const candidates = Array.from({ length: 80 }, (_, i) => {
+        const base = source(i + 1, 100 - i);
+        return materializeCandidate({ ...base, matches: i % 13 === 0 ? 2 : base.matches }, { config: scope, formula });
+      });
+      publication.publishLeaderboardScope(local, mode, {
+        formulaVersion: 2, params: { ...scope, formula }, meta: {},
+      }, candidates.map(entry => entry.member), candidates.flatMap(entry => entry.orders), 90, 100);
+      const reader = createLeaderboardReader(local, "excluded_players");
+      const assertPages = () => {
+        for (const sort of ["primary", "score", "kd", "killsPerMatch", "kills", "hours"] as const) {
+          for (const dir of ["asc", "desc"] as const) {
+            const top = reader.readPage(scope, sort, null, 500, null, 101, undefined, undefined, dir);
+            // An unpublished subject cannot trigger an overlay; the original
+            // personalized read still calculates counts and ordinals separately.
+            const oracle = reader.readPage(scope, sort, 99_999, 500, null, 101, undefined, undefined, dir);
+            assert.ok(top);
+            assert.deepEqual(top, oracle, `${mode}/${sort}/${dir}`);
+          }
+        }
+      };
+      assertPages();
+      local.exec("INSERT INTO excluded_players VALUES (1), (2), (37), (50)");
+      assertPages();
+      local.exec("DELETE FROM excluded_players WHERE aid=2");
+      assertPages();
+      const changed = materializeCandidate({ ...source(17, 9999), sourceUpdatedAt: 2 }, { config: scope, formula });
+      publication.updateLeaderboardScope(local, mode, 100, {
+        formulaVersion: 2, params: { ...scope, formula }, meta: {},
+      }, [{ aid: 17, ...changed }], 200);
+      assertPages();
+      const top = reader.readPage(scope, "primary", null, 500);
+      assert.equal(top?.top[0]?.aid, 17);
+      publication.beginLeaderboardPublication(local, mode, Date.now() + 1);
+      assert.equal(reader.readPage(scope, "primary", null, 500)?.meta.publicationStatus, "publishing");
+    } finally { local.close(); }
+  }
+});
+
 test("ascending pages read the global tail and preserve ranks with bans and fresh overlays", () => {
   const local = new DatabaseSync(":memory:");
   try {
