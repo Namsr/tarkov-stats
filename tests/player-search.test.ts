@@ -481,3 +481,69 @@ test("native nickname reads preserve the real GET, mode hydration and legacy fal
   assert.ok(previous[2].length);
   assert.deepEqual(await query("arena", "Raven", "rust"), previous);
 });
+
+test("native Seasonal nickname lookup isolates cycles and falls back to the current cycle reserve", async t => {
+  const { createSqliteSeasonalStore } = await import("../lib/seasonal/storage.ts");
+  const { ComputeWorker } = await import("../lib/compute-worker.ts");
+  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved");
+  const prior = { ...process.env };
+  const db = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  t.after(() => {
+    db.close();
+    for (const instance of new Set(calls.mock.calls.map(call => call.this))) instance.stop();
+    for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+    Object.assign(process.env, prior);
+  });
+  const store = createSqliteSeasonalStore(db);
+  const current = "index-native-current";
+  const previous = "index-native-previous";
+  const updated = Date.now();
+  const profile = { mode: "seasonal", profileUpdatedAt: updated, lastAccessAt: updated,
+    lifetimePvpHours: 50, counters: { experience: 1000, pmcRaids: 4, scavRaids: 0,
+      pmcSurvived: 1, pmcDeaths: 1, pmcKills: 1, killedPmc: 0 } };
+  for (const [aid, cycleId, nickname] of [[900, current, "CycleNick"], [901, current, "CycleNick2"],
+    [901, previous, "CycleNick"], [902, previous, "CycleNick"]]) {
+    await store.upsertProfile({ ...profile, aid, cycleId, nickname });
+  }
+  db.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(901,'synthetic',1)");
+  Object.assign(process.env, { SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: current,
+    SEASONAL_STARTS_AT: "2020-01-01", SEASONAL_ENDS_AT: "", SEASONAL_COLLECTION_SOURCE: "operator",
+    SEASONAL_UPSTREAM_CONTRACT: "direct_profile", SEASONAL_PROFILE_URL_TEMPLATE: "https://players.tarkov.dev/pvp-season/{aid}.json" });
+  async function read(backend) {
+    process.env.SEASONAL_PLAYER_INDEX_BACKEND = backend;
+    const result = await GET(new NextRequest("http://local/api/player/search?mode=seasonal&name=cyCLeNiCK",
+      { headers: { "x-real-ip": "198.51.100.28" } }));
+    return [result.status, await result.json()];
+  }
+  const expected = await read("typescript");
+  assert.equal(expected[0], 200);
+  assert.deepEqual(expected[1].map(row => row.aid), [900]);
+  assert.equal(expected[1][0].profiles[0].cycleId, current);
+  assert.deepEqual(await read("rust"), expected);
+  const native = calls.mock.calls.filter(call => call.arguments[0][0].mode === "seasonal");
+  assert.equal(native.length, 2);
+  for (const call of native) assert.deepEqual((await call.result).map(row => row.aid), [900]);
+
+  const players = new DatabaseSync(process.env.SQLITE_PATH);
+  try {
+    players.prepare("INSERT INTO player_index(aid,nickname,nickname_lower,synced_at) VALUES(900,'PersistentAlias','persistentalias',1)").run();
+  } finally { players.close(); }
+  const all = async (backend, name) => {
+    process.env.SEASONAL_PLAYER_INDEX_BACKEND = process.env.PLAYER_INDEX_BACKEND = backend;
+    const response = await GET(new NextRequest("http://local/api/player/search?mode=all&name=" + name,
+      { headers: { "x-real-ip": "198.51.100.29" } }));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const expectedAll = await all("typescript", "CycleNick");
+  const start = calls.mock.callCount();
+  assert.deepEqual(await all("rust", "CycleNick"), expectedAll);
+  assert.ok(expectedAll[0].profiles.some(row => row.name === "PersistentAlias"));
+  assert.deepEqual(calls.mock.calls.slice(start).map(call => call.arguments[0][0].kind),
+    ["nickname_index_batch", "nickname_index_batch"], "one query and one hydration frame cover all four modes");
+  db.exec("CREATE TABLE seasonal_player_index_previous AS SELECT * FROM seasonal_player_index");
+  db.prepare("DELETE FROM seasonal_player_index WHERE cycle_id=?").run(current);
+  assert.deepEqual(await read("rust"), expected);
+  process.env.SEASONAL_ENABLED = "false";
+  assert.deepEqual(await read("rust"), [503, { error: "Player nickname index is not ready" }]);
+});

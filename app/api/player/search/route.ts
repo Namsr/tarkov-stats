@@ -5,7 +5,7 @@ import {
   type PlayerIndexResult,
 } from "@/lib/db";
 import { getRateLimitHeaders } from "@/lib/rate-limiter";
-import { readNativeNicknameIndex } from "@/lib/nickname-index-worker";
+import { readNativeIndexBatch, readNativeNicknameIndex, readNativeSeasonalIndex } from "@/lib/nickname-index-worker";
 import { getClientIp } from "@/lib/client-ip";
 import { createRequestTiming } from "@/lib/observability/request-timing";
 import { groupPlayerSearchResults, type PlayerSearchIndexMatch } from "@/lib/player-search";
@@ -29,9 +29,10 @@ async function searchPersistentMode(
   mode: PersistentPlayerIndexMode,
   nickname: string,
   aids?: readonly number[],
+  fromBatch?: PlayerIndexResult[] | null,
 ): Promise<{ available: boolean; matches: PlayerSearchIndexMatch[] }> {
   if (aids?.length === 0) return { available: true, matches: [] };
-  let rows = await readNativeNicknameIndex(mode, aids ?? nickname);
+  let rows = fromBatch === undefined ? await readNativeNicknameIndex(mode, aids ?? nickname) : fromBatch;
   if (rows === null) {
     const index = await getPlayerIndexStore(mode);
     if (!index || !(await index.isReady())) return { available: false, matches: [] };
@@ -52,12 +53,17 @@ async function searchPersistentMode(
 async function searchSeasonalMode(
   nickname: string,
   aids?: readonly number[],
+  fromBatch?: PlayerIndexResult[] | null,
 ): Promise<{ available: boolean; matches: PlayerSearchIndexMatch[] }> {
   const cycle = loadSeasonalCycleConfig();
   if (!cycle || !isSeasonalRolloutReady()) return { available: false, matches: [] };
-  const index = await getSeasonalPlayerIndexStore(cycle.cycleId);
-  if (!index || !(await index.isReady())) return { available: false, matches: [] };
-  const rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
+  if (aids?.length === 0) return { available: true, matches: [] };
+  let rows = fromBatch === undefined ? await readNativeSeasonalIndex(cycle.cycleId, aids ?? nickname) : fromBatch;
+  if (rows === null) {
+    const index = await getSeasonalPlayerIndexStore(cycle.cycleId);
+    if (!index || !(await index.isReady())) return { available: false, matches: [] };
+    rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
+  }
   return {
     available: true,
     matches: rows.map((row) => ({
@@ -106,11 +112,14 @@ export async function GET(request: NextRequest) {
     const requestedModes = mode === "all"
       ? SEARCH_MODES.filter((requestedMode) => requestedMode !== "seasonal" || isSeasonalRolloutReady())
       : [mode];
-    const settled = await Promise.allSettled(requestedModes.map((requestedMode) =>
-      requestedMode === "seasonal"
-        ? searchSeasonalMode(name)
-        : searchPersistentMode(requestedMode, name)
-    ));
+    const cycleId = requestedModes.includes("seasonal") ? loadSeasonalCycleConfig()?.cycleId ?? null : null;
+    const batch = mode === "all" ? await readNativeIndexBatch(requestedModes, cycleId, name) : null;
+    const settled = await Promise.allSettled(requestedModes.map((requestedMode) => {
+      const rows = batch ? batch[requestedMode] ?? null : undefined;
+      return requestedMode === "seasonal"
+        ? searchSeasonalMode(name, undefined, rows)
+        : searchPersistentMode(requestedMode, name, undefined, rows);
+    }));
     const available = settled.flatMap((result) =>
       result.status === "fulfilled" && result.value.available ? [result.value] : []
     );
@@ -129,11 +138,13 @@ export async function GET(request: NextRequest) {
     // Once an account matches, include its other modes even when their
     // nicknames differ. Otherwise a newer profile could never be selected.
     const aids = matched.map((player) => player.aid);
-    const profiles = await Promise.all(requestedModes.map((requestedMode) =>
-      requestedMode === "seasonal"
-        ? searchSeasonalMode(name, aids)
-        : searchPersistentMode(requestedMode, name, aids)
-    ));
+    const hydration = mode === "all" && aids.length ? await readNativeIndexBatch(requestedModes, cycleId, aids) : null;
+    const profiles = await Promise.all(requestedModes.map((requestedMode) => {
+      const rows = hydration ? hydration[requestedMode] ?? null : undefined;
+      return requestedMode === "seasonal"
+        ? searchSeasonalMode(name, aids, rows)
+        : searchPersistentMode(requestedMode, name, aids, rows);
+    }));
     const results = groupPlayerSearchResults(profiles.flatMap((result) => result.matches), name, SEARCH_LIMIT);
     const exact = results.find((player) =>
       player.profiles.some((profile) => profile.name.trim().toLowerCase() === name.toLowerCase())
