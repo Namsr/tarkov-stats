@@ -167,11 +167,19 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
     assert.ok(axisStep[1].includes(`tests/${file}.test.mjs`), file);
   }
   assert.match(workflow, /if: needs\.checks\.outputs\.image == 'true'/);
-  for (const name of ["Benchmark isolated TypeScript and Rust API workloads", "Benchmark production Next and Rust HTTP endpoints"]) {
-    assert.ok(workflow.includes(`name: ${name}\n        if: needs.checks.outputs.benchmarks == 'true'`));
+  for (const [suite, name] of [
+    ["cohort", "Benchmark isolated TypeScript and Rust API workloads"],
+    ["http", "Benchmark production Next and Rust HTTP endpoints"],
+    ["persistent", "Compare isolated production Regular and PvE population APIs"],
+    ["arena", "Compare Arena interfaces on the isolated Linux browser runner"],
+  ]) {
+    assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
+    assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.ok(workflow.includes("name: Compare isolated production Regular and PvE population APIs\n        if: needs.checks.outputs.persistent_benchmark == 'true'"));
-  assert.ok(workflow.includes("name: Save persistent API comparison evidence\n        if: always() && needs.checks.outputs.persistent_benchmark == 'true'"));
+  assert.match(workflow, /needs: \[checks, image, benchmark\]/);
+  assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
+  assert.equal(workflow.match(/docker image save/g)?.length, 1);
+  assert.equal(workflow.match(/echo "\$DIGEST  web.tar.gz" \| sha256sum --check/g)?.length, 2);
   assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
   assert.match(workflow, /cache-from: type=gha,scope=vps-image/);
@@ -182,6 +190,30 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
 const shell = process.platform === "win32"
   ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "/bin/sh";
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+test("parallel CI selects independent suites and refuses incomplete release checks", async () => {
+  const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
+  const plan = workflow.split("id: plan\n")[1].split("node -e '")[1].split("' >>")[0];
+  for (let mask = 0; mask < 8; mask++) {
+    const result = spawnSync(process.execPath, ["-e", plan], { encoding: "utf8",
+      env: { ...process.env, HTTP: String(!!(mask & 1)), PERSISTENT: String(!!(mask & 2)), ARENA: String(!!(mask & 4)) } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().slice("suites=".length)), [
+      ...(mask & 1 ? ["cohort", "http"] : []), ...(mask & 2 ? ["persistent"] : []), ...(mask & 4 ? ["arena"] : []),
+    ]);
+  }
+  const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
+  for (const [suites, benchmark, image, ok] of [
+    ["[]", "skipped", "success", true], ['["arena"]', "success", "success", true],
+    ['["http"]', "failure", "success", false], ['["http"]', "skipped", "success", false],
+    ["[]", "skipped", "failure", false], ["", "success", "success", false],
+  ]) {
+    const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
+      env: { ...process.env, CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, ok, result.stderr);
+  }
+});
 
 test("VPS containers leave host headroom and all offline jobs use the shared budget", async () => {
   const compose = await readFile("ops/docker-compose.vps.yml", "utf8");
