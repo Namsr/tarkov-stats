@@ -15,6 +15,7 @@ function nativeBackendEnv(mode) {
   switch (mode) {
     case "regular": return "LEADERBOARD_REGULAR_BACKEND";
     case "pve": return "LEADERBOARD_PVE_BACKEND";
+    case "pvp-season": return "LEADERBOARD_SEASONAL_BACKEND";
     default: return null;
   }
 }
