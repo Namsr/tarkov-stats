@@ -1,5 +1,5 @@
 use crate::{
-    cache::{Cache, Loaded},
+    cache::Cache,
     config::{self, Config},
     storage::Storage,
 };
@@ -77,7 +77,7 @@ impl Timing {
         report: Report,
         body: Value,
         no_store: bool,
-        cache: Option<&Loaded>,
+        cache: Option<(bool, f64)>,
     ) -> Response {
         let stage = if report.outcome == "success" {
             None
@@ -158,16 +158,16 @@ impl Timing {
                 .headers_mut()
                 .insert("cache-control", HeaderValue::from_static("no-store"));
         }
-        if let Some(cache) = cache {
+        if let Some((stale, generated_at)) = cache {
             response.headers_mut().insert(
                 "x-statistics-stale",
-                HeaderValue::from_static(if cache.stale { "1" } else { "0" }),
+                HeaderValue::from_static(if stale { "1" } else { "0" }),
             );
             response.headers_mut().insert(
                 "x-statistics-generated-at",
-                HeaderValue::from_str(&cache.generated_at.to_string()).expect("finite generation"),
+                HeaderValue::from_str(&generated_at.to_string()).expect("finite generation"),
             );
-            if cache.stale {
+            if stale {
                 response
                     .headers_mut()
                     .insert("retry-after", HeaderValue::from_static("5"));
@@ -278,7 +278,7 @@ pub async fn cohort(
                 },
                 result,
                 true,
-                Some(&loaded),
+                Some((loaded.stale, loaded.generated_at)),
             )
         }
         Err(error) => {
@@ -340,6 +340,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/home/coverage/"
             | "/api/average/"
             | "/api/average/cohort/"
+            | "/api/average/cohort/batch/"
             | "/api/average/metrics/"
             | "/api/progression/average/"
             | "/api/progression/timeline/"
