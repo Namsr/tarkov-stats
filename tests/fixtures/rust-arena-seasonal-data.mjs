@@ -40,7 +40,7 @@ export async function createArenaSeasonalFixture(prefix = "rust-arena-seasonal-"
     try { for (const row of rows) write(row); db.exec("COMMIT"); }
     catch (error) { db.exec("ROLLBACK"); throw error; }
   }
-  return { directory: base.directory, playersDb, seasonalDb, parserVersion: ARENA_PARSER_VERSION,
+  return { directory: base.directory, playersDb, seasonalDb, seedPlayers: base.seed, parserVersion: ARENA_PARSER_VERSION,
     clearArena() { playersDb.exec("DELETE FROM arena_mode_stats; DELETE FROM excluded_players"); },
     clearSeasonal() { seasonalDb.exec("DELETE FROM player_profiles; DELETE FROM excluded_players; DELETE FROM season_cycles"); },
     seedArena(rows, now = Date.now()) {

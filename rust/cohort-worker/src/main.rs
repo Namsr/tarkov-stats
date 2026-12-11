@@ -636,6 +636,24 @@ impl Databases {
         self.progression_raw()
     }
 }
+// Next sends one metric-series job shape. Reuse the native HTTP jobs so
+// the two entry points cannot drift in their bucket math or schema checks.
+fn metric_series_job(job: &mut Job) -> Result<(), String> {
+    let [input] = job.args.as_slice() else {
+        return Err("Expected one metric series input".into());
+    };
+    match input["mode"].as_str() {
+        Some("seasonal") => job.kind = "seasonal_metrics".into(),
+        Some(mode @ ("regular" | "pve")) if input["cycleId"] == "persistent" => {
+            job.kind = "persistent_metrics".into();
+            job.mode = mode.into();
+            job.args = vec![input["statistic"].clone(), input["period"].clone()];
+        }
+        _ => return Err("Invalid metric series identity".into()),
+    }
+    Ok(())
+}
+
 fn handle(frame: &[u8], databases: &mut Databases) -> Value {
     let raw: Value = match serde_json::from_slice(frame) {
         Ok(value) => value,
@@ -648,7 +666,11 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         if request.version != 1 || request.id == 0 || request.id > 9_007_199_254_740_991 {
             return Err("Unsupported protocol version or request ID".into());
         }
-        let job = &request.args[0];
+        let [mut job] = request.args;
+        if job.kind == "average_metrics" {
+            metric_series_job(&mut job)?;
+        }
+        let job = &job;
         match job.kind.as_str() {
             "persistent" => {
                 let input = Input::parse(job)?;

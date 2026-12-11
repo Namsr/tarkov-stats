@@ -60,9 +60,14 @@ its own opt-in switch: `REGULAR_COHORT_BACKEND`, `PVE_COHORT_BACKEND`,
 `ARENA_COHORT_BACKEND`, and `SEASONAL_COHORT_BACKEND`. Set a switch to `rust`
 to use native computation, or `typescript` (the default) to use the existing
 worker. Arena includes both player cohorts and dynamic population averages;
-Seasonal includes player cohorts. Seasonal average publication, baselines and
-other jobs retain their TypeScript implementation. Jobs dispatched by Next share the same bounded FIFO and deadline policy. Calculation failures use the existing
-retryable API error path; there is no automatic retry on the other backend.
+Seasonal includes player cohorts. Two independent compute switches also default
+to TypeScript: `SEASONAL_AVERAGE_BACKEND=rust` for dynamic Seasonal averages and
+`AVERAGE_METRICS_BACKEND=rust` for the six metric series in Regular, PvE and
+Seasonal. These only affect cache misses dispatched by Next; they do not
+switch HTTP routing or publication jobs. Jobs share the bounded FIFO and
+deadline policy. Calculation failures use the existing API error path.
+Only `BASELINE_COHORT_BACKEND=rust` retries on Node when the native worker
+reports that the storage schema still needs initialization.
 
 The worker reads the existing `SQLITE_PATH` players database and, for Seasonal,
 `PROGRESSION_SQLITE_PATH` / `PROGRESSION_DB_PATH` (default `/data/progression.db`).
