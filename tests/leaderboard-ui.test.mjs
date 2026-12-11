@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import { leaderboardPillKey, leaderboardSorts } from "../lib/leaderboard/display.ts";
 
 const read = (path) => readFile(path, "utf8");
 
@@ -138,7 +139,7 @@ test("Arena defaults, sort preservation, and focused jump targets are explicit",
   assert.match(page, /leaderboard-jump-toggle/);
   assert.match(page, /jumpEdge/);
   // Round jump is first in the row and always visible (no focused gate).
-  assert.ok(page.indexOf("leaderboard-jump-toggle") < page.indexOf("SORTS.filter"));
+  assert.ok(page.indexOf("leaderboard-jump-toggle") < page.indexOf("leaderboardSorts(mode, arenaMode).map"));
   assert.match(page, /data-leaderboard-selected="true" className="leaderboard-insufficient/);
   assert.match(page, /leaderboard-lists--has-around/);
   assert.match(page, /\["regular", "pve", "arena", "pvp-season"\]/);
@@ -150,17 +151,19 @@ test("Arena defaults, sort preservation, and focused jump targets are explicit",
 test("leaderboard sort pills replace the select and support direction toggle", async () => {
   const page = await read("components/LeaderboardPage.tsx");
   assert.match(page, /leaderboard-sort-pills/);
-  assert.match(page, /\["primary", "score", "kd", "killsPerMatch", "kills", "hours"\]/);
-  assert.match(page, /key !== "score" \|\| hasAlternatePrimary/);
+  assert.match(page, /leaderboardSorts\(mode, arenaMode\)\.map/);
+  assert.deepEqual(leaderboardSorts("regular", "blastGang"), ["primary", "kd", "killsPerMatch", "kills", "hours"]);
   // LastHero primary duplicates the per-match order, so its primary pill is
   // hidden: score stays first and the per-match pill keeps the second slot.
   assert.match(page, /isLastHero/);
-  assert.match(page, /key !== "primary" \|\| !isLastHero/);
+  assert.deepEqual(leaderboardSorts("arena", "lastHero"), ["score", "kd", "killsPerMatch", "kills", "hours"]);
   assert.match(page, /requestedSort === "primary" && isLastHero \? "killsPerMatch"/);
-  assert.match(page, /leaderboard\.pills\.score/);
-  assert.match(page, /leaderboard\.column\.bestArp/);
+  assert.equal(leaderboardPillKey("primary", "regular", "blastGang"), "leaderboard.pills.score");
+  assert.equal(leaderboardPillKey("primary", "arena", "blastGang"), "leaderboard.column.bestArp");
   assert.match(page, /leaderboard-sort-pills__break/);
-  assert.match(page, /leaderboard\.pills\.kills/);
+  assert.equal(leaderboardPillKey("kills", "pvp-season", "blastGang"), "leaderboard.pills.kills");
+  assert.equal(leaderboardPillKey("killsPerMatch", "pve", "blastGang"), "leaderboard.pills.perRaid");
+  assert.equal(leaderboardPillKey("killsPerMatch", "arena", "checkpoint"), "leaderboard.pills.perMatch");
   assert.doesNotMatch(page, /leaderboard\.pills\.place/);
   // Direction lives in the shareable URL and flows into direction-aware ranks.
   assert.match(page, /queryDir/);

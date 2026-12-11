@@ -10,7 +10,7 @@ export default function PerformanceBeacon() {
   useEffect(() => { currentPath.current = pathname; }, [pathname]);
 
   useEffect(() => {
-    if (navigator.doNotTrack === "1" || !["tarkovstats.ru", "www.tarkovstats.ru", "tarkovstats.online", "www.tarkovstats.online"].includes(location.hostname)) return;
+    if (location.pathname === "/obs-overlay" || navigator.doNotTrack === "1" || !["tarkovstats.ru", "www.tarkovstats.ru", "tarkovstats.online", "www.tarkovstats.online"].includes(location.hostname)) return;
     const initialPath = browserPage(location.pathname);
     const pending = new Map<string, BrowserSample[]>();
     const observers: Array<{ observer: PerformanceObserver; callback: (entries: PerformanceEntry[]) => void }> = [];
