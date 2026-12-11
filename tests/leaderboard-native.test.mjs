@@ -9,9 +9,13 @@ import test from "node:test";
 const binary = process.env.LEADERBOARD_RUST_BIN ??
   `rust/cohort-worker/target/release/tarkov-leaderboard${process.platform === "win32" ? ".exe" : ""}`;
 
-test("Rust PvP leaderboard CLI matches all published sorts on full and incremental builds", {
-  skip: !existsSync(binary) && "Build the release Rust worker with npm run rust:build",
-}, () => {
+for (const scope of ["regular", "pve"]) {
+  test(`Rust ${scope} leaderboard CLI matches all published sorts on full and incremental builds`, {
+    skip: !existsSync(binary) && "Build the release Rust worker with npm run rust:build",
+  }, () => checkNativeMode(scope));
+}
+
+function checkNativeMode(scope) {
   const dir = mkdtempSync(join(tmpdir(), "rust-leaderboard-test-"));
   const sourcePath = join(dir, "players.db");
   const source = new DatabaseSync(sourcePath);
@@ -47,27 +51,40 @@ test("Rust PvP leaderboard CLI matches all published sorts on full and increment
     }
     source.exec("COMMIT");
     source.exec("ALTER TABLE players ADD COLUMN prestige INTEGER; ALTER TABLE mode_players ADD COLUMN prestige INTEGER");
+    if (scope === "pve") {
+      // Same accounts, different counters: a PvE publication cannot reuse Regular data.
+      // stats_json intentionally contradicts the versioned exact PMC columns.
+      source.exec(`INSERT INTO mode_players SELECT 'pve', aid, nickname, profile_updated_at, fetched_at,
+        pmc_killed_pmc + 3, pmc_deaths, pmc_raids, hours, last_played_at, pvp_stats_known, pvp_stats_version,
+        '{"pmcKilledPmc":999999,"pvpStatsVersion":0}', 2 FROM players;
+        UPDATE mode_players SET pvp_stats_version=0 WHERE aid=9;`);
+    }
     const run = (store, backend, executable = binary, args = []) => {
       const t = performance.now();
       const p = spawnSync(process.execPath, ["--experimental-strip-types", "scripts/materialize-leaderboards.mjs", ...args], {
         encoding: "utf8", env: { ...process.env, SQLITE_PATH: sourcePath, LEADERBOARD_SQLITE_PATH: join(dir, store),
-          SEASONAL_ENABLED: "false", LEADERBOARD_ACTIVITY_CUTOFF_MS: "100", LEADERBOARD_REGULAR_BACKEND: backend,
+          SEASONAL_ENABLED: "false", LEADERBOARD_ACTIVITY_CUTOFF_MS: "100",
+          LEADERBOARD_REGULAR_BACKEND: scope === "regular" ? backend : "node",
+          LEADERBOARD_PVE_BACKEND: scope === "pve" ? backend : "node",
           LEADERBOARD_RUST_BIN: executable },
       });
       const lines = p.stdout.trim().split("\n").filter(Boolean).map(JSON.parse);
+      const selected = lines.find((line) => line.scope === scope);
       if (process.env.LEADERBOARD_BENCH_ROWS && p.status === 0)
-        console.log(JSON.stringify({ size, backend, wallMs: Math.round(performance.now()-t), ...lines[0] }));
-      return { status: p.status, stderr: p.stderr, regular: lines.find((line) => line.scope === "regular") };
+        console.log(JSON.stringify({ size, backend, wallMs: Math.round(performance.now()-t), ...selected }));
+      if (p.status === 0) assert.deepEqual(lines.filter((line) => line.backend === "rust").map((line) => line.scope),
+        backend === "rust" ? [scope] : []);
+      return { status: p.status, stderr: p.stderr, selected };
     };
     const parity = () => {
       const snapshot = (store) => {
         const db = new DatabaseSync(join(dir, store), { readOnly: true });
         try {
-          const generation = db.prepare("SELECT generation FROM leaderboard_current WHERE scope='regular'").get().generation;
-          const ranks = db.prepare(`SELECT sort,aid,ordinal FROM leaderboard_order WHERE scope='regular'
-            AND generation=? ORDER BY sort,ordinal`).all(generation);
+          const generation = db.prepare("SELECT generation FROM leaderboard_current WHERE scope=?").get(scope).generation;
+          const ranks = db.prepare(`SELECT sort,aid,ordinal FROM leaderboard_order WHERE scope=?
+            AND generation=? ORDER BY sort,ordinal`).all(scope, generation);
           const members = db.prepare(`SELECT aid,status,score,stats_json FROM leaderboard_members
-            WHERE scope='regular' AND generation=? ORDER BY aid`).all(generation)
+            WHERE scope=? AND generation=? ORDER BY aid`).all(scope, generation)
             .map(({ stats_json, score, ...m }) => {
               const { performanceScore, ...stats } = JSON.parse(stats_json);
               assert.equal(performanceScore, score);
@@ -92,9 +109,20 @@ test("Rust PvP leaderboard CLI matches all published sorts on full and increment
     for (const [store, backend] of [["node.db", "node"], ["rust.db", "rust"]]) {
       const result = run(store, backend);
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.regular.kind, "full");
+      assert.equal(result.selected.kind, "full");
     }
     const initial = parity();
+    if (scope === "pve") {
+      const pub = new DatabaseSync(join(dir, "rust.db"), { readOnly: true });
+      try {
+        const rows = pub.prepare(`SELECT aid, status, stats_json FROM leaderboard_members
+          WHERE scope='pve' AND generation=? AND aid IN (1,9,10) ORDER BY aid`).all(initial);
+        assert.deepEqual(rows.map(({ aid, status, stats_json }) => {
+          const stats = JSON.parse(stats_json);
+          return [aid, status, stats.kills, stats.prestige];
+        }), [[1, "ranked", 33, 2], [9, "missing_metrics", null, 2]]);
+      } finally { pub.close(); }
+    }
     if (process.env.LEADERBOARD_BENCH_ROWS) {
       // Second generation on databases with the same retained history, opposite order.
       for (const [store, backend] of [["rust.db", "rust"], ["node.db", "node"]]) {
@@ -104,24 +132,25 @@ test("Rust PvP leaderboard CLI matches all published sorts on full and increment
       parity();
     }
     const beforeDelta = parity();
-    source.exec(`UPDATE players SET pmc_killed_pmc=109 WHERE aid IN (1,3);
-      UPDATE players SET pmc_deaths=0 WHERE aid=2; DELETE FROM players WHERE aid=5;`);
+    const table = scope === "pve" ? "mode_players" : "players";
+    source.exec(`UPDATE ${table} SET pmc_killed_pmc=109 WHERE aid IN (1,3);
+      UPDATE ${table} SET pmc_deaths=0 WHERE aid=2; DELETE FROM ${table} WHERE aid=5;`);
     const failed = run("rust.db", "rust", join(dir, "missing-worker"));
     assert.notEqual(failed.status, 0);
     assert.equal(parity(), beforeDelta);
     for (const [store, backend] of [["node.db", "node"], ["rust.db", "rust"]]) {
       const result = run(store, backend);
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.regular.kind, "incremental");
-      assert.equal(result.regular.changedMembers, 4);
+      assert.equal(result.selected.kind, "incremental");
+      assert.equal(result.selected.changedMembers, 4);
     }
     assert.equal(parity(), beforeDelta);
     const switched = run("rust.db", "node");
     assert.equal(switched.status, 0, switched.stderr);
-    assert.equal(switched.regular.fullReason, "backend");
+    assert.equal(switched.selected.fullReason, "backend");
     assert.notEqual(parity(), initial);
   } finally {
     source.close();
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}
