@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
-import { createSqliteSeasonalStore, initializeSeasonalSchema, moscowDate, SEASONAL_SCHEMA, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
+import { createSqliteSeasonalStore, getSeasonalStore, initializeSeasonalSchema, moscowDate, SEASONAL_SCHEMA, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
 import { reissueEditedTriggers, sqliteTrigger } from "../lib/sqlite-trigger-ddl.ts";
 import {
   FAVORITE_INSERT_SQL,
@@ -637,4 +637,57 @@ test("a case-only edit to a string literal in a trigger body is still a change",
     assert.equal(storedTriggerDdl(db, "leaderboard_seasonal_profile_update").includes("'Seasonal'"), false);
     assert.equal(storedTriggerDdl(db, "leaderboard_seasonal_profile_update").includes("NEW.mode = 'seasonal'"), true);
   } finally { db.close(); }
+});
+
+
+test("the shared seasonal store initializes once and still reconciles cycle changes", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "seasonal-shared-store-"));
+  const settings = {
+    PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+    SEASONAL_CYCLE_ID: "capture-a",
+    SEASONAL_STARTS_AT: "2026-06-01T00:00:00Z",
+    SEASONAL_ENDS_AT: "2026-09-01T00:00:00Z",
+    SEASONAL_UPSTREAM_CONTRACT: "direct_profile",
+    SEASONAL_COLLECTION_SOURCE: "operator",
+    SEASONAL_ENABLED: "true",
+  };
+  const previous = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  const exec = DatabaseSync.prototype.exec;
+  let initialized = 0;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === "PRAGMA busy_timeout = 250") initialized++;
+    return exec.call(this, sql);
+  };
+  try {
+    const [first, repeat, concurrent] = await Promise.all([getSeasonalStore(), getSeasonalStore(), getSeasonalStore()]);
+    assert.ok(first);
+    assert.strictEqual(first, repeat);
+    assert.strictEqual(first, concurrent);
+    assert.equal((await first.getCycle("capture-a"))?.enabled, true);
+    const original = profile("capture-a", Date.parse("2026-06-20T00:00:00Z"), 3100);
+    await first.upsertProfile({ ...original, nickname: "before" });
+
+    process.env.SEASONAL_ENABLED = "false";
+    assert.strictEqual(await getSeasonalStore(), first);
+    assert.equal((await first.getCycle("capture-a"))?.enabled, false);
+    process.env.SEASONAL_ENABLED = "true";
+    process.env.SEASONAL_CYCLE_ID = "capture-b";
+    process.env.SEASONAL_STARTS_AT = "2026-07-01T00:00:00Z";
+    assert.strictEqual(await getSeasonalStore(), first);
+    assert.equal((await first.getCycle("capture-b"))?.enabled, true);
+    assert.equal(await first.getProfile({ mode: "seasonal", cycleId: "capture-b", aid: 42 }), null);
+    await first.upsertProfile({
+      ...profile("capture-b", Date.parse("2026-07-20T00:00:00Z"), 4900), nickname: "after",
+    });
+    assert.equal((await first.getProfile({ mode: "seasonal", cycleId: "capture-b", aid: 42 }))?.nickname, "after");
+    assert.equal((await first.getProfile({ mode: "seasonal", cycleId: "capture-a", aid: 42 }))?.nickname, "before");
+    assert.equal(initialized, 1);
+  } finally {
+    DatabaseSync.prototype.exec = exec;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value == null) delete process.env[key]; else process.env[key] = value;
+    }
+    try { rmSync(directory, { recursive: true, force: true }); } catch { /* On Windows the shared handle lives until test exit. */ }
+  }
 });
