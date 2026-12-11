@@ -35,7 +35,9 @@ struct App {
     revision_db: Arc<Mutex<Option<Connection>>>,
     timeline_db: Arc<Mutex<Option<Connection>>>,
     pending: Arc<Semaphore>,
-    assembly: Arc<Semaphore>,
+    full_pending: Arc<Semaphore>,
+    home_assembly: Arc<Semaphore>,
+    full_assembly: Arc<Semaphore>,
     brotli: Arc<Semaphore>,
 }
 
@@ -58,9 +60,12 @@ pub fn router(config: Config, cache: Cache) -> Router {
             database_path: path.into(),
             revision_db: Arc::new(Mutex::new(None)),
             timeline_db: Arc::new(Mutex::new(None)),
+            // Compact requests can borrow the whole original queue; a full
+            // burst cannot use the last eight places or the compact assembly slots.
             pending: Arc::new(Semaphore::new(32)),
-            // Limit both CPU use and the number of decoded SQLite snapshots held between stages.
-            assembly: Arc::new(Semaphore::new(2)),
+            full_pending: Arc::new(Semaphore::new(24)),
+            home_assembly: Arc::new(Semaphore::new(2)),
+            full_assembly: Arc::new(Semaphore::new(2)),
             brotli: Arc::new(Semaphore::new(2)),
         })
 }
@@ -123,7 +128,11 @@ async fn compute(
     expected: storage::Revisions,
 ) -> Result<Computed, Failure> {
     let queued = Instant::now();
-    let _permit = app
+    let full_pending = (!request.home)
+        .then(|| app.full_pending.clone().try_acquire_owned())
+        .transpose()
+        .map_err(unavailable)?;
+    let pending = app
         .pending
         .clone()
         .try_acquire_owned()
@@ -133,7 +142,15 @@ async fn compute(
     } else {
         None
     };
-    let assembly = app.assembly.acquire_owned().await.map_err(unavailable)?;
+    let assembly = if request.home {
+        &app.home_assembly
+    } else {
+        &app.full_assembly
+    }
+    .clone()
+    .acquire_owned()
+    .await
+    .map_err(unavailable)?;
     let started = Instant::now();
     let identity = request.clone();
     let result = read(app.timeline_db, app.database_path, move |db| {
@@ -160,7 +177,7 @@ async fn compute(
     // Release the database connection before gzip decode, JSON assembly and risk calculations.
     // The blocking task owns both permits, even if the request times out while it runs.
     tokio::task::spawn_blocking(move || {
-        let _permits = (assembly, _permit);
+        let _permits = (assembly, pending, full_pending);
         let timeline = match result {
             Input::Home(snapshots) => json!({
                 "identity": {"aid": request.aid, "mode": request.mode, "cycleId": request.cycle},
