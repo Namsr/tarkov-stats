@@ -3,6 +3,7 @@ import { ComputeWorker } from "../lib/compute-worker.ts";
 import { DatabaseSync } from "node:sqlite";
 import { computeAverage } from "../lib/average-compute.ts";
 import { MAX_HISTOGRAM_BINS } from "../lib/histogram.ts";
+import { ARENA_MODE_KEYS } from "../types/arena.ts";
 import { getArenaAveragePublicationPayloads } from "../lib/arena/service.ts";
 import { getSeasonalAveragePublicationPayloads } from "../lib/seasonal/average-db.ts";
 import {
@@ -13,6 +14,7 @@ import {
   publishAverageScope,
   seasonalPublicationScope,
   standardAverageVariant,
+  standardArenaVariant,
 } from "../lib/average-publication.ts";
 import { STANDARD_AVERAGE_PERIODS, STANDARD_AVERAGE_STATISTICS } from "../lib/average-publication-variants.ts";
 
@@ -70,28 +72,32 @@ async function regularPayloads(mode) {
   return payloads;
 }
 
-async function nativeSeasonalBatch(cycleId, now) {
+async function nativePublication(kind, args) {
   // A dedicated offline worker cannot starve the website's comparison FIFO.
   const worker = new ComputeWorker({
-    name: "Seasonal average publication",
+    name: kind,
     executable: process.env.RUST_COHORT_BIN || resolve("rust/cohort-worker/target/release",
       `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`),
     timeoutMs: 120_000,
   });
   try {
-    const { payloads, timings } = await worker.compute({ kind: "seasonal_publication", args: [cycleId, now] });
-    const variants = new Map(Object.entries(payloads));
-    if (variants.size !== statistics.length * periods.length) throw new Error("Incomplete Seasonal batch");
-    for (const [key, body] of variants) {
-      if (body?.mode !== "seasonal" || body.cycleId !== cycleId || body.dimension !== "hours" ||
-          body.metric !== "players" || key !== standardAverageVariant(body.statistic, body.period)) {
-        throw new Error("Unexpected Seasonal publication identity");
-      }
-    }
-    return { payloads: variants, timings };
+    return await worker.compute({ kind, args });
   } finally {
     worker.stop();
   }
+}
+
+async function nativeSeasonalBatch(cycleId, now) {
+  const { payloads, timings } = await nativePublication("seasonal_publication", [cycleId, now]);
+  const variants = new Map(Object.entries(payloads));
+  if (variants.size !== statistics.length * periods.length) throw new Error("Incomplete Seasonal batch");
+  for (const [key, body] of variants) {
+    if (body?.mode !== "seasonal" || body.cycleId !== cycleId || body.dimension !== "hours" ||
+        body.metric !== "players" || key !== standardAverageVariant(body.statistic, body.period)) {
+      throw new Error("Unexpected Seasonal publication identity");
+    }
+  }
+  return { payloads: variants, timings };
 }
 
 async function seasonalPayloads(scope) {
@@ -128,6 +134,18 @@ async function seasonalPayloads(scope) {
 }
 
 async function arenaPayloads() {
+  if (process.env.ARENA_PUBLICATION_BACKEND === "rust") {
+    const variants = new Map(Object.entries(await nativePublication("arena_publication", [])));
+    if (variants.size !== ARENA_MODE_KEYS.length * statistics.length) throw new Error("Incomplete Arena batch");
+    for (const mode of ARENA_MODE_KEYS) for (const statistic of statistics) {
+      const identity = variants.get(standardArenaVariant(mode, statistic))?.filterIdentity;
+      if (identity?.mode !== mode || identity.statistic !== statistic || identity.dimension !== "matches" ||
+          identity.metric !== "players" || [identity.minMatches, identity.maxMatches, identity.minHours, identity.maxHours].some(v => v !== null)) {
+        throw new Error("Unexpected Arena publication identity");
+      }
+    }
+    return variants;
+  }
   const payloads = await getArenaAveragePublicationPayloads();
   if (!payloads) throw new Error("arena storage unavailable");
   return payloads;

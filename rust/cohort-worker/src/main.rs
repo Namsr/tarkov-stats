@@ -687,6 +687,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 arena::cohort(db, &input)
             }
+            "arena_publication" if job.args.is_empty() => arena::publication(databases.arena()?),
             "arena_population" => {
                 let input = arena::parse_average(&job.args)?;
                 let Ok(db) = databases.arena() else {
