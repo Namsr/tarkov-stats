@@ -152,11 +152,13 @@ function reassignOrdinals(db: any, scope: string, generation: number, sorts: Ite
   db.exec("DROP TABLE leaderboard_rank_work");
 }
 
+type RankedOrder = PublishedOrder & { ordinal: number };
+
 export function publishLeaderboardScope(
   db: any,
   scope: string,
   metadata: GenerationMetadata,
-  members: Iterable<PublishedMember>,
+  members: Iterable<PublishedMember | { member: PublishedMember; orders: RankedOrder[] }>,
   orders: Iterable<PublishedOrder>,
   startedAt: number,
   generatedAt?: number,
@@ -181,20 +183,26 @@ export function publishLeaderboardScope(
     const insertMember = db.prepare(`INSERT INTO leaderboard_members
       (scope,generation,aid,nickname,source_updated_at,source_revision,parser_version,metric_version,
        source_fingerprint,status,score,primary_rank,stats_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-    for (const member of members) {
+    const insertOrder = db.prepare(`INSERT INTO leaderboard_order
+      (scope,generation,sort,aid,ordinal,k1,k2,k3,k4,k5,stable_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    for (const entry of members) {
+      const member = "member" in entry ? entry.member : entry;
+      const rankedOrders = "member" in entry ? entry.orders : [];
+      const primary = rankedOrders.find((order) => order.sort === "primary")?.ordinal ?? null;
       if (member.status === "ranked") rankedCount += 1;
       if (member.status === "insufficient_sample") groupCount += 1;
       insertMember.run(scope, generation, member.aid, member.nickname, member.sourceUpdatedAt, member.sourceRevision,
         member.parserVersion, member.metricVersion, member.sourceFingerprint, member.status,
-        member.score, null, JSON.stringify(member.stats));
+        member.score, primary, JSON.stringify(member.stats));
+      for (const order of rankedOrders) insertOrder.run(scope, generation, order.sort, order.aid, order.ordinal, ...order.key);
     }
-    const insertOrder = db.prepare(`INSERT INTO leaderboard_order
-      (scope,generation,sort,aid,ordinal,k1,k2,k3,k4,k5,stable_key) VALUES (?,?,?,?,NULL,?,?,?,?,?,?)`);
-    for (const order of orders) insertOrder.run(scope, generation, order.sort, order.aid, ...order.key);
-    const sorts = db.prepare("SELECT DISTINCT sort FROM leaderboard_order WHERE scope=? AND generation=?")
-      .all(scope, generation).map((row: any) => String(row.sort));
-    reassignOrdinals(db, scope, generation, sorts, false);
-    db.prepare(`UPDATE leaderboard_members SET primary_rank=(SELECT ordinal FROM leaderboard_order o
+    const unrankedSorts = new Set<string>();
+    for (const order of orders) {
+      insertOrder.run(scope, generation, order.sort, order.aid, null, ...order.key);
+      unrankedSorts.add(order.sort);
+    }
+    if (unrankedSorts.size) reassignOrdinals(db, scope, generation, unrankedSorts, false);
+    if (unrankedSorts.has("primary")) db.prepare(`UPDATE leaderboard_members SET primary_rank=(SELECT ordinal FROM leaderboard_order o
       WHERE o.scope=leaderboard_members.scope AND o.generation=leaderboard_members.generation
         AND o.sort='primary' AND o.aid=leaderboard_members.aid)
       WHERE scope=? AND generation=?`).run(scope, generation);
