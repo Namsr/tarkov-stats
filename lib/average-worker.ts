@@ -1,6 +1,7 @@
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore Node's strip-types runtime requires the explicit extension.
 import { ComputeWorker, ComputeUnavailableError } from "./compute-worker.ts";
+import { resolve } from "node:path";
 import type { computeAverage } from "@/lib/average-compute";
 
 type Arguments = Parameters<typeof computeAverage>;
@@ -22,6 +23,13 @@ export class AverageComputeWorker extends ComputeWorker<Arguments, Result> {
       ...options,
       name: "Average compute",
       entry: options.entry ?? "scripts/compute-average-worker.mjs",
+      executableForArgs: ([mode]) => !options.entry && (mode === "regular" || mode === "pve")
+        && process.env.PERSISTENT_AVERAGE_BACKEND === "rust"
+        ? process.env.RUST_COHORT_BIN || resolve("rust/cohort-worker/target/release", `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`)
+        : undefined,
+      nativeArgs: ([mode, ...args]) => [{ kind: "persistent_average", mode, args }],
+      // Only Node can bootstrap an absent/legacy schema. Preserve the same FIFO slot and deadline.
+      retryOnNode: (_, result) => result.storage === "unavailable",
       unavailableError: (message) => new AverageComputeUnavailableError(message),
     });
   }

@@ -71,6 +71,54 @@ test("native persistent population and metric batches match actual TS SQLite cal
     for(const job of [{kind:"persistent_average",mode:"arena",args:args()},{kind:"persistent_average",mode:"pve",args:args({dimension:"bad"})},{kind:"persistent_average",mode:"pve",args:args({min:-1})},{kind:"persistent_average",mode:"pve",args:args({min:5,max:1})},{kind:"persistent_average",mode:"pve",args:args().slice(0,-1)},{kind:"persistent_metrics",mode:"pve",args:["bad","all"]},{kind:"persistent_metrics",mode:"pve",args:["median","all","extra"]}])await assert.rejects(worker.compute(job));
     await average(); await metrics();
   });
+  await t.test("Next dynamic averages keep one FIFO and route Regular and PvE to the native worker", async sub => {
+    const { AverageComputeWorker } = await import("../lib/average-worker.ts");
+    const { GET } = await import("../app/api/average/route.ts");
+    const { NextRequest } = await import("next/server");
+    const { resetDynamicAverageCacheForTests } = await import("../lib/average-dynamic-cache.ts");
+    const prior = { ...process.env };
+    const calls = sub.mock.method(AverageComputeWorker.prototype, "computeObserved");
+    sub.after(() => {
+      for (const instance of new Set(calls.mock.calls.map(call => call.this))) instance.stop();
+      resetDynamicAverageCacheForTests();
+      for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+      Object.assign(process.env, prior);
+    });
+    Object.assign(process.env, { NODE_ENV: "test", AVERAGE_PUBLICATIONS_ENABLED: "false",
+      LOCAL_FAKE_AVERAGE: "0", RUST_COHORT_BIN: binary });
+    fixture.clear();
+    for (const mode of ["regular", "pve"]) fixture.seed(syntheticPopulationRows(80, { mode }), mode);
+    async function read(query, backend) {
+      process.env.PERSISTENT_AVERAGE_BACKEND = backend;
+      resetDynamicAverageCacheForTests();
+      const before = calls.mock.callCount();
+      const response = await GET(new NextRequest("https://tarkovstats.ru/api/average?" + query));
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-average-source"), "dynamic");
+      assert.equal(calls.mock.callCount(), before + 1);
+      const instance = calls.mock.calls.at(-1).this;
+      assert.equal(instance.nativeChildren.has(instance.child), backend === "rust");
+      return { body: await response.json() };
+    }
+    for (const mode of ["regular", "pve"]) for (const statistic of ["median", "trimmed_mean"]) {
+      for (const period of ["all", "90d"]) for (const dimension of ["hours", "pmc_raids"]) {
+        const query = new URLSearchParams({ mode, statistic, period, dimension, metric: "kd_ratio", min: "20", max: "2000" });
+        const expected = await read(query, "typescript");
+        assertPopulationParity(await read(query, "rust"), expected, query.toString());
+      }
+    }
+    assert.equal(new Set(calls.mock.calls.map(call => call.this)).size, 1);
+    // Cold start: only Node may initialize schema; the following job retries Rust.
+    process.env.SQLITE_PATH = join(fixture.directory, "bootstrap.db");
+    const bootstrap = new AverageComputeWorker();
+    const phases = [];
+    const query = ["regular", ...args()];
+    const result = await bootstrap.computeObserved(query, phase => phases.push(phase));
+    assert.equal(result.storage, "sqlite");
+    assert.equal(phases.at(-1).nodeFallback, true);
+    assert.equal((await bootstrap.compute(...query)).storage, "sqlite");
+    assert.ok(bootstrap.nativeChildren.has(bootstrap.child));
+  });
   await t.test("a missing readonly storage path never creates a SQLite file", async () => {
     const old=process.env.SQLITE_PATH;const path=join(fixture.directory,"missing-readonly.db");process.env.SQLITE_PATH=path;const missing=new CohortComputeWorker({executable:binary});try{const result=await missing.compute({kind:"persistent_average",mode:"pve",args:args()});assert.equal(result.storage,"unavailable");assert.equal(result.body.averages,null);assert.equal(await missing.compute({kind:"persistent_metrics",mode:"pve",args:["median","all"]}),null);assert.equal(existsSync(path),false);
       writeFileSync(path, "");
