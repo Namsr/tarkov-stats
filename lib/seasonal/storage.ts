@@ -1459,25 +1459,31 @@ export function identityObject(profile: SeasonalProfile): ProfileIdentity {
   return { mode: profile.mode, cycleId: profile.cycleId, aid: profile.aid };
 }
 
-let database: SqliteDatabase | null = null;
+let openedStore: { db: SqliteDatabase; store: SeasonalStore } | null = null;
+
+function initializedSeasonalStore(cycle: SeasonCycle | null): SeasonalStore | null {
+  if (!openedStore) return null;
+  // Keep checking current configuration, including a newly enabled cycle;
+  // reusing the wrapper must not freeze season identity or persisted settings.
+  if (cycle) upsertSqliteSeasonCycle(openedStore.db, cycle);
+  return openedStore.store;
+}
 
 export async function getSeasonalStore(): Promise<SeasonalStore | null> {
-  const { loadSeasonalCycleConfig } = await import("./config");
+  const { loadSeasonalCycleConfig } = await import("./config.ts");
   const configuredCycle = loadSeasonalCycleConfig();
-  if (database) {
-    if (configuredCycle) upsertSqliteSeasonCycle(database, configuredCycle);
-    return createSqliteSeasonalStore(database);
-  }
+  const existing = initializedSeasonalStore(configuredCycle);
+  if (existing) return existing;
   try {
     const sqlite = (await import("node:sqlite" as string)) as { DatabaseSync: new (path: string) => SqliteDatabase };
-    // Initialize before caching: a failed schema init must not leave a
-    // half-initialized handle behind, or every later call would skip it and
-    // fail on a missing table.
+    const raced = initializedSeasonalStore(configuredCycle);
+    if (raced) return raced;
+    // Only retain the connection and store after schema setup succeeds.
     const opened = new sqlite.DatabaseSync(process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db");
     try {
       const store = createSqliteSeasonalStore(opened);
       if (configuredCycle) upsertSqliteSeasonCycle(opened, configuredCycle);
-      database = opened;
+      openedStore = { db: opened, store };
       return store;
     } catch (error) {
       try { opened.close(); } catch { /* already closed */ }
