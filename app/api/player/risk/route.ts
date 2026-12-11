@@ -8,7 +8,7 @@ import { parsePlayerId } from "@/lib/player-id";
 import { isGameMode, normalizeCycleId } from "@/types/seasonal";
 import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
 import { toPublicRiskView } from "@/lib/player-profile-view";
-import { getArenaProfile, getStoredArenaProfileRisk, isArenaProfileRiskFresh } from "@/lib/arena/service";
+import { getFreshStoredArenaProfileRisk } from "@/lib/arena/service";
 import { getProgressionStore } from "@/lib/progression-db";
 
 export const runtime = "nodejs";
@@ -68,11 +68,7 @@ export async function GET(request: NextRequest) {
 
   if (mode === "arena") {
     const started = timing.now();
-    const [profile, stored] = await Promise.all([
-      getArenaProfile(aid).catch(() => null),
-      getStoredArenaProfileRisk(aid).catch(() => null),
-    ]);
-    const risk = profile && isArenaProfileRiskFresh(stored, profile.profileUpdatedAt) ? stored : null;
+    const risk = await getFreshStoredArenaProfileRisk(aid).catch(() => null);
     storeReadMs = timing.elapsedMs(started);
     return respond({ identity: { aid, mode, cycleId }, risk }, 200, risk ? "ready" : "missing");
   }
