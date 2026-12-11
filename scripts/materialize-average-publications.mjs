@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import { ComputeWorker } from "../lib/compute-worker.ts";
 import { DatabaseSync } from "node:sqlite";
 import { computeAverage } from "../lib/average-compute.ts";
 import { MAX_HISTOGRAM_BINS } from "../lib/histogram.ts";
@@ -68,6 +70,30 @@ async function regularPayloads(mode) {
   return payloads;
 }
 
+async function nativeSeasonalBatch(cycleId, now) {
+  // A dedicated offline worker cannot starve the website's comparison FIFO.
+  const worker = new ComputeWorker({
+    name: "Seasonal average publication",
+    executable: process.env.RUST_COHORT_BIN || resolve("rust/cohort-worker/target/release",
+      `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`),
+    timeoutMs: 120_000,
+  });
+  try {
+    const { payloads, timings } = await worker.compute({ kind: "seasonal_publication", args: [cycleId, now] });
+    const variants = new Map(Object.entries(payloads));
+    if (variants.size !== statistics.length * periods.length) throw new Error("Incomplete Seasonal batch");
+    for (const [key, body] of variants) {
+      if (body?.mode !== "seasonal" || body.cycleId !== cycleId || body.dimension !== "hours" ||
+          body.metric !== "players" || key !== standardAverageVariant(body.statistic, body.period)) {
+        throw new Error("Unexpected Seasonal publication identity");
+      }
+    }
+    return { payloads: variants, timings };
+  } finally {
+    worker.stop();
+  }
+}
+
 async function seasonalPayloads(scope) {
   const cycleId = scope.slice("seasonal:".length);
   const startedAt = Date.now();
@@ -75,7 +101,9 @@ async function seasonalPayloads(scope) {
   // per-variant cross-section query re-evaluated the latest-snapshot portrait
   // CTE ~38 times per variant (152 scans total), which dominated the ~9 minute
   // production build. The full variant set is still published atomically below.
-  const batch = await getSeasonalAveragePublicationPayloads(cycleId);
+  const native = process.env.SEASONAL_PUBLICATION_BACKEND === "rust";
+  const batch = native ? await nativeSeasonalBatch(cycleId, startedAt)
+    : await getSeasonalAveragePublicationPayloads(cycleId);
   if (!batch) throw new Error("seasonal average storage unavailable");
   const { payloads, timings } = batch;
   for (const statistic of statistics) {
@@ -90,7 +118,8 @@ async function seasonalPayloads(scope) {
     cycleId,
     portraitRows: timings.portraitRows,
     portraitFetchMs: timings.portraitFetchMs,
-    variants: timings.variants,
+    backend: native ? "rust" : "typescript",
+    variants: timings.variants ?? [...payloads.keys()],
     periods: timings.periods,
     sqlPhases: { portraitFetchMs: timings.portraitFetchMs },
     totalMs: Date.now() - startedAt,
