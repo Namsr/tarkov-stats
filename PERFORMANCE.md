@@ -79,3 +79,21 @@ PvP cycle. It uses the existing progress database read snapshot, activity cutoff
 The flag does not enable Seasonal collection, activate a cycle, or recalculate
 previous cycles. Other modes keep their own backend selection. Use the same
 production-size parity and memory checks as Regular PvP before enabling.
+
+### Native Arena leaderboard rebuilds (opt-in)
+
+`LEADERBOARD_ARENA_BACKEND=rust` enables the bundled worker for all five Arena
+modes and both scan periods. Blast Gang keeps its composite ARP primary key,
+including the unconfirmed-season gate; Last Hero still ranks by kills per match.
+Performance, K/D, kills per match, kills and hours remain independent sorts.
+Candidate scoring and full-rebuild ordinals move to native code; the existing
+source selection, reference calibration, SQLite publication and incremental
+ordinal updates stay in place. Switching backends forces a new Arena generation.
+
+Keep the default Node path until testing an Arena-size copy and mixed write load.
+The worker and materializer must come from the same build. The 200,000-row cap
+per board and safe publication failure behavior still apply. Synthetic comparison:
+
+```sh
+LEADERBOARD_ARENA_BENCH_ROWS=5000 node --experimental-strip-types --experimental-sqlite --test tests/leaderboard-native-arena.test.mjs
+```

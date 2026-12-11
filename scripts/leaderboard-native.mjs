@@ -16,24 +16,34 @@ function nativeBackendEnv(mode) {
     case "regular": return "LEADERBOARD_REGULAR_BACKEND";
     case "pve": return "LEADERBOARD_PVE_BACKEND";
     case "pvp-season": return "LEADERBOARD_SEASONAL_BACKEND";
+    case "arena": return "LEADERBOARD_ARENA_BACKEND";
     default: return null;
   }
 }
 
-export function usesNativeLeaderboard(config) {
-  const selector = nativeBackendEnv(config.mode);
-  return config.primaryMetric === "performance" && selector != null && process.env[selector] === "rust";
+const arenaPrimaryKinds = { performance: 0, arp: 1, killsPerMatch: 2 };
+function supportsPrimary(config) {
+  return config.mode === "arena"
+    ? Object.hasOwn(arenaPrimaryKinds, config.primaryMetric)
+    : config.primaryMetric === "performance";
 }
 
-/** Performance boards only; eligibility and the source snapshot stay with the caller. */
+export function usesNativeLeaderboard(config) {
+  const selector = nativeBackendEnv(config.mode);
+  return selector != null && supportsPrimary(config) && process.env[selector] === "rust";
+}
+
+/** Keeps the source snapshot and SQLite publication in the caller. */
 export function nativeCandidates(rows, context, assignRanks) {
   const { config, formula } = context;
-  if (nativeBackendEnv(config.mode) == null || config.primaryMetric !== "performance" || rows.length > MAX_NATIVE_ROWS) {
+  if (nativeBackendEnv(config.mode) == null || !supportsPrimary(config) || rows.length > MAX_NATIVE_ROWS) {
     throw new Error("Unsupported Rust leaderboard batch");
   }
   if (rows.length === 0) return [];
-  const header = [1, config.minimumSample, Number(assignRanks), ...fields.map((key) => formula?.[key])];
-  const input = Buffer.allocUnsafe((header.length + rows.length * 6) * 8);
+  const arena = config.mode === "arena";
+  const header = [arena ? 2 : 1, config.minimumSample, Number(assignRanks), ...fields.map((key) => formula?.[key])];
+  if (arena) header.push(arenaPrimaryKinds[config.primaryMetric], Number(config.arpSourceConfirmed));
+  const input = Buffer.allocUnsafe((header.length + rows.length * (arena ? 8 : 6)) * 8);
   let offset = 0;
   const write = (value) => { offset = input.writeDoubleLE(value ?? NaN, offset); };
   header.forEach(write);
@@ -41,6 +51,7 @@ export function nativeCandidates(rows, context, assignRanks) {
     write(row.aid);
     write(Number(row.activityAt != null && row.activityAt >= config.activityCutoffMs));
     write(row.matches); write(row.kills); write(row.deaths); write(row.hours);
+    if (arena) { write(row.currentArp); write(row.bestArp); }
   }
   const stride = 8 + 4 * sorts.length;
   const result = spawnSync(process.env.LEADERBOARD_RUST_BIN || binary, [], {
@@ -54,6 +65,9 @@ export function nativeCandidates(rows, context, assignRanks) {
       for (let i = 0; i < rows.length; i++) {
         const at = i * stride;
         const score = result.stdout.readDoubleLE(at);
+        if (!Number.isNaN(score) && (!Number.isFinite(score) || score < 0)) {
+          throw new Error("Invalid score from Rust leaderboard batch");
+        }
         const candidate = materializeCandidate(rows[i], context, Number.isNaN(score) ? null : score);
         if (assignRanks) {
           let count = 0;
