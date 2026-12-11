@@ -70,3 +70,12 @@ To compare full and incremental runs with synthetic profiles after `npm run rust
 ```sh
 LEADERBOARD_BENCH_ROWS=50000 node --test tests/leaderboard-native.test.mjs
 ```
+
+### Native Seasonal PvP leaderboard rebuild (opt-in)
+
+`LEADERBOARD_SEASONAL_BACKEND=rust` enables the same worker for the active Seasonal
+PvP cycle. It uses the existing progress database read snapshot, activity cutoff
+(including the season start), exact PMC counters, and local/global exclusions.
+The flag does not enable Seasonal collection, activate a cycle, or recalculate
+previous cycles. Other modes keep their own backend selection. Use the same
+production-size parity and memory checks as Regular PvP before enabling.
