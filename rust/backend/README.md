@@ -227,3 +227,9 @@ HTTP to the site's backend. It respects the existing PvE request rate,
 retry and run budget variables (including **PROFILE_QUEUE_DEADLINE_MS**).
 This is an executable migration slice, not an enabled scheduler; fresh-DB
 baseline bootstrap is still separate.
+
+**seed-pve-progression-baselines PLAYERS PROGRESSION** bootstraps the existing
+PvE history schema from stored player profiles. It refuses to create missing
+database files, does not replace existing histories or invent intervals for a
+single baseline, and commits new snapshots, normalizations and the refreshed
+population aggregates together. The current players database is read-only.

@@ -1001,3 +1001,78 @@ test("native version-checked public capture parses and stores raw PvP/PvE withou
     assert.equal(call("arena").status,2);
   } finally {db.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native PvE bootstrap matches the current stored-profile import and full aggregate refresh", async () => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const bin = rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test PvE seeding");
+  const dir = mkdtempSync(join(tmpdir(),"rust-pve-seed-"));
+  const sourcePath=join(dir,"players.db"), tsPath=join(dir,"oracle.db"), rustPath=join(dir,"rust.db"), missing=join(dir,"missing.db");
+  const input=new DatabaseSync(sourcePath), a=new DatabaseSync(tsPath), b=new DatabaseSync(rustPath);
+  const ts=Date.parse("2026-07-12T21:30:00Z");
+  const stored=(xp,raids)=>({...JSON.parse(stats(xp,raids)), nickname:"PvE example", side:"USEC", profileDetails:"long ".repeat(120)});
+  const call=(env={},history=rustPath)=>spawnSync(bin,["seed-pve-progression-baselines",sourcePath,history],{
+    env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:"true",...env}, encoding:"utf8",
+  });
+  const image=(db)=>{
+    const queries={
+      progression_snapshots:"SELECT * FROM progression_snapshots ORDER BY id",
+      progression_intervals:"SELECT * FROM progression_intervals ORDER BY id",
+      player_profiles:"SELECT * FROM player_profiles ORDER BY mode,aid",
+      progression_personal_revisions:"SELECT * FROM progression_personal_revisions ORDER BY mode,aid",
+      progression_normalizations:"SELECT * FROM progression_normalizations ORDER BY mode,aid",
+      progression_materializations:"SELECT mode,cycle_id,generation,score_version FROM progression_materializations ORDER BY mode",
+      daily_aggregates:"SELECT * FROM daily_aggregates ORDER BY mode,cycle_id,local_date,kind,dimension,bucket_min",
+    };
+    return Object.fromEntries(Object.entries(queries).map(([table,sql])=>[table,db.prepare(sql).all().map(row=>{
+      const plain={...row};
+      if ("stats_json" in plain) plain.stats_json=decodeStorageJson(plain.stats_json);
+      return plain;
+    })]));
+  };
+  try {
+    input.exec("CREATE TABLE mode_players(mode TEXT,aid INTEGER,profile_updated_at INTEGER,fetched_at INTEGER,stats_json TEXT,achievements TEXT)");
+    const add=input.prepare("INSERT INTO mode_players VALUES(?,?,?, ?,?,?)");
+    add.run("pve",601,ts,ts+100,encodeStorageJson(stored(10100,14)), '["first",7,"z"]');
+    add.run("pve",602,ts,ts+100,JSON.stringify(stored(19100,34)), "{broken");
+    add.run("pve",603,0,ts+100,JSON.stringify(stored(14000,14)), "[]");
+    add.run("pve",604,ts,ts+100,"{bad", "[]");
+    add.run("pve",605,ts,ts+100,JSON.stringify({...stored(20200,15),pmcDeaths:-1}),"[]");
+    add.run("pve",10,ts+day,ts+day+100,JSON.stringify(stored(123000,150)),"[]");
+    add.run("arena",606,ts,ts+100,JSON.stringify(stored(18000,24)),"[]");
+    for(const db of [a,b]) {
+      const pve=createSqliteProgressionStore(db,"pve"), regular=createSqliteProgressionStore(db,"regular");
+      db.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(602,'synthetic',1)");
+      for(const aid of Array.from({length:34},(_,i)=>10+i)) {
+        await pve.recordSnapshot({aid,upstreamUpdatedAt:ts-day,capturedAt:ts-day+1,achievementIds:[],stats:stored(10000+aid,8)});
+        await pve.recordSnapshot({aid,upstreamUpdatedAt:ts,capturedAt:ts+1,achievementIds:["a"],stats:stored(23000+aid,12+aid%4)});
+      }
+      await regular.recordSnapshot({aid:601,upstreamUpdatedAt:ts,capturedAt:ts+1,achievementIds:["pvp"],stats:stored(23100,16)});
+    }
+    const before=image(b);
+    const notFound = call({},missing);
+    assert.notEqual(notFound.status,0);
+    assert.equal(existsSync(missing),false);
+    b.exec("CREATE TRIGGER reject_pve_aggregate BEFORE INSERT ON progression_materializations WHEN NEW.mode='pve' BEGIN SELECT RAISE(ABORT,'forced publish rollback'); END");
+    const failed=call();
+    assert.notEqual(failed.status,0);
+    assert.match(failed.stderr,/forced publish rollback/);
+    assert.deepEqual(image(b),before);
+    b.exec("DROP TRIGGER reject_pve_aggregate");
+    const expected=seedPveProgressionBaselines(a,input);
+    const actual=call();
+    assert.equal(actual.status,0,actual.stderr);
+    assert.deepEqual(JSON.parse(actual.stdout),expected);
+    assert.deepEqual(expected,{scanned:6,inserted:2,skipped:4});
+    assert.deepEqual(image(b),image(a));
+    const completed = image(b);
+    assert.ok(completed.daily_aggregates.length > 0);
+    assert.equal(completed.progression_intervals.filter(row=>row.aid===601||row.aid===602).length,0);
+    assert.equal(completed.player_profiles.find(row=>row.aid===602).confirmed_banned,1);
+    const repeat=call();
+    assert.equal(repeat.status,0,repeat.stderr);
+    assert.deepEqual(JSON.parse(repeat.stdout),{scanned:6,inserted:0,skipped:6});
+    assert.deepEqual(image(b),completed);
+  } finally { input.close(); a.close(); b.close(); rmSync(dir,{recursive:true,force:true});}
+});
