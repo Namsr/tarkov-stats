@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- node:sqlite is loaded dynamically because the project's Node types predate it. */
 import type { LeaderboardStats, LeaderboardSubjectStatus, LeaderboardSort } from "@/types/leaderboard";
-import type { OrderKey } from "./ranking";
+import { compareOrderKeys, type OrderKey } from "./ranking.ts";
 
 export const LEADERBOARD_STALE_MS = 26 * 60 * 60_000;
 
@@ -126,6 +126,67 @@ export function failLeaderboardPublication(db: any, scope: string, error: unknow
     ON CONFLICT(scope) DO UPDATE SET last_error=excluded.last_error`).run(scope, safeError(error));
 }
 
+const MAX_RANK_EDITS = 64;
+const MAX_SHIFTED_RANKS = 20_000;
+
+type RankEdit = { removed: number | null; inserted?: { rowId: number | bigint; key: OrderKey } };
+type RankEdits = ReadonlyMap<LeaderboardSort, RankEdit[] | null>;
+
+/** Plan against the previous dense ordinals of the untouched rows. Each inserted
+ * key anchors to its closest untouched predecessor; a sweep combines overlapping
+ * +1/-1 shifts, including insertions that land together in the same gap. */
+function stageRankIntervals(db: any, scope: string, generation: number, sort: LeaderboardSort, edits: RankEdit[]): boolean {
+  const max = Number(db.prepare(`SELECT ordinal FROM leaderboard_order
+    WHERE scope=? AND generation=? AND sort=? AND ordinal IS NOT NULL ORDER BY ordinal DESC LIMIT 1`)
+    .get(scope, generation, sort)?.ordinal ?? 0);
+  const predecessor = db.prepare(`SELECT ordinal FROM leaderboard_order INDEXED BY idx_leaderboard_order_comparator
+    WHERE scope=? AND generation=? AND sort=? AND ordinal IS NOT NULL
+      AND (k1,k2,k3,k4,k5,stable_key)>(?,?,?,?,?,?)
+    ORDER BY k1 ASC,k2 ASC,k3 ASC,k4 ASC,k5 ASC,stable_key ASC LIMIT 1`);
+  type Event = { remove: boolean; inserts: NonNullable<RankEdit["inserted"]>[] };
+  const events = new Map<number, Event>();
+  const at = (ordinal: number) => {
+    let event = events.get(ordinal);
+    if (!event) events.set(ordinal, event = { remove: false, inserts: [] });
+    return event;
+  };
+  for (const edit of edits) {
+    if (edit.removed != null) at(edit.removed).remove = true;
+    if (edit.inserted) {
+      const row = predecessor.get(scope, generation, sort, ...edit.inserted.key);
+      at(Number(row?.ordinal ?? 0)).inserts.push(edit.inserted);
+    }
+  }
+
+  let start = 1;
+  let shift = 0;
+  let volume = 0;
+  const intervals: [number, number, number][] = [];
+  const inserts: [number | bigint, number][] = [];
+  const range = (end: number) => {
+    if (shift && start <= end) {
+      intervals.push([start, end, shift]);
+      volume += end - start + 1;
+    }
+  };
+  for (const [ordinal, { remove, inserts: gap }] of [...events].sort((a, b) => a[0] - b[0])) {
+    range(ordinal - Number(remove));
+    if (remove) shift--;
+    gap.sort((a, b) => compareOrderKeys(a.key, b.key));
+    for (const row of gap) inserts.push([row.rowId, ordinal + ++shift]);
+    start = ordinal + 1;
+  }
+  range(max);
+  if (volume > Math.min(MAX_SHIFTED_RANKS, Math.max(MAX_RANK_EDITS, max / 4))) return false;
+
+  const shiftRange = db.prepare(`INSERT INTO leaderboard_rank_work
+    SELECT rowid,ordinal+? FROM leaderboard_order WHERE scope=? AND generation=? AND sort=? AND ordinal BETWEEN ? AND ?`);
+  for (const [from, to, delta] of intervals) shiftRange.run(delta, scope, generation, sort, from, to);
+  const insertRank = db.prepare("INSERT INTO leaderboard_rank_work VALUES (?,?)");
+  for (const [rowId, ordinal] of inserts) insertRank.run(rowId, ordinal);
+  return true;
+}
+
 /**
  * Reassign dense ranks 1..N for each of `sorts` in one pass.
  *
@@ -135,18 +196,28 @@ export function failLeaderboardPublication(db: any, scope: string, error: unknow
  * already their own unique destinations and need no writes. The caller's
  * transaction keeps intermediate NULLs invisible to other connections.
  */
-function reassignOrdinals(db: any, scope: string, generation: number, sorts: Iterable<string>, permuting: boolean): void {
+function reassignOrdinals(db: any, scope: string, generation: number, sorts: Iterable<string>, permuting: boolean, edits?: RankEdits): void {
   db.exec("DROP TABLE IF EXISTS temp.leaderboard_rank_work");
   db.exec("CREATE TEMP TABLE leaderboard_rank_work(row_id INTEGER PRIMARY KEY, ordinal INTEGER NOT NULL)");
   for (const sort of sorts) {
-    db.prepare(`INSERT INTO leaderboard_rank_work
-      SELECT rowid,ROW_NUMBER() OVER (ORDER BY k1 DESC,k2 DESC,k3 DESC,k4 DESC,k5 DESC,stable_key DESC)
-      FROM leaderboard_order WHERE scope=? AND generation=? AND sort=?`).run(scope, generation, sort);
-    if (permuting) db.exec(`UPDATE leaderboard_order AS target SET ordinal=NULL
-      FROM leaderboard_rank_work AS work
-      WHERE target.rowid=work.row_id AND target.ordinal IS NOT work.ordinal`);
-    db.exec(`UPDATE leaderboard_order AS target SET ordinal=work.ordinal
-      FROM leaderboard_rank_work AS work WHERE target.rowid=work.row_id AND target.ordinal IS NULL`);
+    const editsForSort = edits?.get(sort as LeaderboardSort);
+    if (editsForSort && stageRankIntervals(db, scope, generation, sort as LeaderboardSort, editsForSort)) {
+      // Drive updates by the staged rowids. UPDATE ... FROM can otherwise
+      // choose to scan the entire ordinal index even for a handful of edits.
+      db.exec(`UPDATE leaderboard_order AS target SET ordinal=NULL WHERE ordinal IS NOT NULL
+        AND rowid IN (SELECT row_id FROM leaderboard_rank_work)`);
+      db.exec(`UPDATE leaderboard_order AS target SET ordinal=(SELECT ordinal FROM leaderboard_rank_work WHERE row_id=target.rowid)
+        WHERE rowid IN (SELECT row_id FROM leaderboard_rank_work)`);
+    } else {
+      db.prepare(`INSERT INTO leaderboard_rank_work
+        SELECT rowid,ROW_NUMBER() OVER (ORDER BY k1 DESC,k2 DESC,k3 DESC,k4 DESC,k5 DESC,stable_key DESC)
+        FROM leaderboard_order WHERE scope=? AND generation=? AND sort=?`).run(scope, generation, sort);
+      if (permuting) db.exec(`UPDATE leaderboard_order AS target SET ordinal=NULL
+        FROM leaderboard_rank_work AS work
+        WHERE target.rowid=work.row_id AND target.ordinal IS NOT work.ordinal`);
+      db.exec(`UPDATE leaderboard_order AS target SET ordinal=work.ordinal
+        FROM leaderboard_rank_work AS work WHERE target.rowid=work.row_id AND target.ordinal IS NULL`);
+    }
     db.exec("DELETE FROM leaderboard_rank_work");
   }
   db.exec("DROP TABLE leaderboard_rank_work");
@@ -252,7 +323,20 @@ export function updateLeaderboardScope(
     WHERE scope=? AND generation=?`).get(scope, generation)?.group_count ?? 0);
   let changedMembers = 0;
   let ordinalMs = 0;
-  const touched = new Set<LeaderboardSort>();
+  const rankEdits = new Map<LeaderboardSort, RankEdit[] | null>();
+  function trackOrder(sort: LeaderboardSort, previous: any, inserted?: RankEdit["inserted"]) {
+    const edits = rankEdits.has(sort) ? rankEdits.get(sort) : [];
+    const ordinal = Number(previous?.ordinal);
+    // Scope the fast path to PvP and fall back for bulk batches or repeated
+    // writes to a new (as-yet unranked) key within this same transaction.
+    if (scope !== "regular" || !edits || edits.length >= MAX_RANK_EDITS ||
+        (previous && (!Number.isSafeInteger(ordinal) || ordinal < 1))) {
+      rankEdits.set(sort, null);
+      return;
+    }
+    edits.push({ removed: previous ? ordinal : null, inserted });
+    rankEdits.set(sort, edits);
+  }
   db.exec("BEGIN IMMEDIATE");
   try {
     const lockedCurrent = db.prepare("SELECT generation,generated_at FROM leaderboard_current WHERE scope=?").get(scope);
@@ -280,7 +364,7 @@ export function updateLeaderboardScope(
         if (previous.status === "ranked") rankedCount -= 1;
         if (previous.status === "insufficient_sample") groupCount -= 1;
         for (const order of previousOrders) {
-          touched.add(order.sort as LeaderboardSort);
+          trackOrder(order.sort as LeaderboardSort, order);
           deleteOrder.run(scope, generation, candidate.aid, order.sort);
         }
         deleteMember.run(scope, generation, candidate.aid);
@@ -310,7 +394,6 @@ export function updateLeaderboardScope(
       if (previous?.status === "insufficient_sample") groupCount -= 1;
       if (candidate.member.status === "ranked") rankedCount += 1;
       if (candidate.member.status === "insufficient_sample") groupCount += 1;
-      for (const sort of orderChanged) touched.add(sort as LeaderboardSort);
       deleteMember.run(scope, generation, candidate.aid);
       insertMember.run(scope, generation, candidate.member.aid, candidate.member.nickname,
         candidate.member.sourceUpdatedAt, candidate.member.sourceRevision, candidate.member.parserVersion,
@@ -319,13 +402,14 @@ export function updateLeaderboardScope(
       for (const sort of orderChanged) {
         deleteOrder.run(scope, generation, candidate.aid, sort);
         const order = nextBySort.get(sort);
-        if (order) insertOrder.run(scope, generation, order.sort, order.aid, ...order.key);
+        const inserted = order ? insertOrder.run(scope, generation, order.sort, order.aid, ...order.key) : null;
+        trackOrder(sort, oldBySort.get(sort), order && inserted ? { rowId: inserted.lastInsertRowid, key: order.key } : undefined);
       }
       changedMembers += 1;
     }
-    if (touched.size > 0) {
+    if (rankEdits.size > 0) {
       const ordinalStartedAt = Date.now();
-      reassignOrdinals(db, scope, generation, touched, true);
+      reassignOrdinals(db, scope, generation, rankEdits.keys(), true, rankEdits);
       ordinalMs = Date.now() - ordinalStartedAt;
     }
     const completedAt = Math.max(Date.now(), Number(current.generated_at) + 1);
@@ -345,7 +429,7 @@ export function updateLeaderboardScope(
     db.exec("DROP TABLE IF EXISTS temp.leaderboard_rank_work");
     throw error;
   }
-  return { generation, changedMembers, touchedSorts: touched.size, ordinalMs };
+  return { generation, changedMembers, touchedSorts: rankEdits.size, ordinalMs };
 }
 
 export function leaderboardSourceCursor(db: any, mode: string): { initialized: boolean; changeId: number } {
