@@ -77,6 +77,7 @@ pub struct Config {
     starts: i64,
     ends: Option<i64>,
     json_feed: bool,
+    leaderboard_enabled: bool,
 }
 impl Config {
     pub fn from_env() -> Self {
@@ -124,10 +125,21 @@ impl Config {
             starts: starts.unwrap_or(0),
             ends,
             json_feed,
+            leaderboard_enabled: configured && get("SEASONAL_ENABLED") == Some("true"),
         }
     }
     pub fn cycle_starts_at(&self, cycle: &str) -> Option<i64> {
         (self.available_cycle.as_deref() == Some(cycle)).then_some(self.starts)
+    }
+    pub fn leaderboard_cycle(&self) -> Option<&str> {
+        if self.leaderboard_enabled {
+            self.available_cycle.as_deref()
+        } else {
+            None
+        }
+    }
+    pub fn leaderboard_starts(&self) -> i64 {
+        self.starts
     }
     pub fn ready(&self, cycle: &str, now: i64) -> bool {
         self.ready

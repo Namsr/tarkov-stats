@@ -333,6 +333,8 @@ jobs:
             assert.equal(services.caddy.environment.SEASONAL_POPULATION_API_UPSTREAM, services.web.environment.SEASONAL_POPULATION_API_UPSTREAM);
             assert.equal(services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.PROGRESSION_TIMELINE_API_UPSTREAM, services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM);
+            assert.equal(services.web.environment.LEADERBOARD_API_UPSTREAM, "web:3000");
+            assert.equal(services.caddy.environment.LEADERBOARD_API_UPSTREAM, services.web.environment.LEADERBOARD_API_UPSTREAM);
             assert.equal(services.web.environment.ARENA_UI_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.ARENA_UI_UPSTREAM, services.web.environment.ARENA_UI_UPSTREAM);
             assert.equal(services.web.environment.ARENA_COHORT_API_UPSTREAM, "web:3000");
@@ -352,6 +354,7 @@ jobs:
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-leaderboard-reads"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --experimental-strip-types --experimental-sqlite -e "require('node:sqlite'); require('discord.js'); require('node:fs').accessSync('/app/server.js'); require('node:fs').accessSync('/app/scripts/axis-discord-bot.mjs')"
           docker run --rm --network none --entrypoint /app/rust/cohort-worker/target/release/tarkov-cohort-worker "tarkovstats-web:$GITHUB_SHA" < /dev/null
           docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --input-type=module -e '

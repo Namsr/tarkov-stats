@@ -9,6 +9,7 @@ mod compute;
 mod config;
 mod home_coverage;
 mod http;
+mod leaderboard;
 mod persistent;
 mod player_risk;
 mod progression;
@@ -100,6 +101,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         storage,
     });
     let app = Router::new()
+        .route("/api/leaderboard", get(leaderboard::get))
         .route(
             "/api/axis-league/statistics",
             get(axis_stats::get)
