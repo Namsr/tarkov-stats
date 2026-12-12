@@ -286,3 +286,7 @@ profile to an existing SQLite DB. Current profile, search nickname, normalized
 mode rows and immutable history share a writer transaction. The Arena
 average dirty flag is marked best-effort only after that commit, never on a
 rejected profile. Does not fetch, change shared HTTP routing or enable schedules.
+
+Native forced profile captures use the existing public source with a unique
+request version and no-store headers. A version from updated.json is a lower
+bound for rejecting stale replies, not the CDN cache key for the fetch.

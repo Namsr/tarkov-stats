@@ -364,8 +364,10 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
   let current, runtime; const events=[];
   const requestMap=new Map();
   const origin=createServer((req,res)=>{
-    events.push({url:req.url, auth:req.headers.authorization ?? null, method:req.method});
-    const result=requestMap.get(req.url) ?? {status:404};
+    const request=new URL(req.url ?? "/", "http://127.0.0.1");
+    events.push({url:request.pathname,nonce:request.searchParams.get("v"),auth:req.headers.authorization ?? null,method:req.method,
+      cacheControl:req.headers["cache-control"]});
+    const result=requestMap.get(request.pathname) ?? {status:404};
     res.writeHead(result.status ?? 200,{"content-type":"application/json"});
     res.end(result.body === undefined ? "" : JSON.stringify(result.body));
   });
@@ -434,6 +436,8 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
     assert.deepEqual(current.prepare("SELECT aid,profile_updated_at AS version FROM mode_players WHERE mode='pve' AND aid BETWEEN 82 AND 87").all()
       .map(row=>({...row})),[{aid:86,version:expected}]);
     assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
+    assert.ok(events.every(e=>/^\d+$/.test(e.nonce ?? "") && e.cacheControl.includes("no-store")));
+    assert.equal(new Set(events.map(e=>e.nonce)).size,events.length);
   } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -469,7 +473,7 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     achievements: { x: 12 },
   });
   const srv = createServer((req, res) => {
-    const aid = Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    const aid = Number(/^\/pve\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
     attempts.push({ aid, auth: req.headers.authorization, at: performance.now() });
     const status = statuses.get(aid) ?? 200;
     if (status !== 200) { res.writeHead(status).end(); return; }
@@ -577,7 +581,7 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     skills:{Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},achievements:{x:12},
   });
   const srv=createServer((req,res)=>{
-    const aid=Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    const aid=Number(/^\/pve\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
     requests.push({aid:aid||null,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
     if (aid) { res.end(JSON.stringify(raw(aid))); return; }
     assert.match(req.url ?? "",/^\/pve\/updated\.json\?v=\d+$/);
@@ -668,8 +672,8 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
       ]}}},
       achievements:{x:12}});
   const fixture = createServer((req,res)=>{
-    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
-    events.push({ path:req.url, auth:req.headers.authorization ?? null });
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
+    events.push({ path:(req.url ?? "").split("?")[0], auth:req.headers.authorization ?? null });
     if (req.url==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:levels}}));
     if (aid===722) {res.writeHead(404).end();return;}
     const source=aid===723?expected-10001:aid===724?expired-10001:expected;
@@ -741,14 +745,15 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
   });
   const server=createServer((req,res)=>{
     const path=req.url ?? "";
-    events.push({path,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
+    events.push({path:path.startsWith("/profile/updated.json?")?path:path.split("?")[0],
+      etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
     if (path==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:1000}]}}));
     if (path.startsWith("/profile/updated.json?")) {
       if (notModified) return res.writeHead(304).end();
       res.setHeader("ETag",'"regular-feed"');
       return res.end(JSON.stringify({812:recent,813:aged}));
     }
-    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(path)?.[1]);
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(path.split("?")[0])?.[1]);
     return res.end(JSON.stringify(raw(aid)));
   });
   try {
