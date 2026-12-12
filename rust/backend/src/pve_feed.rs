@@ -20,6 +20,21 @@ use std::{
 
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 pub(crate) const FEED: &str = "https://players.tarkov.dev/pve/updated.json";
+pub(crate) const REGULAR_FEED: &str = "https://players.tarkov.dev/profile/updated.json";
+impl Mode {
+    fn feed_url(self) -> &'static str {
+        match self {
+            Mode::Pve => FEED,
+            Mode::Regular => REGULAR_FEED,
+        }
+    }
+    fn feed_label(self) -> &'static str {
+        match self {
+            Mode::Pve => "PvE",
+            Mode::Regular => "Regular",
+        }
+    }
+}
 const POLICY: &str = "tracked-versions-v2";
 const DAY: i64 = 86_400_000;
 const MOSCOW: i64 = 3 * 3_600_000;
@@ -36,22 +51,32 @@ CREATE TABLE IF NOT EXISTS pve_profile_sync_queue (
 CREATE INDEX IF NOT EXISTS idx_pve_profile_sync_queue_status ON pve_profile_sync_queue(status,aid);
 CREATE TABLE IF NOT EXISTS pve_profile_sync_lease (id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pve_profile_sync_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);";
-const UPSERT: &str = "INSERT INTO pve_profile_sync_queue
+const UPSERT: &str = "INSERT INTO {mode}_profile_sync_queue
     (aid,feed_updated_at,status,updated_at) VALUES(?1,?2,'pending',?3)
   ON CONFLICT(aid) DO UPDATE SET feed_updated_at=MAX(feed_updated_at,excluded.feed_updated_at),
-    status='pending',attempts=0,http_status=NULL,error=NULL,last_run_id=NULL,updated_at=excluded.updated_at
+    status='pending',attempts=0,http_status=NULL,error=NULL,last_run_id=NULL,updated_at=excluded.updated_at{stale}
   WHERE excluded.feed_updated_at>feed_updated_at OR (status='completed' AND ?4<feed_updated_at)";
-const COMPLETE: &str = "UPDATE pve_profile_sync_queue SET status='completed',error=NULL,http_status=NULL,updated_at=?1
+const COMPLETE: &str = "UPDATE {mode}_profile_sync_queue SET status='completed',error=NULL,http_status=NULL,updated_at=?1{stale}
   WHERE (status<>'completed' OR error IS NOT NULL) AND EXISTS(
-  SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='pve' AND s.cycle_id='persistent'
-    AND s.aid=pve_profile_sync_queue.aid AND s.profile_updated_at>=pve_profile_sync_queue.feed_updated_at)";
+  SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{mode}' AND s.cycle_id='persistent'
+    AND s.aid={mode}_profile_sync_queue.aid AND s.profile_updated_at>={mode}_profile_sync_queue.feed_updated_at)";
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {
-    pve_players: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pve_players: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    regular_players: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bootstrapping: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bootstrap_unknown_ignored: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracked_excluded: Option<usize>,
     source_entries: usize,
     invalid_entries: usize,
-    before_feed_cutoff: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_feed_cutoff: Option<usize>,
     tracked_in_feed: usize,
     unknown_in_feed: usize,
     excluded: usize,
@@ -81,6 +106,7 @@ struct Plan {
     pending: BTreeMap<i64, (i64, bool)>,
 }
 struct Scan<'a> {
+    mode: Mode,
     tracked: &'a HashMap<i64, Tracked>,
     excluded: &'a HashSet<i64>,
     started: i64,
@@ -118,8 +144,8 @@ impl Plan {
             return Ok(());
         };
         c.max_feed_updated_at = c.max_feed_updated_at.max(version);
-        if version < CUTOFF {
-            c.before_feed_cutoff += 1;
+        if matches!(scan.mode, Mode::Pve) && version < CUTOFF {
+            *c.before_feed_cutoff.get_or_insert(0) += 1;
             return Ok(());
         }
         let tracked = scan.tracked.get(&aid);
@@ -130,6 +156,9 @@ impl Plan {
         }
         if scan.excluded.contains(&aid) {
             c.excluded += 1;
+            if tracked.is_some() && matches!(scan.mode, Mode::Regular) {
+                *c.tracked_excluded.get_or_insert(0) += 1;
+            }
             return Ok(());
         }
         if tracked.is_some_and(|p| version <= p.snapshot.unwrap_or_default()) {
@@ -138,7 +167,11 @@ impl Plan {
         }
         let new = tracked.is_none();
         if version > scan.started || (new && version < scan.started - DAY) {
-            c.old_unknown_ignored += 1;
+            if !new && matches!(scan.mode, Mode::Regular) {
+                c.up_to_date += 1;
+            } else {
+                c.old_unknown_ignored += 1;
+            }
             return Ok(());
         }
         c.eligible += 1;
@@ -218,20 +251,46 @@ pub(crate) fn connect_mode(
     Ok(db)
 }
 pub(crate) fn read_meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    read_mode_meta(db, key, Mode::Pve)
+}
+pub(crate) fn read_mode_meta(
+    db: &Connection,
+    key: &str,
+    mode: Mode,
+) -> rusqlite::Result<Option<String>> {
+    let name = mode.as_str();
     db.query_row(
-        "SELECT value FROM pve_profile_sync_meta WHERE key=?1",
+        &format!("SELECT value FROM {name}_profile_sync_meta WHERE key=?1"),
         [key],
         |r| r.get(0),
     )
     .optional()
 }
 pub(crate) fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    db.execute("INSERT INTO pve_profile_sync_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key,value])?;
+    set_mode_meta(db, key, value, Mode::Pve)
+}
+pub(crate) fn set_mode_meta(
+    db: &Connection,
+    key: &str,
+    value: &str,
+    mode: Mode,
+) -> rusqlite::Result<()> {
+    let name = mode.as_str();
+    db.execute(
+        &format!(
+            "INSERT INTO {name}_profile_sync_meta VALUES(?1,?2)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        ),
+        params![key, value],
+    )?;
     Ok(())
 }
-fn remove_meta(db: &Connection, key: &str) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM pve_profile_sync_meta WHERE key=?1", [key])?;
+fn remove_mode_meta(db: &Connection, key: &str, mode: Mode) -> rusqlite::Result<()> {
+    let name = mode.as_str();
+    db.execute(
+        &format!("DELETE FROM {name}_profile_sync_meta WHERE key=?1"),
+        [key],
+    )?;
     Ok(())
 }
 const REGULAR_SCHEMA: &str = "
@@ -319,7 +378,7 @@ impl Drop for Spool {
     }
 }
 fn open_spool() -> AnyResult<(Spool, File)> {
-    let path = env::temp_dir().join(format!("tarkov-pve-feed-{}", token()?));
+    let path = env::temp_dir().join(format!("tarkov-profile-feed-{}", token()?));
     let mut flags = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -340,7 +399,7 @@ struct Feed {
 }
 fn check_limit(size: u64) -> AnyResult<()> {
     if size > LIMIT {
-        return Err("PvE profile feed exceeded maximum size".into());
+        return Err("public profile feed exceeded maximum size".into());
     }
     Ok(())
 }
@@ -374,7 +433,7 @@ async fn download(
     let mut response = request
         .send()
         .await
-        .map_err(|_| "PvE feed request failed")?;
+        .map_err(|_| "public profile feed request failed")?;
     if response.status() == StatusCode::NOT_MODIFIED {
         if caller.etag.is_some() || caller.last_modified.is_some() {
             return Ok(Feed {
@@ -405,7 +464,7 @@ async fn download(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "PvE feed download interrupted")?
+        .map_err(|_| "public profile feed download interrupted")?
     {
         size = size.saturating_add(chunk.len() as u64);
         check_limit(size)?;
@@ -419,13 +478,18 @@ async fn download(
         body: Some((raw, path)),
     })
 }
-fn tracked(db: &Connection) -> rusqlite::Result<HashMap<i64, Tracked>> {
-    let mut query = db.prepare(
+fn tracked(db: &Connection, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked>> {
+    let from = match mode {
+        Mode::Pve => "mode_players p WHERE p.mode='pve'",
+        Mode::Regular => "players p",
+    };
+    let name = mode.as_str();
+    let mut query = db.prepare(&format!(
         "SELECT p.aid,COALESCE(p.profile_updated_at,0),
          (SELECT MAX(s.profile_updated_at) FROM progression_sync.progression_snapshots s
-             WHERE s.mode='pve' AND s.cycle_id='persistent' AND s.aid=p.aid)
-         FROM mode_players p WHERE p.mode='pve'",
-    )?;
+             WHERE s.mode='{name}' AND s.cycle_id='persistent' AND s.aid=p.aid) FROM {from}"
+    ))?;
+
     query
         .query_map([], |r| {
             Ok((
@@ -443,9 +507,12 @@ fn excluded(db: &Connection) -> rusqlite::Result<HashSet<i64>> {
     query.query_map([], |r| r.get(0))?.collect()
 }
 fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyResult<Counts> {
-    let current = tracked(&lease.db)?;
+    let mode = lease.mode;
+    let name = mode.as_str();
+    let current = tracked(&lease.db, mode)?;
     let blocked = excluded(&lease.db)?;
     let scan = Scan {
+        mode,
         tracked: &current,
         excluded: &blocked,
         started,
@@ -454,7 +521,8 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     let mut plan = match &mut feed.body {
         Some((raw, _)) => parse(raw, &scan).map_err(|e| {
             format!(
-                "invalid PvE feed at line {} column {}",
+                "invalid {} feed at line {} column {}",
+                mode.feed_label(),
                 e.line(),
                 e.column()
             )
@@ -466,18 +534,30 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
-        "UPDATE pve_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2",
+        &format!("UPDATE {name}_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2"),
         params![changed, lease.owner],
     )? != 1
     {
-        return Err("PvE profile sync lease was lost".into());
+        return Err(format!("{} profile sync lease was lost", mode.feed_label()).into());
     }
-    let previous = read_meta(&tx, "feed_watermark")?
+    let previous = read_mode_meta(&tx, "feed_watermark", mode)?
         .and_then(|n| n.parse::<f64>().ok())
         .and_then(|n| timestamp(Some(n)));
     let unchanged = feed.body.is_none();
     plan.counts.previous_watermark = previous;
-    plan.counts.pve_players = current.keys().filter(|aid| !blocked.contains(aid)).count();
+    let count = current.keys().filter(|aid| !blocked.contains(aid)).count();
+    match mode {
+        Mode::Pve => {
+            plan.counts.pve_players = Some(count);
+            plan.counts.before_feed_cutoff.get_or_insert(0);
+        }
+        Mode::Regular => {
+            plan.counts.regular_players = Some(count);
+            plan.counts.bootstrapping = Some(previous.is_none());
+            plan.counts.bootstrap_unknown_ignored = Some(0);
+            plan.counts.tracked_excluded.get_or_insert(0);
+        }
+    }
     plan.counts.polled_at = changed;
     plan.counts.feed_not_modified = unchanged;
     plan.counts.feed_http_status = if unchanged { 304 } else { 200 };
@@ -486,27 +566,40 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     }
     // Read the latest state under the write lock; a live capture can advance a
     // profile while the feed body was downloading or being parsed.
-    let current = tracked(&tx)?;
+    let current = tracked(&tx, mode)?;
     let blocked = excluded(&tx)?;
-    let mut queued =
-        tx.prepare("SELECT feed_updated_at FROM pve_profile_sync_queue WHERE aid=?1")?;
+    let mut queued = if matches!(mode, Mode::Pve) {
+        Some(tx.prepare("SELECT feed_updated_at FROM pve_profile_sync_queue WHERE aid=?1")?)
+    } else {
+        None
+    };
     for (aid, profile) in &current {
-        if blocked.contains(aid) || profile.current < CUTOFF {
+        if blocked.contains(aid) || (matches!(mode, Mode::Pve) && profile.current < CUTOFF) {
             continue;
         }
-        let target = profile.current.max(
-            queued
-                .query_row([aid], |r| r.get(0))
-                .optional()?
-                .unwrap_or(0),
-        );
+        let target = match queued.as_mut() {
+            Some(queued) => profile.current.max(
+                queued
+                    .query_row([aid], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0),
+            ),
+            None if profile.current > 0 => profile.current,
+            None if profile.snapshot.is_none() => 1,
+            None => 0,
+        };
         if target > profile.snapshot.unwrap_or_default() {
             let item = plan.pending.entry(*aid).or_insert((target, false));
             item.0 = item.0.max(target);
         }
     }
     drop(queued);
-    let mut upsert = tx.prepare(UPSERT)?;
+    let stale = if matches!(mode, Mode::Regular) {
+        ",stale_version=NULL"
+    } else {
+        ""
+    };
+    let mut upsert = tx.prepare(&UPSERT.replace("{mode}", name).replace("{stale}", stale))?;
     for (aid, (version, new)) in plan.pending {
         if blocked.contains(&aid) {
             continue;
@@ -528,16 +621,27 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     }
     drop(upsert);
     tx.execute(
-        "DELETE FROM pve_profile_sync_queue WHERE aid IN (SELECT aid FROM excluded_players)",
+        &format!(
+            "DELETE FROM {name}_profile_sync_queue WHERE aid IN (SELECT aid FROM excluded_players)"
+        ),
         [],
     )?;
-    tx.execute(COMPLETE, [changed])?;
-    let day = (changed + MOSCOW).div_euclid(DAY) * DAY - MOSCOW;
     tx.execute(
-        "UPDATE pve_profile_sync_queue SET status='pending',last_run_id=NULL
-        WHERE status='stale' AND updated_at<?1",
-        [day],
+        &COMPLETE.replace("{mode}", name).replace("{stale}", stale),
+        [changed],
     )?;
+    let day = (changed + MOSCOW).div_euclid(DAY) * DAY - MOSCOW;
+    let retry = match mode {
+        Mode::Pve => {
+            "UPDATE pve_profile_sync_queue SET status='pending',last_run_id=NULL
+        WHERE status='stale' AND updated_at<?1"
+        }
+        Mode::Regular => {
+            "UPDATE regular_profile_sync_queue SET stale_version=NULL,last_run_id=NULL
+        WHERE status='error' AND stale_version IS NOT NULL AND updated_at<?1"
+        }
+    };
+    tx.execute(retry, [day])?;
     let c = &mut plan.counts;
     c.watermark = if c.max_feed_updated_at > 0 {
         Some(previous.unwrap_or_default().max(c.max_feed_updated_at))
@@ -545,7 +649,7 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
         previous
     };
     if let Some(watermark) = c.watermark {
-        set_meta(&tx, "feed_watermark", &watermark.to_string())?;
+        set_mode_meta(&tx, "feed_watermark", &watermark.to_string(), mode)?;
     }
     for (key, value) in [
         ("last_poll_at", changed.to_string()),
@@ -555,12 +659,12 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
         ),
         ("last_feed_http_status", c.feed_http_status.to_string()),
     ] {
-        set_meta(&tx, key, &value)?;
+        set_mode_meta(&tx, key, &value, mode)?;
     }
     // Offline imports must not bless the public source's validators.
     if source {
-        set_meta(&tx, "feed_source_url", FEED)?;
-        set_meta(&tx, "feed_policy", POLICY)?;
+        set_mode_meta(&tx, "feed_source_url", mode.feed_url(), mode)?;
+        set_mode_meta(&tx, "feed_policy", POLICY, mode)?;
     }
     if !unchanged {
         for (key, value) in [
@@ -568,9 +672,9 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
             ("feed_last_modified", feed.validators.last_modified),
         ] {
             if let Some(value) = value.as_deref() {
-                set_meta(&tx, key, value)?;
+                set_mode_meta(&tx, key, value, mode)?;
             } else {
-                remove_meta(&tx, key)?;
+                remove_mode_meta(&tx, key, mode)?;
             }
         }
     }
@@ -581,7 +685,7 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
 struct FeedStatus(StatusCode);
 impl fmt::Display for FeedStatus {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "PvE feed rejected HTTP {}", self.0.as_u16())
+        write!(out, "public feed rejected HTTP {}", self.0.as_u16())
     }
 }
 impl Error for FeedStatus {}
@@ -598,12 +702,15 @@ pub(crate) async fn poll(
     endpoint: &str,
     started: i64,
 ) -> AnyResult<Counts> {
-    let matching = read_meta(&lease.db, "feed_source_url")?.as_deref() == Some(FEED)
-        && read_meta(&lease.db, "feed_policy")?.as_deref() == Some(POLICY);
+    let mode = lease.mode;
+    let matching = read_mode_meta(&lease.db, "feed_source_url", mode)?.as_deref()
+        == Some(mode.feed_url())
+        && read_mode_meta(&lease.db, "feed_policy", mode)?.as_deref() == Some(POLICY);
     let validators = if matching {
         Validators {
-            etag: read_meta(&lease.db, "feed_etag")?.filter(|s| !s.is_empty()),
-            last_modified: read_meta(&lease.db, "feed_last_modified")?.filter(|s| !s.is_empty()),
+            etag: read_mode_meta(&lease.db, "feed_etag", mode)?.filter(|s| !s.is_empty()),
+            last_modified: read_mode_meta(&lease.db, "feed_last_modified", mode)?
+                .filter(|s| !s.is_empty()),
         }
     } else {
         Validators::default()
@@ -611,9 +718,9 @@ pub(crate) async fn poll(
     let feed = download(client, endpoint, &validators, started).await?;
     apply(lease, feed, started, true)
 }
-fn work(players: &Path, progression: &Path, offline: bool) -> AnyResult<Counts> {
+fn work(players: &Path, progression: &Path, offline: bool, mode: Mode) -> AnyResult<Counts> {
     let started = now_ms();
-    let mut lease = Lease::get(connect(players, progression)?, started)?;
+    let mut lease = Lease::get_mode(connect_mode(players, progression, mode)?, started, mode)?;
     if offline {
         let feed = spool_input(&mut std::io::stdin().lock())?;
         apply(&mut lease, feed, started, false)
@@ -622,29 +729,36 @@ fn work(players: &Path, progression: &Path, offline: bool) -> AnyResult<Counts> 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(poll(&mut lease, &client, FEED, started))
+            .block_on(poll(&mut lease, &client, mode.feed_url(), started))
     }
 }
 
 pub(crate) fn run() -> i32 {
+    run_mode(Mode::Pve)
+}
+pub(crate) fn run_regular() -> i32 {
+    run_mode(Mode::Regular)
+}
+fn run_mode(mode: Mode) -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();
     let (players, progression, offline) = match args.as_slice() {
         [players, progression] => (players, progression, false),
         [players, progression, flag] if flag == "--from-stdin" => (players, progression, true),
         _ => {
             eprintln!(
-                "usage: tarkov-backend reconcile-pve-profile-feed PLAYERS PROGRESSION [--from-stdin]"
+                "usage: tarkov-backend reconcile-{}-profile-feed PLAYERS PROGRESSION [--from-stdin]",
+                mode.as_str()
             );
             return 2;
         }
     };
-    match work(Path::new(players), Path::new(progression), offline) {
+    match work(Path::new(players), Path::new(progression), offline, mode) {
         Ok(counts) => {
             crate::log_json(&serde_json::to_value(counts).expect("serializable feed counters"));
             0
         }
         Err(error) => {
-            eprintln!("PvE profile feed failed: {error}");
+            eprintln!("{} profile feed failed: {error}", mode.feed_label());
             if error
                 .downcast_ref::<rusqlite::Error>()
                 .and_then(rusqlite::Error::sqlite_error_code)

@@ -250,3 +250,10 @@ directly, and stores the upstream version for an expired conflicting target
 so the next drain does not retry it until feed reconciliation changes the row.
 This command does not switch the old mixed operator HTTP route, poll the
 Regular feed, or enable any schedule.
+
+**reconcile-regular-profile-feed PLAYERS PROGRESSION [--from-stdin]** is
+the corresponding Regular PvP queue producer. Preserves tracked old
+versions and first-snapshot candidates, excludes blocked IDs, and retries
+deferred stale versions at most once per Moscow calendar day unless the feed
+or stored snapshot advances the version. HTTP validators and queue changes
+are committed together. Existing PvE history and schedules are unaffected.
