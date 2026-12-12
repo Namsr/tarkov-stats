@@ -81,6 +81,7 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-cohort-worker ./rust/cohort-worker/target/release/tarkov-cohort-worker
+COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-leaderboard ./rust/cohort-worker/target/release/tarkov-leaderboard
 COPY --from=rust-api-builder --chown=nextjs:nodejs /native/rust/backend/target/release/tarkov-backend ./rust/backend/target/release/tarkov-backend
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-player-index.mjs ./scripts/sync-player-index.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-pve-index.mjs ./scripts/sync-pve-index.mjs
@@ -114,6 +115,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-progression-p
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-achievement-tempo.mjs ./scripts/materialize-achievement-tempo.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-average-publications.mjs ./scripts/materialize-average-publications.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-leaderboards.mjs ./scripts/materialize-leaderboards.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/leaderboard-native.mjs ./scripts/leaderboard-native.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/backfill-leaderboard-exact-fields.mjs ./scripts/backfill-leaderboard-exact-fields.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/warmup-leaderboard-profiles.mjs ./scripts/warmup-leaderboard-profiles.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/ts-alias-loader.mjs ./scripts/ts-alias-loader.mjs

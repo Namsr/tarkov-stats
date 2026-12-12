@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+const binary = process.env.LEADERBOARD_RUST_BIN ??
+  `rust/cohort-worker/target/release/tarkov-leaderboard${process.platform === "win32" ? ".exe" : ""}`;
+
+test("Rust PvP leaderboard CLI matches all published sorts on full and incremental builds", {
+  skip: !existsSync(binary) && "Build the release Rust worker with npm run rust:build",
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "rust-leaderboard-test-"));
+  const sourcePath = join(dir, "players.db");
+  const source = new DatabaseSync(sourcePath);
+  try {
+    source.exec(`
+      CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+      CREATE TABLE players(aid INTEGER PRIMARY KEY,nickname TEXT,profile_updated_at INTEGER,fetched_at INTEGER,
+        pmc_killed_pmc INTEGER,pmc_deaths INTEGER,pmc_raids INTEGER,hours REAL,last_played_at INTEGER,
+        pvp_stats_known INTEGER,pvp_stats_version INTEGER);
+      CREATE TABLE mode_players AS SELECT 'pve' mode, players.*, '{}'
+        AS stats_json FROM players WHERE 0;
+      CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kills INTEGER,deaths INTEGER,
+        kills_per_match REAL,upstream_version INTEGER,parser_version INTEGER,raw_json TEXT,fetched_at INTEGER,best_arp INTEGER,
+        PRIMARY KEY(aid,arena_mode));
+      INSERT INTO players VALUES
+        (1,'tie first',1,200,30,5,20,100,200,1,1),
+        (2,'tie second',1,200,30,5,20,100,200,1,1),
+        (3,'deathless',1,200,7,0,20,7.5,200,1,1),
+        (4,'old',1,200,30,5,20,100,99,1,1),
+        (5,'unknown',1,200,30,5,20,100,200,0,1),
+        (6,'small sample',1,200,30,5,1,100,200,1,1),
+        (7,'no hours',1,200,20,12,30,NULL,200,1,1),
+        (8,'zero kills',1,200,0,5,25,90,200,1,1),
+        (9,'no deaths',1,200,9,NULL,25,200,200,1,1),
+        (10,'excluded',1,200,80,2,70,100,200,1,1);
+      INSERT INTO excluded_players VALUES (10);
+    `);
+    const size = Number(process.env.LEADERBOARD_BENCH_ROWS || 512);
+    const insert = source.prepare("INSERT INTO players VALUES (?,?,1,200,?,?,?,?,200,1,1)");
+    source.exec("BEGIN");
+    for (let aid = 11; aid <= size; aid++) {
+      insert.run(aid, `P${aid}`, aid * 313 % 29011, aid * 121 % 4613, 5 + aid * 97 % 2206, aid * 17 % 12001 / 3);
+    }
+    source.exec("COMMIT");
+    source.exec("ALTER TABLE players ADD COLUMN prestige INTEGER; ALTER TABLE mode_players ADD COLUMN prestige INTEGER");
+    const run = (store, backend, executable = binary, args = []) => {
+      const t = performance.now();
+      const p = spawnSync(process.execPath, ["--experimental-strip-types", "scripts/materialize-leaderboards.mjs", ...args], {
+        encoding: "utf8", env: { ...process.env, SQLITE_PATH: sourcePath, LEADERBOARD_SQLITE_PATH: join(dir, store),
+          SEASONAL_ENABLED: "false", LEADERBOARD_ACTIVITY_CUTOFF_MS: "100", LEADERBOARD_REGULAR_BACKEND: backend,
+          LEADERBOARD_RUST_BIN: executable },
+      });
+      const lines = p.stdout.trim().split("\n").filter(Boolean).map(JSON.parse);
+      if (process.env.LEADERBOARD_BENCH_ROWS && p.status === 0)
+        console.log(JSON.stringify({ size, backend, wallMs: Math.round(performance.now()-t), ...lines[0] }));
+      return { status: p.status, stderr: p.stderr, regular: lines.find((line) => line.scope === "regular") };
+    };
+    const parity = () => {
+      const snapshot = (store) => {
+        const db = new DatabaseSync(join(dir, store), { readOnly: true });
+        try {
+          const generation = db.prepare("SELECT generation FROM leaderboard_current WHERE scope='regular'").get().generation;
+          const ranks = db.prepare(`SELECT sort,aid,ordinal FROM leaderboard_order WHERE scope='regular'
+            AND generation=? ORDER BY sort,ordinal`).all(generation);
+          const members = db.prepare(`SELECT aid,status,score,stats_json FROM leaderboard_members
+            WHERE scope='regular' AND generation=? ORDER BY aid`).all(generation)
+            .map(({ stats_json, score, ...m }) => {
+              const { performanceScore, ...stats } = JSON.parse(stats_json);
+              assert.equal(performanceScore, score);
+              return { ...m, stats, score };
+            });
+          return { generation, members, ranks };
+        } finally { db.close(); }
+      };
+      const a = snapshot("node.db"), b = snapshot("rust.db");
+      assert.deepEqual(b.ranks, a.ranks);
+      assert.equal(a.members.length, b.members.length);
+      for (let i = 0; i < a.members.length; i++) {
+        const { score: ts, ...expected } = a.members[i];
+        const { score: rs, ...actual } = b.members[i];
+        assert.deepEqual(actual, expected);
+        if (ts === null) assert.equal(rs, null);
+        else assert(Math.abs(rs - ts) <= Math.max(1, ts) * 1e-14);
+      }
+      return b.generation;
+    };
+
+    for (const [store, backend] of [["node.db", "node"], ["rust.db", "rust"]]) {
+      const result = run(store, backend);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.regular.kind, "full");
+    }
+    const initial = parity();
+    if (process.env.LEADERBOARD_BENCH_ROWS) {
+      // Second generation on databases with the same retained history, opposite order.
+      for (const [store, backend] of [["rust.db", "rust"], ["node.db", "node"]]) {
+        const result = run(store, backend, binary, ["--full"]);
+        assert.equal(result.status, 0, result.stderr);
+      }
+      parity();
+    }
+    const beforeDelta = parity();
+    source.exec(`UPDATE players SET pmc_killed_pmc=109 WHERE aid IN (1,3);
+      UPDATE players SET pmc_deaths=0 WHERE aid=2; DELETE FROM players WHERE aid=5;`);
+    const failed = run("rust.db", "rust", join(dir, "missing-worker"));
+    assert.notEqual(failed.status, 0);
+    assert.equal(parity(), beforeDelta);
+    for (const [store, backend] of [["node.db", "node"], ["rust.db", "rust"]]) {
+      const result = run(store, backend);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.regular.kind, "incremental");
+      assert.equal(result.regular.changedMembers, 4);
+    }
+    assert.equal(parity(), beforeDelta);
+    const switched = run("rust.db", "node");
+    assert.equal(switched.status, 0, switched.stderr);
+    assert.equal(switched.regular.fullReason, "backend");
+    assert.notEqual(parity(), initial);
+  } finally {
+    source.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

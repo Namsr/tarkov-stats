@@ -23,6 +23,7 @@ import {
   publishLeaderboardScope,
   updateLeaderboardScope,
 } from "../lib/leaderboard/publication.ts";
+import { MAX_NATIVE_ROWS, nativeCandidates } from "./leaderboard-native.mjs";
 import { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 
 const USAGE = "Usage: materialize-leaderboards.mjs [--full|--recalibrate]";
@@ -118,7 +119,10 @@ try {
         const startedAt = Date.now();
         beginLeaderboardPublication(publication, config.scope, startedAt);
         const current = currents.get(config.scope);
-        const fullReason = leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
+        const native = config.mode === "regular" && process.env.LEADERBOARD_REGULAR_BACKEND === "rust";
+        const backend = native ? "rust" : "node";
+        const backendChanged = Boolean(current && (current.params.backend ?? "node") !== backend);
+        const fullReason = (backendChanged ? "backend" : null) ?? leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
           metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans, forceFull,
           journalCreated: sourceJournalCreated || !cursor.initialized });
         let full = fullReason != null;
@@ -132,19 +136,47 @@ try {
           if (mustRecalculate || available) formula = available;
           if (!current?.params.formula && available) full = true;
         }
-        const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans };
+        const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans,
+          ...(native ? { backend } : {}) };
         const metadata = { formulaVersion: LEADERBOARD_FORMULA_VERSION, params,
           meta: { arenaTabs: tabsByPeriod.get(config.arenaPeriod) ?? null } };
         const finalScope = index === modeConfigs.length - 1;
         const sourceCursor = finalScope ? { mode: cursorMode, changeId: window.cutoff } : undefined;
         let result;
+        let nativeComputeMs;
         if (full) {
-          const iterables = fullIterables(source, config, formula);
+          let iterables;
+          if (native) {
+            const rows = [];
+            for (const row of leaderboardSourceRows(source, config)) {
+              if (rows.length >= MAX_NATIVE_ROWS) throw new Error("Rust leaderboard batch exceeds row limit");
+              rows.push(row);
+            }
+            const start = performance.now();
+            iterables = { members: nativeCandidates(rows, { config, formula }, true), orders: [] };
+            nativeComputeMs = Math.round(performance.now() - start);
+          } else {
+            iterables = fullIterables(source, config, formula);
+          }
           result = { kind: "full", ...publishLeaderboardScope(publication, config.scope, metadata,
             iterables.members, iterables.orders, startedAt, undefined, sourceCursor,
             current ? { generation: current.generation, generatedAt: current.generatedAt } : null) };
         } else {
-          const candidates = window.changes.map(({ aid }) => {
+          const candidates = native ? Array.from((function* () {
+            // Keep incremental IPC bounded, including after a large profile import.
+            const size = 8_192;
+            for (let i = 0; i < window.changes.length; i += size) {
+              const rows = [];
+              for (const { aid } of window.changes.slice(i, i + size)) {
+                const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
+                if (next.done) yield { aid, member: null, orders: [] };
+                else rows.push(next.value);
+              }
+              for (const candidate of nativeCandidates(rows, { config, formula }, false)) {
+                yield { aid: candidate.member.aid, ...candidate };
+              }
+            }
+          })()) : window.changes.map(({ aid }) => {
             const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
             if (next.done) return { aid, member: null, orders: [] };
             return { aid, ...materializeCandidate(next.value, { config, formula }) };
@@ -153,7 +185,7 @@ try {
             current.generation, metadata, candidates, startedAt, sourceCursor, current.generatedAt) };
         }
         console.log(JSON.stringify({ scope: config.scope, fullReason, sourceChanges: window.changes.length,
-          durationMs: Date.now() - startedAt, ...result }));
+          durationMs: Date.now() - startedAt, ...(native ? { backend, nativeComputeMs } : {}), ...result }));
       }
       source.exec("COMMIT");
       sourceTransaction = false;

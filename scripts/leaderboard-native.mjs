@@ -1,0 +1,60 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { materializeCandidate } from "../lib/leaderboard/materialize.ts";
+
+const binary = fileURLToPath(new URL(
+  "../rust/cohort-worker/target/release/tarkov-leaderboard" + (process.platform === "win32" ? ".exe" : ""),
+  import.meta.url,
+));
+const sorts = ["primary", "score", "kd", "killsPerMatch", "kills", "hours"];
+const fields = ["killsWeight", "kdWeight", "killsPerMatchWeight", "smoothing",
+  "referenceTotalKills", "referenceKillsPerMatch", "referenceDeathsPerMatch"];
+export const MAX_NATIVE_ROWS = 200_000;
+
+/** Only regular PvP performance boards; keeps eligibility and source snapshot in the caller. */
+export function nativeCandidates(rows, context, assignRanks) {
+  if (rows.length === 0) return [];
+  const { config, formula } = context;
+  if (config.mode !== "regular" || config.primaryMetric !== "performance" || rows.length > MAX_NATIVE_ROWS) {
+    throw new Error("Unsupported Rust leaderboard batch");
+  }
+  const header = [1, config.minimumSample, Number(assignRanks), ...fields.map((key) => formula?.[key])];
+  const input = Buffer.allocUnsafe((header.length + rows.length * 6) * 8);
+  let offset = 0;
+  const write = (value) => { offset = input.writeDoubleLE(value ?? NaN, offset); };
+  header.forEach(write);
+  for (const row of rows) {
+    write(row.aid);
+    write(Number(row.activityAt != null && row.activityAt >= config.activityCutoffMs));
+    write(row.matches); write(row.kills); write(row.deaths); write(row.hours);
+  }
+  const stride = 8 + 4 * sorts.length;
+  const result = spawnSync(process.env.LEADERBOARD_RUST_BIN || binary, [], {
+    input, maxBuffer: rows.length * stride + 64 * 1024, timeout: 120_000,
+  });
+  if (result.error || result.status !== 0 || result.stdout?.length !== rows.length * stride) {
+    throw new Error("Rust leaderboard batch failed", { cause: result.error });
+  }
+  return {
+    *[Symbol.iterator]() {
+      for (let i = 0; i < rows.length; i++) {
+        const at = i * stride;
+        const score = result.stdout.readDoubleLE(at);
+        const candidate = materializeCandidate(rows[i], context, Number.isNaN(score) ? null : score);
+        if (assignRanks) {
+          let count = 0;
+          for (let j = 0; j < sorts.length; j++) {
+            const ordinal = result.stdout.readUInt32LE(at + 8 + j * 4);
+            const order = candidate.orders.find((entry) => entry.sort === sorts[j]);
+            if (Boolean(order) !== (ordinal > 0) || ordinal > rows.length) {
+              throw new Error("Rust leaderboard rank does not match candidate eligibility");
+            }
+            if (order) { order.ordinal = ordinal; count++; }
+          }
+          if (count !== candidate.orders.length) throw new Error("Unexpected native leaderboard sort");
+        }
+        yield candidate;
+      }
+    },
+  };
+}
