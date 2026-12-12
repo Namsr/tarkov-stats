@@ -116,7 +116,7 @@ jobs:
       - run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
       - run: npm ci
       - run: npm run precheck:ui
-      - run: tar -cf ui.tar rust/ui/target/release/examples/ui-contract public/_rust/arena
+      - run: tar -cf ui.tar rust/ui/target/release/examples/ui-contract public/_rust/arena rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-${{ github.run_id }}-${{ github.run_attempt }}
@@ -149,7 +149,7 @@ jobs:
       - run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
       - run: npm run precheck:native
-      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/backend/target/release/tarkov-backend
+      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard rust/backend/target/release/tarkov-backend
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ github.run_id }}-${{ github.run_attempt }}
@@ -308,6 +308,37 @@ jobs:
           build-args: SOURCE_REVISION=${{ github.sha }}
           cache-from: type=gha,scope=vps-image
           cache-to: type=gha,scope=vps-image,mode=max,ignore-error=true
+      - name: Smoke test standalone Rust API without Node
+        run: |
+          docker buildx build --target rust-api --load --platform linux/amd64 \
+            --build-arg SOURCE_REVISION="$GITHUB_SHA" -t tarkovstats-api:smoke .
+          python3 - "$RUNNER_TEMP/players.db" <<'PY'
+          import sqlite3, sys
+          with sqlite3.connect(sys.argv[1]) as db:
+              db.executescript("""
+                CREATE TABLE players(aid INTEGER PRIMARY KEY, pmc_survival_rate REAL,
+                  pmc_kd_ratio REAL, pmc_kills_per_raid REAL, longest_win_streak INTEGER);
+                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                INSERT INTO players VALUES (1, 50, 2, 1, 3), (2, 60, 9, 2, 5);
+                INSERT INTO excluded_players VALUES (2);
+              """)
+          PY
+          chmod 644 "$RUNNER_TEMP/players.db"
+          id=$(docker run -d --read-only --tmpfs /tmp --tmpfs /data:uid=1001,gid=1001 \
+            -v "$RUNNER_TEMP/players.db:/fixtures/players.db:ro" -e SQLITE_PATH=/fixtures/players.db \
+            -p 127.0.0.1::3001 -e ARENA_BATCH_API_UPSTREAM=web:3001 \
+            -e BASELINE_API_UPSTREAM=web:3001 -e PLAYER_RISK_API_UPSTREAM=web:3001 tarkovstats-api:smoke)
+          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
+          base="http://$(docker port "$id" 3001/tcp)"
+          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$base/healthz" | grep -q '"service":"rust-api"'
+          for route in baseline player/risk average/cohort/batch player/search; do
+            test "$(curl -sS -X OPTIONS -o /dev/null -w '%{http_code}' "$base/api/$route")" = 204
+          done
+          docker exec "$id" sh -ec '! command -v node && ! command -v npm'
+          curl -fsS "$base/api/baseline?mode=regular" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data["n"] == 1 and data["metrics"]["pmc_kd_ratio"]["mean"] == 2, data'
       - name: Validate the VPS worker configuration
         run: |
           touch ops/.env ops/.env.private
@@ -332,6 +363,10 @@ jobs:
             assert.equal(services.caddy.environment.SEASONAL_POPULATION_API_UPSTREAM, services.web.environment.SEASONAL_POPULATION_API_UPSTREAM);
             assert.equal(services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.PROGRESSION_TIMELINE_API_UPSTREAM, services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM);
+            assert.equal(services.web.environment.LEADERBOARD_API_UPSTREAM, "web:3000");
+            assert.equal(services.caddy.environment.LEADERBOARD_API_UPSTREAM, services.web.environment.LEADERBOARD_API_UPSTREAM);
+            assert.equal(services.web.environment.PLAYER_SEARCH_API_UPSTREAM, "web:3000");
+            assert.equal(services.caddy.environment.PLAYER_SEARCH_API_UPSTREAM, services.web.environment.PLAYER_SEARCH_API_UPSTREAM);
             assert.equal(services.web.environment.ARENA_UI_UPSTREAM, "web:3000");
             assert.equal(services.caddy.environment.ARENA_UI_UPSTREAM, services.web.environment.ARENA_UI_UPSTREAM);
             assert.equal(services.web.environment.ARENA_COHORT_API_UPSTREAM, "web:3000");
@@ -351,8 +386,20 @@ jobs:
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-leaderboard-reads"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-player-search"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --experimental-strip-types --experimental-sqlite -e "require('node:sqlite'); require('discord.js'); require('node:fs').accessSync('/app/server.js'); require('node:fs').accessSync('/app/scripts/axis-discord-bot.mjs')"
           docker run --rm --network none --entrypoint /app/rust/cohort-worker/target/release/tarkov-cohort-worker "tarkovstats-web:$GITHUB_SHA" < /dev/null
+          docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            const version = execFileSync("/app/rust/cohort-worker/target/release/tarkov-leaderboard", ["--score-version"], { encoding: "utf8" });
+            assert.equal(version.trim(), "1");
+            const wasm = readFileSync("/app/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm");
+            const { instance } = await WebAssembly.instantiate(wasm);
+            assert.ok(Number.isFinite(instance.exports.leaderboard_score_v1(0.4, 0.3, 0.3, 20, 300, 1.5, 0.5, 6, 30, 45, 15, 90)));
+          '
           docker network create image-smoke
           trap 'docker logs image-smoke; docker rm --force image-smoke; docker network rm image-smoke' EXIT
           docker run --detach --network image-smoke --network-alias web --memory 896m --memory-swap 1152m --env WEB_BACKGROUND_WORKERS=false --name image-smoke "tarkovstats-web:$GITHUB_SHA"

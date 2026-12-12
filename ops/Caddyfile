@@ -220,11 +220,32 @@
 		import web_upstream 32
 	}
 	# A disabled native selector must not bypass the existing Next prefetch gate.
+	@baseline {
+		path /api/baseline /api/baseline/
+		expression `'{$BASELINE_API_UPSTREAM:web:3000}' != 'web:3000'`
+	}
+	reverse_proxy @baseline {$BASELINE_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
+	@playerRisk {
+		path /api/player/risk /api/player/risk/
+		expression `'{$PLAYER_RISK_API_UPSTREAM:web:3000}' != 'web:3000'`
+	}
+	reverse_proxy @playerRisk {$PLAYER_RISK_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	@arenaCohort {
 		path /api/average/cohort /api/average/cohort/
 		expression `'{$ARENA_COHORT_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
 	}
 	reverse_proxy @arenaCohort {$ARENA_COHORT_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
+	@arenaBatch {
+		path /api/average/cohort/batch /api/average/cohort/batch/
+		expression `'{$ARENA_BATCH_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
+	}
+	reverse_proxy @arenaBatch {$ARENA_BATCH_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
 	@arenaDocument path /population/arena /population/arena/ /average/arena /average/arena/ /_rust/arena/*
@@ -254,6 +275,11 @@
 	reverse_proxy @seasonalCohort {$SEASONAL_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# Player search is independently selectable and remains on Next by default.
+	@playerSearch path /api/player/search /api/player/search/
+	reverse_proxy @playerSearch {$PLAYER_SEARCH_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# The public home configuration can move independently of Seasonal.
 	@homeShowcase path /api/home/showcase /api/home/showcase/
 	reverse_proxy @homeShowcase {$HOME_SHOWCASE_API_UPSTREAM:web:3000} {
@@ -273,6 +299,15 @@
 		expression `'{$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000}' != 'web:3000' && {timeline_first_view}.matches('^(h|%68)(o|%6[fF])(m|%6[dD])(e|%65)$')`
 	}
 	reverse_proxy @progressionTimeline {$PROGRESSION_TIMELINE_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
+	# Preserve Next's subject handling for every decoded aid key, even a
+	# bare key, empty value or duplicate. URI matching keeps the path exact.
+	@publishedLeaderboard {
+		method GET
+		expression `'{$LEADERBOARD_API_UPSTREAM:web:3000}' == 'web:3001' && {http.request.uri}.matches('^/api/leaderboard([?]|$)') && !{http.request.uri.query}.matches('(^|&)(a|%61)(i|%69)(d|%64)([=&]|$)')`
+	}
+	reverse_proxy @publishedLeaderboard {$LEADERBOARD_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
 	# Speculative Next.js prefetch shares the real upstream counter, but stops
@@ -308,6 +343,17 @@
 			handle @retrySeasonal {
 				# A refused Rust dial retries Rust; it never falls back to Next.
 				reverse_proxy {$SEASONAL_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryPlayerSearch path /api/player/search /api/player/search/
+			handle @retryPlayerSearch {
+				reverse_proxy {$PLAYER_SEARCH_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms
@@ -352,6 +398,16 @@
 					}
 				}
 			}
+			handle @publishedLeaderboard {
+				reverse_proxy {$LEADERBOARD_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
 			@retryArenaAverage {
 				path /api/average /api/average/
 				expression `{average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
@@ -366,12 +422,54 @@
 					}
 				}
 			}
+			@retryBaseline {
+				path /api/baseline /api/baseline/
+				expression `'{$BASELINE_API_UPSTREAM:web:3000}' != 'web:3000'`
+			}
+			handle @retryBaseline {
+				reverse_proxy {$BASELINE_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryPlayerRisk {
+				path /api/player/risk /api/player/risk/
+				expression `'{$PLAYER_RISK_API_UPSTREAM:web:3000}' != 'web:3000'`
+			}
+			handle @retryPlayerRisk {
+				reverse_proxy {$PLAYER_RISK_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
 			@retryArenaCohort {
 				path /api/average/cohort /api/average/cohort/
 				expression `'{$ARENA_COHORT_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
 			}
 			handle @retryArenaCohort {
 				reverse_proxy {$ARENA_COHORT_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryArenaBatch {
+				path /api/average/cohort/batch /api/average/cohort/batch/
+				expression `'{$ARENA_BATCH_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
+			}
+			handle @retryArenaBatch {
+				reverse_proxy {$ARENA_BATCH_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms

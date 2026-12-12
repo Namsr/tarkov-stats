@@ -747,9 +747,57 @@ pub fn compute_average(
 ) -> Result<Value, String> {
     let transaction = db.unchecked_transaction().map_err(|e| e.to_string())?;
     let (base, parameters) = base_where(&input.mode, &input.period, now_ms);
-    let (averages, counts) = averages(&transaction, input, &base, &parameters)?;
+    let common = distribution(&transaction, input, &base, &parameters)?;
+    let value = average_body(&transaction, input, &base, &parameters, &common)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"storage":"sqlite","body":value}))
+}
+
+pub fn publication(db: &Connection, game_mode: &str, args: &[Value]) -> Result<Value, String> {
+    let [bins, now] = args else {
+        return Err("Expected persistent publication histogram size and timestamp".into());
+    };
+    let now = now
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or("Invalid publication time")?;
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut payloads = serde_json::Map::new();
+    for period in ["all", "90d"] {
+        let mut input = parse_average(
+            game_mode,
+            &[
+                json!("hours"),
+                json!("players"),
+                bins.clone(),
+                json!("trimmed_mean"),
+                json!(period),
+                Value::Null,
+                Value::Null,
+                json!(true),
+            ],
+        )?;
+        let (base, parameters) = base_where(&input.mode, &input.period, now);
+        // Player-count buckets, bounds and population don't depend on statistic.
+        let common = distribution(&tx, &input, &base, &parameters)?;
+        for statistic in ["trimmed_mean", "median"] {
+            input.statistic = statistic.into();
+            let body = average_body(&tx, &input, &base, &parameters, &common)?;
+            payloads.insert(format!("standard:{statistic}:{period}"), body);
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Value::Object(payloads))
+}
+
+fn distribution(
+    db: &Connection,
+    input: &AverageInput,
+    base: &str,
+    parameters: &[SqlValue],
+) -> Result<Value, String> {
     let cells = buckets(
-        &transaction,
+        db,
         &input.mode,
         &input.dimension,
         if input.metric == "players" {
@@ -758,11 +806,11 @@ pub fn compute_average(
             Some(&input.metric)
         },
         &input.statistic,
-        &base,
-        &parameters,
+        base,
+        parameters,
     )?;
     let bounds = {
-        let mut stmt = transaction
+        let mut stmt = db
             .prepare(&format!(
                 "SELECT MIN({0}),MAX({0}) FROM {1} WHERE {base}",
                 input.dimension,
@@ -785,7 +833,7 @@ pub fn compute_average(
             json!({"min":if low.is_nan(){low}else{low.max(0.0)},"max":number_at(row,1)?.ceil()})
         }
     };
-    let total = transaction
+    let total = db
         .query_row(
             &format!("SELECT COUNT(*) FROM {} WHERE {base}", table(&input.mode)),
             params_from_iter(parameters.iter()),
@@ -793,9 +841,30 @@ pub fn compute_average(
         )
         .map_err(|e| e.to_string())?;
     let brackets=cells.iter().map(|b|json!({"bracket_key":b.hi.map_or_else(||format!("{}+",js_number(b.lo)),|hi|format!("{}-{}",js_number(b.lo),js_number(hi))),"n":b.n as u64,"sum":b.sum})).collect::<Vec<_>>();
-    let output = json!({"storage":"sqlite","body":{"mode":input.mode,"cycleId":"persistent","total":total,"averages":averages,"metricCounts":counts,"brackets":brackets,"buckets":cells.iter().map(Bucket::json).collect::<Vec<_>>(),"histogram":histogram(&cells,input.max_bins,input.metric!="players"),"bounds":bounds,"dimension":input.dimension,"metric":input.metric,"statistic":input.statistic,"period":input.period}});
-    transaction.commit().map_err(|e| e.to_string())?;
-    Ok(output)
+    Ok(
+        json!({"total":total,"brackets":brackets,"buckets":cells.iter().map(Bucket::json).collect::<Vec<_>>(),
+        "histogram":histogram(&cells,input.max_bins,input.metric!="players"),"bounds":bounds}),
+    )
+}
+
+fn average_body(
+    db: &Connection,
+    input: &AverageInput,
+    base: &str,
+    parameters: &[SqlValue],
+    common: &Value,
+) -> Result<Value, String> {
+    let (averages, counts) = averages(db, input, base, parameters)?;
+    let mut value = common.clone();
+    value["mode"] = json!(input.mode);
+    value["cycleId"] = json!("persistent");
+    value["averages"] = averages;
+    value["metricCounts"] = counts;
+    value["dimension"] = json!(input.dimension);
+    value["metric"] = json!(input.metric);
+    value["statistic"] = json!(input.statistic);
+    value["period"] = json!(input.period);
+    Ok(value)
 }
 pub fn compute_metrics(
     db: &Connection,

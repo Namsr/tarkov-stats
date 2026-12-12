@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import process from "node:process";
 import { parseArgs } from "node:util";
-import { leaderboardConfigChanged, leaderboardFullReason, leaderboardScopeConfigs } from "../lib/leaderboard/config.ts";
+import { LEADERBOARD_NATIVE_SCORE_VERSION, leaderboardConfigChanged, leaderboardFullReason, leaderboardScopeConfigs } from "../lib/leaderboard/config.ts";
 import { initializeProfileChangeJournal } from "../lib/profile-change-journal.ts";
 import { initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
 import {
@@ -23,6 +23,8 @@ import {
   publishLeaderboardScope,
   updateLeaderboardScope,
 } from "../lib/leaderboard/publication.ts";
+import { MAX_NATIVE_ROWS, nativeCandidates, usesNativeLeaderboard, verifyNativeLeaderboardBinary } from "./leaderboard-native.mjs";
+import { nativeLeaderboardReference } from "./leaderboard-native-reference.mjs";
 import { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 
 const USAGE = "Usage: materialize-leaderboards.mjs [--full|--recalibrate]";
@@ -72,6 +74,33 @@ function fullIterables(source, config, formula) {
   };
 }
 
+const NATIVE_BATCH_ROWS = 8_192;
+
+function* fullNativeCandidates(source, config, formula, onCompute) {
+  const context = { config, formula };
+  function candidates(rows, assignRanks) {
+    const started = performance.now();
+    const result = nativeCandidates(rows, context, assignRanks);
+    onCompute(performance.now() - started);
+    return result;
+  }
+  let rows = [];
+  let chunked = false;
+  for (const row of leaderboardSourceRows(source, config)) {
+    if (rows.length === (chunked ? NATIVE_BATCH_ROWS : MAX_NATIVE_ROWS)) {
+      // Places computed independently by the worker would restart in each batch.
+      // Let SQLite assign ordinals globally once this exceeds the fast path.
+      chunked = true;
+      for (let at = 0; at < rows.length; at += NATIVE_BATCH_ROWS) {
+        yield* candidates(rows.slice(at, at + NATIVE_BATCH_ROWS), false);
+      }
+      rows = [];
+    }
+    rows.push(row);
+  }
+  if (rows.length) yield* candidates(rows, !chunked);
+}
+
 let players;
 let progression;
 let publication;
@@ -118,7 +147,12 @@ try {
         const startedAt = Date.now();
         beginLeaderboardPublication(publication, config.scope, startedAt);
         const current = currents.get(config.scope);
-        const fullReason = leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
+        const native = usesNativeLeaderboard(config);
+        const backend = native ? "rust" : "node";
+        if (native) verifyNativeLeaderboardBinary();
+        const backendChanged = Boolean(current && (current.params.backend ?? "node") !== backend);
+        const scorerChanged = Boolean(current && native && current.params.nativeScoreVersion !== LEADERBOARD_NATIVE_SCORE_VERSION);
+        const fullReason = (backendChanged ? "backend" : scorerChanged ? "native_scorer" : null) ?? leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
           metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans, forceFull,
           journalCreated: sourceJournalCreated || !cursor.initialized });
         let full = fullReason != null;
@@ -127,24 +161,53 @@ try {
           leaderboardConfigChanged(current?.params, config) ||
           current?.formulaVersion !== LEADERBOARD_FORMULA_VERSION ||
           current?.params.metricVersion !== LEADERBOARD_METRIC_VERSION || current?.params.exclusionFingerprint !== bans;
+        let nativeCalibrationMs;
         if (mustRecalculate || (!formula && window.changes.length > 0)) {
-          const available = referenceFormula(leaderboardSourceRows(source, config), config.activityCutoffMs);
+          const rows = leaderboardSourceRows(source, config);
+          const calibrationStarted = performance.now();
+          const available = native
+            ? await nativeLeaderboardReference(rows, config.activityCutoffMs)
+            : referenceFormula(rows, config.activityCutoffMs);
+          if (native) nativeCalibrationMs = Math.round(performance.now() - calibrationStarted);
           if (mustRecalculate || available) formula = available;
           if (!current?.params.formula && available) full = true;
         }
-        const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans };
+        const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans,
+          ...(native ? { backend, nativeScoreVersion: LEADERBOARD_NATIVE_SCORE_VERSION } : {}) };
         const metadata = { formulaVersion: LEADERBOARD_FORMULA_VERSION, params,
           meta: { arenaTabs: tabsByPeriod.get(config.arenaPeriod) ?? null } };
         const finalScope = index === modeConfigs.length - 1;
         const sourceCursor = finalScope ? { mode: cursorMode, changeId: window.cutoff } : undefined;
         let result;
+        let nativeComputeMs = 0;
         if (full) {
-          const iterables = fullIterables(source, config, formula);
+          let iterables;
+          if (native) {
+            iterables = {
+              members: fullNativeCandidates(source, config, formula, (duration) => { nativeComputeMs += duration; }),
+              orders: [],
+            };
+          } else {
+            iterables = fullIterables(source, config, formula);
+          }
           result = { kind: "full", ...publishLeaderboardScope(publication, config.scope, metadata,
             iterables.members, iterables.orders, startedAt, undefined, sourceCursor,
             current ? { generation: current.generation, generatedAt: current.generatedAt } : null) };
         } else {
-          const candidates = window.changes.map(({ aid }) => {
+          const candidates = native ? Array.from((function* () {
+            // Keep incremental IPC bounded, including after a large profile import.
+            for (let i = 0; i < window.changes.length; i += NATIVE_BATCH_ROWS) {
+              const rows = [];
+              for (const { aid } of window.changes.slice(i, i + NATIVE_BATCH_ROWS)) {
+                const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
+                if (next.done) yield { aid, member: null, orders: [] };
+                else rows.push(next.value);
+              }
+              for (const candidate of nativeCandidates(rows, { config, formula }, false)) {
+                yield { aid: candidate.member.aid, ...candidate };
+              }
+            }
+          })()) : window.changes.map(({ aid }) => {
             const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
             if (next.done) return { aid, member: null, orders: [] };
             return { aid, ...materializeCandidate(next.value, { config, formula }) };
@@ -153,7 +216,8 @@ try {
             current.generation, metadata, candidates, startedAt, sourceCursor, current.generatedAt) };
         }
         console.log(JSON.stringify({ scope: config.scope, fullReason, sourceChanges: window.changes.length,
-          durationMs: Date.now() - startedAt, ...result }));
+          durationMs: Date.now() - startedAt, ...(native ? { backend,
+            nativeCalibrationMs, ...(full ? { nativeComputeMs: Math.round(nativeComputeMs) } : {}) } : {}), ...result }));
       }
       source.exec("COMMIT");
       sourceTransaction = false;

@@ -1,17 +1,25 @@
+mod achievement_tempo;
 pub mod achievements;
 pub mod arena;
+mod arena_batch;
 mod arena_cohort;
 mod axis_stats;
+mod baseline;
+mod browser_beacon;
 mod cache;
 mod compute;
 mod config;
 mod home_coverage;
 mod http;
+mod language;
+mod leaderboard;
 mod persistent;
+mod player_risk;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
+mod search;
 mod seasonal_population;
 mod showcase;
 mod storage;
@@ -40,6 +48,18 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
+    {
+        match achievement_tempo::run() {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("achievement tempo failed: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
@@ -91,12 +111,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let search = search::Search::new(storage.clone(), config.clone());
     let state = Arc::new(http::App {
         config: config.clone(),
         cache: cache.clone(),
         storage,
     });
     let app = Router::new()
+        .route("/api/leaderboard", get(leaderboard::get))
+        .route(
+            "/api/language",
+            get(language::get)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/language/", any(http::trailing))
         .route(
             "/api/axis-league/statistics",
             get(axis_stats::get)
@@ -116,6 +145,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"status":"ok","service":"rust-api"})) }),
         )
         .with_state(state.clone())
+        .merge(browser_beacon::router())
         .merge(
             Router::new()
                 .route(
@@ -140,6 +170,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/api/average/metrics/", any(http::trailing))
                 .with_state(persistent),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/player/search",
+                    get(search::get)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/api/player/search/", any(http::trailing))
+                .with_state(search),
         )
         .merge(
             Router::new()
@@ -174,8 +215,26 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if ui_selector("ARENA_BATCH_API_UPSTREAM")? {
+        app.merge(arena_batch::router(
+            state.clone(),
+            arena.publication_enabled,
+        ))
+    } else {
+        app
+    };
+    let app = if ui_selector("BASELINE_API_UPSTREAM")? {
+        app.merge(baseline::router(cache.clone(), state.storage.clone()))
+    } else {
+        app
+    };
     let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
         app.merge(arena_cohort::router(state))
+    } else {
+        app
+    };
+    let app = if ui_selector("PLAYER_RISK_API_UPSTREAM")? {
+        app.merge(player_risk::router(config.clone()))
     } else {
         app
     };

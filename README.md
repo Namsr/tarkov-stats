@@ -60,9 +60,14 @@ its own opt-in switch: `REGULAR_COHORT_BACKEND`, `PVE_COHORT_BACKEND`,
 `ARENA_COHORT_BACKEND`, and `SEASONAL_COHORT_BACKEND`. Set a switch to `rust`
 to use native computation, or `typescript` (the default) to use the existing
 worker. Arena includes both player cohorts and dynamic population averages;
-Seasonal includes player cohorts. Seasonal average publication, baselines and
-other jobs retain their TypeScript implementation. Jobs dispatched by Next share the same bounded FIFO and deadline policy. Calculation failures use the existing
-retryable API error path; there is no automatic retry on the other backend.
+Seasonal includes player cohorts. Two independent compute switches also default
+to TypeScript: `SEASONAL_AVERAGE_BACKEND=rust` for dynamic Seasonal averages and
+`AVERAGE_METRICS_BACKEND=rust` for the six metric series in Regular, PvE and
+Seasonal. These only affect cache misses dispatched by Next; they do not
+switch HTTP routing or publication jobs. Jobs share the bounded FIFO and
+deadline policy. Calculation failures use the existing API error path.
+Only `BASELINE_COHORT_BACKEND=rust` retries on Node when the native worker
+reports that the storage schema still needs initialization.
 
 The worker reads the existing `SQLITE_PATH` players database and, for Seasonal,
 `PROGRESSION_SQLITE_PATH` / `PROGRESSION_DB_PATH` (default `/data/progression.db`).
@@ -132,12 +137,42 @@ configuration read does not use the cohort/analytics write queue. Activation
 requires coordinated web/Caddy recreation and a rollback image labeled
 `org.tarkovstats.rust-home-showcase=v1`. See the [home endpoint contract](docs/rust-home-showcase.md).
 
+`ARENA_COHORT_API_UPSTREAM=web:3001` selects native HTTP for the single-player
+Arena GET (`/api/average/cohort?mode=arena`). Independently,
+`ARENA_BATCH_API_UPSTREAM=web:3001` selects the Arena mode bars
+(`/api/average/cohort/batch?mode=arena`). Both default to Next (`web:3000`);
+neither changes the UI or other modes. The two Rust routes share the worker
+queue and cache; Next shares only durable keys. Change web and Caddy together.
+Deploy and rollback images must have the corresponding label for each enabled
+route: `org.tarkovstats.rust-arena-cohort-api=v1` or
+`org.tarkovstats.rust-arena-batch-api=v1`.
+
+`BASELINE_API_UPSTREAM=web:3001` routes the full `/api/baseline` endpoint
+(Regular, PvE, Arena) to Axum and the native cohort worker. It is independent
+of the legacy worker-only selector `BASELINE_COHORT_BACKEND`. Next remains
+the default (`web:3000`) until a coordinated web/Caddy switch. Verify that
+the existing player DB schema is ready and both candidate and rollback images
+carry `org.tarkovstats.rust-baseline-api=v1`. The native endpoint does not
+initialize the player schema or retry via Node. With no cached answer, missing
+storage or worker returns 503; existing stale public data is marked and retried.
+The current web container still uses the shared process supervisor.
+
+`PLAYER_RISK_API_UPSTREAM=web:3001` sends all `/api/player/risk` polls to
+Axum, without a Next fallback. This only reads existing risk results; keep
+the schema, risk writers and initial profile path operational. The selector
+defaults to Next (`web:3000`). Change web/Caddy together after checking that
+both images support `org.tarkovstats.rust-player-risk-api=v1` and verifying
+poll freshness, error rates and latency across all modes under mixed load.
+
 `ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
 (`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
 other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch
 still runs on Next; it and native HTTP share durable keys, not their in-memory
 cache or worker queue. Change web and Caddy together and use compatible images
 (label `org.tarkovstats.rust-arena-cohort-api=v1`) for both deploy and rollback.
+
+`PLAYER_SEARCH_API_UPSTREAM=web:3000|web:3001` selects the default Next or
+opt-in Rust player-search endpoint. See the [player search contract](docs/rust-player-search.md).
 
 The Arena population dashboard now has a Rust SSR/WebAssembly implementation,
 including its native `/api/average?mode=arena` data path and shared public shell.

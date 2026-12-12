@@ -10,11 +10,15 @@ export type ComputeWorkerOptions<Args extends unknown[] = unknown[], Result = un
   executable?: string;
   executableArgs?: readonly string[];
   /** Select a transport per job while retaining one shared queue/deadline. */
+  /** Adapt positional Node arguments only when writing a native JSONL frame. */
+  nativeArgs?: (args: Args) => unknown[];
   executableForArgs?: (args: Args) => string | undefined;
   /** Retry a native compatibility result in Node without leaving the FIFO or renewing the deadline. */
   retryOnNode?: (args: Args, result: Result) => boolean;
   timeoutMs?: number;
   maxPending?: number;
+  /** Override only for workers carrying full snapshots, not cohort replies. */
+  maxNativeReplyBytes?: number;
   /** Optional end-to-end budget, including time waiting in the FIFO. */
   totalTimeoutMs?: number;
   maxOldSpaceMb?: number;
@@ -214,18 +218,22 @@ export class ComputeWorker<Args extends unknown[], Result> {
         }
         if (native) {
           let buffer = "";
+          let bufferedBytes = 0;
           child.stdout!.setEncoding("utf8");
           child.stdout!.on("data", (chunk: string) => {
             if (this.child !== child) return;
-            buffer += chunk;
-            if (Buffer.byteLength(buffer) > 128 * 1024) {
+            bufferedBytes += Buffer.byteLength(chunk);
+            if (bufferedBytes > (this.options.maxNativeReplyBytes ?? 128 * 1024)) {
               this.fail(this.unavailable(`${this.options.name} reply is too large`, "protocol_error"));
               return;
             }
+            buffer += chunk;
+            if (!chunk.includes("\n")) return;
             let newline: number;
             while ((newline = buffer.indexOf("\n")) !== -1) {
               const line = buffer.slice(0, newline);
               buffer = buffer.slice(newline + 1);
+              bufferedBytes = Buffer.byteLength(buffer);
               try { this.receive(child, JSON.parse(line)); }
               catch {
                 this.fail(this.unavailable(`${this.options.name} sent an invalid reply`, "protocol_error"));
@@ -262,7 +270,7 @@ export class ComputeWorker<Args extends unknown[], Result> {
         if (error && this.child === child) this.fail(this.unavailable(error.message, "worker_io"));
       };
       if (native) {
-        const frame = `${JSON.stringify({ version: 1, id, args })}\n`;
+        const frame = `${JSON.stringify({ version: 1, id, args: this.options.nativeArgs?.(args) ?? args })}\n`;
         if (Buffer.byteLength(frame) > 64 * 1024) {
           this.fail(this.unavailable(`${this.options.name} request is too large`, "protocol_error"), true);
           return;

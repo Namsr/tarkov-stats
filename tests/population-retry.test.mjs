@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
-import { materializeDueAchievementBaselines, materializeDuePopulations, retryIntervalMs } from "../scripts/materialize-progression-population.mjs";
+import { nativeAchievementEstimate, materializeDueAchievementBaselines, materializeDuePopulations, retryIntervalMs } from "../scripts/materialize-progression-population.mjs";
 import { materializeAchievementBaseline, readPublishedAchievementBaseline } from "../lib/achievement-baseline-publication.ts";
 
 function achievementFixture() {
@@ -229,4 +229,61 @@ test("scheduled Rust refresh preserves SIGTERM status and waits for its child", 
     // A force-killed grandchild may still be releasing its handles.
     try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
+});
+
+test("Rust achievement calculation publishes the same result through the one-shot scheduler", (t) => {
+  const binary = process.env.RUST_COHORT_BIN || resolve("rust/cohort-worker/target/release",
+    `tarkov-cohort-worker${process.platform === "win32" ? ".exe" : ""}`);
+  if (!existsSync(binary)) return t.skip("build tarkov-cohort-worker or set RUST_COHORT_BIN");
+  const directory = mkdtempSync(join(tmpdir(), "native-achievement-publication-"));
+  function run(backend) {
+    const path = join(directory, backend + "-players.db");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(`CREATE TABLE players (aid INTEGER PRIMARY KEY, hours REAL, achievements TEXT);
+        CREATE TABLE mode_players (mode TEXT, aid INTEGER, hours REAL, achievements TEXT, PRIMARY KEY(mode,aid));
+        CREATE TABLE excluded_players (aid INTEGER PRIMARY KEY);
+        INSERT INTO excluded_players VALUES (20)`);
+      const pvp = db.prepare("INSERT INTO players VALUES (?,?,?)");
+      const pve = db.prepare("INSERT INTO mode_players VALUES ('pve',?,?,?)");
+      const arena = db.prepare("INSERT INTO mode_players VALUES ('arena',?,?,?)");
+      db.exec("BEGIN");
+      for (let aid = 1; aid <= 501; aid++) {
+        pvp.run(aid, aid - 1, JSON.stringify(["common", "common", ...(aid < 500 ? ["rare"] : [])]));
+        pve.run(aid, aid + 1000, JSON.stringify(["common", ...(aid < 15 ? ["pve"] : [])]));
+        arena.run(aid, aid, '["hidden"]');
+      }
+      db.exec("COMMIT");
+      if (backend === "rust") {
+        assert.equal(nativeAchievementEstimate("regular", path)?.total, 500);
+        assert.equal(nativeAchievementEstimate("pve", path)?.total, 500);
+      }
+      const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+        "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-progression-population.mjs"], {
+        encoding: "utf8", timeout: 60000,
+        env: { ...process.env, SQLITE_PATH: path, RUST_COHORT_BIN: backend === "missing" ? join(directory, "missing") : binary,
+          PROGRESSION_SQLITE_PATH: join(directory, backend + "-progression.db"),
+          SEASONAL_ENABLED: "false", PROGRESSION_MATERIALIZE_ONCE: "true",
+          ACHIEVEMENT_PUBLICATION_BACKEND: backend === "typescript" ? backend : "rust" },
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      const baseline = ["regular", "pve"].map(mode => readPublishedAchievementBaseline(db, mode));
+      const state = db.prepare("SELECT total FROM regular_risk_reference_state").get().total;
+      assert.equal(state, 500);
+      db.prepare("UPDATE players SET achievements=? WHERE aid=1").run('{"legacy":"object-achievement"}');
+      assert.equal(nativeAchievementEstimate("regular", path), null, "legacy JSON uses the existing SQLite path");
+      return baseline.map(({ mode, total, achievements }) => ({ mode, total, achievements }));
+    } finally { db.close(); }
+  }
+  try {
+    const expected = run("typescript");
+    assert.deepEqual(run("rust"), expected);
+    assert.deepEqual(run("missing"), expected);
+    const common = expected[0].achievements.find(row => row.ach_id === "common");
+    assert.equal(common.owners, 500);
+    assert.equal(common.unlockHours, 4);
+    assert.ok(expected[0].achievements.find(row => row.ach_id === "rare").owners < 500);
+    assert.ok(expected[1].achievements.every(row => row.ach_id !== "hidden"));
+  } finally { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
 });
