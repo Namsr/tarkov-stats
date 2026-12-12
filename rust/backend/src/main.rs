@@ -45,6 +45,16 @@ fn main() {
     {
         std::process::exit(progression_aggregates::run_cli());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-standings")) {
+        match axis_standings_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("AXIS standings sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-progression-population"))
     {
@@ -235,6 +245,8 @@ fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
         _ => Err(format!("{name} must be web:3000 or web:3001").into()),
     }
 }
+mod axis_standings_sync;
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

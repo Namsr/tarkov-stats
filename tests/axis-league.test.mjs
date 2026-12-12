@@ -1156,3 +1156,93 @@ test("AXIS League section is hidden from the public site", async () => {
   assert.doesNotMatch(await readFile("components/ArenaPlayer.tsx", "utf8"), /axis\.profile\.tab/, "the AXIS profile tab must stay hidden");
   assert.equal(axisMatchHref(123), "/axis-league/history?match=123#axis-match-123");
 });
+
+test("Rust AXIS standings CLI publishes exactly the Node player DTO and protects the prior snapshot", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { createServer } = await import("node:http");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(), "rust-axis-standings-"));
+  const path = join(directory, "admin-analytics.db");
+  const absent = join(directory, "missing.db");
+  const db = new DatabaseSync(path);
+  createAxisLeagueStore(db);
+  const rows = Array.from({ length:501 }, (_, i) => row(String(10000+i), "Fixture " + i));
+  rows[0].avatar_url = "https://cdn.discordapp.com/avatars/10000/a_fixture.webp?size=512#suffix";
+  rows[1].avatar_url = "https://untrusted.example/avatars/10001/fixture.png";
+  rows[5].stats.peak_mmr = null;
+  rows[5].stats.peak_streak = null;
+  let changed = false;
+  let cut = false;
+  let loseLease = false;
+  const calls = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    calls.push(Object.fromEntries(url.searchParams));
+    if (cut) {
+      cut = false;
+      request.socket.destroy();
+      return;
+    }
+    const n = Number(url.searchParams.get("page"));
+    if (loseLease && n === 2) {
+      db.prepare("UPDATE axis_league_snapshot SET attempted_at=? WHERE id=1").run(Date.now()+60_000);
+    }
+    const body = page(rows.slice((n-1)*500, n*500), changed && n===2 ? rows.length+1 : rows.length, 2);
+    response.setHeader("content-type","application/json");
+    response.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => server.listen(0,"127.0.0.1",resolve));
+  const upstream = "http://127.0.0.1:" + server.address().port + "/snapshot";
+  const reference = () => fetchAxisPlayers((url, init) => fetch(upstream + new URL(url).search, init));
+  const run = async (target, ...args) => {
+    const { stdout } = await promisify(execFile)(rustBackendBinary(), ["sync-axis-standings","--url",upstream,...args],
+      { env:{...process.env,ADMIN_ANALYTICS_SQLITE_PATH:target} });
+    return JSON.parse(stdout);
+  };
+  const state = () => db.prepare("SELECT payload,updated_at,attempted_at,last_error FROM axis_league_snapshot WHERE id=1").get();
+  const expired = () => db.exec("UPDATE axis_league_snapshot SET attempted_at=0 WHERE id=1");
+  try {
+    const expected = await reference();
+    assert.equal(expected.length,501);
+    assert.deepEqual(await run(absent,"--dry-run"), { players:501,dryRun:true,retries:0 });
+    assert.equal(existsSync(absent),false);
+    await assert.rejects(run(absent));
+    assert.equal(existsSync(absent),false);
+    const length = calls.length;
+    const results = await Promise.all([run(path),run(path)]);
+    assert.deepEqual(results.map((result) => Boolean(result.unchanged)).sort(), [false,true]);
+    assert.equal(calls.length-length,2);
+    assert.deepEqual(JSON.parse(state().payload),expected);
+    assert.equal(state().last_error,0);
+    assert.ok(calls.every(({ display,month,page_size }) => display==="players" && month==="alltime" && page_size==="500"));
+
+    const saved = state();
+    expired();
+    changed = true;
+    await assert.rejects(run(path), /standings changed during pagination/);
+    assert.equal(state().payload,saved.payload);
+    assert.equal(state().updated_at,saved.updated_at);
+    assert.equal(state().last_error,1);
+
+    changed = false;
+    expired();
+    cut = true;
+    assert.deepEqual(await run(path), { players:501,dryRun:false,retries:1 });
+    assert.equal(state().last_error,0);
+    const recovered = state();
+    expired();
+    loseLease = true;
+    await assert.rejects(run(path), /lost its publication lease/);
+    assert.equal(state().payload,recovered.payload);
+    assert.equal(state().updated_at,recovered.updated_at);
+  } finally {
+    db.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(directory,{recursive:true,force:true});
+  }
+});
