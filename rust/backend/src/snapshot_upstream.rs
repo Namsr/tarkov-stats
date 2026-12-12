@@ -61,12 +61,17 @@ impl<'de> Deserialize<'de> for OrderedKeys {
         deserializer.deserialize_map(Keys)
     }
 }
-enum Prepared {
+pub(crate) enum Prepared {
     Snapshot(Input),
     Unchanged(Value),
 }
 
-fn prepare(bytes: &[u8], aid: i64, mode: Mode, expected_ms: i64) -> Result<Prepared, &'static str> {
+pub(crate) fn prepare(
+    bytes: &[u8],
+    aid: i64,
+    mode: Mode,
+    expected_ms: i64,
+) -> Result<Prepared, &'static str> {
     let Raw {
         mut profile,
         levels,

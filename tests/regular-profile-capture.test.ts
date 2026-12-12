@@ -175,3 +175,97 @@ test("every branch of the per-account favorites stats route stays no-store", () 
 
 // The favorites route's synchronous snapshot-construction failure is exercised
 // behaviorally by tests/favorites-stats.test.mjs, including the actual response.
+
+test("native player publication updates real search/index and regular owners without crossing modes", async () => {
+  const { existsSync, rmSync } = await import("node:fs");
+  const { backup } = await import("node:sqlite");
+  const { spawnSync } = await import("node:child_process");
+  const { getStore } = await import("../lib/db.ts");
+  const { PVE_SKILL_CUTOFF_SECONDS, PLAYER_LEVELS_V2026_07_22 } = await import("../lib/tarkov-api.ts");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test player publication");
+  const dir=mkdtempSync(join(tmpdir(),"rust-publish-player-"));
+  const file=join(dir,"players.db"),missing=join(dir,"missing.db");
+  const reference=new DatabaseSync(playersPath);
+  const aid=98231, reservedAid=98232, tombstone=98233, blocked=98234;
+  const version=1_800_000_000_000;
+  const levels=[...PLAYER_LEVELS_V2026_07_22];
+  const row=(nickname,updated=version,withExact=true,id=aid)=>({
+    aid:id,updated,
+    info:{nickname,side:"Usec",experience:100896,prestigeLevel:2},
+    pmcStats:{eft:{totalInGameTime:7_290_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:20},{Key:["Deaths"],Value:8},{Key:["Kills"],Value:35},
+      {Key:["ExitStatus","Survived","Pmc"],Value:12},...(withExact?[{Key:["KilledPmc"],Value:14}]:[]),
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},
+    achievements:{z:12,a:15,first:18},
+  });
+  const call=(mode,profile,at=version+50,flag="false",path=file,cap="0")=>spawnSync(bin,
+    ["publish-public-profile",path,mode,String(profile.aid),String(profile.updated)],{
+    input:JSON.stringify({profile,levels,capturedAt:at}),encoding:"utf8",timeout:5000,
+    env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:flag,MAX_PLAYERS:cap},stdio:"pipe",
+  });
+  const result=reply=>{
+    assert.equal(reply.status,0,reply.stderr);
+    return JSON.parse(reply.stdout);
+  };
+  const views=["players","mode_players","player_index","pve_player_index","regular_risk_achievement_owners"];
+  const inspect=(db,exampleAid=aid)=>Object.fromEntries(views.map(view=>[view,db.prepare(`SELECT * FROM ${view} WHERE aid=?`).all(exampleAid)
+    .map(row=>{if(row.stats_json) row.stats_json=decodeStorageJson(row.stats_json);return row;}).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))) ]));
+  const now=Date.now;
+  let native;
+  try {
+    const regular=await getStore("regular");
+    const pve=await getStore("pve");
+    assert.ok(regular&&pve);
+    // Construct an authentic complete reserve on both copies, then exercise recovery.
+    reference.exec("CREATE TABLE IF NOT EXISTS player_index_previous AS SELECT * FROM player_index WHERE 0");
+    reference.exec("CREATE TABLE IF NOT EXISTS pve_player_index_previous AS SELECT * FROM pve_player_index WHERE 0");
+    reference.prepare("INSERT INTO player_index_previous(aid,nickname,nickname_lower,synced_at) VALUES(?,'Reserve','reserve',?)").run(reservedAid,version);
+    reference.prepare(`INSERT INTO pve_player_index_previous(mode,aid,nickname,nickname_lower,synced_at)
+      VALUES('pve',?,'Reserve PvE','reserve pve',?)`).run(reservedAid,version);
+    reference.exec("DELETE FROM player_index; DELETE FROM pve_player_index WHERE mode='pve'");
+    await backup(reference,file);
+    native=new DatabaseSync(file);
+    native.prepare("INSERT INTO excluded_players(aid,reason,created_at) VALUES (?,'fixture',?)").run(tombstone,version);
+    native.prepare("INSERT INTO player_index_previous(aid,nickname,nickname_lower,synced_at) VALUES(?,'Excluded','excluded',?)").run(tombstone,version);
+    const parity=async(mode,profile,at,flag="false")=>{
+      try {
+        Date.now=()=>at;
+        await (mode==="pve"?pve:regular).upsert(profile.aid,parseProfileStats(profile,levels),Object.keys(profile.achievements));
+      } finally {Date.now=now;}
+      assert.deepEqual(result(call(mode,profile,at,flag)),{state:"updated",profileUpdatedAt:profile.updated});
+      assert.deepEqual(inspect(native),inspect(reference));
+      assert.deepEqual(inspect(native,reservedAid),inspect(reference,reservedAid));
+    };
+    await parity("regular",row("  Резервный ИГРОК  "),version+10);
+    const pveFixture=row("PvE identity");
+    pveFixture.skills.Common[0].fixturePadding="A".repeat(8500);
+    await parity("pve",pveFixture,version+20,"true");
+    assert.ok(JSON.parse(native.prepare("SELECT stats_json FROM mode_players WHERE mode='pve' AND aid=?").get(aid).stats_json).__tarkovstats_storage);
+    assert.deepEqual(Object.values(inspect(native,tombstone)).map(rows=>rows.length),[0,0,0,0,0],"the full reserve must not restore an excluded AID");
+    assert.equal(native.prepare("SELECT COUNT(*) AS n FROM regular_risk_achievement_owners WHERE aid=?").get(aid).n,3);
+    const storedNickname=native.prepare("SELECT nickname_lower FROM player_index WHERE aid=?").get(aid).nickname_lower;
+    assert.equal(storedNickname,"резервный игрок");
+    assert.ok(JSON.parse(native.prepare("SELECT stats_json FROM mode_players WHERE mode='pve' AND aid=?").get(aid).stats_json));
+    const prior=inspect(native);
+    assert.deepEqual(result(call("regular",row("retired",version-10))),{state:"stale",profileUpdatedAt:version-10});
+    assert.deepEqual(result(call("regular",row("less precise",version,false))),{state:"stale",profileUpdatedAt:version});
+    assert.deepEqual(inspect(native),prior,"an older or lower-confidence profile does not rename the search entry");
+    await parity("regular",{...row("next",version+1000),achievements:{z:12}},version+1010);
+    assert.deepEqual(native.prepare("SELECT ach_id FROM regular_risk_achievement_owners WHERE aid=?").all(aid).map(row=>row.ach_id),["z"]);
+    assert.equal(result(call("regular",row("excluded",version,true,tombstone))).state,"excluded");
+    assert.deepEqual(Object.values(inspect(native,tombstone)).map(rows=>rows.length),[0,0,0,0,0]);
+    assert.equal(result(call("regular",row("cap",version,true,blocked),version,"false",file,"1")).state,"population_limit");
+    const unchanged=inspect(native);
+    native.exec("CREATE TRIGGER reject_native_index BEFORE UPDATE ON player_index WHEN NEW.nickname='blocked rename' BEGIN SELECT RAISE(ABORT,'index failure'); END");
+    const failure=call("regular",row("blocked rename",version+2000));
+    assert.equal(failure.status,1);
+    assert.match(failure.stderr,/index failure/);
+    assert.deepEqual(inspect(native),unchanged,"player, search and owner changes roll back together");
+    assert.equal(call("regular",row("missing schema"),version,"false",missing).status,1);
+    assert.equal(existsSync(missing),false);
+  } finally {Date.now=now;native?.close();reference.close();rmSync(dir,{recursive:true,force:true});}
+});

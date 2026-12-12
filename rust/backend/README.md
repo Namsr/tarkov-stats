@@ -160,6 +160,16 @@ SQLite, preserves the one-second timestamp tolerance and PvE activity gate,
 and records only the requested persistent scope. This command does not fetch
 the source, update the separate players database or switch the HTTP provider.
 
+`tarkov-backend publish-public-profile PLAYERS_PATH regular|pve AID EXPECTED_VERSION < source.json`
+writes the separate cross-section of current player data. It composes the same
+verified raw payload, respects local exclusions, source versions and
+`MAX_PLAYERS`, and updates the nickname directory and Regular achievement
+ownership in a single transaction. It requires the existing players schema.
+For the current write order, record personal history with
+`capture-public-profile` before publishing the latest view. A failed
+publication can safely be retried after that existing history commit.
+Neither command changes an active service or proxy selection.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

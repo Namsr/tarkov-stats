@@ -76,7 +76,7 @@ fn offsets_ok(stats: &Map<String, Value>) -> bool {
             })
         })
 }
-fn checked_input(input: &Input) -> bool {
+pub(crate) fn checked_input(input: &Input) -> bool {
     [input.aid, input.upstream_updated_at, input.captured_at]
         .iter()
         .all(|n| (1..=MAX_SAFE).contains(n))
@@ -87,7 +87,7 @@ fn checked_input(input: &Input) -> bool {
         && !input.stats.contains_key("__tarkovstats_storage")
         && !input.stats.contains_key("__tarkovstats_arena_history")
 }
-fn packed(
+pub(crate) fn packed(
     input: &Map<String, Value>,
     compress: bool,
 ) -> std::result::Result<String, Box<dyn std::error::Error>> {
