@@ -1,4 +1,4 @@
-use crate::{now_ms, tarkov_profile_parser, tarkov_xp_reference};
+use crate::{now_ms, snapshot_normalization::Mode, tarkov_profile_parser, tarkov_xp_reference};
 use reqwest::{StatusCode, header};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -184,6 +184,13 @@ fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
     Ok(plan)
 }
 pub(crate) fn connect(players: &Path, progression: &Path) -> AnyResult<Connection> {
+    connect_mode(players, progression, Mode::Pve)
+}
+pub(crate) fn connect_mode(
+    players: &Path,
+    progression: &Path,
+    mode: Mode,
+) -> AnyResult<Connection> {
     let players = players.canonicalize()?;
     let progression = progression.canonicalize()?;
     if players == progression {
@@ -202,7 +209,10 @@ pub(crate) fn connect(players: &Path, progression: &Path) -> AnyResult<Connectio
         "ATTACH DATABASE ?1 AS progression_sync",
         [format!("{progression}?mode=ro")],
     )?;
-    db.prepare("SELECT aid,mode,profile_updated_at FROM mode_players LIMIT 0")?;
+    db.prepare(match mode {
+        Mode::Regular => "SELECT aid,profile_updated_at FROM players LIMIT 0",
+        Mode::Pve => "SELECT aid,mode,profile_updated_at FROM mode_players LIMIT 0",
+    })?;
     db.prepare("SELECT aid,mode,cycle_id,profile_updated_at FROM progression_sync.progression_snapshots LIMIT 0")?;
     db.prepare("SELECT aid FROM excluded_players LIMIT 0")?;
     Ok(db)
@@ -224,38 +234,73 @@ fn remove_meta(db: &Connection, key: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM pve_profile_sync_meta WHERE key=?1", [key])?;
     Ok(())
 }
+const REGULAR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS regular_profile_sync_queue (
+  aid INTEGER PRIMARY KEY, feed_updated_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','completed','not_found','error')),
+  attempts INTEGER NOT NULL DEFAULT 0, http_status INTEGER, error TEXT, stale_version INTEGER,
+  last_run_id TEXT, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_regular_profile_sync_queue_status ON regular_profile_sync_queue(status,aid);
+CREATE TABLE IF NOT EXISTS regular_profile_sync_lease (id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS regular_profile_sync_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);";
 pub(crate) struct Lease {
     pub(crate) owner: String,
     pub(crate) db: Connection,
+    mode: Mode,
 }
 impl Lease {
     pub(crate) fn get(db: Connection, now: i64) -> AnyResult<Self> {
+        Self::get_mode(db, now, Mode::Pve)
+    }
+    pub(crate) fn get_mode(db: Connection, now: i64, mode: Mode) -> AnyResult<Self> {
         let owner = token()?;
-        db.execute_batch(SCHEMA)?;
-        let age = env::var("PVE_PROFILE_SYNC_LEASE_MS")
+        let (key, schema) = match mode {
+            Mode::Pve => ("PVE_PROFILE_SYNC_LEASE_MS", SCHEMA),
+            Mode::Regular => ("REGULAR_PROFILE_SYNC_LEASE_MS", REGULAR_SCHEMA),
+        };
+        let age = env::var(key)
             .ok()
             .filter(|v| !v.is_empty())
             .map(|v| v.parse::<i64>())
             .transpose()?
             .unwrap_or(LEASE_AGE);
         if !(60_000..=DAY).contains(&age) {
-            return Err("PVE_PROFILE_SYNC_LEASE_MS out of range".into());
+            return Err(format!("{key} out of range").into());
         }
+        db.execute_batch(schema)?;
+        let prefix = mode.as_str();
         if db.execute(
-            "INSERT INTO pve_profile_sync_lease VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET
-          owner=excluded.owner,heartbeat_at=excluded.heartbeat_at WHERE heartbeat_at<?3",
+            &format!(
+                "INSERT INTO {prefix}_profile_sync_lease VALUES(1,?1,?2)
+          ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,heartbeat_at=excluded.heartbeat_at
+          WHERE heartbeat_at<?3"
+            ),
             params![owner, now, now - age],
         )? != 1
         {
-            return Err("another PvE profile sync is active".into());
+            let label = match mode {
+                Mode::Pve => "PvE",
+                Mode::Regular => "regular",
+            };
+            return Err(format!("another {label} profile sync is active").into());
         }
-        Ok(Self { owner, db })
+        let lease = Self { owner, db, mode };
+        // Migrate old queues with the existing pending rows and lease held.
+        if matches!(mode,Mode::Regular) && !lease.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('regular_profile_sync_queue') WHERE name='stale_version')",
+            [],|r|r.get::<_,bool>(0))? {
+            lease.db.execute("ALTER TABLE regular_profile_sync_queue ADD COLUMN stale_version INTEGER",[])?;
+        }
+        Ok(lease)
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.db.execute(
-            "DELETE FROM pve_profile_sync_lease WHERE id=1 AND owner=?1",
+            &format!(
+                "DELETE FROM {}_profile_sync_lease WHERE id=1 AND owner=?1",
+                self.mode.as_str()
+            ),
             [&self.owner],
         );
     }

@@ -2,26 +2,21 @@ use crate::{
     now_ms,
     pve_feed::{self, Lease},
     snapshot_normalization::Mode,
+    tarkov_profile_parser::Level,
+    tarkov_xp_reference,
     tracked_profile_sync::{self, Job, Profile},
     tracked_pve_http::Source,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
-use std::{env, error::Error, path::PathBuf, time::Duration};
+use std::{borrow::Cow, env, error::Error, path::PathBuf, time::Duration};
 use tokio::time::{self, Instant};
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
 const DAY: i64 = 86_400_000;
-const FILTER: &str = "
-  WHERE q.status IN ('pending','error') AND COALESCE(q.last_run_id,'')<>?1
-  AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=q.aid)
-  AND NOT EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='pve'
-    AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at)";
-const SCHEMA: &str = "
-CREATE INDEX IF NOT EXISTS idx_pve_profile_sync_queue_fresh ON pve_profile_sync_queue(feed_updated_at DESC,aid) WHERE status='pending';
-CREATE INDEX IF NOT EXISTS idx_pve_profile_sync_queue_debt ON pve_profile_sync_queue(updated_at,aid) WHERE status IN ('pending','error');";
 pub(crate) struct Settings {
+    mode: Mode,
     pub(crate) players: PathBuf,
     pub(crate) progression: PathBuf,
     pub(crate) attempts: usize,
@@ -50,14 +45,26 @@ struct Work {
 struct Outcome {
     status: &'static str,
     http_status: u16,
-    message: Option<&'static str>,
+    message: Option<Cow<'static, str>>,
+    stale_version: Option<i64>,
 }
 impl Outcome {
     fn new(status: &'static str, http_status: u16, message: Option<&'static str>) -> Self {
         Self {
             status,
             http_status,
-            message,
+            message: message.map(Cow::Borrowed),
+            stale_version: None,
+        }
+    }
+    fn expired(target: i64, actual: i64) -> Self {
+        Self {
+            status: "error",
+            http_status: 409,
+            message: Some(Cow::Owned(format!(
+                "upstream profile version {actual} is older than expired target {target}"
+            ))),
+            stale_version: Some(actual),
         }
     }
     fn error(message: &'static str) -> Self {
@@ -85,7 +92,15 @@ where
 }
 impl Settings {
     pub(crate) fn parse(players: PathBuf, progression: PathBuf) -> AnyResult<Self> {
-        let max_run = numeric("PVE_PROFILE_SYNC_MAX_RUN_MS", 720_000u64, 60_000, 780_000)?;
+        Self::for_mode(players, progression, Mode::Pve)
+    }
+    fn for_mode(players: PathBuf, progression: PathBuf, mode: Mode) -> AnyResult<Self> {
+        let (prefix, default, max) = match mode {
+            Mode::Pve => ("PVE", 720_000u64, 780_000),
+            Mode::Regular => ("REGULAR", 3_000_000u64, 86_400_000),
+        };
+        let key = |suffix| format!("{prefix}_PROFILE_SYNC_{suffix}");
+        let max_run = numeric(&key("MAX_RUN_MS"), default, 60_000, max)?;
         let budget = match env::var("PROFILE_QUEUE_DEADLINE_MS")
             .ok()
             .filter(|v| !v.is_empty())
@@ -102,23 +117,22 @@ impl Settings {
             None => max_run,
         };
         Ok(Self {
+            mode,
             players,
             progression,
-            attempts: numeric("PVE_PROFILE_SYNC_MAX_RETRIES", 3usize, 0, 10)? + 1,
+            attempts: numeric(&key("MAX_RETRIES"), 3usize, 0, 10)? + 1,
             request_timeout: Duration::from_millis(numeric(
-                "PVE_PROFILE_SYNC_TIMEOUT_MS",
+                &key("TIMEOUT_MS"),
                 30_000u64,
                 1_000,
                 300_000,
             )?),
-            spacing: Duration::from_secs_f64(
-                1.0 / numeric("PVE_PROFILE_SYNC_RPS", 2.0f64, 0.1, 20.0)?,
-            ),
+            spacing: Duration::from_secs_f64(1.0 / numeric(&key("RPS"), 2.0f64, 0.1, 20.0)?),
             budget: Duration::from_millis(budget),
         })
     }
 }
-fn next(db: &Connection, run_id: &str, count: usize) -> rusqlite::Result<Option<Work>> {
+fn next(db: &Connection, run_id: &str, count: usize, mode: Mode) -> rusqlite::Result<Option<Work>> {
     const LANES: [(&str, &str, &str); 2] = [
         (
             "fresh",
@@ -135,8 +149,19 @@ fn next(db: &Connection, run_id: &str, count: usize) -> rusqlite::Result<Option<
     let cutoff = now_ms() - DAY;
     for lane in order {
         let (index, condition, sort) = LANES[lane];
-        let query = format!("SELECT q.aid,q.feed_updated_at FROM pve_profile_sync_queue q
-          INDEXED BY idx_pve_profile_sync_queue_{index} {FILTER} {condition} ORDER BY {sort} LIMIT 1");
+        let prefix = mode.as_str();
+        let stale = if matches!(mode, Mode::Regular) {
+            "AND q.stale_version IS NULL"
+        } else {
+            ""
+        };
+        let query = format!("SELECT q.aid,q.feed_updated_at FROM {prefix}_profile_sync_queue q
+          INDEXED BY idx_{prefix}_profile_sync_queue_{index}
+          WHERE q.status IN ('pending','error') AND COALESCE(q.last_run_id,'')<>?1 {stale}
+          AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=q.aid)
+          AND NOT EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{prefix}'
+            AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at)
+          {condition} ORDER BY {sort} LIMIT 1");
         let row = db
             .prepare_cached(&query)?
             .query_row(params![run_id, cutoff], |r| {
@@ -153,62 +178,122 @@ fn next(db: &Connection, run_id: &str, count: usize) -> rusqlite::Result<Option<
     Ok(None)
 }
 pub(crate) fn heartbeat(db: &Connection, owner: &str) -> AnyResult<()> {
+    heartbeat_mode(db, owner, Mode::Pve)
+}
+fn heartbeat_mode(db: &Connection, owner: &str, mode: Mode) -> AnyResult<()> {
+    let prefix = mode.as_str();
     if db.execute(
-        "UPDATE pve_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2",
+        &format!("UPDATE {prefix}_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2"),
         params![now_ms(), owner],
     )? != 1
     {
-        return Err("PvE profile sync lease was lost".into());
+        return Err(format!("{prefix} profile sync lease was lost").into());
     }
     Ok(())
 }
-fn still_current(lease: &Lease, work: Work) -> rusqlite::Result<bool> {
-    lease.db.query_row("SELECT EXISTS(SELECT 1 FROM pve_profile_sync_queue q WHERE q.aid=?1 AND q.feed_updated_at=?2
-      AND q.status IN ('pending','error') AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=q.aid))",
-      params![work.aid,work.version], |r| r.get(0))
-}
-fn save(lease: &mut Lease, work: Work, attempts: usize, outcome: Outcome) -> AnyResult<bool> {
-    let tx = lease
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    heartbeat(&tx, &lease.owner)?;
-    let changed = tx.execute(
-        "UPDATE pve_profile_sync_queue SET status=?1,attempts=attempts+?2,
-        http_status=?3,error=?4,last_run_id=?5,updated_at=?6
-        WHERE aid=?7 AND feed_updated_at=?8 AND status IN ('pending','error')
-          AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=pve_profile_sync_queue.aid)",
-        params![
-            outcome.status,
-            attempts as i64,
-            outcome.http_status,
-            outcome.message,
-            lease.owner,
-            now_ms(),
-            work.aid,
-            work.version
-        ],
-    )?;
-    tx.commit()?;
-    Ok(changed != 0)
-}
-fn latest_snapshot(db: &Connection, work: Work) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM progression_sync.progression_snapshots s
-        WHERE s.mode='pve' AND cycle_id='persistent' AND aid=?1 AND profile_updated_at>=?2)",
+fn still_current(lease: &Lease, work: Work, mode: Mode) -> rusqlite::Result<bool> {
+    let prefix = mode.as_str();
+    let stale = if matches!(mode, Mode::Regular) {
+        "AND q.stale_version IS NULL"
+    } else {
+        ""
+    };
+    lease.db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {prefix}_profile_sync_queue q
+      WHERE q.aid=?1 AND q.feed_updated_at=?2 AND q.status IN ('pending','error') {stale}
+      AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=q.aid))"
+        ),
         params![work.aid, work.version],
         |r| r.get(0),
     )
+}
+fn save(
+    lease: &mut Lease,
+    work: Work,
+    attempts: usize,
+    outcome: Outcome,
+    mode: Mode,
+) -> AnyResult<bool> {
+    let tx = lease
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    heartbeat_mode(&tx, &lease.owner, mode)?;
+    let prefix = mode.as_str();
+    let stale = if matches!(mode, Mode::Regular) {
+        ",stale_version=?9"
+    } else {
+        ""
+    };
+    let active = if matches!(mode, Mode::Regular) {
+        "AND stale_version IS NULL"
+    } else {
+        ""
+    };
+    let sql=format!("UPDATE {prefix}_profile_sync_queue SET status=?1,attempts=attempts+?2,
+        http_status=?3,error=?4,last_run_id=?5,updated_at=?6 {stale}
+        WHERE aid=?7 AND feed_updated_at=?8 AND status IN ('pending','error') {active}
+          AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid={prefix}_profile_sync_queue.aid)");
+    let now = now_ms();
+    let attempts = attempts as i64;
+    let message = outcome.message.as_deref();
+    let args = params![
+        outcome.status,
+        attempts,
+        outcome.http_status,
+        message,
+        lease.owner,
+        now,
+        work.aid,
+        work.version
+    ];
+    let changed = match mode {
+        Mode::Pve => tx.execute(&sql, args)?,
+        Mode::Regular => {
+            let mut args = args.to_vec();
+            args.push(&outcome.stale_version);
+            tx.execute(&sql, args.as_slice())?
+        }
+    };
+    tx.commit()?;
+    Ok(changed != 0)
+}
+fn latest_snapshot(db: &Connection, work: Work, mode: Mode) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM progression_sync.progression_snapshots s
+        WHERE s.mode=?3 AND cycle_id='persistent' AND aid=?1 AND profile_updated_at>=?2)",
+        params![work.aid, work.version, mode.as_str()],
+        |r| r.get(0),
+    )
+}
+fn version_conflict(mode: Mode, work: Work, cutoff: i64, value: &Value) -> Attempt {
+    if matches!(mode, Mode::Pve) {
+        return Attempt::Finish(Outcome::new("stale", 409, None));
+    }
+    if let Some(actual) = value.as_i64().filter(|n| *n > 0 && *n < work.version)
+        && work.version < cutoff
+    {
+        return Attempt::Finish(Outcome::expired(work.version, actual));
+    }
+    Attempt::Deferred(Outcome::new(
+        "error",
+        409,
+        Some("upstream profile version did not match"),
+    ))
 }
 async fn attempt(
     config: &Settings,
     lease: &Lease,
     source: &Source,
     work: Work,
-    timeout: Duration,
+    until: Instant,
+    regular_cutoff: i64,
+    levels: &mut Option<Vec<Level>>,
 ) -> AnyResult<Attempt> {
+    let remaining = until.saturating_duration_since(Instant::now());
     let fetched = time::timeout(
-        timeout,
-        tracked_profile_sync::fetch(&source.client, &source.url(work.aid)),
+        remaining.min(config.request_timeout),
+        tracked_profile_sync::fetch(&source.client, &source.url_mode(config.mode, work.aid)),
     )
     .await;
     let raw = match fetched {
@@ -218,36 +303,58 @@ async fn attempt(
         }
         Ok(Err(_)) => {
             return Ok(Attempt::Deferred(Outcome::error(
-                "PvE profile source failed",
+                "public profile source failed",
             )));
         }
         Err(_) => {
             return Ok(Attempt::Deferred(Outcome::error(
-                "PvE profile source timed out",
+                "public profile source timed out",
             )));
         }
     };
-    heartbeat(&lease.db, &lease.owner)?;
-    if !still_current(lease, work)? {
+    if matches!(config.mode, Mode::Regular) && levels.is_none() {
+        let remaining = until.saturating_duration_since(Instant::now());
+        let reference = source.levels_url();
+        let loaded = time::timeout(
+            remaining.min(config.request_timeout),
+            tarkov_xp_reference::load_at(&source.client, &reference),
+        )
+        .await;
+        *levels = Some(match loaded {
+            Ok(Ok(levels)) => levels,
+            _ => tarkov_xp_reference::fallback().to_vec(),
+        });
+    }
+    if Instant::now() >= until {
+        return Ok(Attempt::Deferred(Outcome::error(
+            "profile capture deadline elapsed",
+        )));
+    }
+    heartbeat_mode(&lease.db, &lease.owner, config.mode)?;
+    if !still_current(lease, work, config.mode)? {
         return Ok(Attempt::Superseded);
     }
     let job = Job {
         progression: config.progression.clone(),
         players: config.players.clone(),
-        mode: Mode::Pve,
+        mode: config.mode,
         aid: work.aid,
         expected: work.version,
     };
-    let value = match tracked_profile_sync::sync_raw(&job, &raw) {
+    let applied = match levels.as_deref() {
+        Some(table) => tracked_profile_sync::sync_raw_with_levels(&job, &raw, table),
+        None => tracked_profile_sync::sync_raw(&job, &raw),
+    };
+    let value = match applied {
         Ok(value) => value,
         Err(_) => {
             return Ok(Attempt::Deferred(Outcome::error(
-                "PvE profile capture failed",
+                "public profile capture failed",
             )));
         }
     };
-    if value.get("actualUpdatedAt").is_some() {
-        return Ok(Attempt::Finish(Outcome::new("stale", 409, None)));
+    if let Some(actual) = value.get("actualUpdatedAt") {
+        return Ok(version_conflict(config.mode, work, regular_cutoff, actual));
     }
     let skipped = match value.get("state").and_then(Value::as_str) {
         Some("skipped_before_cutoff") => Some("skipped_before_cutoff"),
@@ -264,7 +371,7 @@ async fn attempt(
         Attempt::Deferred(Outcome::error(
             "source profile did not reach the queued version",
         ))
-    } else if !latest_snapshot(&lease.db, work)? {
+    } else if !latest_snapshot(&lease.db, work, config.mode)? {
         Attempt::Deferred(Outcome::error("capture did not store the queued version"))
     } else {
         Attempt::Finish(Outcome::new("completed", 200, None))
@@ -278,7 +385,12 @@ pub(crate) async fn drain(
     started: Instant,
     source: &Source,
 ) -> AnyResult<()> {
-    lease.db.execute_batch(SCHEMA)?;
+    let prefix = config.mode.as_str();
+    lease.db.execute_batch(&format!("
+CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_fresh ON {prefix}_profile_sync_queue(feed_updated_at DESC,aid) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_profile_sync_queue(updated_at,aid) WHERE status IN ('pending','error');"))?;
+    let mut levels = None;
+    let regular_cutoff = now_ms() - started.elapsed().as_millis() as i64 - DAY;
     let until = started + config.budget;
     let mut next_fetch = Instant::now();
     loop {
@@ -286,7 +398,7 @@ pub(crate) async fn drain(
             summary.stop_reason = Some("max_run_ms");
             break;
         }
-        let Some(work) = next(&lease.db, &lease.owner, summary.attempted)? else {
+        let Some(work) = next(&lease.db, &lease.owner, summary.attempted, config.mode)? else {
             break;
         };
         summary.attempted += 1;
@@ -301,7 +413,7 @@ pub(crate) async fn drain(
                 summary.stop_reason = Some("max_run_ms");
                 return Ok(());
             }
-            heartbeat(&lease.db, &lease.owner)?;
+            heartbeat_mode(&lease.db, &lease.owner, config.mode)?;
             let remaining = until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 summary.stop_reason = Some("max_run_ms");
@@ -313,7 +425,9 @@ pub(crate) async fn drain(
                 lease,
                 source,
                 work,
-                remaining.min(config.request_timeout),
+                until,
+                regular_cutoff,
+                &mut levels,
             )
             .await?
             {
@@ -336,8 +450,12 @@ pub(crate) async fn drain(
                     outcome
                 }
             };
-            let status = outcome.status;
-            if !save(lease, work, retry, outcome)? {
+            let status = if outcome.stale_version.is_some() {
+                "stale"
+            } else {
+                outcome.status
+            };
+            if !save(lease, work, retry, outcome, config.mode)? {
                 summary.superseded += 1;
             } else {
                 match status {
@@ -369,11 +487,12 @@ async fn run_job(config: Settings) -> AnyResult<Summary> {
         summary.stop_reason = Some("max_run_ms");
         return Ok(summary);
     }
-    let mut lease = Lease::get(
-        pve_feed::connect(&config.players, &config.progression)?,
+    let mut lease = Lease::get_mode(
+        pve_feed::connect_mode(&config.players, &config.progression, config.mode)?,
         now_ms(),
+        config.mode,
     )?;
-    let source = Source::connect().ok_or("PvE profile source unavailable")?;
+    let source = Source::connect().ok_or("public profile source unavailable")?;
     tokio::select! {
         biased;
         _ = stop() => summary.stop_reason = Some("signal"),
@@ -383,12 +502,21 @@ async fn run_job(config: Settings) -> AnyResult<Summary> {
     Ok(summary)
 }
 pub(crate) fn run() -> i32 {
+    run_mode(Mode::Pve)
+}
+pub(crate) fn run_regular() -> i32 {
+    run_mode(Mode::Regular)
+}
+fn run_mode(mode: Mode) -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();
     let [players, progression] = args.as_slice() else {
-        eprintln!("usage: tarkov-backend drain-pve-profile-queue PLAYERS PROGRESSION");
+        eprintln!(
+            "usage: tarkov-backend drain-{}-profile-queue PLAYERS PROGRESSION",
+            mode.as_str()
+        );
         return 2;
     };
-    let result = Settings::parse(players.into(), progression.into()).and_then(|config| {
+    let result = Settings::for_mode(players.into(), progression.into(), mode).and_then(|config| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -400,7 +528,7 @@ pub(crate) fn run() -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("PvE profile queue failed: {error}");
+            eprintln!("{} profile queue failed: {error}", mode.as_str());
             if error
                 .downcast_ref::<rusqlite::Error>()
                 .and_then(rusqlite::Error::sqlite_error_code)

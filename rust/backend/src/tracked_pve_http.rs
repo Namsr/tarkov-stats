@@ -73,11 +73,27 @@ impl Source {
         crate::pve_feed::FEED.to_owned()
     }
     pub(crate) fn url(&self, aid: i64) -> String {
+        self.url_mode(Mode::Pve, aid)
+    }
+    pub(crate) fn url_mode(&self, mode: Mode, aid: i64) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {
-            return format!("{origin}/pve/{aid}.json");
+            return format!(
+                "{origin}/{}/{aid}.json",
+                match mode {
+                    Mode::Regular => "profile",
+                    Mode::Pve => "pve",
+                }
+            );
         }
-        tracked_profile_sync::url(Mode::Pve, aid)
+        tracked_profile_sync::url(mode, aid)
+    }
+    pub(crate) fn levels_url(&self) -> String {
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &self.test_origin {
+            return format!("{origin}/regular/items");
+        }
+        tarkov_xp_reference::URL.to_owned()
     }
 }
 struct Auth {

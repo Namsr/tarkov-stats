@@ -640,3 +640,77 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     assert.ok(requests.every(({auth})=>auth===null));
   } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); rmSync(dir,{recursive:true,force:true}); }
 });
+
+test("native Regular queue preserves expired stale versions and loads XP once without Node", async (t) => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE !== "1") {
+    return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  }
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  const {createSqliteProgressionStore}=await import("../lib/progression-db.ts");
+  assert.ok(await getStore("regular"));
+  const dir=mkdtempSync(join(tmpdir(),"rust-regular-queue-")), history=join(dir,"history.db"), players=join(dir,"players.db");
+  const sourceDb=new DatabaseSync(playersPath), old=new DatabaseSync(history);
+  let current;
+  const expected=Date.now()-50_000, expired=expected-2*86_400_000;
+  const levels=[{level:1,exp:0},{level:2,exp:10_000},{level:3,exp:25_000},{level:4,exp:80_000}];
+  const events=[];
+  const raw=(aid,version)=>
+    ({aid,updated:version,info:{nickname:"Regular collector",side:"Usec",experience:30400},
+      pmcStats:{eft:{totalInGameTime:82_000,overAllCounters:{Items:[
+        {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+        {Key:["KilledPmc"],Value:1},{Key:["ExitStatus","Survived","Pmc"],Value:7},
+      ]}}},
+      achievements:{x:12}});
+  const fixture = createServer((req,res)=>{
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    events.push({ path:req.url, auth:req.headers.authorization ?? null });
+    if (req.url==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:levels}}));
+    if (aid===722) {res.writeHead(404).end();return;}
+    const source=aid===723?expected-10001:aid===724?expired-10001:expected;
+    res.end(JSON.stringify(raw(aid,source)));
+  });
+  try {
+    createSqliteProgressionStore(old);
+    await backup(sourceDb,players);
+    current=new DatabaseSync(players);
+    current.exec("CREATE TABLE regular_profile_sync_queue(aid INTEGER PRIMARY KEY,feed_updated_at INTEGER NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,http_status INTEGER,error TEXT,last_run_id TEXT,updated_at INTEGER NOT NULL)");
+    const add=current.prepare("INSERT INTO regular_profile_sync_queue(aid,feed_updated_at,status,updated_at) VALUES(?,?,'pending',?)");
+    for(const aid of [721,722,723,724,725,726]) add.run(aid,aid===724?expired:expected,expected+1);
+    current.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(725,'synthetic',1)");
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const drain=async()=>{
+      const {stdout}=await promisify(execFile)(binary,["drain-regular-profile-queue",players,history],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+        REGULAR_PROFILE_SYNC_RPS:"20",REGULAR_PROFILE_SYNC_MAX_RETRIES:"0",
+      }});
+      return JSON.parse(stdout);
+    };
+    const first=await drain();
+    assert.deepEqual(Object.fromEntries(["attempted","completed","errors","notFound","stale","skipped","stopReason"].map(key=>[key,first[key]])),
+      {attempted:5,completed:2,errors:1,notFound:1,stale:1,skipped:0,stopReason:null});
+    assert.equal(events.filter(x=>x.path==="/regular/items").length,1);
+    assert.ok(events.every(x=>x.auth===null));
+    const rows=()=>current.prepare("SELECT aid,status,attempts,http_status,stale_version FROM regular_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row));
+    assert.deepEqual(rows(),[[721,"completed",1,200,null],[722,"not_found",1,404,null],
+      [723,"error",1,409,null],[724,"error",1,409,expired-10001],[725,"pending",0,null,null],[726,"completed",1,200,null]]);
+    const expectedLevel=parseProfileStats(raw(721,expected),levels).level;
+    for(const aid of [721,726]) {
+      assert.equal(current.prepare("SELECT level FROM players WHERE aid=?").get(aid).level,expectedLevel);
+      assert.equal(old.prepare("SELECT level FROM progression_snapshots WHERE mode='regular' AND aid=?").get(aid).level,expectedLevel);
+      assert.equal(old.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='pve' AND aid=?").get(aid).n,0);
+    }
+    const before=events.length, second=await drain();
+    assert.equal(second.attempted,1);
+    assert.equal(second.errors,1);
+    assert.ok(events.slice(before).every(x=>x.path!=="/profile/724.json"));
+    assert.deepEqual(rows().find(row=>row[0]===724),[724,"error",1,409,expired-10001]);
+    assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
+  } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();rmSync(dir,{recursive:true,force:true});}
+});

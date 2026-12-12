@@ -2,7 +2,7 @@ use crate::tarkov_profile_parser::Level;
 use serde::Deserialize;
 use std::{collections::HashSet, io::Read, sync::OnceLock, time::Duration};
 
-const URL: &str = "https://json.tarkov.dev/regular/items";
+pub(crate) const URL: &str = "https://json.tarkov.dev/regular/items";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const FALLBACK: &str = include_str!("../../shared/player-levels-2026-07-22.json");
 
@@ -60,7 +60,10 @@ pub(crate) fn fallback() -> &'static [Level] {
             .expect("valid bundled level table")
     })
 }
-async fn load_at(client: &reqwest::Client, url: &str) -> Result<Vec<Level>, &'static str> {
+pub(crate) async fn load_at(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<Level>, &'static str> {
     let mut response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")

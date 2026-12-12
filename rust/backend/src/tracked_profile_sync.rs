@@ -113,10 +113,18 @@ pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     Ok(result)
 }
 pub(crate) fn sync_raw(job: &Job, raw: &RawValue) -> Result<Value, Box<dyn Error>> {
-    let mut envelope = b"{\"profile\":".to_vec();
-    envelope.extend_from_slice(raw.get().as_bytes());
-    envelope.push(b'}');
-    sync_with_receipt(job, &envelope)
+    sync_raw_with_levels(job, raw, tarkov_xp_reference::fallback())
+}
+pub(crate) fn sync_raw_with_levels(
+    job: &Job,
+    raw: &RawValue,
+    levels: &[tarkov_profile_parser::Level],
+) -> Result<Value, Box<dyn Error>> {
+    let source = serde_json::to_vec(&Payload {
+        profile: raw,
+        levels,
+    })?;
+    sync_with_receipt(job, &source)
 }
 pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     let candidate = snapshot_upstream::prepare_with_levels(

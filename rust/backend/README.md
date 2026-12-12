@@ -241,3 +241,12 @@ summary in SQLite only after an accepted feed. Feed and profile requests share
 the run deadline; a bootstrap still performs one atomic local rebuild, so plan
 a separate scratch rehearsal on large restored data before the first live run.
 The Docker/systemd schedule and existing Next routes are not changed here.
+
+**drain-regular-profile-queue PLAYERS PROGRESSION** processes the existing
+Regular PvP SQLite queue under its own legacy lease and **REGULAR_PROFILE_SYNC_\***
+settings. It loads the live XP reference at most once per invocation (with
+the bundled reference available offline on error), fetches public profiles
+directly, and stores the upstream version for an expired conflicting target
+so the next drain does not retry it until feed reconciliation changes the row.
+This command does not switch the old mixed operator HTTP route, poll the
+Regular feed, or enable any schedule.
