@@ -83,17 +83,10 @@ async fn route(
     if let Err(status) = state.auth.require(&headers, now) {
         return admin_access::respond(status, json!({"error":"admin_access_denied"}));
     }
-    let raw = config::query(raw.as_deref().unwrap_or_default());
-    let domain = match raw.get("domain").map(String::as_str) {
-        None | Some("" | "all") => None,
-        Some(domain @ ("tarkovstats.online" | "tarkovstats.ru")) => Some(domain.to_owned()),
-        _ => {
-            return admin_access::respond(
-                StatusCode::BAD_REQUEST,
-                json!({"error":"invalid_query"}),
-            );
-        }
+    let Some(domain) = domain(raw.as_deref()) else {
+        return admin_access::respond(StatusCode::BAD_REQUEST, json!({"error":"invalid_query"}));
     };
+    let domain = (domain != "all").then(|| domain.to_owned());
     let Ok(permit) = state.pending.clone().try_acquire_owned() else {
         return admin_access::respond(StatusCode::OK, unknown());
     };
@@ -109,12 +102,88 @@ async fn route(
         .unwrap_or_else(unknown);
     admin_access::respond(StatusCode::OK, outcome)
 }
+fn domain(raw: Option<&str>) -> Option<&'static str> {
+    let raw = config::query(raw.unwrap_or_default());
+    match raw.get("domain").map(String::as_str) {
+        None | Some("" | "all") => Some("all"),
+        Some("tarkovstats.online") => Some("tarkovstats.online"),
+        Some("tarkovstats.ru") => Some("tarkovstats.ru"),
+        _ => None,
+    }
+}
+
+fn archive(path: &Path, domain: &str) -> rusqlite::Result<Option<Vec<Value>>> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    let present:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='analytics_monthly')",
+        [],|row|row.get(0))?;
+    if !present {
+        return Ok(None);
+    }
+    let mut statement=db.prepare("SELECT month,min(first_ms) AS firstMs,max(last_ms) AS lastMs,
+        coalesce(sum(events) FILTER(WHERE kind='page_views'),0) AS pageviews,
+        coalesce(sum(events) FILTER(WHERE kind='request_events'),0) AS requests,
+        sum(successes) AS successes,sum(server_errors) AS serverErrors,sum(rate_limited) AS rateLimited,
+        sum(not_found) AS notFound,sum(cache_hits) AS cacheHits,
+        round(1.0*sum(latency_sum_ms)/nullif(sum(events) FILTER(WHERE kind='request_events'),0),1) AS averageMs
+        FROM main.analytics_monthly
+        WHERE (kind='page_views' OR (kind='request_events' AND operation!='risk_evaluation'))
+          AND (?1='all' OR host=?1)
+        GROUP BY month ORDER BY month DESC")?;
+    let results=statement.query_map([domain],|row|Ok(json!({
+        "month":row.get::<_,String>("month")?,
+        "firstMs":row.get::<_,Option<f64>>("firstMs")?,"lastMs":row.get::<_,Option<f64>>("lastMs")?,
+        "pageviews":row.get::<_,f64>("pageviews")?,"requests":row.get::<_,f64>("requests")?,
+        "successes":row.get::<_,Option<f64>>("successes")?,"serverErrors":row.get::<_,Option<f64>>("serverErrors")?,
+        "rateLimited":row.get::<_,Option<f64>>("rateLimited")?,"notFound":row.get::<_,Option<f64>>("notFound")?,
+        "cacheHits":row.get::<_,Option<f64>>("cacheHits")?,"averageMs":row.get::<_,Option<f64>>("averageMs")?,
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(results))
+}
+async fn archive_route(
+    State(state): State<Arc<Health>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = state.auth.require(&headers, crate::now_ms()) {
+        return admin_access::respond(status, json!({"error":"admin_access_denied"}));
+    }
+    let Some(domain) = domain(raw.as_deref()) else {
+        return admin_access::respond(StatusCode::BAD_REQUEST, json!({"error":"invalid_query"}));
+    };
+    let months = if let Ok(permit) = state.pending.clone().try_acquire_owned() {
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            archive(&state.path, domain).ok().flatten()
+        });
+        tokio::time::timeout(Duration::from_secs(2), work)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
+    };
+    admin_access::respond(StatusCode::OK, json!({"months":months}))
+}
+
 pub(crate) fn router() -> Router {
     let path = env::var_os("ADMIN_ANALYTICS_SQLITE_PATH")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/admin-analytics.db"));
     Router::new()
+        .route(
+            "/api/admin/archive",
+            get(archive_route)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/admin/archive/", any(http::trailing))
         .route(
             "/api/admin/health-signal",
             get(route)
