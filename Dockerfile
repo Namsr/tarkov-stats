@@ -37,14 +37,13 @@ COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
-RUN mkdir -p /runtime/data /runtime/tmp && chmod 1777 /runtime/tmp
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.
-FROM scratch AS rust-api
+FROM alpine:3.23 AS rust-api
 ARG SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.revision=$SOURCE_REVISION
-COPY --from=rust-api-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=rust-api-builder --chown=1001:1001 /runtime/ /
+# The Unix worker launcher needs nice even when no Node supervisor is present.
+RUN apk add --no-cache ca-certificates coreutils && mkdir /data && chown 1001:1001 /data
 COPY --from=rust-api-builder /native/rust/backend/target/release/tarkov-backend /app/tarkov-backend
 COPY --from=rust-builder /build/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
 WORKDIR /app

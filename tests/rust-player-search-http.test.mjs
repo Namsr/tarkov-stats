@@ -59,7 +59,16 @@ test("native player search matches the actual TS handler across modes, grouping,
   const { getAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
   await getAnalyticsStore();
   const instances = []; let server;
-  t.after(async () => { for (const instance of instances) await instance.stop(); db.close(); season.close(); for (const [key,value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key]=value; try { rmSync(directory,{recursive:true,force:true}); } catch {} });
+  t.after(async () => {
+    for (const instance of instances) await instance.stop();
+    db.close();
+    season.close();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    try { rmSync(directory, { recursive: true, force: true }); } catch {}
+  });
   server = await startRustBackend(env); instances.push(server);
   // Serialize the designated analytics requests: both writers are best effort
   // and share a DELETE-journal database. Other requests test HTTP parity only.
