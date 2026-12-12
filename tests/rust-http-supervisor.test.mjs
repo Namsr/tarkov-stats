@@ -23,7 +23,7 @@ async function fixture(t, env = {}) {
   `);
   const child = spawn(process.execPath, [entry], { cwd: directory, windowsHide: true,
     env: { ...process.env, WEB_BACKGROUND_WORKERS: "false", RUNTIME_HEALTH_ENABLED: "false",
-      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", HOME_COVERAGE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", ARENA_COHORT_API_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", SEASONAL_POPULATION_API_UPSTREAM: "web:3000", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
+      SEASONAL_API_UPSTREAM: "web:3000", HOME_SHOWCASE_API_UPSTREAM: "web:3000", HOME_COVERAGE_API_UPSTREAM: "web:3000", ARENA_UI_UPSTREAM: "web:3000", ARENA_COHORT_API_UPSTREAM: "web:3000", BASELINE_API_UPSTREAM: "web:3000", PERSISTENT_POPULATION_API_UPSTREAM: "web:3000", SEASONAL_POPULATION_API_UPSTREAM: "web:3000", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3000", AXIS_STATISTICS_API_UPSTREAM: "web:3000", RUST_API_BIND: "127.0.0.1:0", RUST_API_BIN: binary, ...env },
     stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   const done = new Promise((resolve) => { child.once("close", (code, signal) => resolve({ code, signal })); });
@@ -165,7 +165,7 @@ test("shutdown force-stops a critical process that ignores SIGTERM", {
 // Each opt-in is independent: it starts the same critical Rust process even
 // while Seasonal remains on Next, and retains the same failure semantics.
 test("home, Arena cohort and timeline selectors validate independently and require native readiness", async (t) => {
-  for (const selector of ["HOME_SHOWCASE_API_UPSTREAM", "HOME_COVERAGE_API_UPSTREAM", "PROGRESSION_TIMELINE_API_UPSTREAM", "ARENA_COHORT_API_UPSTREAM"]) {
+  for (const selector of ["HOME_SHOWCASE_API_UPSTREAM", "HOME_COVERAGE_API_UPSTREAM", "PROGRESSION_TIMELINE_API_UPSTREAM", "ARENA_COHORT_API_UPSTREAM", "BASELINE_API_UPSTREAM"]) {
     const invalid = await fixture(t, { [selector]: "external:3001" });
     assert.equal((await invalid.done).code, 1);
     assert.match(invalid.stderr(), new RegExp(selector + " must be"));
@@ -177,7 +177,7 @@ test("home, Arena cohort and timeline selectors validate independently and requi
 
 test("home, Arena cohort, timeline and combined native selections start exactly one critical Rust server", { timeout: 30000 }, async (t) => {
   for (const env of [{ HOME_SHOWCASE_API_UPSTREAM: "web:3001" }, { HOME_COVERAGE_API_UPSTREAM: "web:3001" },
-    { PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" }, { ARENA_COHORT_API_UPSTREAM: "web:3001" },
+    { PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" }, { ARENA_COHORT_API_UPSTREAM: "web:3001" }, { BASELINE_API_UPSTREAM: "web:3001" },
     { HOME_SHOWCASE_API_UPSTREAM: "web:3001", HOME_COVERAGE_API_UPSTREAM: "web:3001", ARENA_COHORT_API_UPSTREAM: "web:3001", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001", SEASONAL_API_UPSTREAM: "web:3001" }]) {
     const run = await fixture(t, env);
     const next = await run.waitEvent((event) => event.event === "next_fixture_ready");

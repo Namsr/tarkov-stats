@@ -132,6 +132,16 @@ configuration read does not use the cohort/analytics write queue. Activation
 requires coordinated web/Caddy recreation and a rollback image labeled
 `org.tarkovstats.rust-home-showcase=v1`. See the [home endpoint contract](docs/rust-home-showcase.md).
 
+`BASELINE_API_UPSTREAM=web:3001` routes the full `/api/baseline` endpoint
+(Regular, PvE, Arena) to Axum and the native cohort worker. It is independent
+of the legacy worker-only selector `BASELINE_COHORT_BACKEND`. Next remains
+the default (`web:3000`) until a coordinated web/Caddy switch. Verify that
+the existing player DB schema is ready and both candidate and rollback images
+carry `org.tarkovstats.rust-baseline-api=v1`. The native endpoint does not
+initialize the player schema or retry via Node. With no cached answer, missing
+storage or worker returns 503; existing stale public data is marked and retried.
+The current web container still uses the shared process supervisor.
+
 `ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
 (`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
 other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch
