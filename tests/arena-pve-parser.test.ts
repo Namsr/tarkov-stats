@@ -505,3 +505,76 @@ test("native Arena raw parser preserves whole public and legacy DTOs plus per-mo
   assert.equal(rejected.stdout,"");
   assert.match(rejected.stderr,/Arena profile must be an object/);
 });
+
+test("normalized Arena Rust writer matches SQLite history, version ordering and lease fencing", async () => {
+  const { existsSync, mkdtempSync, rmSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { initializeArenaSchema, upsertArenaSqlite } = await import("../lib/arena/storage.ts");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test Arena storage");
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-writer-"));
+  const file=join(dir,"rust.db"), missing=join(dir,"missing.db"), live=new DatabaseSync(file);
+  const old=new DatabaseSync(":memory:");
+  const version=Date.parse("2026-07-14T11:00:00Z");
+  const raw=(aid,updated,kills)=>({aid,updated,info:{nickname:"Arena Example",side:"Usec"},
+    stat:{totalInGameTime:42000,arenaOverAllCounters:{
+      UnrankedOverall:{Counters:{GamesCount:13,Deaths:11,BestArp:2100,LongestWinStreak:3}},
+      UnrankedTeamFight:{Counters:{GamesCount:9,ArenaWins:6,Kills:kills,Deaths:11,DamageDealt:413.2},
+        sampleExtra:"long source attribute persisted in raw counters ".repeat(120)},
+      UnrankedLastHero:{Counters:{Items:[{Key:["GamesCount"],Value:4},{Key:"Kills",Value:12},
+        {Key:"Deaths",Value:0},{Key:"Headshots",Value:4},{Key:"RoundMvpCount",Value:2}]}},
+    }}});
+  const exec=(profile,at,extras=[],dbPath=file)=>spawnSync(binary,
+    ["store-arena-normalized",dbPath,"--captured-at",String(at),...extras],{
+      input:JSON.stringify(profile),encoding:"utf8",timeout:8000,env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:"true"},
+    });
+  const image=db=>Object.fromEntries(["arena_mode_stats","arena_mode_stats_history"].map(table=>[table,db.prepare(
+    "SELECT * FROM "+table+" ORDER BY aid,arena_mode,upstream_version,parser_version").all()
+    .map(row=>({...row,raw_json:decodeStorageJson(row.raw_json)}))]));
+  try {
+    for(const db of [old,live]) {
+      db.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+      db.exec("CREATE TABLE arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+      initializeArenaSchema(db);
+    }
+    const compare=(profile,at,expected)=>{
+      const result=exec(profile,at);
+      assert.equal(result.status,0,result.stderr);
+      const output=JSON.parse(result.stdout);
+      assert.deepEqual([output.currentRows,output.historyRows,output.excluded],expected);
+      upsertArenaSqlite(old,parseArenaProfileStats(profile).arenaProfile,at);
+      assert.deepEqual(image(live),image(old));
+    };
+    compare(raw(171,version+2000,44),version+5000,[6,6,false]);
+    compare(raw(171,version,35),version+10000,[0,6,false]);
+    compare(raw(171,version+2000,51),version+20000,[6,0,false]);
+    assert.equal(live.prepare("SELECT kills FROM arena_mode_stats WHERE aid=171 AND arena_mode='teamFight'").get().kills,51);
+    assert.equal(live.prepare("SELECT kills FROM arena_mode_stats_history WHERE aid=171 AND arena_mode='teamFight' AND upstream_version=?").get(version+2000).kills,44);
+    const rawStorage=live.prepare("SELECT raw_json FROM arena_mode_stats WHERE aid=171 AND arena_mode='teamFight'").get().raw_json;
+    assert.ok(Object.hasOwn(JSON.parse(rawStorage),"__tarkovstats_storage"));
+    for(const db of [old,live]) db.exec("INSERT INTO excluded_players(aid) VALUES(172)");
+    compare(raw(172,version,42),version+5000,[0,0,true]);
+
+    const before=image(live);
+    live.prepare("INSERT INTO arena_profile_sync_lease VALUES(1,'current-run',?)").run(Date.now());
+    const bad=exec(raw(173,version,40),version+5000,["--lease-owner","old-run"]);
+    assert.equal(bad.status,1);
+    assert.match(bad.stderr,/Arena profile sync lease was lost/);
+    assert.deepEqual(image(live),before);
+    live.exec("CREATE TRIGGER reject_arena_history BEFORE INSERT ON arena_mode_stats_history WHEN NEW.arena_mode='checkpoint' BEGIN SELECT RAISE(ABORT,'forced normalized rollback'); END");
+    const error=exec(raw(173,version,40),version+5000,["--lease-owner","current-run"]);
+    assert.equal(error.status,1);
+    assert.match(error.stderr,/forced normalized rollback/);
+    assert.deepEqual(image(live),before);
+    live.exec("DROP TRIGGER reject_arena_history");
+    assert.equal(exec(raw(173,version,40),version+5000,["--lease-owner","current-run"]).status,0);
+    const none=exec(raw(174,version,40),version+5000,[],missing);
+    assert.equal(none.status,1);
+    assert.equal(existsSync(missing),false);
+  } finally { old.close();live.close();rmSync(dir,{recursive:true,force:true}); }
+});

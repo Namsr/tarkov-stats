@@ -271,3 +271,11 @@ from its raw Arena counter groups (stored under a TypeScript symbol in the old
 parser). Includes the current named modes, sparse-overall rules and exact
 zero-versus-missing behavior. This is a bounded parser only, with no network
 requests, database writes, or routing changes.
+
+**store-arena-normalized DB [--captured-at EPOCH_MS] [--lease-owner OWNER]**
+writes all six normalized Arena mode rows and immutable history in one
+existing-DB transaction. It uses the raw Arena parser, preserves prior
+history/current-version ordering, skips excluded accounts, and checks an
+optional current lease in the write transaction. This is only the normalized
+storage writer: it does not touch the cross-section profile, search index,
+risk or average publications, run a collector or enable any schedule.

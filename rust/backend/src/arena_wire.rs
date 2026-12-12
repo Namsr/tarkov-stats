@@ -178,7 +178,7 @@ fn rounded(value: f64, base: f64) -> f64 {
 fn legacy_ratio(kills: f64, deaths: f64) -> f64 {
     rounded(if deaths > 0.0 { kills / deaths } else { kills }, 100.0)
 }
-fn parse(profile: &Value) -> Result<Value, &'static str> {
+pub(crate) fn parse(profile: &Value) -> Result<Value, &'static str> {
     if !profile.is_object() {
         return Err("Arena profile must be an object");
     }
