@@ -347,10 +347,14 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/population/arena/"
             | "/average/arena/"
     );
+    let operator_status = matches!(
+        request.uri().path(),
+        "/api/operator/seasonal/status" | "/api/operator/seasonal/status/"
+    );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.
     // The public proxy still applies its existing HSTS policy.
-    if early_redirect && response.status() == StatusCode::PERMANENT_REDIRECT {
+    if (early_redirect || operator_status) && response.status() == StatusCode::PERMANENT_REDIRECT {
         return response;
     }
     let dev = std::env::var("NODE_ENV").as_deref() == Ok("development");
@@ -363,7 +367,14 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         ("content-security-policy", csp.as_str()),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "strict-origin-when-cross-origin"),
+        (
+            "referrer-policy",
+            if operator_status {
+                "no-referrer"
+            } else {
+                "strict-origin-when-cross-origin"
+            },
+        ),
         (
             "permissions-policy",
             "camera=(), microphone=(), geolocation=(), interest-cohort=()",

@@ -78,6 +78,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
     let showcase = showcase::Showcase::start(config.clone());
+    let operator_status = operator_status::router(config.clone());
     let progression = progression::ProgressionService::new(storage.clone(), config.clone());
     let cache = cache::Cache::new(storage.clone(), worker.clone());
     let reference = reference::Reference::new(storage.clone()).map_err(std::io::Error::other)?;
@@ -162,7 +163,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/api/progression/average/", any(http::trailing))
                 .with_state(progression),
-        );
+        )
+        .merge(operator_status);
     let app = app.merge(
         Router::new()
             .route(
@@ -228,6 +230,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     worker.stop().await;
     Ok(())
 }
+mod operator_status;
+
 fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
     match env::var(name).as_deref() {
         Err(_) | Ok("") | Ok("web:3000") => Ok(false),
