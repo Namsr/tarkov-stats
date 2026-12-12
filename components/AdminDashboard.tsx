@@ -10,6 +10,9 @@ import type { AuthSummary, VisitorEngagement } from "@/lib/admin/analytics-db";
 import type { AudienceSummary, HealthPhaseSummary, LocalSummary } from "@/lib/admin/analytics-db";
 import { useI18n } from "@/lib/i18n/context";
 import type { AdminDomain, AdminPeriod } from "@/lib/admin/types";
+import { hasEventDetails } from "@/lib/admin/types";
+import type { MonthlyArchive } from "@/lib/admin/analytics-db";
+import AdminArchive from "@/components/AdminArchive";
 import type { AccountModeration } from "@/lib/admin/moderation-db";
 import { loadAdminReport } from "@/lib/admin/report-client";
 import type { AdminReport } from "@/lib/admin/report-worker";
@@ -23,9 +26,9 @@ import type { AxisLeagueResponse } from "@/lib/axis-league";
 import type { ShowcaseGroup } from "@/lib/admin/showcase-db";
 import type { FundraisingGoal, SupportNotification } from "@/lib/admin/support-db";
 
-type Tab = "overview" | "showcase" | "axis" | "support" | "traffic" | "accounts" | "suspicious" | "health" | "monitoring" | "achievements";
+type Tab = "overview" | "archive" | "showcase" | "axis" | "support" | "traffic" | "accounts" | "suspicious" | "health" | "monitoring" | "achievements";
 type MetricName = "visits" | "pageviews" | "accountRequests" | "newSuspicious" | "severeRisk" | "errors";
-type Metrics = Record<MetricName, number>;
+type Metrics = Record<MetricName, number | null>;
 type SeriesPoint = { at: string; domains: Record<string, { pageviews: number; visits: number }> };
 type HealthOperationVariant = { source: string | null; cache: string | null; force: boolean | null; requests: number; p50Ms: number | null; p95Ms: number | null; p99Ms: number | null };
 type HealthPhase = HealthPhaseSummary;
@@ -42,15 +45,19 @@ type DataAudit = { available: boolean; running: boolean; runId: string | null; s
 type Rank = { key: string; pageviews: number; visits: number };
 type OwnRank = { key: string; pageviews: number; visitors: number };
 type OwnTraffic = { available: boolean; pageviews: number; visits: number; visitors: number; series: SeriesPoint[]; pages: OwnRank[]; referrers: OwnRank[] };
-type Traffic = { engagement: VisitorEngagement | null; auth: AuthSummary | null; audience: AudienceSummary | null; available: boolean; reason?: string; sampled: boolean; pageviews: number; visits: number; series: SeriesPoint[]; domains: Rank[]; pages: Rank[]; referrers: Rank[]; countries: Rank[]; devices: Rank[]; browsers: Rank[] };
+type Traffic = { period: AdminPeriod; engagement: VisitorEngagement | null; auth: AuthSummary | null; audience: AudienceSummary | null; available: boolean; reason?: string; sampled: boolean; pageviews: number; visits: number; series: SeriesPoint[]; domains: Rank[]; pages: Rank[]; referrers: Rank[]; countries: Rank[]; devices: Rank[]; browsers: Rank[] };
 type Account = { aid: number; nickname: string | null; modes: string[]; requestCount: number; snapshotCount: number; lastRequestedAt: number; reportedAt?: number; reportedMode?: string; reportedModes?: string[]; outcomes: Record<string, number>; refreshCount: number; sources: string[]; moderation?: AccountModeration; risk?: AccountModeration["risk"]; reportCount?: number; confirmedBan?: boolean; review?: AccountModeration["review"]; canRestoreManualBan?: boolean };
 type Accounts = { available: boolean; accounts: Account[]; nextCursor: string | null };
 type SystemMetricPoint = { at: number; cpuPercent: number | null; memoryUsedBytes: number; memoryPercent: number; swapUsedBytes: number; swapPercent: number | null; diskUsedBytes: number; diskPercent: number; diskReadBytesPerSecond: number | null; diskWriteBytesPerSecond: number | null; networkRxBytesPerSecond: number | null; networkTxBytesPerSecond: number | null; load1: number; load5: number; load15: number; uptimeSeconds: number };
 type SystemMetricSnapshot = SystemMetricPoint & { memoryTotalBytes: number; swapTotalBytes: number; diskTotalBytes: number; diskAvailableBytes: number };
 type SystemMetrics = { available: boolean; configured: boolean; reason?: string; latest: SystemMetricSnapshot | null; points: SystemMetricPoint[]; sampleCount?: number; from?: number; to?: number };
 
-const tabs: Tab[] = ["overview", "showcase", "axis", "support", "traffic", "accounts", "suspicious", "achievements", "health", "monitoring"];
+const tabs: Tab[] = ["overview", "showcase", "axis", "support", "traffic", "archive", "accounts", "suspicious", "achievements", "health", "monitoring"];
 const periods: AdminPeriod[] = ["15m", "24h", "7d", "30d", "90d"];
+function detailedTab(tab: Tab) { return tab === "accounts" || tab === "health"; }
+function periodFor(tab: Tab, period: AdminPeriod): AdminPeriod {
+  return detailedTab(tab) && !hasEventDetails(period) ? "7d" : period;
+}
 const domains: AdminDomain[] = ["all", "tarkovstats.ru", "tarkovstats.online"];
 const EMPTY_METRICS: Metrics = { visits: 0, pageviews: 0, accountRequests: 0, newSuspicious: 0, severeRisk: 0, errors: 0 };
 
@@ -84,13 +91,14 @@ export default function AdminDashboard() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [tab, setTab] = useState<Tab>(() => validTab(searchParams.get("tab")));
-  const [period, setPeriod] = useState<AdminPeriod>(() => periods.includes(searchParams.get("period") as AdminPeriod) ? searchParams.get("period") as AdminPeriod : "7d");
+  const [period, setPeriod] = useState<AdminPeriod>(() => periodFor(tab, periods.includes(searchParams.get("period") as AdminPeriod) ? searchParams.get("period") as AdminPeriod : "7d"));
   const [domain, setDomain] = useState<AdminDomain>(() => domains.includes(searchParams.get("domain") as AdminDomain) ? searchParams.get("domain") as AdminDomain : "all");
   const [search, setSearch] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [mode, setMode] = useState("");
   const [sort, setSort] = useState<"last" | "requests" | "snapshots">("last");
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [months, setMonths] = useState<MonthlyArchive[] | null>(null);
   const [healthSummary, setHealthSummary] = useState<AdminReport | null>(null);
   const [reportRunning, setReportRunning] = useState(false);
   const [traffic, setTraffic] = useState<Traffic | null>(null);
@@ -123,7 +131,7 @@ export default function AdminDashboard() {
   const updateUrl = useCallback((nextTab: Tab, nextPeriod = period, nextDomain = domain) => {
     const params = new URLSearchParams();
     if (nextTab !== "overview") params.set("tab", nextTab);
-    if (nextPeriod !== "7d") params.set("period", nextPeriod);
+    if (nextTab !== "archive" && nextPeriod !== "7d") params.set("period", nextPeriod);
     if (nextDomain !== "all") params.set("domain", nextDomain);
     router.replace(`${pathname}${params.size ? `?${params}` : ""}`, { scroll: false });
   }, [domain, pathname, period, router]);
@@ -179,10 +187,14 @@ export default function AdminDashboard() {
         const nextAxis = await getJson<AxisLeagueResponse>("/api/admin/axis-league", { signal: request.signal });
         if (stale()) return;
         setAxis(nextAxis);
+      } else if (tab === "archive") {
+        const archive = await getJson<{ months: MonthlyArchive[] | null }>(`/api/admin/archive?domain=${encodeURIComponent(domain)}`, { signal: request.signal });
+        if (stale()) return;
+        setMonths(archive.months);
       } else if (tab === "traffic") {
         const nextTraffic = await getJson<Traffic>(`/api/admin/traffic?${params}`, { signal: request.signal });
         if (stale()) return;
-        setTraffic(nextTraffic);
+        setTraffic({ ...nextTraffic, period });
       } else if (tab === "monitoring") {
         const nextMetrics = await getJson<SystemMetrics>(`/api/admin/system-metrics?${params}`, { signal: request.signal });
         if (stale()) return;
@@ -236,7 +248,12 @@ export default function AdminDashboard() {
     return () => { current = false; };
   }, [domain, refreshKey]);
 
-  function chooseTab(value: Tab) { setTab(value); updateUrl(value); }
+  function chooseTab(value: Tab) {
+    const next = periodFor(value, period);
+    setPeriod(next);
+    setTab(value);
+    updateUrl(value, next);
+  }
   function choosePeriod(value: AdminPeriod) { setPeriod(value); updateUrl(tab, value, domain); }
   function chooseDomain(value: AdminDomain) { setDomain(value); updateUrl(tab, period, value); }
 
@@ -259,7 +276,7 @@ export default function AdminDashboard() {
       </div>
 
       {tab !== "showcase" && tab !== "support" && tab !== "axis" && tab !== "achievements" && <section className="admin-filters" aria-label={t("admin.filters") }>
-        <label><span>{t("admin.period")}</span><select value={period} onChange={(event) => choosePeriod(event.target.value as AdminPeriod)}>{periods.map((item) => <option key={item} value={item}>{t("admin.period." + item)}</option>)}</select></label>
+        {tab !== "archive" && <label><span>{t("admin.period")}</span><select value={period} onChange={(event) => choosePeriod(event.target.value as AdminPeriod)}>{periods.filter((item) => periodFor(tab, item) === item).map((item) => <option key={item} value={item}>{t("admin.period." + item)}</option>)}</select></label>}
         {tab !== "monitoring" && <label><span>{t("admin.domain")}</span><select value={domain} onChange={(event) => chooseDomain(event.target.value as AdminDomain)}>{domains.map((item) => <option key={item} value={item}>{item === "all" ? t("admin.domain.all") : item}</option>)}</select></label>}
         {(tab === "accounts" || tab === "suspicious") && <>
           <label className="admin-filter-search"><span>{t("admin.search")}</span><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("admin.searchPlaceholder")} /></label>
@@ -268,6 +285,8 @@ export default function AdminDashboard() {
         </>}
       </section>}
 
+      {detailedTab(tab) && <p className="admin-notice">{t("admin.archive.detailLimit")}</p>}
+      {tab === "suspicious" && <p className="admin-notice">{t("admin.archive.reports")}</p>}
       {error && <div className="admin-notice admin-notice--error" role="alert">{error} <button type="button" onClick={() => setRefreshKey((key) => key + 1)}>{t("admin.retry")}</button></div>}
       {refreshError && <div className="admin-notice admin-notice--error" role="alert">{refreshError} <button type="button" onClick={() => setRefreshKey((key) => key + 1)}>{t("admin.retry")}</button></div>}
       {resultMessage && <p className="admin-notice" role="status">{resultMessage}</p>}
@@ -287,6 +306,7 @@ export default function AdminDashboard() {
           onChange={({ notifications, goals }) => setSupport({ notifications, goals, available: true })}
         />
       )}
+      {!error && !loading && tab === "archive" && <AdminArchive months={months} lang={lang} t={t} />}
       {!error && !loading && tab === "traffic" && <TrafficPanel key={`${period}:${domain}`} traffic={traffic} lang={lang} t={t} />}
       {!error && !loading && (tab === "accounts" || tab === "suspicious") && <AccountsPanel data={accounts} suspicious={tab === "suspicious"} lang={lang} t={t} reload={load} onResult={setResultMessage} />}
       {!error && !loading && tab === "health" && <HealthPanel summary={healthSummary} lang={lang} t={t} audit={audit} auditBusy={auditBusy} auditError={auditError} onRunAudit={runAudit} />}
@@ -301,14 +321,16 @@ function AdminLoading() { return <div className="admin-metrics" aria-hidden>{Arr
 
 function Overview({ summary, lang, t }: { summary: Summary | null; lang: string; t: T }) {
   if (!summary) return <Empty t={t} />;
+  const details = hasEventDetails(summary.period);
   const metrics = summary.metrics ?? EMPTY_METRICS;
   const previous = summary.previous ?? EMPTY_METRICS;
   return <div className="admin-stack">
     {(!summary.traffic?.available || !summary.storageAvailable) && <div className="admin-notice">{t(!summary.traffic?.available ? "admin.warning.traffic" : "admin.warning.storage")}</div>}
     {summary.traffic?.sampled && <div className="admin-notice">{t("admin.warning.sampled")}</div>}
-    <div className="admin-metrics">{(["visits", "pageviews", "accountRequests", "newSuspicious", "severeRisk", "errors"] as MetricName[]).map((name) => <StatCard key={name} label={t("admin.metric." + name)} value={formatNumber(finite(metrics[name]))} benchmarkDiff={metricDiff(finite(metrics[name]), finite(previous[name]))} />)}</div>
+    {!details && <div className="admin-notice">{t("admin.archive.longPeriod")}</div>}
+    <div className="admin-metrics">{(["visits", "pageviews", "accountRequests", "newSuspicious", "severeRisk", "errors"] as MetricName[]).filter((name) => metrics[name] != null).map((name) => <StatCard key={name} label={t("admin.metric." + name)} value={formatNumber(finite(metrics[name]))} benchmarkDiff={metricDiff(finite(metrics[name]), finite(previous[name]))} />)}</div>
     <TrendChart series={summary.series ?? []} lang={lang} t={t} />
-    <OwnPanel own={summary.own} previous={summary.previousOwn} storageAvailable={summary.storageAvailable} lang={lang} t={t} />
+    {details && <OwnPanel own={summary.own} previous={summary.previousOwn} storageAvailable={summary.storageAvailable} lang={lang} t={t} />}
     {summary.auth && <GoogleAuthPanel auth={summary.auth} />}
     {summary.audience && <AdminAudienceCharts key={`${summary.period}:${summary.domain}`} audience={summary.audience} />}
   </div>;
@@ -425,7 +447,7 @@ function TrendChart({ series, lang, t, headingKey = "admin.chart.heading", descr
 function TrafficPanel({ traffic, lang, t }: { traffic: Traffic | null; lang: string; t: T }) {
   if (!traffic) return <Empty t={t} />;
   return <div className="admin-stack">
-    <VisitorEngagementPanel engagement={traffic.engagement} />
+    {hasEventDetails(traffic.period) ? <VisitorEngagementPanel engagement={traffic.engagement} /> : <div className="admin-notice">{t("admin.archive.longPeriod")}</div>}
     {traffic.auth && <GoogleAuthPanel auth={traffic.auth} />}
     {traffic.audience && <AdminAudienceCharts audience={traffic.audience} />}
     {!traffic.available ? <div className="admin-notice">{t("admin.warning.traffic")}</div> : <>
