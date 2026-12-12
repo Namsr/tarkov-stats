@@ -396,13 +396,50 @@ impl Window {
 
 fn selected_percent(db: &Connection, input: &Input, cutoff: i64) -> Result<Option<u32>, String> {
     let (table, index) = input.mode.source();
-    let (eligible, parameters) = eligibility(input, cutoff);
-    let range = range_clause(parameters.len() + 1);
-    let query = format!("SELECT 1 FROM {table} INDEXED BY {index} WHERE {eligible}{range}");
-    Ok(select_window(db, &query, parameters, |params, percent| {
-        append_range(params, input, percent)
-    })?
-    .percent())
+    let (eligible, mut sql_parameters) = eligibility(input, cutoff);
+    let widest = PERCENTAGES[PERCENTAGES.len() - 1];
+    let broad = range_clause(sql_parameters.len() + 1);
+    append_range(&mut sql_parameters, input, widest);
+    let mut cases = String::new();
+    for (class, percent) in PERCENTAGES
+        .into_iter()
+        .enumerate()
+        .take(PERCENTAGES.len() - 1)
+    {
+        let start = sql_parameters.len() + 1;
+        cases.push_str(&format!(
+            " WHEN hours >= ?{start} AND hours <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{} THEN {class}",
+            start + 1, start + 2, start + 3
+        ));
+        append_range(&mut sql_parameters, input, percent);
+    }
+    // Classify each eligible row by its smallest window. SQLite's CASE skips
+    // wider checks after a match. The narrow class wins as soon as it reaches
+    // the threshold; a sparse request still scans the widest window once.
+    let other = PERCENTAGES.len() - 1;
+    let sql = format!(
+        "SELECT CASE{cases} ELSE {other} END FROM {table} INDEXED BY {index} WHERE {eligible}{broad}"
+    );
+    let mut statement = db.prepare_cached(&sql).map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(sql_parameters))
+        .map_err(|error| error.to_string())?;
+    let mut counts = [0usize; PERCENTAGES.len()];
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let class: u8 = row.get(0).map_err(|error| error.to_string())?;
+        counts[usize::from(class)] += 1;
+        if counts[0] == TARGET {
+            return Ok(Some(PERCENTAGES[0]));
+        }
+    }
+    let mut accumulated = 0;
+    for (percent, count) in PERCENTAGES.into_iter().zip(counts) {
+        accumulated += count;
+        if accumulated >= TARGET {
+            return Ok(Some(percent));
+        }
+    }
+    Ok(None)
 }
 
 // Only the middle one or two values need to be ordered for a median.
