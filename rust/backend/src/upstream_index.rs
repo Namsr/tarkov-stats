@@ -18,18 +18,19 @@ use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
-const REGULAR_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const SPOOLED_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 
 struct Index {
     mode: &'static str,
+    cycle: Option<String>,
     table: String,
     next: String,
     previous: String,
     meta: String,
 }
 impl Index {
-    fn new(mode: &'static str) -> Self {
+    fn new(mode: &'static str, cycle: Option<String>) -> Self {
         let table = if mode == "regular" {
             "player_index".to_owned()
         } else {
@@ -40,6 +41,7 @@ impl Index {
             previous: format!("{table}_previous"),
             meta: format!("{table}_meta"),
             mode,
+            cycle,
             table,
         }
     }
@@ -51,6 +53,15 @@ impl Index {
         )
     }
     fn get(&self, db: &Connection, key: &str) -> Option<String> {
+        if let Some(cycle) = &self.cycle {
+            return db
+                .query_row(
+                    "SELECT value FROM seasonal_player_index_meta WHERE cycle_id=?1 AND key=?2",
+                    params![cycle, key],
+                    |r| r.get(0),
+                )
+                .ok();
+        }
         db.query_row(
             &format!("SELECT value FROM {} WHERE key=?1", self.meta),
             [key],
@@ -59,6 +70,21 @@ impl Index {
         .ok()
     }
     fn set(&self, db: &Connection, key: &str, value: Option<&str>) -> rusqlite::Result<()> {
+        if let Some(cycle) = &self.cycle {
+            if let Some(value) = value {
+                db.execute(
+                    "INSERT INTO seasonal_player_index_meta(cycle_id,key,value) VALUES (?1,?2,?3)
+                    ON CONFLICT(cycle_id,key) DO UPDATE SET value=excluded.value",
+                    params![cycle, key, value],
+                )?;
+            } else {
+                db.execute(
+                    "DELETE FROM seasonal_player_index_meta WHERE cycle_id=?1 AND key=?2",
+                    params![cycle, key],
+                )?;
+            }
+            return Ok(());
+        }
         if let Some(value) = value {
             db.execute(&format!("INSERT INTO {} (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",self.meta),params![key,value])?;
         } else {
@@ -77,6 +103,13 @@ impl Index {
         }
     }
     fn count(&self, db: &Connection, table: &str) -> rusqlite::Result<usize> {
+        if let Some(cycle) = &self.cycle {
+            return db.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE cycle_id=?1"),
+                [cycle],
+                |r| r.get::<_, i64>(0).map(|n| n as usize),
+            );
+        }
         if self.regular() {
             return db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
                 r.get::<_, i64>(0).map(|n| n as usize)
@@ -126,6 +159,7 @@ struct ReadRows<'a, 'b> {
     start: Instant,
     synced_at: i64,
     mode: &'a str,
+    cycle: Option<&'a str>,
     insert: Option<&'b mut Statement<'a>>,
 }
 #[derive(Clone, Copy)]
@@ -170,7 +204,13 @@ impl<'de> Visitor<'de> for ReadRows<'_, '_> {
                 if self.mode == "regular" {
                     insert.execute(params![aid as i64, name, lower, self.synced_at])
                 } else {
-                    insert.execute(params![self.mode, aid as i64, name, lower, self.synced_at])
+                    insert.execute(params![
+                        self.cycle.unwrap_or(self.mode),
+                        aid as i64,
+                        name,
+                        lower,
+                        self.synced_at
+                    ])
                 }
                 .map_err(M::Error::custom)?;
             }
@@ -241,13 +281,13 @@ struct Limit<R> {
 }
 impl<R: Read> Read for Limit<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let allowed = (REGULAR_MAX_BYTES + 1 - self.count).min(buf.len() as u64) as usize;
+        let allowed = (SPOOLED_MAX_BYTES + 1 - self.count).min(buf.len() as u64) as usize;
         let size = self.reader.read(&mut buf[..allowed])?;
         self.count += size as u64;
-        if self.count > REGULAR_MAX_BYTES {
+        if self.count > SPOOLED_MAX_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "decoded Regular index exceeds 512 MiB",
+                "decoded index exceeds 512 MiB",
             ));
         }
         // serde needs one token at a time; even a malformed giant nickname
@@ -258,7 +298,7 @@ impl<R: Read> Read for Limit<R> {
                 if self.token > 16 * 1024 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "Regular index string exceeds 16 KiB",
+                        "index string exceeds 16 KiB",
                     ));
                 }
                 if self.escaped {
@@ -356,6 +396,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
                 start: job.start,
                 synced_at: job.synced_at,
                 mode,
+                cycle: idx.cycle.as_deref(),
                 insert: None,
             },
         )?;
@@ -364,6 +405,9 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
             .unwrap_or_default();
         verify(old, counts.valid)?;
         return Ok(summary(&job, counts, counts.valid, dry));
+    }
+    if let Some(cycle) = &idx.cycle {
+        return publish_seasonal(idx, path, job, cycle);
     }
     let mut db = writer(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -395,6 +439,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
                 start: job.start,
                 synced_at: job.synced_at,
                 mode,
+                cycle: idx.cycle.as_deref(),
                 insert: Some(&mut stmt),
             },
         )?
@@ -431,10 +476,80 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
         "ALTER TABLE {staging} RENAME TO {table};
        CREATE INDEX idx_{table}_nickname_lower ON {table}({columns});"
     ))?;
+    write_metadata(idx, &tx, &job, counts, idx.count(&tx, table)?)?;
+    deadline(job.start)?;
+    tx.commit()?;
+    Ok(summary(&job, counts, inserted, false))
+}
+// Seasonal snapshots also contain archived cycles. Never rename an entire
+// directory here and never rewrite the progression schema.
+fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str) -> Result<Value> {
+    let mut db = writer(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for table in [&idx.table, &idx.next, &idx.previous] {
+        tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table} (cycle_id TEXT NOT NULL,aid INTEGER NOT NULL,
+            nickname TEXT NOT NULL,nickname_lower TEXT NOT NULL,synced_at INTEGER NOT NULL,PRIMARY KEY(cycle_id,aid));"))?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_seasonal_player_index_name ON seasonal_player_index(cycle_id,nickname_lower,aid);
+        CREATE INDEX IF NOT EXISTS idx_seasonal_player_index_previous_name ON seasonal_player_index_previous(cycle_id,nickname_lower,aid);
+        CREATE TABLE IF NOT EXISTS seasonal_player_index_meta(cycle_id TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(cycle_id,key));")?;
+    let old = idx.count(&tx, &idx.table)?;
+    tx.execute(
+        "DELETE FROM seasonal_player_index_next WHERE cycle_id=?1",
+        [cycle],
+    )?;
+    let mut stmt=tx.prepare("INSERT OR REPLACE INTO seasonal_player_index_next(cycle_id,aid,nickname,nickname_lower,synced_at) VALUES (?1,?2,?3,?4,?5)")?;
+    let counts = parse(
+        job.input,
+        ReadRows {
+            start: job.start,
+            synced_at: job.synced_at,
+            mode: idx.mode,
+            cycle: Some(cycle),
+            insert: Some(&mut stmt),
+        },
+    )?;
+    drop(stmt);
+    let inserted = idx.count(&tx, &idx.next)?;
+    verify(old, inserted)?;
+    tx.execute("INSERT OR IGNORE INTO seasonal_player_index_next (cycle_id,aid,nickname,nickname_lower,synced_at)
+      SELECT i.cycle_id,i.aid,i.nickname,i.nickname_lower,i.synced_at FROM seasonal_player_index i
+      WHERE i.cycle_id=?1 AND EXISTS(SELECT 1 FROM player_profiles p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",[cycle])?;
+    if old != 0 {
+        tx.execute(
+            "DELETE FROM seasonal_player_index_previous WHERE cycle_id=?1",
+            [cycle],
+        )?;
+        tx.execute("INSERT INTO seasonal_player_index_previous (cycle_id,aid,nickname,nickname_lower,synced_at) SELECT cycle_id,aid,nickname,nickname_lower,synced_at FROM seasonal_player_index WHERE cycle_id=?1",[cycle])?;
+    }
+    tx.execute(
+        "DELETE FROM seasonal_player_index WHERE cycle_id=?1",
+        [cycle],
+    )?;
+    tx.execute("INSERT INTO seasonal_player_index (cycle_id,aid,nickname,nickname_lower,synced_at) SELECT cycle_id,aid,nickname,nickname_lower,synced_at FROM seasonal_player_index_next WHERE cycle_id=?1",[cycle])?;
+    tx.execute(
+        "DELETE FROM seasonal_player_index_next WHERE cycle_id=?1",
+        [cycle],
+    )?;
+    write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
+    deadline(job.start)?;
+    tx.commit()?;
+    let mut report = summary(&job, counts, inserted, false);
+    report["cycleId"] = json!(cycle);
+    Ok(report)
+}
+
+fn write_metadata(
+    idx: &Index,
+    tx: &Connection,
+    job: &Publication<'_>,
+    counts: Counts,
+    final_rows: usize,
+) -> Result<()> {
     for (key, value) in [
         ("synced_at", job.synced_at.to_string()),
         ("source_url", job.source.to_string()),
-        ("row_count", idx.count(&tx, table)?.to_string()),
+        ("row_count", final_rows.to_string()),
         ("source_rows", counts.source.to_string()),
         ("skipped", counts.skipped.to_string()),
         ("bytes", counts.bytes.to_string()),
@@ -442,14 +557,13 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
         ("last_poll_at", crate::now_ms().to_string()),
         ("last_status", "updated".to_owned()),
     ] {
-        idx.set(&tx, key, Some(&value))?;
+        idx.set(tx, key, Some(&value))?;
     }
-    idx.set(&tx, "etag", job.etag)?;
-    idx.set(&tx, "last_modified", job.last_modified)?;
-    deadline(job.start)?;
-    tx.commit()?;
-    Ok(summary(&job, counts, inserted, false))
+    idx.set(tx, "etag", job.etag)?;
+    idx.set(tx, "last_modified", job.last_modified)?;
+    Ok(())
 }
+
 fn summary(job: &Publication<'_>, counts: Counts, inserted: usize, dry: bool) -> Value {
     json!({"sourceRows":counts.source,"inserted":inserted,"skipped":counts.skipped,"bytes":counts.bytes,
      "unchanged":false,"dryRun":dry,"url":job.source.as_str(),"durationMs":job.start.elapsed().as_millis()})
@@ -458,37 +572,93 @@ fn summary(job: &Publication<'_>, counts: Counts, inserted: usize, dry: bool) ->
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
     let Some(mode) = args.first() else {
-        return Err("usage: sync-nickname-index regular|pve|arena [--force] [--dry-run]".into());
+        return Err(
+            "usage: sync-nickname-index regular|pve|arena|seasonal [--force] [--dry-run]".into(),
+        );
     };
     let mode = match mode.as_str() {
         "regular" => "regular",
         "pve" => "pve",
         "arena" => "arena",
+        "seasonal" => "seasonal",
         _ => return Err("invalid nickname index mode".into()),
     };
-    if args[1..]
-        .iter()
-        .any(|a| !matches!(a.as_str(), "--force" | "--dry-run"))
-    {
-        return Err("unknown nickname index option".into());
+    let mut dry = false;
+    let mut force = false;
+    let mut fixture = None;
+    let mut flags = args[1..].iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--dry-run" => dry = true,
+            "--force" => force = true,
+            "--url" if mode == "seasonal" && fixture.is_none() => {
+                let raw = flags
+                    .next()
+                    .ok_or("--url requires a loopback fixture URL")?;
+                let url = Url::parse(raw)?;
+                if url.scheme() != "http"
+                    || !url
+                        .host_str()
+                        .is_some_and(|s| matches!(s, "127.0.0.1" | "[::1]"))
+                    || !validate_origin(&url)
+                {
+                    return Err("--url is restricted to local Seasonal fixtures".into());
+                }
+                fixture = Some(url);
+            }
+            _ => return Err("unknown nickname index option".into()),
+        }
     }
-    let dry = args[1..].iter().any(|a| a == "--dry-run");
-    let force = args[1..].iter().any(|a| a == "--force");
-    let path = env::var_os("SQLITE_PATH")
-        .filter(|p| !p.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/data/players.db".into());
-    let (key, upstream) = match mode {
-        "regular" => ("PLAYER_INDEX_URL", "profile"),
-        "pve" => ("PVE_PLAYER_INDEX_URL", "pve"),
-        _ => ("ARENA_PLAYER_INDEX_URL", "arena"),
+    let (path, url, cycle) = if mode == "seasonal" {
+        let mut values = env::vars().collect::<std::collections::HashMap<_, _>>();
+        if values.get("SEASONAL_COLLECTION_SOURCE").map(String::as_str) != Some("json_feed") {
+            return Err("Seasonal JSON feed is not collector-ready".into());
+        }
+        // Public rollout and collector admission deliberately differ. The
+        // collector may warm a valid feed before any public route is enabled.
+        values.insert("SEASONAL_ENABLED".to_owned(), "true".to_owned());
+        let collector = config::Config::from_map(&values);
+        let cycle = collector
+            .cycle
+            .as_deref()
+            .filter(|id| collector.ready(id, crate::now_ms()))
+            .ok_or("Seasonal JSON feed is not collector-ready")?
+            .to_owned();
+        let db_path = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
+            .iter()
+            .find_map(|name| env::var_os(name).filter(|p| !p.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data/progression.db"));
+        let initialized = open_reader(&db_path).is_some_and(|db| {
+            db.prepare("SELECT aid,mode,cycle_id FROM player_profiles LIMIT 0")
+                .is_ok()
+        });
+        if !initialized && !dry {
+            return Err("Seasonal progression storage must already be initialized".into());
+        }
+        let source = values
+            .get("SEASONAL_PROFILE_INDEX_URL")
+            .ok_or("Seasonal index URL is missing")?;
+        let url = fixture.unwrap_or(Url::parse(source)?);
+        (db_path, url, Some(cycle))
+    } else {
+        let path = env::var_os("SQLITE_PATH")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data/players.db"));
+        let (key, upstream) = match mode {
+            "regular" => ("PLAYER_INDEX_URL", "profile"),
+            "pve" => ("PVE_PLAYER_INDEX_URL", "pve"),
+            _ => ("ARENA_PLAYER_INDEX_URL", "arena"),
+        };
+        let url = Url::parse(
+            &env::var(key)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("https://players.tarkov.dev/{upstream}/index.json")),
+        )?;
+        (path, url, None)
     };
-    let url = Url::parse(
-        &env::var(key)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("https://players.tarkov.dev/{upstream}/index.json")),
-    )?;
     if !validate_origin(&url) {
         return Err("expected HTTPS nickname source (or local HTTP fixture)".into());
     }
@@ -508,9 +678,21 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
         }))
         .build()?;
-    let idx = Index::new(mode);
+    let idx = Index::new(mode, cycle);
+    let mut request_url = url.clone();
+    if idx.cycle.is_some() {
+        let pairs = url
+            .query_pairs()
+            .filter(|(k, _)| k != "v")
+            .collect::<Vec<_>>();
+        request_url
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs)
+            .append_pair("v", &(crate::now_ms() / (15 * 60_000)).to_string());
+    }
     let mut request = client
-        .get(url.clone())
+        .get(request_url)
         .header(header::ACCEPT, "application/json")
         .header(header::ACCEPT_ENCODING, "identity");
     let mut conditional = false;
@@ -567,14 +749,14 @@ pub async fn run(args: &[String]) -> Result<Value> {
     if !matches!(wire_encoding, "identity" | "gzip") {
         return Err("unsupported index content encoding".into());
     }
-    let input = if idx.regular() {
+    let input = if idx.regular() || idx.cycle.is_some() {
         let mut spool = Spool::create(&path)?;
-        let file = spool.file.as_mut().expect("open regular index spool");
+        let file = spool.file.as_mut().expect("open index spool");
         let mut size = 0u64;
         while let Some(chunk) = response.chunk().await? {
             size = size.saturating_add(chunk.len() as u64);
-            if size > REGULAR_MAX_BYTES {
-                return Err("Regular index download exceeds 512 MiB".into());
+            if size > SPOOLED_MAX_BYTES {
+                return Err("index download exceeds 512 MiB".into());
             }
             deadline(start)?;
             file.write_all(&chunk)?;

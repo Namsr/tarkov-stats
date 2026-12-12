@@ -158,7 +158,15 @@ and publishes that mode's player nickname directory without Node. It uses
 existing SQLite tables. Only the selected index is replaced. The existing
 systemd schedule has not switched; do not run both writers concurrently.
 
-Regular uses a temporary spool in `SQLITE_TMPDIR` or beside the database.
+Regular and Seasonal use a temporary spool in `SQLITE_TMPDIR` or beside the database.
 Allow space for up to 512 MiB of download and the usual SQLite rotation/WAL.
 Network I/O finishes before the SQLite writer lock is acquired; an interrupted
 or rejected download does not replace the live index.
+
+Use `tarkov-backend sync-nickname-index seasonal [--force] [--dry-run]` for
+a collector-ready Seasonal JSON feed (confirmed contract and active collection
+window). It uses the initialized progression database (`PROGRESSION_SQLITE_PATH`
+or `PROGRESSION_DB_PATH`), not `SQLITE_PATH`. This replaces just the configured
+cycle's active index and its previous snapshot; archives and captured profiles
+are preserved. This command does not download individual player profiles or
+change when collection runs.

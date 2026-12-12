@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
@@ -152,5 +153,118 @@ test("Seasonal index streams atomically, persists validators and preserves a non
   } finally {
     await new Promise((resolve) => server.close(resolve));
     try { await rm(directory, { recursive: true, force: true }); } catch { /* SQLite keeps the adapter open. */ }
+  }
+});
+
+test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and admission", async () => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = await mkdtemp(join(tmpdir(), "rust-seasonal-index-"));
+  const oldDb = join(directory, "node.db");
+  const rustDb = join(directory, "rust.db");
+  const absentDb = join(directory, "uninitialized.db");
+  const queries = [];
+  let body = '{"11":"Alpha","12":"Beta","13":"Gamma","14":"Delta","not-a-player":"Ignored"}';
+  let etag = '"first"';
+  const server = createServer((request, response) => {
+    queries.push({ url: new URL(request.url, "http://localhost"), etag: request.headers["if-none-match"] });
+    if (request.headers["if-none-match"] === etag) return response.writeHead(304).end();
+    response.setHeader("etag", etag);
+    response.setHeader("content-encoding", "gzip");
+    response.end(gzipSync(body));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + server.address().port + "/index.json?fixture=1";
+  async function run(dbPath, flags = [], overrides = {}) {
+    const { stdout } = await execFileAsync(rustBackendBinary(),
+      ["sync-nickname-index", "seasonal", "--url", url, ...flags], { env: {
+        ...process.env, ...seasonalEnv, PROGRESSION_SQLITE_PATH: dbPath,
+        SEASONAL_ENABLED: "false", SEASONAL_ENDS_AT: "", ...overrides,
+      } });
+    return JSON.parse(stdout);
+  }
+  function snapshot(path, includeTimes = false) {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return [
+        ...["seasonal_player_index", "seasonal_player_index_previous", "seasonal_player_index_next"].map((table) =>
+          db.prepare("SELECT " + (includeTimes ? "*" : "cycle_id,aid,nickname,nickname_lower") +
+            " FROM " + table + " ORDER BY cycle_id,aid").all()),
+        db.prepare("SELECT * FROM seasonal_player_index_meta " +
+          (includeTimes ? "" : "WHERE key NOT IN ('synced_at', 'last_poll_at', 'duration_ms') ") +
+          "ORDER BY cycle_id,key").all(),
+      ];
+    } finally { db.close(); }
+  }
+  try {
+    await assert.rejects(run(absentDb), /must already be initialized/);
+    const { stat } = await import("node:fs/promises");
+    await assert.rejects(stat(absentDb), { code: "ENOENT" });
+    for (const overrides of [
+      { SEASONAL_UPSTREAM_FIXTURE_CONFIRMED: "false" },
+      { SEASONAL_COLLECTION_SOURCE: "operator" },
+      { SEASONAL_ENDS_AT: "2026-03-01T00:00:00Z" },
+    ]) {
+      await assert.rejects(run(absentDb, ["--dry-run"], overrides), /not collector-ready/);
+    }
+    assert.equal(queries.length, 0);
+    assert.equal((await run(absentDb, ["--dry-run"])).sourceRows, 5);
+    await assert.rejects(stat(absentDb), { code: "ENOENT" });
+    const create = new DatabaseSync(rustDb);
+    create.exec("CREATE TABLE player_profiles (mode TEXT, cycle_id TEXT, aid INTEGER)");
+    create.close();
+
+    await launch(oldDb, url);
+    const first = await run(rustDb);
+    assert.equal(first.inserted, 4);
+    assert.equal(first.skipped, 1);
+    assert.deepEqual(snapshot(rustDb), snapshot(oldDb));
+    assert.ok(queries.every(({ url: target }) =>
+      target.searchParams.get("fixture") === "1" && /^[0-9]+$/.test(target.searchParams.get("v"))));
+
+    for (const path of [oldDb, rustDb]) {
+      const db = new DatabaseSync(path);
+      for (const table of ["seasonal_player_index", "seasonal_player_index_previous", "seasonal_player_index_next"]) {
+        db.prepare("INSERT INTO " + table + " VALUES ('archive',11,'Archive','archive',123)").run();
+      }
+      db.prepare("INSERT INTO seasonal_player_index_meta VALUES ('archive','etag','old-validator')").run();
+      db.prepare("INSERT INTO seasonal_player_index_previous VALUES (?,11,'Reserve','reserve',122)").run(cycleId);
+      if (path === oldDb) {
+        db.prepare("INSERT INTO player_profiles " +
+          "(mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,experience,pmc_raids," +
+          "scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at) " +
+          "VALUES ('seasonal',?,11,'Alpha',1,1,1,1,1,1,1,1,1,1,1)").run(cycleId);
+      } else {
+        db.prepare("INSERT INTO player_profiles VALUES ('seasonal',?,11)").run(cycleId);
+      }
+      db.close();
+    }
+
+    assert.equal((await run(rustDb)).unchanged, true);
+    assert.equal(queries.at(-1).etag, etag);
+    await launch(oldDb, url);
+    assert.deepEqual(snapshot(rustDb), snapshot(oldDb));
+    const saved = snapshot(rustDb, true);
+    etag = '"second"';
+    body = '{"15":"Partial"}';
+    await assert.rejects(run(rustDb, ["--force"]), /appears truncated/);
+    body = '{"15":"Broken","16":';
+    await assert.rejects(run(rustDb, ["--force"]));
+    assert.deepEqual(snapshot(rustDb, true), saved);
+
+    body = '{"15":"Replacement","16":"Next"}';
+    await launch(oldDb, url, "--force");
+    assert.equal((await run(rustDb, ["--force"])).inserted, 2);
+    const after = snapshot(rustDb);
+    assert.deepEqual(after, snapshot(oldDb));
+    assert.deepEqual(after[0].filter((row) => row.cycle_id === cycleId).map((row) => row.aid), [11, 15, 16]);
+    const afterWithTimes = snapshot(rustDb, true);
+    for (let i = 0; i < 4; i++) {
+      assert.deepEqual(afterWithTimes[i].filter((row) => row.cycle_id === "archive"),
+        saved[i].filter((row) => row.cycle_id === "archive"));
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
   }
 });
