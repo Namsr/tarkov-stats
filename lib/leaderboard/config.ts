@@ -2,6 +2,7 @@ import type { ArenaModeKey } from "@/types/arena";
 import type { ArenaLeaderboardPeriod, LeaderboardMode, LeaderboardPrimaryMetric } from "@/types/leaderboard";
 import { loadSeasonalCycleConfig } from "../seasonal/config.ts";
 
+export const LEADERBOARD_NATIVE_SCORE_VERSION = 1;
 export const LEADERBOARD_ACTIVITY_CUTOFF_MS = Date.parse("2025-11-15T00:00:00+03:00");
 export const ARENA_PVE_SCAN_CUTOFF_MS = Date.parse("2026-12-10T15:00:00+03:00");
 export const ARENA_LEADERBOARD_MODES: readonly ArenaModeKey[] = [

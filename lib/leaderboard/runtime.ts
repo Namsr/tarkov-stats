@@ -1,7 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- node:sqlite is loaded dynamically because the project's Node types predate it. */
 import type { LeaderboardSort } from "@/types/leaderboard";
-import { ARENA_LEADERBOARD_MODES, leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
+import { ARENA_LEADERBOARD_MODES, LEADERBOARD_NATIVE_SCORE_VERSION, leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
 import { materializeCandidate, type MaterializedCandidate } from "./materialize.ts";
+import { nativeLeaderboardScore } from "./native-score.ts";
 import { leaderboardPublicationsEnabled, openLeaderboardDatabase } from "./publication.ts";
 import { createLeaderboardReader } from "./service.ts";
 import { leaderboardSourceRows } from "./source.ts";
@@ -65,9 +66,20 @@ export async function prepareLeaderboardCandidate(
     return { generation: snap.generation, generatedAt: snap.generatedAt, candidate: null };
   }
   const source = await openSourceDatabase(config);
-  const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
-  return { generation: snap.generation, generatedAt: snap.generatedAt,
-    candidate: next.done ? null : materializeCandidate(next.value, { config, formula: snap.params.formula ?? null }) };
+  // Close the SQLite iterator after one row to release the cached connection's read snapshot.
+  const [row] = leaderboardSourceRows(source, config, aid);
+  const publication = { generation: snap.generation, generatedAt: snap.generatedAt };
+  if (!row) return { ...publication, candidate: null };
+  const formula = snap.params.formula ?? null;
+  if (snap.params.backend === "rust") {
+    if (reader.publishedSourceMatches(config, snap, row)) return { ...publication, candidate: null };
+    if (snap.params.nativeScoreVersion !== LEADERBOARD_NATIVE_SCORE_VERSION) {
+      throw new Error("Rust leaderboard publication needs a scorer-version rebuild");
+    }
+    const score = await nativeLeaderboardScore(row, config, formula);
+    return { ...publication, candidate: materializeCandidate(row, { config, formula }, score) };
+  }
+  return { ...publication, candidate: materializeCandidate(row, { config, formula }) };
 }
 
 export function parseLeaderboardRequest(searchParams: URLSearchParams): {

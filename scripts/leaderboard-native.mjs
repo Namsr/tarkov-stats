@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { LEADERBOARD_NATIVE_SCORE_VERSION } from "../lib/leaderboard/config.ts";
 import { materializeCandidate } from "../lib/leaderboard/materialize.ts";
 
 const binary = fileURLToPath(new URL(
@@ -33,6 +34,19 @@ export function usesNativeLeaderboard(config) {
   return selector != null && supportsPrimary(config) && process.env[selector] === "rust";
 }
 
+let verifiedBinary;
+export function verifyNativeLeaderboardBinary() {
+  const executable = process.env.LEADERBOARD_RUST_BIN || binary;
+  if (verifiedBinary !== executable) {
+    const result = spawnSync(executable, ["--score-version"], { encoding: "utf8", timeout: 3000, maxBuffer: 1024 });
+    if (result.error || result.status !== 0 || result.stdout.trim() !== String(LEADERBOARD_NATIVE_SCORE_VERSION)) {
+      throw new Error("Rust leaderboard batch failed: unsupported scorer version", { cause: result.error });
+    }
+    verifiedBinary = executable;
+  }
+  return executable;
+}
+
 /** Keeps the source snapshot and SQLite publication in the caller. */
 export function nativeCandidates(rows, context, assignRanks) {
   const { config, formula } = context;
@@ -54,7 +68,7 @@ export function nativeCandidates(rows, context, assignRanks) {
     if (arena) { write(row.currentArp); write(row.bestArp); }
   }
   const stride = 8 + 4 * sorts.length;
-  const result = spawnSync(process.env.LEADERBOARD_RUST_BIN || binary, [], {
+  const result = spawnSync(verifyNativeLeaderboardBinary(), [], {
     input, maxBuffer: rows.length * stride + 64 * 1024, timeout: 120_000,
   });
   if (result.error || result.status !== 0 || result.stdout?.length !== rows.length * stride) {
