@@ -528,6 +528,17 @@ export function initializeSeasonalLeaderboardChangeJournal(db: SqliteDatabase): 
   return { created: !existed };
 }
 
+// Optional covering index for the Rust cohort reader. The collector builds it
+// outside the request path. Keep the smaller comparison index for other modes
+// and window probes, and allow existing databases to serve reads without DDL.
+export function ensureSeasonalCohortIndex(db: SqliteDatabase): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_player_profiles_seasonal_metrics
+  ON player_profiles(mode, cycle_id, confirmed_banned, lifetime_pvp_hours, pmc_raids, aid,
+    profile_updated_at, deaths, total_kills, pmc_deaths, killed_pmc, total_raids,
+    pvp_stats_version, pmc_killed_pmc, pmc_survived, longest_win_streak, level)
+  WHERE mode='seasonal' AND confirmed_banned=0 AND lifetime_pvp_hours>0 AND pmc_raids>0;`);
+}
+
 export function initializeSeasonalSchema(db: SqliteDatabase): { created: boolean } {
   // Opening a foreground store sets a short wait. Reusing the schema must not
   // turn that wait back into a 30-second synchronous pause of the HTTP process.
