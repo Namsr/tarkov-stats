@@ -264,3 +264,10 @@ direct profile capture, and the existing SQLite coverage/deferred summary.
 The queue feed and profile requests share a deadline. Unlike the PvE variant,
 Regular has no baseline import from its current player rows: the first history
 snapshot comes from the source profile. Deployment and schedules are unchanged.
+
+**parse-arena-profile < profile.json** parses public Arena profile objects
+without Node. The output separates the complete legacy/public stats envelope
+from its raw Arena counter groups (stored under a TypeScript symbol in the old
+parser). Includes the current named modes, sparse-overall rules and exact
+zero-versus-missing behavior. This is a bounded parser only, with no network
+requests, database writes, or routing changes.

@@ -1,6 +1,7 @@
 pub mod achievements;
 pub mod arena;
 mod arena_cohort;
+mod arena_wire;
 mod axis_stats;
 mod cache;
 mod compute;
@@ -52,6 +53,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-arena-profile")) {
+        std::process::exit(arena_wire::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-regular-profiles")) {
         std::process::exit(pve_collector::run_regular());
     }

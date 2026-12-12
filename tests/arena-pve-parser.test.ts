@@ -450,3 +450,58 @@ test("native XP reference is identical to the existing fallback and validates ne
   assert.equal(run("--from-stdin","bad upstream JSON").status,1);
   assert.equal(run("--other").status,2);
 });
+
+test("native Arena raw parser preserves whole public and legacy DTOs plus per-mode raw groups", async () => {
+  const { existsSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { ARENA_RAW_COUNTERS } = await import("../types/arena.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test Arena raw profiles");
+  const modes=["UnrankedTeamFight","UnrankedLastHero","UnrankedCheckPoint","UnrankedBlastGang","UnrankedShootOutDuo"];
+  const complete=(n=1)=>({
+    GamesCount:n,ArenaWins:n,ArenaLoses:0,Kills:n*5,Deaths:n*3,Assists:n,Headshots:n*2,
+    DamageDealt:n*15+.75,RoundMvpCount:n,MatchMvpCount:n,MaxKillsWithoutDeaths:3,
+    LongestWinStreak:2,LongestLoseStreak:1,KillsWithoutDeaths:1,LoseStreak:0,WinStreak:1,BestArp:1234,
+  });
+  const fixtures=[
+    {aid:1,updated:"1720000000",nickname:"Legacy",stat:{arenaOverAllCounters:{}}},
+    {aid:2,updated:1720000000000,info:{nickname:"Unknown time",side:"Usec"},stat:{totalInGameTime:-1,
+      arenaOverAllCounters:{UnrankedLastHero:{Counters:{Items:[{Key:["Kills"],Value:4},{Key:"Deaths",Value:0},{Key:"Kills",Value:99}]}}}}},
+    {aid:3,updated:1720000000000,info:{nickname:"Sparse overall",side:"Usec",experience:1600},stat:{totalInGameTime:1,
+      arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:1}},
+        UnrankedTeamFight:{Counters:complete(5)},UnrankedLastHero:{Counters:complete(3)}}}},
+    {aid:4,info:{nickname:"Bad values"},stat:{totalInGameTime:"42",arenaOverAllCounters:{UnrankedTeamFight:{
+      Counters:{GamesCount:3,ArenaWins:2,ArenaLoses:"0",Kills:3.3,DamageDealt:17.5,Deaths:-1,LongestWinStreak:Number.MAX_SAFE_INTEGER+1}}}}},
+    {aid:5,info:{nickname:"No played modes"},stat:{totalInGameTime:0,arenaOverAllCounters:{
+      UnrankedTeamFight:{Counters:{DamageDealt:0}}, UnrankedOverall:{Counters:{BestArp:0}}}}},
+  ];
+  for (let seed=1;seed<=45;seed++) {
+    const groups={};
+    for (const [i,key] of modes.entries()) {
+      if ((seed+i)%8===0) continue;
+      const stats=complete(1+(seed+i)%7);
+      if ((seed+i)%4===0) delete stats.ArenaLoses;
+      if ((seed+i)%5===0) stats.Headshots=stats.Kills+1;
+      if ((seed+i)%9===0) stats.GamesCount=-1;
+      const items=Object.entries(stats).map(([key,value],item)=>({Key:item%2?[key]:key,Value:value}));
+      groups[key]={Counters:i%3===0?stats:i%3===1?items:{Items:items}};
+    }
+    if (seed%2===0) groups.UnrankedOverall={Counters:seed%4===0?complete(seed):{GamesCount:seed,Kills:seed+1,BestArp:2000}};
+    fixtures.push({aid:20+seed,updated:1720000000000+seed,info:{nickname:"Arena "+seed,side:"Bear",prestigeLevel:1,
+      experience:seed*230,registrationDate:1600000000,lastActiveDate:1700000000},
+      stat:{totalInGameTime:seed*379,arenaOverAllCounters:groups}});
+  }
+  for(const sample of fixtures) {
+    const actual=spawnSync(binary,["parse-arena-profile"],{input:JSON.stringify(sample),encoding:"utf8",env:{...process.env,PATH:""},timeout:8000});
+    assert.equal(actual.status,0,actual.stderr);
+    const ts=parseArenaProfileStats(sample);
+    const observed=JSON.parse(actual.stdout);
+    assert.deepEqual(observed.stats,JSON.parse(JSON.stringify(ts)),"Arena DTO "+sample.aid);
+    assert.deepEqual(observed.rawCounters,ts.arenaProfile[ARENA_RAW_COUNTERS],"Arena raw groups "+sample.aid);
+  }
+  const rejected=spawnSync(binary,["parse-arena-profile"],{input:"[]",encoding:"utf8",env:{...process.env,PATH:""},timeout:8000});
+  assert.equal(rejected.status,1);
+  assert.equal(rejected.stdout,"");
+  assert.match(rejected.stderr,/Arena profile must be an object/);
+});
