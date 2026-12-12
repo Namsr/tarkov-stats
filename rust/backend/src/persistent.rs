@@ -83,7 +83,7 @@ fn period(raw: Option<&str>) -> Option<&str> {
         _ => None,
     }
 }
-fn range(raw: Option<&str>) -> Result<Option<f64>, &'static str> {
+pub(crate) fn range(raw: Option<&str>) -> Result<Option<f64>, &'static str> {
     raw.filter(|value| !value.is_empty())
         .map(|value| {
             arena::number(value)
@@ -515,7 +515,7 @@ pub(crate) fn publication_headers(publication: &Publication) -> HeaderMap {
     }
     headers
 }
-pub(crate) fn statistics_headers(stale: bool, generated_at: f64, average: bool) -> HeaderMap {
+pub(crate) fn statistics_cache_headers(stale: bool, generated_at: f64) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
     headers.insert(
@@ -526,12 +526,16 @@ pub(crate) fn statistics_headers(stale: bool, generated_at: f64, average: bool) 
         "x-statistics-generated-at",
         HeaderValue::from_str(&arena::number_key(generated_at)).unwrap(),
     );
+    if stale {
+        headers.insert("retry-after", HeaderValue::from_static("5"));
+    }
+    headers
+}
+pub(crate) fn statistics_headers(stale: bool, generated_at: f64, average: bool) -> HeaderMap {
+    let mut headers = statistics_cache_headers(stale, generated_at);
     headers.insert("x-average-source", HeaderValue::from_static("dynamic"));
     if average {
         headers.insert("x-average-cache", HeaderValue::from_static("next-data"));
-    }
-    if stale {
-        headers.insert("retry-after", HeaderValue::from_static("5"));
     }
     headers
 }
@@ -729,60 +733,73 @@ impl PersistentService {
         response
     }
     pub(crate) fn record(&self, response: &PersistentResponse, headers: &HeaderMap, elapsed: u64) {
-        let stage = match response.outcome {
-            "success" => None,
-            "invalid" => Some("request"),
-            "rate_limited" => Some("rate_limit"),
-            "unavailable" => Some("dependency"),
-            _ => Some("application"),
-        };
-        let mut event = json!({"event":"request_timing_v1","entry":"api","at":crate::now_ms(),"pid":std::process::id(),"operation":"average","outcome":response.outcome,"status":response.status.as_u16(),"total_ms":elapsed});
-        if let Some(mode) = &response.mode {
-            event["mode"] = json!(mode);
-        }
-        if elapsed >= 1000 {
-            event["slow"] = json!(true);
-        }
-        for (key, value) in [
-            ("source", response.source),
-            ("cache", response.cache),
-            (
-                "storage",
-                (response.outcome == "success").then_some("sqlite"),
-            ),
-            ("failure_stage", stage),
-        ] {
-            if let Some(value) = value {
-                event[key] = json!(value);
-            }
-        }
-        if let Some(value) = response.averages_ms {
-            event["averages_ms"] = json!(value);
-        }
-        if let Some((queue, worker)) = response.phases {
-            event["queue_ms"] = json!(queue);
-            event["worker_ms"] = json!(worker);
-        }
-        if stage.is_some() {
-            event["error_code"] = json!(format!(
-                "average_{}_{}",
-                response.outcome,
-                response.status.as_u16()
-            ));
-        }
-        if let Some(host) = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get("host"))
-            .and_then(|value| value.to_str().ok())
-            .and_then(arena::normalized_host)
-        {
-            event["host"] = json!(host);
-        }
-        if elapsed >= 1000 || arena::sampled() {
-            crate::log_json(&event);
-        }
-        self.storage.event(event);
+        record_event(&self.storage, "average", response, headers, elapsed);
     }
+}
+pub(crate) fn record_event(
+    storage: &Storage,
+    operation: &str,
+    response: &PersistentResponse,
+    headers: &HeaderMap,
+    elapsed: u64,
+) {
+    let stage = match response.outcome {
+        "success" => None,
+        "invalid" => Some("request"),
+        "rate_limited" => Some("rate_limit"),
+        "unavailable" => Some("dependency"),
+        _ => Some("application"),
+    };
+    let mut event = json!({"event":"request_timing_v1","entry":"api","at":crate::now_ms(),"pid":std::process::id(),"operation":operation,"outcome":response.outcome,"status":response.status.as_u16(),"total_ms":elapsed});
+    if let Some(mode) = &response.mode {
+        event["mode"] = json!(mode);
+    }
+    if elapsed >= 1000 {
+        event["slow"] = json!(true);
+    }
+    for (key, value) in [
+        ("source", response.source),
+        ("cache", response.cache),
+        (
+            "storage",
+            (response.outcome == "success").then_some("sqlite"),
+        ),
+        ("failure_stage", stage),
+    ] {
+        if let Some(value) = value {
+            event[key] = json!(value);
+        }
+    }
+    if let Some(value) = response.averages_ms {
+        event[if operation == "baseline" {
+            "baseline_ms"
+        } else {
+            "averages_ms"
+        }] = json!(value);
+    }
+    if let Some((queue, worker)) = response.phases {
+        event["queue_ms"] = json!(queue);
+        event["worker_ms"] = json!(worker);
+    }
+    if stage.is_some() {
+        event["error_code"] = json!(format!(
+            "{operation}_{}_{}",
+            response.outcome,
+            response.status.as_u16()
+        ));
+    }
+    if let Some(host) = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(arena::normalized_host)
+    {
+        event["host"] = json!(host);
+    }
+    if elapsed >= 1000 || arena::sampled() {
+        crate::log_json(&event);
+    }
+    storage.event(event);
 }
 pub async fn average_get(
     State(service): State<PersistentService>,

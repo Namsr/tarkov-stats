@@ -2,6 +2,7 @@ pub mod achievements;
 pub mod arena;
 mod arena_cohort;
 mod axis_stats;
+mod baseline;
 mod cache;
 mod compute;
 mod config;
@@ -174,6 +175,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements),
     );
+    let app = if ui_selector("BASELINE_API_UPSTREAM")? {
+        app.merge(baseline::router(cache.clone(), state.storage.clone()))
+    } else {
+        app
+    };
     let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
         app.merge(arena_cohort::router(state))
     } else {

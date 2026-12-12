@@ -61,6 +61,7 @@ pub fn valid_lookup(value: &Value, input: &Value) -> bool {
 }
 #[derive(Clone, Copy)]
 pub enum Kind {
+    Baseline,
     Seasonal,
     SeasonalAverage,
     SeasonalMetrics,
@@ -74,6 +75,7 @@ pub enum Kind {
 impl Kind {
     pub fn from_job(job: &Value) -> Option<Self> {
         match job.get("kind")?.as_str()? {
+            "baseline" => Some(Self::Baseline),
             "seasonal" => Some(Self::Seasonal),
             "seasonal_average" => Some(Self::SeasonalAverage),
             "seasonal_metrics" => Some(Self::SeasonalMetrics),
@@ -88,6 +90,7 @@ impl Kind {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Baseline => "baseline",
             Self::Seasonal => "seasonal",
             Self::SeasonalAverage => "seasonal_average",
             Self::SeasonalMetrics => "seasonal_metrics",
@@ -101,6 +104,7 @@ impl Kind {
     }
     pub fn ttl_ms(self) -> f64 {
         match self {
+            Self::Baseline => 60_000.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
             Self::ArenaCohort
@@ -122,6 +126,7 @@ impl Kind {
             return false;
         };
         match self {
+            Self::Baseline => crate::baseline::valid(value),
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
             Self::SeasonalMetrics => crate::seasonal_population::valid_cached(value, job, true),
@@ -146,7 +151,8 @@ impl Kind {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
             }
-            Self::ArenaCohort
+            Self::Baseline
+            | Self::ArenaCohort
             | Self::ArenaPopulation
             | Self::PersistentMetrics
             | Self::SeasonalMetrics => !value.is_null(),
