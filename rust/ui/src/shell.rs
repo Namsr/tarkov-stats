@@ -17,7 +17,6 @@ struct User {
 
 #[component]
 pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) -> impl IntoView {
-    let menu = RwSignal::new(false);
     let light = RwSignal::new(false);
     let user = RwSignal::new(None::<User>);
     let auth_loading = RwSignal::new(true);
@@ -30,7 +29,6 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
         let runtime = StoredValue::new_local(None::<browser::Runtime>);
         Effect::new(move |_| {
             runtime.set_value(Some(browser::Runtime::start(
-                menu,
                 light,
                 user,
                 auth_loading,
@@ -52,12 +50,16 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
             })
         });
     }
-    let nav=[("/leaderboard","nav.leaderboard",false),("/about","nav.about",false),("/support","nav.support",true),("/community","nav.community",false)].into_iter().map(move |(href,key,support)|view!{
-        <a href=href class=if support {"tactical-nav-link tactical-nav-link--support"} else {"tactical-nav-link"} on:click=move |_|menu.set(false)>
-            {move || lang.get().t(key)}
-            {move || (support&&unseen.get()).then(||view!{<span class="tactical-nav-link__dot" role="img" aria-label=move ||lang.get().t("nav.supportUnread")></span>})}
-        </a>
-    }).collect_view();
+    let nav = move |href: &'static str, key: &'static str, icon: &'static str| {
+        let support = href == "/support";
+        view! {
+            <a href=href class="tactical-nav-link" aria-current=(href == "/population").then_some("page")>
+                {(!icon.is_empty()).then(||view!{<HeaderIcon name=icon/>})}
+                {move ||lang.get().t(key)}
+                {move || (support && unseen.get()).then(||view!{<span class="tactical-nav-link__dot" role="img" aria-label=move ||lang.get().t("nav.supportUnread")></span>})}
+            </a>
+        }
+    };
     let languages=[Lang::En,Lang::Ru].into_iter().map(move |target|view!{
         <a href=language_href(target, &return_to) hreflang=target.as_str()
             on:click=move |_event| {
@@ -70,21 +72,68 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
     view! {
         <a class="skip-link" href="#main-content">{move ||lang.get().t("nav.skip")}</a>
         <header class="site-header"><div class="site-header__inner">
-            <a href="/" class="site-mark" on:click=move |_|menu.set(false)><span class="site-mark__icon" aria-hidden="true"></span><span class="site-mark__text"><span>{"TARKOV"}</span><span>{"STATS"}</span></span></a>
-            <button type="button" class="site-header__menu" aria-label=move ||lang.get().t(if menu.get(){"nav.closeMenu"}else{"nav.menu"}) aria-expanded=move ||menu.get().to_string() on:click=move |_|menu.update(|open|*open = !*open)><span aria-hidden="true">{move ||if menu.get(){"×"}else{"≡"}}</span></button>
-            <div class=move ||format!("site-header__controls{}",if menu.get(){" is-open"}else{""})>
-                <nav class="site-header__nav" aria-label=move ||lang.get().t("nav.primary")>
-                    <a href="/compare" class="tactical-nav-link" on:click=move |_|menu.set(false)>{move ||lang.get().t("nav.compare")}</a>{nav}
-                </nav>
-                <div class="site-header__utilities">
-                    <Auth lang user loading=auth_loading logging_out/>
-                    <button id="rust-theme-toggle" type="button" class="theme-toggle" aria-label=move ||lang.get().t(if light.get(){"theme.toDark"}else{"theme.toLight"}) title=move ||lang.get().t(if light.get(){"theme.toDark"}else{"theme.toLight"}) on:click=move |_|{
+            <a href="/" class="site-mark"><span class="site-mark__icon" aria-hidden="true"></span><span class="site-mark__text"><span>{"TARKOV"}</span><span>{"STATS"}</span></span></a>
+            <nav class="site-header__nav" aria-label=move ||lang.get().t("nav.primary")>
+                <button type="button" class="site-header__menu" popovertarget="header-sections" aria-label=move ||lang.get().t("nav.sections")>
+                    <HeaderIcon name="grid"/><span>{move ||lang.get().t("nav.sections")}</span><HeaderIcon name="down"/>
+                    {move ||unseen.get().then(||view!{<span class="tactical-nav-link__dot"></span>})}
+                </button>
+                <div id="header-sections" class="header-panel" popover="auto">
+                    <section>
+                        <h2>{move ||lang.get().t("nav.stats")}</h2>
+                        {nav("/compare","nav.compare","compare")}
+                        {nav("/leaderboard","nav.leaderboard","cup")}
+                        {nav("/population","nav.population","chart")}
+                    </section>
+                    <section>
+                        <h2>{move ||lang.get().t("nav.project")}</h2>
+                        {nav("/community","nav.community","group")}
+                        {nav("/about","nav.about","info")}
+                        {nav("/support","nav.support","heart")}
+                    </section>
+                </div>
+                {nav("/compare","nav.compareShort","")}
+                {nav("/leaderboard","nav.leaderboard","")}
+            </nav>
+            <div class="site-header__utilities">
+                <a class="header-search" href="/#search" aria-label=move ||lang.get().t("nav.find")>
+                    <HeaderIcon name="search"/><span>{move ||lang.get().t("nav.find")}</span>
+                </a>
+                {move || (!auth_loading.get() && user.get().is_none()).then(||view!{
+                    <a href="/api/auth/google" class="tactical-control gap-2" aria-label=move ||lang.get().t("auth.signIn")><GoogleIcon/><span>{move ||lang.get().t("auth.signIn")}</span></a>
+                })}
+                <button type="button" class="header-account" popovertarget="header-account" aria-label=move ||lang.get().t("nav.settings")>
+                    {move || match user.get() {
+                        Some(account) => view!{
+                            {if account.picture.is_empty(){
+                                let initial = account.name.chars().next().or_else(||account.email.chars().next()).unwrap_or('?').to_uppercase().to_string();
+                                view!{<b>{initial}</b>}.into_any()
+                            }else{view!{<img src=account.picture alt="" width="34" height="34" referrerpolicy="no-referrer"/>}.into_any()}}
+                            <HeaderIcon name="down"/>
+                        }.into_any(),
+                        None => view!{<HeaderIcon name="settings"/>}.into_any(),
+                    }}
+                </button>
+                <div id="header-account" class="header-panel" popover="auto">
+                    {move ||auth_loading.get().then(||view!{<span class="sr-only" role="status">{move ||lang.get().t("common.loading")}</span>})}
+                    {move ||user.get().map(|account|view!{
+                        <a href="/profile"><strong class="truncate">{if account.name.is_empty(){account.email}else{account.name}}</strong><span>{move ||lang.get().t("nav.profile")}</span></a>
+                    })}
+                    <div>{move ||lang.get().t("nav.theme")}<button id="rust-theme-toggle" type="button" class="theme-toggle" aria-label=move ||lang.get().t(if light.get(){"theme.toDark"}else{"theme.toLight"}) title=move ||lang.get().t(if light.get(){"theme.toDark"}else{"theme.toLight"}) on:click=move |_|{
                         light.update(|value|*value = !*value);
                         #[cfg(feature="hydrate")] browser::theme(light.get_untracked(),true);
                     }><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         {move || if light.get(){view!{<path d="M20.8 13.1A9 9 0 0 1 10.9 3.2a9 9 0 1 0 9.9 9.9Z"/>}.into_any()}else{view!{<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>}.into_any()}}
-                    </svg></button>
-                    <div role="group" aria-label=move ||lang.get().t("nav.language") class="flex min-h-11 items-center overflow-hidden rounded-full border border-[var(--card-border)] text-xs">{languages}</div>
+                    </svg></button></div>
+                    <div>{move ||lang.get().t("nav.language")}
+                        <div role="group" aria-label=move ||lang.get().t("nav.language") class="flex min-h-11 items-center overflow-hidden rounded-full border border-[var(--card-border)] text-xs">{languages}</div>
+                    </div>
+                    {move ||user.get().is_some().then(||view!{
+                        <button disabled=move ||logging_out.get() on:click=move |_|{
+                            logging_out.set(true);
+                            #[cfg(feature="hydrate")] browser::logout(logging_out);
+                        }>{move ||if logging_out.get(){"...".into()}else{lang.get().t("auth.logout")}}</button>
+                    })}
                 </div>
             </div>
         </div></header>
@@ -101,42 +150,11 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
 }
 
 #[component]
-fn Auth(
-    lang: RwSignal<Lang>,
-    user: RwSignal<Option<User>>,
-    loading: RwSignal<bool>,
-    logging_out: RwSignal<bool>,
-) -> impl IntoView {
-    move || {
-        if loading.get() {
-            view!{<div class="h-11 w-24 skeleton rounded-full" aria-hidden="true"></div><span class="sr-only" role="status">{move ||lang.get().t("common.loading")}</span>}.into_any()
-        } else if let Some(user) = user.get() {
-            let initial = user
-                .name
-                .chars()
-                .next()
-                .or_else(|| user.email.chars().next())
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            let name = if user.name.is_empty() {
-                user.email
-            } else {
-                user.name
-            };
-            view!{<div class="flex items-center gap-3">
-            <a href="/profile" title=move ||lang.get().t("nav.profile") class="flex min-h-11 min-w-0 items-center gap-2 transition-opacity hover:opacity-80">
-                {if user.picture.is_empty(){view!{<div class="h-8 w-8 rounded-full bg-[var(--accent)] text-[var(--background)] flex items-center justify-center text-sm font-bold">{initial}</div>}.into_any()}else{view!{<img src=user.picture alt="" width="28" height="28" class="rounded-full border border-[var(--card-border)]" referrerpolicy="no-referrer"/>}.into_any()}}
-                <span class="text-sm hidden lg:inline max-w-32 truncate text-gray-300">{name}</span>
-            </a>
-            <button disabled=move ||logging_out.get() class="min-h-11 text-xs text-[var(--muted)] transition-colors hover:text-[var(--danger)] disabled:opacity-50" on:click=move |_|{
-                logging_out.set(true);
-                #[cfg(feature="hydrate")] browser::logout(logging_out);
-            }>{move ||if logging_out.get(){"...".into()}else{lang.get().t("auth.logout")}}</button>
-        </div>}.into_any()
-        } else {
-            view!{<a href="/api/auth/google" class="tactical-control gap-2"><GoogleIcon/>{move ||lang.get().t("auth.signIn")}</a>}.into_any()
-        }
+fn HeaderIcon(name: &'static str) -> impl IntoView {
+    view! {
+        <svg class="header-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <use href=format!("/header-icons.svg#{name}")/>
+        </svg>
     }
 }
 #[component]
@@ -399,7 +417,6 @@ mod browser {
     }
     impl Runtime {
         pub fn start(
-            menu: RwSignal<bool>,
             light: RwSignal<bool>,
             user: RwSignal<Option<User>>,
             auth_loading: RwSignal<bool>,
@@ -450,7 +467,6 @@ mod browser {
                     return;
                 };
                 if event.key() == "Escape" {
-                    let _ = menu.try_set(false);
                     if faq.get_untracked() == 1 {
                         event.prevent_default();
                         let _ = faq.try_set(2);
@@ -1159,6 +1175,10 @@ mod tests {
                 for marker in [
                     "site-header",
                     "site-header__menu",
+                    "popovertarget=\"header-sections\"",
+                    "popovertarget=\"header-account\"",
+                    "/header-icons.svg#grid",
+                    "/#search",
                     "site-header__utilities",
                     "site-footer",
                     "rust-theme-toggle",
