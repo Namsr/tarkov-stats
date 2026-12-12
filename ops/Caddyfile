@@ -275,6 +275,11 @@
 	reverse_proxy @seasonalCohort {$SEASONAL_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	# Player search is independently selectable and remains on Next by default.
+	@playerSearch path /api/player/search /api/player/search/
+	reverse_proxy @playerSearch {$PLAYER_SEARCH_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	# The public home configuration can move independently of Seasonal.
 	@homeShowcase path /api/home/showcase /api/home/showcase/
 	reverse_proxy @homeShowcase {$HOME_SHOWCASE_API_UPSTREAM:web:3000} {
@@ -338,6 +343,17 @@
 			handle @retrySeasonal {
 				# A refused Rust dial retries Rust; it never falls back to Next.
 				reverse_proxy {$SEASONAL_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryPlayerSearch path /api/player/search /api/player/search/
+			handle @retryPlayerSearch {
+				reverse_proxy {$PLAYER_SEARCH_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms
