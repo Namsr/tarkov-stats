@@ -18,7 +18,7 @@ const MAX_SAFE: i64 = 9_007_199_254_740_991;
 struct Raw {
     profile: Value,
     #[serde(default)]
-    levels: Vec<Level>,
+    levels: Option<Vec<Level>>,
     captured_at: Option<i64>,
 }
 #[derive(Deserialize)]
@@ -72,6 +72,16 @@ pub(crate) fn prepare(
     mode: Mode,
     expected_ms: i64,
 ) -> Result<Prepared, &'static str> {
+    prepare_with_levels(bytes, aid, mode, expected_ms, &[])
+}
+
+pub(crate) fn prepare_with_levels(
+    bytes: &[u8],
+    aid: i64,
+    mode: Mode,
+    expected_ms: i64,
+    default_levels: &[Level],
+) -> Result<Prepared, &'static str> {
     let Raw {
         mut profile,
         levels,
@@ -96,7 +106,8 @@ pub(crate) fn prepare(
     };
     let version = actual.max(expected_ms);
     profile["updated"] = json!(version);
-    let parsed = tarkov_profile_parser::parse(&profile, &levels)?;
+    let parsed =
+        tarkov_profile_parser::parse(&profile, levels.as_deref().unwrap_or(default_levels))?;
     let decision = &parsed["pveDecision"];
     if matches!(mode, Mode::Pve) && decision["state"] != "store" {
         return Ok(Prepared::Unchanged(

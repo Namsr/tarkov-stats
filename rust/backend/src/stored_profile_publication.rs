@@ -58,8 +58,8 @@ const FIELDS: &[(&str, &str)] = &[
 ];
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Outcome {
-    state: &'static str,
+pub(crate) struct Outcome {
+    pub(crate) state: &'static str,
     profile_updated_at: i64,
 }
 
@@ -266,7 +266,12 @@ fn search(db: &Connection, mode: Mode, input: &Input, at: i64) -> rusqlite::Resu
     )?;
     Ok(())
 }
-fn write(path: &Path, mode: Mode, input: &Input, at: i64) -> Result<Outcome, Box<dyn Error>> {
+pub(crate) fn write(
+    path: &Path,
+    mode: Mode,
+    input: &Input,
+    at: i64,
+) -> Result<Outcome, Box<dyn Error>> {
     if !snapshot_capture::checked_input(input)
         || !input.stats.get("nickname").is_some_and(Value::is_string)
         || !input.stats.get("side").is_some_and(Value::is_string)

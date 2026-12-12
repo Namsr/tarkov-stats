@@ -177,6 +177,17 @@ reference. It validates a complete bounded version and uses the same bundled
 `--from-stdin` to validate an already downloaded reference. It does not update
 any profile or start a scheduler.
 
+`tarkov-backend sync-persistent-profile PROGRESSION_DB PLAYERS_DB regular|pve AID EXPECTED_VERSION`
+runs the native single-profile tracked update from the static public source,
+including existing history-first writes, the current profile publication and
+the existing best-effort average-publication dirty marker when enabled.
+It reads the bundled XP reference by default; `--live-levels` explicitly
+requests the live reference for a standalone run. For caller-cached levels
+and fixture replay, `--from-stdin` uses a supplied `{profile, levels, capturedAt}`
+envelope and never contacts the network. The history/current DB transactions
+are separate, so a failed current write can be retried after history commits.
+None of these commands switches the web service or scheduled worker.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

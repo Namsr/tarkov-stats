@@ -1,0 +1,297 @@
+use crate::{
+    snapshot_capture,
+    snapshot_normalization::Mode,
+    snapshot_upstream::{self, Prepared},
+    stored_profile_publication, tarkov_profile_parser, tarkov_xp_reference,
+};
+use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
+use std::{
+    env,
+    error::Error,
+    ffi::OsStr,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const MAX_JSON: usize = 8 * 1024 * 1024;
+const MAX_SAFE: i64 = 9_007_199_254_740_991;
+
+pub(crate) struct Job {
+    progression: PathBuf,
+    players: PathBuf,
+    mode: Mode,
+    aid: i64,
+    expected: i64,
+}
+enum Source {
+    Stdin,
+    Static { live_levels: bool },
+}
+enum Profile {
+    Found(Box<RawValue>),
+    Missing,
+}
+#[derive(Serialize)]
+struct Payload<'a> {
+    profile: &'a RawValue,
+    levels: &'a [tarkov_profile_parser::Level],
+}
+fn url(mode: Mode, aid: i64) -> String {
+    let path = match mode {
+        Mode::Regular => "profile",
+        Mode::Pve => "pve",
+    };
+    format!("https://players.tarkov.dev/{path}/{aid}.json")
+}
+async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
+    let mut response = client
+        .get(source)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|_| "public profile request failed")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Profile::Missing);
+    }
+    if !response.status().is_success() {
+        return Err("public profile request returned an unsuccessful status");
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_JSON as u64)
+    {
+        return Err("public profile response is too large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "public profile response interrupted")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_JSON {
+            return Err("public profile response is too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw = serde_json::from_slice::<Box<RawValue>>(&bytes)
+        .map_err(|_| "public profile returned invalid JSON")?;
+    Ok(Profile::Found(raw))
+}
+fn mark_dirty(path: &Path, mode: Mode, now: i64) -> rusqlite::Result<()> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    db.execute("INSERT INTO average_publication_state(scope,dirty_at) VALUES(?1,?2)
+        ON CONFLICT(scope) DO UPDATE SET dirty_at=MAX(COALESCE(average_publication_state.dirty_at,0),excluded.dirty_at)",
+        params![mode.as_str(),now])?;
+    Ok(())
+}
+fn publication_path() -> Option<PathBuf> {
+    let enabled = env::var("AVERAGE_PUBLICATIONS_ENABLED").ok();
+    let default = env::var("NODE_ENV").as_deref() == Ok("production");
+    if enabled.as_deref() == Some("false") || (enabled.as_deref() != Some("true") && !default) {
+        return None;
+    }
+    Some(
+        env::var_os("AVERAGE_PUBLICATION_SQLITE_PATH")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data/average-publications.db")),
+    )
+}
+pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
+    let candidate = snapshot_upstream::prepare_with_levels(
+        source,
+        job.aid,
+        job.mode,
+        job.expected,
+        tarkov_xp_reference::fallback(),
+    )?;
+    let snapshot = match candidate {
+        Prepared::Snapshot(snapshot) => snapshot,
+        Prepared::Unchanged(output) => return Ok(output),
+    };
+    let history = fs::canonicalize(&job.progression)?;
+    let players = fs::canonicalize(&job.players)?;
+    if history == players {
+        return Err("history and current players must be separate databases".into());
+    }
+    // Keep the existing history-first ordering. The two files may use WAL:
+    // don't pretend both commits are atomic. Retrying is safe after either failure.
+    let saved = snapshot_capture::run_input(&history, job.mode, &snapshot)?;
+    let is_new = saved["inserted"] == true;
+    let published =
+        stored_profile_publication::write(&players, job.mode, &snapshot, snapshot.captured_at);
+    if is_new
+        && let Some(path) = publication_path()
+        && let Err(error) = mark_dirty(&path, job.mode, snapshot.captured_at)
+    {
+        eprintln!(
+            "average publication dirty marker failed: {:?}",
+            error.sqlite_error_code()
+        );
+    }
+    let published = published?;
+    let state = if is_new {
+        json!("updated")
+    } else {
+        saved["status"].clone()
+    };
+    Ok(
+        json!({"state":state,"profileUpdatedAt":snapshot.upstream_updated_at,"playersState":published.state}),
+    )
+}
+async fn with_network(job: &Job, live_levels: bool) -> Result<Value, Box<dyn Error>> {
+    let client = tarkov_xp_reference::client()?;
+    match fetch(&client, &url(job.mode, job.aid)).await? {
+        Profile::Missing => Ok(json!({"state":"not_found"})),
+        Profile::Found(raw) => {
+            // For a batch, load the level table once with profile-levels and
+            // supply it with each captured response. The default CLI does not
+            // perform one repeat XP request per profile.
+            let levels = if live_levels {
+                tarkov_xp_reference::load(&client).await
+            } else {
+                tarkov_xp_reference::fallback().to_vec()
+            };
+            let source = serde_json::to_vec(&Payload {
+                profile: &raw,
+                levels: &levels,
+            })?;
+            sync(job, &source)
+        }
+    }
+}
+fn read_stdin() -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut bytes = vec![];
+    std::io::stdin()
+        .lock()
+        .take((MAX_JSON + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_JSON {
+        return Err("raw profile input too large".into());
+    }
+    Ok(bytes)
+}
+fn parse_args(args: Vec<std::ffi::OsString>) -> Option<(Job, Source)> {
+    let [history, players, mode, aid, observed, flags @ ..] = args.as_slice() else {
+        return None;
+    };
+    let positive = |arg: &OsStr| {
+        arg.to_str()?
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=MAX_SAFE).contains(n))
+    };
+    let source = match flags {
+        [] => Source::Static { live_levels: false },
+        [flag] if flag == "--live-levels" => Source::Static { live_levels: true },
+        [flag] if flag == "--from-stdin" => Source::Stdin,
+        _ => return None,
+    };
+    Some((
+        Job {
+            progression: history.into(),
+            players: players.into(),
+            mode: Mode::parse(mode.to_str()?)?,
+            aid: positive(aid)?,
+            expected: tarkov_profile_parser::profile_updated_at(&json!(positive(observed)?))?,
+        },
+        source,
+    ))
+}
+pub(crate) fn run() -> i32 {
+    let Some((job, source)) = parse_args(env::args_os().skip(2).collect()) else {
+        eprintln!(
+            "usage: tarkov-backend sync-persistent-profile PROGRESSION_DB PLAYERS_DB regular|pve AID EXPECTED_VERSION [--from-stdin|--live-levels]"
+        );
+        return 2;
+    };
+    let result = match source {
+        Source::Stdin => read_stdin().and_then(|bytes| sync(&job, &bytes)),
+        Source::Static { live_levels } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Box::new(e) as Box<dyn Error>)
+            .and_then(|runtime| runtime.block_on(with_network(&job, live_levels))),
+    };
+    match result {
+        Ok(value) => {
+            println!("{value}");
+            0
+        }
+        Err(error) => {
+            eprintln!("tracked persistent profile sync: {error}");
+            if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                )
+            }) {
+                75
+            } else {
+                1
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    async fn local(response: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let got = stream.read(&mut request).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&request[..got])
+                    .starts_with("GET /profile/91.json HTTP/1.1")
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        (format!("http://{addr}/profile/91.json"), handle)
+    }
+    #[tokio::test]
+    async fn public_profile_http_distinguishes_absence_and_bad_source_without_reading_large_body() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert_eq!(
+            url(Mode::Regular, 91),
+            "https://players.tarkov.dev/profile/91.json"
+        );
+        assert_eq!(url(Mode::Pve, 91), "https://players.tarkov.dev/pve/91.json");
+        let (source, task) = local("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").await;
+        assert!(matches!(
+            fetch(&client, &source).await.unwrap(),
+            Profile::Missing
+        ));
+        task.await.unwrap();
+        let (source,task)=local("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"aid\":91}").await;
+        assert!(
+            matches!(fetch(&client,&source).await.unwrap(),Profile::Found(raw) if raw.get()=="{\"aid\":91}")
+        );
+        task.await.unwrap();
+        let (source, task) =
+            local("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9000000\r\n\r\n").await;
+        assert_eq!(
+            fetch(&client, &source).await.err(),
+            Some("public profile response is too large")
+        );
+        task.await.unwrap();
+    }
+}

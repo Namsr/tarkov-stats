@@ -21,6 +21,7 @@ mod storage;
 mod stored_profile_publication;
 mod tarkov_profile_parser;
 mod tarkov_xp_reference;
+mod tracked_profile_sync;
 mod ui;
 
 use axum::{
@@ -50,6 +51,9 @@ fn main() {
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
         std::process::exit(progression_aggregates::run_cli());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-persistent-profile")) {
+        std::process::exit(tracked_profile_sync::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-public-profile")) {
         std::process::exit(stored_profile_publication::run());

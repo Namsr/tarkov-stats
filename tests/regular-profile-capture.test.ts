@@ -269,3 +269,82 @@ test("native player publication updates real search/index and regular owners wit
     assert.equal(existsSync(missing),false);
   } finally {Date.now=now;native?.close();reference.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native tracked profile sync connects both databases, level reference and monotonic dirty state", async () => {
+  const { existsSync, rmSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { backup } = await import("node:sqlite");
+  const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
+  const { PVE_SKILL_CUTOFF_SECONDS, PLAYER_LEVELS_V2026_07_22 } = await import("../lib/tarkov-api.ts");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test tracked profile sync");
+  const dir=mkdtempSync(join(tmpdir(),"rust-tracked-sync-"));
+  const history=join(dir,"history.db"),players=join(dir,"players.db"),average=join(dir,"average.db"),missing=join(dir,"absent.db");
+  const db=new DatabaseSync(history),source=new DatabaseSync(playersPath),published=new DatabaseSync(average);
+  const a=42916;
+  const version=1_800_000_000_000;
+  const profile=(version)=>({aid:a,updated:version,info:{nickname:"Sync",side:"Usec",experience:30400},
+    pmcStats:{eft:{ totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:6},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:9},{Key:["KilledPmc"],Value:3},
+      {Key:["ExitStatus","Survived","Pmc"],Value:4},
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},achievements:{z:12,a:15}});
+  const job=(mode,raw,captured=version+50,target=players,levels=undefined)=>spawnSync(bin,
+    ["sync-persistent-profile",history,target,mode,String(a),String(raw.updated),"--from-stdin"],{
+      input:JSON.stringify({profile:raw,capturedAt:captured,...(levels===undefined?{}:{levels})}),
+      encoding:"utf8",timeout:5000,env:{...process.env,PATH:"",AVERAGE_PUBLICATIONS_ENABLED:"true",
+        AVERAGE_PUBLICATION_SQLITE_PATH:average, MAX_PLAYERS:"0"},stdio:"pipe",
+    });
+  const result=reply=>{
+    assert.equal(reply.status,0,reply.stderr);
+    return JSON.parse(reply.stdout);
+  };
+  let playerDb;
+  try {
+    createSqliteProgressionStore(db);
+    await backup(source,players);
+    playerDb=new DatabaseSync(players);
+    published.exec(`CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER,last_completed_at INTEGER);
+      INSERT INTO average_publication_state VALUES('regular',1799999000000,1799999000001);
+      CREATE TABLE average_publication_current(scope TEXT PRIMARY KEY,generation INTEGER,generated_at INTEGER);
+      INSERT INTO average_publication_current VALUES('regular',3,1799999000001)`);
+    const invalid=job("regular",profile(version),version+50,missing);
+    assert.equal(invalid.status,1);
+    assert.equal(existsSync(missing),false);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE aid=?").get(a).n,0);
+    const same=job("regular",profile(version),version+50,history);
+    assert.equal(same.status,1);
+    assert.match(same.stderr,/separate databases/);
+
+    const written=job("regular",profile(version));
+    assert.deepEqual(result(written),{state:"updated",profileUpdatedAt:version,playersState:"updated"});
+    const statsRow=db.prepare("SELECT stats_json FROM progression_snapshots WHERE aid=? AND mode='regular'").get(a);
+    const modeled=parseProfileStats(profile(version),[...PLAYER_LEVELS_V2026_07_22]);
+    assert.deepEqual(decodeStorageJson(statsRow.stats_json),modeled);
+    assert.equal(playerDb.prepare("SELECT level FROM players WHERE aid=?").get(a).level,modeled.level);
+    assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+50);
+    assert.equal(published.prepare("SELECT generation FROM average_publication_current WHERE scope='regular'").get().generation,3);
+    assert.deepEqual(result(job("regular",profile(version),version+60)),{state:"duplicate",profileUpdatedAt:version,playersState:"updated"});
+    assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+50);
+    assert.deepEqual(result(job("pve",profile(version+10),version+80,players,[{level:1,exp:0}])),
+      {state:"updated",profileUpdatedAt:version+10,playersState:"updated"});
+    assert.equal(playerDb.prepare("SELECT level FROM mode_players WHERE mode='pve' AND aid=?").get(a).level,1);
+    assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='pve'").get().dirty_at,version+80);
+
+    playerDb.exec("CREATE TRIGGER reject_native_tracked_sync BEFORE UPDATE ON players WHEN NEW.nickname='Refused' BEGIN SELECT RAISE(ABORT,'public row fixture failure'); END");
+    const updated=profile(version+1200);
+    updated.info.nickname="Refused";
+    const failed=job("regular",updated,version+1250);
+    assert.equal(failed.status,1);
+    assert.match(failed.stderr,/public row fixture failure/);
+    assert.equal(db.prepare("SELECT MAX(upstream_updated_at) AS at FROM progression_snapshots WHERE aid=? AND mode='regular'").get(a).at,version+1200);
+    assert.equal(playerDb.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(a).profile_updated_at,version);
+    assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+1250);
+    playerDb.exec("DROP TRIGGER reject_native_tracked_sync");
+    assert.deepEqual(result(job("regular",updated,version+1300)),{state:"duplicate",profileUpdatedAt:version+1200,playersState:"updated"});
+    assert.equal(playerDb.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(a).profile_updated_at,version+1200);
+    assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+1250);
+  } finally {playerDb?.close();db.close();source.close();published.close();rmSync(dir,{recursive:true,force:true});}
+});
