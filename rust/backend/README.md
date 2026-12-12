@@ -152,6 +152,14 @@ It produces the existing stored `stats` DTO and the separate PvE cutoff
 decision. The parser does not fetch references or profiles, write SQLite or
 switch any routes. Missing exact PMC counters stay distinct from zero.
 
+`tarkov-backend capture-public-profile PATH regular|pve AID EXPECTED_VERSION < source.json`
+connects that parser and the persistent snapshot writer. It accepts the same
+raw profile and optional level table, plus optional `capturedAt`, from stdin.
+It verifies the requested identity and observed feed version before opening
+SQLite, preserves the one-second timestamp tolerance and PvE activity gate,
+and records only the requested persistent scope. This command does not fetch
+the source, update the separate players database or switch the HTTP provider.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

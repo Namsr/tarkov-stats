@@ -16,6 +16,7 @@ mod seasonal_population;
 mod showcase;
 mod snapshot_capture;
 mod snapshot_normalization;
+mod snapshot_upstream;
 mod storage;
 mod tarkov_profile_parser;
 mod ui;
@@ -47,6 +48,9 @@ fn main() {
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
         std::process::exit(progression_aggregates::run_cli());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-public-profile")) {
+        std::process::exit(snapshot_upstream::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-persistent-snapshot"))
     {

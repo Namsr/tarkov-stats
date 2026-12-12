@@ -53,12 +53,12 @@ const INSERT:&str="INSERT INTO progression_snapshots (
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Input {
-    aid: i64,
-    stats: Map<String, Value>,
-    achievement_ids: Vec<String>,
-    upstream_updated_at: i64,
-    captured_at: i64,
+pub(crate) struct Input {
+    pub(crate) aid: i64,
+    pub(crate) stats: Map<String, Value>,
+    pub(crate) achievement_ids: Vec<String>,
+    pub(crate) upstream_updated_at: i64,
+    pub(crate) captured_at: i64,
 }
 struct Previous {
     id: i64,
@@ -291,7 +291,7 @@ fn record(
         reset_fields,
     ))
 }
-fn run_input(
+pub(crate) fn run_input(
     path: &Path,
     mode: Mode,
     input: &Input,

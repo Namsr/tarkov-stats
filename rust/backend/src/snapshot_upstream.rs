@@ -1,0 +1,182 @@
+use crate::{
+    snapshot_capture::{self, Input},
+    snapshot_normalization::Mode,
+    tarkov_profile_parser::{self, Level},
+};
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::Path;
+
+const MAX_BODY: u64 = 8 * 1024 * 1024;
+const MAX_SAFE: i64 = 9_007_199_254_740_991;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Raw {
+    profile: Value,
+    #[serde(default)]
+    levels: Vec<Level>,
+    captured_at: Option<i64>,
+}
+#[derive(Deserialize)]
+struct ProfileKeys {
+    profile: AchievementKeys,
+}
+#[derive(Deserialize)]
+struct AchievementKeys {
+    achievements: Option<OrderedKeys>,
+}
+struct OrderedKeys(Vec<String>);
+impl<'de> Deserialize<'de> for OrderedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> Visitor<'de> for Keys {
+            type Value = OrderedKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("achievement map")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OrderedKeys, A::Error> {
+                let mut keys = vec![];
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    map.next_value::<IgnoredAny>()?;
+                    if seen.insert(key.clone()) {
+                        keys.push(key);
+                    }
+                }
+                // Object.keys lists canonical numeric keys first. Retain the
+                // original order for all other achievement identifiers.
+                keys.sort_by_key(|key| {
+                    key.parse::<u32>()
+                        .ok()
+                        .filter(|n| *n != u32::MAX && n.to_string() == *key)
+                        .unwrap_or(u32::MAX)
+                });
+                Ok(OrderedKeys(keys))
+            }
+        }
+        deserializer.deserialize_map(Keys)
+    }
+}
+enum Prepared {
+    Snapshot(Input),
+    Unchanged(Value),
+}
+
+fn prepare(bytes: &[u8], aid: i64, mode: Mode, expected_ms: i64) -> Result<Prepared, &'static str> {
+    let Raw {
+        mut profile,
+        levels,
+        captured_at,
+    } = serde_json::from_slice(bytes).map_err(|_| "invalid raw profile input JSON")?;
+    let actual_aid = tarkov_profile_parser::number(&profile["aid"])
+        .filter(|value| value.fract() == 0.0 && *value > 0.0 && *value <= MAX_SAFE as f64)
+        .map(|value| value as i64);
+    if actual_aid != Some(aid) || !profile["info"].is_object() {
+        return Err("public profile identity mismatch");
+    }
+    if matches!(mode, Mode::Pve)
+        && (!profile["pmcStats"]["eft"].is_object() || !profile["skills"]["Common"].is_array())
+    {
+        return Err("public PvE profile schema mismatch");
+    }
+    let actual = tarkov_profile_parser::profile_updated_at(&profile["updated"]);
+    let Some(actual) = actual.filter(|actual| *actual >= expected_ms - 1000) else {
+        return Ok(Prepared::Unchanged(
+            json!({"state":"stale","actualUpdatedAt":actual}),
+        ));
+    };
+    let version = actual.max(expected_ms);
+    profile["updated"] = json!(version);
+    let parsed = tarkov_profile_parser::parse(&profile, &levels)?;
+    let decision = &parsed["pveDecision"];
+    if matches!(mode, Mode::Pve) && decision["state"] != "store" {
+        return Ok(Prepared::Unchanged(
+            json!({"state":decision["state"],"profileUpdatedAt":version,
+            "lastSkillAccess":decision["lastSkillAccess"]}),
+        ));
+    }
+    let ProfileKeys { profile: keys } =
+        serde_json::from_slice(bytes).map_err(|_| "invalid achievement key map")?;
+    let input = Input {
+        aid,
+        stats: parsed["stats"]
+            .as_object()
+            .ok_or("missing normalized stats")?
+            .clone(),
+        achievement_ids: keys.achievements.map_or_else(Vec::new, |keys| keys.0),
+        upstream_updated_at: version,
+        captured_at: captured_at.unwrap_or_else(crate::now_ms),
+    };
+    Ok(Prepared::Snapshot(input))
+}
+fn ingest(
+    path: &Path,
+    mode: Mode,
+    aid: i64,
+    expected: i64,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BODY {
+        return Err("raw profile input too large".into());
+    }
+    match prepare(&bytes, aid, mode, expected)? {
+        Prepared::Unchanged(result) => Ok(result),
+        Prepared::Snapshot(input) => {
+            let saved = snapshot_capture::run_input(path, mode, &input)?;
+            let state = if saved["inserted"] == true {
+                json!("updated")
+            } else {
+                saved["status"].clone()
+            };
+            Ok(json!({"state":state,"profileUpdatedAt":input.upstream_updated_at}))
+        }
+    }
+}
+pub(crate) fn run() -> i32 {
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let positive = |arg: &std::ffi::OsStr| {
+        arg.to_str()?
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=MAX_SAFE).contains(n))
+    };
+    if let [path, mode, aid, expected] = args.as_slice()
+        && let Some(mode) = mode.to_str().and_then(Mode::parse)
+        && let (Some(aid), Some(expected)) = (positive(aid), positive(expected))
+        && let Some(expected) = tarkov_profile_parser::profile_updated_at(&json!(expected))
+    {
+        return match ingest(Path::new(path), mode, aid, expected) {
+            Ok(result) => {
+                println!("{result}");
+                0
+            }
+            Err(error) => {
+                eprintln!("public profile capture: {error}");
+                if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                    matches!(
+                        e.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    )
+                }) {
+                    75
+                } else {
+                    1
+                }
+            }
+        };
+    }
+    eprintln!(
+        "usage: tarkov-backend capture-public-profile PATH regular|pve AID EXPECTED_VERSION < source.json"
+    );
+    2
+}

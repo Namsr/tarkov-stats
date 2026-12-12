@@ -21,7 +21,7 @@ struct Input {
     levels: Vec<Level>,
 }
 
-fn number(value: &Value) -> Option<f64> {
+pub(crate) fn number(value: &Value) -> Option<f64> {
     match value {
         Value::Null => Some(0.0),
         Value::Bool(v) => Some(f64::from(u8::from(*v))),
@@ -171,6 +171,18 @@ fn risk(pmc: &Counters<'_>, raids: Option<i64>, prestige: Option<i64>) -> Value 
     }
     json!({"raids":raids,"deaths":deaths,"survived":survived,"kills":kills,"killedPmc":killed_pmc,"streak":streak,"prestige":prestige})
 }
+pub(crate) fn profile_updated_at(value: &Value) -> Option<i64> {
+    number(value)
+        .filter(|n| n.fract() == 0.0 && (1.0..=MAX_SAFE).contains(n))
+        .map(|t| {
+            if t < 1_000_000_000_000.0 {
+                (t * 1000.0) as i64
+            } else {
+                t as i64
+            }
+        })
+}
+
 pub(crate) fn parse(profile: &Value, levels: &[Level]) -> Result<Value, &'static str> {
     if !profile.is_object()
         || !has_entries(&profile["info"])
@@ -213,15 +225,7 @@ pub(crate) fn parse(profile: &Value, levels: &[Level]) -> Result<Value, &'static
         .and_then(number)
         .unwrap_or(0.0);
     let last_seen = last_skill_access(common);
-    let updated = number(&profile["updated"])
-        .filter(|n| n.fract() == 0.0 && (1.0..=MAX_SAFE).contains(n))
-        .map_or(0.0, |t| {
-            if t < 1_000_000_000_000.0 {
-                t * 1000.0
-            } else {
-                t
-            }
-        });
+    let updated = profile_updated_at(&profile["updated"]).unwrap_or(0);
     let info = &profile["info"];
     let zero = json!(0);
     let unknown = json!("Unknown");

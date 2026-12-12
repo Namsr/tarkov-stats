@@ -931,3 +931,73 @@ test("native snapshot capture matches stored contracts across repairs, resets, c
     assert.deepEqual(captureState(native),saved);
   } finally {native.close(); oracle.close(); rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native version-checked public capture parses and stores raw PvP/PvE without Node", async () => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { parseProfileStats, PVE_SKILL_CUTOFF_SECONDS, PLAYER_LEVELS_V2026_07_22 } = await import("../lib/tarkov-api.ts");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test public capture");
+  const dir=mkdtempSync(join(tmpdir(),"rust-public-capture-"));
+  const file=join(dir,"capture.db"),missing=join(dir,"missing.db");
+  const db=new DatabaseSync(file);
+  const aid=94103,expected=1_800_000_000_000;
+  const levels=[...PLAYER_LEVELS_V2026_07_22].reverse();
+  const profile={ aid:String(aid),updated:String(expected-1000),
+    info:{nickname:"raw fixture",experience:10100,side:"Usec",prestigeLevel:1},
+    pmcStats:{ eft:{ totalInGameTime:1_000_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:6},{Key:["Deaths"],Value:2},
+      {Key:["Kills"],Value:9},{Key:["KilledPmc"],Value:3},
+      {Key:["ExitStatus","Survived","Pmc"],Value:4},
+    ]}}},
+    skills:{ Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}] },
+    achievements:{z:12,"2":25,b:20,"1":22,a:11},
+  };
+  const call=(mode,obj=profile,path=file,observed=expected,id=aid)=>spawnSync(bin,
+    ["capture-public-profile",path,mode,String(id),String(observed)],{
+      input:JSON.stringify({profile:obj,levels,capturedAt:expected+60_000}),
+      encoding:"utf8",timeout:5000,env:{...process.env,PATH:""},stdio:"pipe",
+    });
+  const result=(reply)=>{
+    assert.equal(reply.status,0,reply.stderr);
+    return JSON.parse(reply.stdout);
+  };
+  try {
+    createSqliteProgressionStore(db);
+    const cases=[
+      [{...profile,updated:expected-1001},{state:"stale",actualUpdatedAt:expected-1001}],
+      [{...profile,updated:null},{state:"stale",actualUpdatedAt:null}],
+      [{...profile,skills:{Common:[{Id:"old",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS-1}]}},
+        {state:"skipped_before_cutoff",lastSkillAccess:PVE_SKILL_CUTOFF_SECONDS-1,profileUpdatedAt:expected}],
+      [{...profile,skills:{Common:[{Id:"ignored",Progress:0,LastAccess:expected}]}},
+        {state:"skipped_missing_skill_date",lastSkillAccess:null,profileUpdatedAt:expected}],
+    ];
+    for (const [source,reply] of cases) assert.deepEqual(result(call("pve",source,missing)),reply);
+    assert.equal(existsSync(missing),false,"rejected/old/newer but ineligible inputs do not open SQLite");
+    const wrong=call("regular",{...profile,aid:aid+1},missing);
+    assert.equal(wrong.status,1);
+    assert.match(wrong.stderr,/public profile identity mismatch/);
+    const wrongPve=call("pve",{...profile,skills:{}},missing);
+    assert.equal(wrongPve.status,1);
+    assert.match(wrongPve.stderr,/public PvE profile schema mismatch/);
+    assert.equal(existsSync(missing),false);
+    assert.deepEqual(result(call("regular")),{state:"updated",profileUpdatedAt:expected});
+    assert.deepEqual(result(call("regular")),{state:"duplicate",profileUpdatedAt:expected});
+    assert.deepEqual(result(call("pve")),{state:"updated",profileUpdatedAt:expected});
+    const rows=db.prepare("SELECT mode,aid,stats_json,achievements,upstream_updated_at,captured_at FROM progression_snapshots ORDER BY mode").all();
+    assert.deepEqual(rows.map(row=>row.mode),["pve","regular"]);
+    const modeled=parseProfileStats({...profile,updated:expected},levels);
+    for(const row of rows){
+      assert.deepEqual(decodeStorageJson(row.stats_json),modeled);
+      assert.deepEqual(JSON.parse(row.achievements),Object.keys(profile.achievements));
+      assert.equal(row.aid,aid);
+      assert.equal(row.upstream_updated_at,expected);
+      assert.equal(row.captured_at,expected+60_000);
+    }
+    const seconds={...profile,updated:Math.floor(expected/1000)+2};
+    assert.deepEqual(result(call("pve",seconds)),{state:"updated",profileUpdatedAt:expected+2000});
+    assert.equal(db.prepare("SELECT count(*) n FROM progression_intervals WHERE mode='pve'").get().n,1);
+    assert.equal(db.prepare("SELECT count(*) n FROM progression_intervals WHERE mode='regular'").get().n,0);
+    assert.equal(call("arena").status,2);
+  } finally {db.close();rmSync(dir,{recursive:true,force:true});}
+});
