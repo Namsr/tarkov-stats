@@ -144,6 +144,78 @@ test("support content is empty when nothing is live, so the block draws nothing"
   assertPublicCachePolicy(response);
 });
 
+test("Axum serves the same public support projection from SQLite, without writing or reading payments", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const file = tempDb(t, store => {
+    store.createNotification({ title: "RU", body: "Russian", href: "/about?lang=ru", language: "ru", level: "danger" });
+    store.createNotification({ title: "EN", body: "English", language: "en", level: "warn" });
+    store.createNotification({ title: "Both", body: "Both", language: "both" });
+    const hidden = store.createNotification({ title: "Unpublished", body: "Do not show this" });
+    store.setNotificationActive(hidden.id, false);
+    store.createGoal({ collectedRub: 42, goalRub: 100, usdRate: 95.25 });
+  });
+  const sql = new DatabaseSync(file);
+  sql.exec("INSERT INTO support_settings VALUES('admin_only','do not read',1)");
+  const server = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
+  t.after(async () => { await server.stop(); sql.close(); });
+  withEnv(t, { ADMIN_ANALYTICS_SQLITE_PATH: file });
+  const { get: httpGet } = await import("node:http");
+  // Fetch supplies Accept-Language: * on its own; direct HTTP tests true absence.
+  const readNative = headers => new Promise((resolve, reject) => {
+    httpGet(server.base + "/api/support", { headers }, response => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { body += chunk; });
+      response.once("error", reject);
+      response.once("end", () => resolve(new Response(body, {
+        status: response.statusCode, headers: response.headers,
+      })));
+    }).once("error", reject);
+  });
+  for (const header of [undefined, "", "ru", "en-US", "ru;q=0.4,en;q=0.9", "en;q=0,ru;q=0", "fr,en;q=.9", "EN-gb,RU",
+    "en;q=bad,ru;q=0.5", "ru;q=0.7,en;q=0.7", "ru;q=0.1,en;q=0x1", "fr;q=.4", "ru;more=x;q=0.01,en"]) {
+    const headers = header === undefined ? {} : { "Accept-Language": header };
+    const ts = await GET(new Request("http://localhost/api/support", { headers }));
+    const current = sql.prepare("PRAGMA data_version").get().data_version;
+    const rust = await readNative(headers);
+    assertPublicCachePolicy(rust);
+    assert.deepEqual(await rust.json(), await ts.json(), String(header));
+    assert.equal(sql.prepare("PRAGMA data_version").get().data_version, current);
+  }
+  sql.exec("UPDATE support_notifications SET is_active=0 WHERE language='en'");
+  const updated = await fetch(server.base + "/api/support", { headers: { "Accept-Language": "en" } });
+  assert.deepEqual((await updated.json()).notifications.map(item => item.title), ["Both"]);
+  const slash = await fetch(server.base + "/api/support/?test=1", { redirect: "manual" });
+  assert.equal(slash.status, 308);
+  assert.equal(slash.headers.get("location"), "/api/support?test=1");
+  for (const [method, status] of [["HEAD", 200], ["OPTIONS", 204], ["POST", 405]]) {
+    const response = await fetch(server.base + "/api/support", { method });
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), "");
+  }
+});
+
+test("Axum exposes legacy notices in both languages and keeps unavailable config empty", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const root = mkdtempSync(join(tmpdir(), "support-rust-legacy-"));
+  const file = join(root, "legacy.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE support_notifications(id INTEGER PRIMARY KEY,title TEXT,body TEXT,href TEXT,level TEXT,is_active INTEGER,created_at INTEGER,updated_at INTEGER);
+     INSERT INTO support_notifications VALUES (1,'Legacy','Legacy',NULL,'warn',1,10,20);
+     CREATE TABLE support_fundraising_goals(id INTEGER PRIMARY KEY,collected_rub INTEGER,goal_rub INTEGER,usd_rate REAL,is_active INTEGER,updated_at INTEGER)`);
+  const native = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
+  t.after(async () => { await native.stop(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  const legacy = await fetch(native.base + "/api/support", { headers: { "Accept-Language": "en" } });
+  assertPublicCachePolicy(legacy);
+  assert.equal((await legacy.json()).notifications[0].language, "both");
+  assert.equal(db.prepare("SELECT count(*) n FROM pragma_table_info('support_notifications') WHERE name='language'").get().n, 0);
+  db.exec("DROP TABLE support_notifications");
+  const fallback = await fetch(native.base + "/api/support");
+  assertPublicCachePolicy(fallback);
+  assert.deepEqual(await fallback.json(), { notifications: [], goal: null });
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='support_notifications'").get().n, 0);
+});
+
 test("support content returns the safe empty fallback when the store cannot open", async (t) => {
   withEnv(t, { ADMIN_ANALYTICS_SQLITE_PATH: "\\\\invalid\\path\\support.db" });
   assert.deepEqual(await readJson(await GET()), { notifications: [], goal: null });

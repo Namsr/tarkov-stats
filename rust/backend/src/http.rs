@@ -341,6 +341,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/"
             | "/api/average/cohort/"
             | "/api/average/metrics/"
+            | "/api/support/"
             | "/api/progression/average/"
             | "/api/progression/timeline/"
             | "/api/average/achievements/"
