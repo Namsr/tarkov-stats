@@ -1042,3 +1042,80 @@ test("native operator profile-sync HTTP supports Regular, PvE and Arena without 
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93106").get().n,6);
   } finally {await runtime?.stop();fixture.closeAllConnections();fixture.close();live?.close();originDb.close();past.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native Arena queue enforces parallel claims, versioned outcomes, cap and deadline", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  assert.ok(await getStore("arena"));
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-queue-")), file=join(dir,"players.db");
+  const old=new DatabaseSync(playersPath);
+  let live,inFlight=0,peak=0;
+  let delayTail=false;
+  const byRequest=[];
+  const base=Date.now()-50_000, expected=aid=>base+(94200-aid)*10;
+  const profile=(aid,updated)=>({aid,updated,info:{nickname:"Arena queue",side:"Usec"},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    const aid=Number(/^\/arena\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    byRequest.push({aid,at:performance.now(),auth:req.headers.authorization ?? null,nonce:url.searchParams.get("v")});
+    inFlight+=1;peak=Math.max(peak,inFlight);
+    res.once("close",()=>{inFlight-=1;});
+    setTimeout(()=>{
+      if(res.destroyed)return;
+      if(aid===94102)return res.writeHead(404).end();
+      const version=expected(aid)-(aid===94103?3000:100);
+      res.end(JSON.stringify(profile(aid,version)));
+    },delayTail&&aid===94105?850:160).unref();
+  });
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    live.exec("CREATE TABLE arena_profile_sync_queue(aid INTEGER PRIMARY KEY,feed_updated_at INTEGER NOT NULL,schema_version INTEGER NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,http_status INTEGER,error TEXT,last_run_id TEXT,updated_at INTEGER NOT NULL)");
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    const add=live.prepare("INSERT INTO arena_profile_sync_queue(aid,feed_updated_at,schema_version,status,updated_at) VALUES(?,?,?,'pending',?)");
+    for(const aid of [94101,94102,94103,94104,94105,94106,94107,94108]) add.run(aid,expected(aid),aid===94107?4:5,base);
+    live.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(94106,'synthetic',1)");
+    const saved=live.prepare("INSERT INTO arena_mode_stats(aid,arena_mode,upstream_version,parser_version,raw_json,fetched_at) VALUES(94108,?, ?,5,'{}', ?)");
+    for(const mode of ["overall","teamFight","lastHero","checkpoint","blastGang","shootOutDuo"]) saved.run(mode,expected(94108),base+1);
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'already-running',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const drain=async(overrides={})=>{
+      const {stdout}=await promisify(execFile)(binary,["drain-arena-profile-queue",file],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+        ARENA_PROFILE_SYNC_CONCURRENCY:"2",ARENA_PROFILE_SYNC_RPS:"20",ARENA_PROFILE_SYNC_MAX_RETRIES:"0",
+        ARENA_PROFILE_SYNC_MAX_COMPLETED:"2",...overrides,
+      }});
+      return JSON.parse(stdout);
+    };
+    await assert.rejects(drain(),/another Arena profile sync is active/);
+    assert.deepEqual(byRequest,[]);
+    live.exec("DELETE FROM arena_profile_sync_lease WHERE id=1 AND owner='already-running'");
+    const first=await drain();
+    assert.deepEqual(Object.fromEntries(["attempted","completed","notFound","stale","errors","superseded","stopReason"].map(key=>[key,first[key]])),
+      {attempted:4,completed:2,notFound:1,stale:1,errors:0,superseded:0,stopReason:"max_completed"});
+    assert.deepEqual(byRequest.map(x=>x.aid),[94101,94102,94103,94104]);
+    assert.equal(peak,2,"source concurrency must use both allowed slots and no more");
+    assert.ok(byRequest[3].at-byRequest[0].at>120);
+    assert.ok(byRequest.every(x=>x.auth===null && /^\d+$/.test(x.nonce)));
+    const status=()=>live.prepare("SELECT aid,status,attempts FROM arena_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row));
+    assert.deepEqual(status(),[[94101,"completed",1],[94102,"not_found",1],[94103,"stale",1],[94104,"completed",1],
+      [94105,"pending",0],[94106,"pending",0],[94107,"pending",0],[94108,"pending",0]]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid IN (94101,94104)").get().n,12);
+    delayTail=true;
+    const second=await drain({PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+350),ARENA_PROFILE_SYNC_MAX_COMPLETED:"1"});
+    assert.equal(second.stopReason,"max_run_ms");
+    assert.equal(second.attempted,1);
+    assert.deepEqual(status().find(row=>row[0]===94105),[94105,"pending",0]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid=94105").get().n,0);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();rmSync(dir,{recursive:true,force:true});}
+});

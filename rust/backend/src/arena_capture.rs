@@ -160,7 +160,10 @@ pub(crate) fn check_lease(job: &Job) -> AnyResult<()> {
     }
     Ok(())
 }
-async fn with_network(job: &Job, source: &crate::tracked_pve_http::Source) -> AnyResult<Value> {
+pub(crate) async fn with_network(
+    job: &Job,
+    source: &crate::tracked_pve_http::Source,
+) -> AnyResult<Value> {
     check_lease(job)?;
     let raw = tracked_profile_sync::fetch(&source.client, &source.arena_url(job.aid)).await?;
     match raw {

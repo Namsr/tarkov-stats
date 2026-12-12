@@ -352,7 +352,7 @@ impl Drop for Lease {
         );
     }
 }
-fn token() -> AnyResult<String> {
+pub(crate) fn token() -> AnyResult<String> {
     let mut data = [0u8; 16];
     SystemRandom::new()
         .fill(&mut data)

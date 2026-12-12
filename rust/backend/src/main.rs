@@ -3,6 +3,7 @@ pub mod arena;
 mod arena_capture;
 mod arena_cohort;
 mod arena_normalized_writer;
+mod arena_queue;
 mod arena_wire;
 mod axis_stats;
 mod cache;
@@ -56,6 +57,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-arena-profile-queue")) {
+        std::process::exit(arena_queue::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profile")) {
         std::process::exit(arena_capture::run_live());
     }

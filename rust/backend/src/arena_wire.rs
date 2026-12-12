@@ -2,6 +2,7 @@ use crate::tarkov_profile_parser::{number, profile_updated_at};
 use serde_json::{Map, Value, json};
 use std::io::Read;
 
+pub(crate) const PARSER_VERSION: i64 = 5;
 const LIMIT: usize = 8 * 1024 * 1024;
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 const MODES: [(&str, &str); 5] = [
@@ -227,7 +228,7 @@ pub(crate) fn parse(profile: &Value) -> Result<Value, &'static str> {
         "maxLossStreak":counter(direct,"LongestLoseStreak").unwrap_or_default(),
         "totalKills":total_kills,"totalDeaths":total_deaths,"kdRatio":kd,"modes":legacy_modes});
     let public = json!({"aid":number(&profile["aid"]).unwrap_or_default(),"nickname":nickname,"profileUpdatedAt":updated,
-        "fetchedAt":null,"parserVersion":5,
+        "fetchedAt":null,"parserVersion":PARSER_VERSION,
         "overall":{"hours":hours,"counters":wire(overall),"metrics":rates(&overall),"bestArp":arp,"source":source},
         "modes":modes});
     let mut stats = Map::new();

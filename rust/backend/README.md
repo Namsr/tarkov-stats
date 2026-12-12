@@ -303,3 +303,9 @@ is also implemented in standalone Axum for Regular, PvE and Arena. It keeps
 the existing Bearer and no-store contract, checks Arena leases both before
 fetching and during the write, and shares a bounded native XP cache for
 Regular/PvE. The normal site proxy is not changed by this implementation.
+
+**drain-arena-profile-queue PLAYERS** processes an already initialized
+Arena queue without the old internal HTTP backend. It retains mode/schema
+version checks, current six-row filtering, exclusive lease, bounded
+concurrency, global request pacing, retry/deadline and completion cap.
+This command does not create/poll the Arena feed or switch the schedule.
