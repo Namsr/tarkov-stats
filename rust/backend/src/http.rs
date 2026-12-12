@@ -350,6 +350,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/auth/google/"
             | "/api/auth/logout/"
             | "/api/auth/me/"
+            | "/api/favorites/"
     );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.

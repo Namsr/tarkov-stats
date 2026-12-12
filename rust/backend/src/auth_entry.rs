@@ -191,5 +191,6 @@ pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
         )
         .route("/api/auth/logout/", any(http::trailing))
         .with_state(config.clone())
-        .merge(crate::auth_callback::router(config)?))
+        .merge(crate::auth_callback::router(config)?)
+        .merge(crate::favorites::router()))
 }

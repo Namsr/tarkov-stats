@@ -253,3 +253,4 @@ async fn shutdown_signal() {
 mod auth_callback;
 mod auth_entry;
 mod auth_me;
+mod favorites;
