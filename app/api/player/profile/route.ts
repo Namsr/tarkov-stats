@@ -27,6 +27,7 @@ import { createRequestTiming } from "@/lib/observability/request-timing";
 import { findProfileSummary } from "@/lib/profile-summary";
 import { makePlayerSnapshot } from "@/lib/ban-db";
 import { persistRegularProfileSnapshot } from "@/lib/regular-profile-capture";
+import { readNativeStoredPvpSnapshot } from "@/lib/stored-pvp-worker";
 import { getProgressionStore } from "@/lib/progression-db";
 import { progressionFlightKey, singleFlight } from "@/lib/seasonal/progression-flight";
 import {
@@ -869,8 +870,9 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
   }
 
   const storedStarted = timing.now();
-  const progressionStore = await getProgressionStore("regular");
-  const stored = progressionStore ? await progressionStore.latest(aid) : null;
+  const nativeStored = await readNativeStoredPvpSnapshot(aid);
+  const progressionStore = nativeStored ? null : await getProgressionStore("regular");
+  const stored = nativeStored ?? (progressionStore ? await progressionStore.latest(aid) : null);
   const storeReadMs = timing.elapsedMs(storedStarted);
 
   let profileMs: number | undefined;
