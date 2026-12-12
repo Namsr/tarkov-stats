@@ -361,7 +361,7 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
   const secret="test-real-operator-profile-refresh-secret-00000";
   const expected=1_800_000_000_000;
   const sourceDb=new DatabaseSync(playersPath),db=new DatabaseSync(history);
-  let current, runtime, events=[];
+  let current, runtime; const events=[];
   const requestMap=new Map();
   const origin=createServer((req,res)=>{
     events.push({url:req.url, auth:req.headers.authorization ?? null, method:req.method});
@@ -435,4 +435,114 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
       .map(row=>({...row})),[{aid:86,version:expected}]);
     assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
   } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("native PvE queue drains through fixed-source Rust profile capture without Node or operator HTTP", async (t) => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE !== "1") {
+    return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  }
+  const { execFile, execFileSync } = await import("node:child_process");
+  const { rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const { backup } = await import("node:sqlite");
+  const { promisify } = await import("node:util");
+  const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
+  const { PVE_SKILL_CUTOFF_SECONDS } = await import("../lib/tarkov-api.ts");
+  const dir = mkdtempSync(join(tmpdir(), "rust-pve-drain-"));
+  const history = join(dir, "history.db"), players = join(dir, "players.db");
+  const expected = Date.now() - 180_000;
+  const { getStore } = await import("../lib/db.ts");
+  assert.ok(await getStore("pve"));
+  const sourceDb = new DatabaseSync(playersPath), old = new DatabaseSync(history);
+  let current: DatabaseSync | undefined;
+  const attempts: Array<{aid: number; auth?: string; at: number}> = [];
+  const statuses = new Map<number, number>();
+  const raw = (aid: number, version: number, progress = 1) => ({
+    aid, updated: version, info: { nickname: "collector fixture", side: "Usec", experience: 30400 },
+    pmcStats: { eft: { totalInGameTime: 82_000, overAllCounters: { Items: [
+      { Key: ["Sessions","Pmc"], Value: 9 }, { Key: ["Deaths"], Value: 2 },
+      { Key: ["Kills"], Value: 10 }, { Key: ["KilledPmc"], Value: 1 },
+      { Key: ["ExitStatus","Survived","Pmc"], Value: 7 },
+    ] } } },
+    skills: { Common: [{ Id: "skill", Progress: progress, LastAccess: PVE_SKILL_CUTOFF_SECONDS }] },
+    achievements: { x: 12 },
+  });
+  const srv = createServer((req, res) => {
+    const aid = Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    attempts.push({ aid, auth: req.headers.authorization, at: performance.now() });
+    const status = statuses.get(aid) ?? 200;
+    if (status !== 200) { res.writeHead(status).end(); return; }
+    res.setHeader("content-type","application/json");
+    if (aid === 97) {
+      current?.prepare("UPDATE pve_profile_sync_queue SET status='skipped' WHERE aid=?").run(aid);
+    }
+    const version = aid === 84 ? expected - 3_000 : expected + 10_000;
+    const output = JSON.stringify(raw(aid, version, aid === 85 ? 0 : 1));
+    if (aid === 98) {
+      setTimeout(() => { if (!res.destroyed) res.end(output); }, 800).unref();
+    } else res.end(output);
+  });
+  try {
+    createSqliteProgressionStore(old);
+    await backup(sourceDb, players);
+    current = new DatabaseSync(players);
+    // Keep the copied schema, not profiles seeded by other tests in this file.
+    current.exec("DELETE FROM mode_players WHERE mode='pve'");
+    const load = (input: Record<number, number>) => JSON.parse(execFileSync(binary, [
+      "reconcile-pve-profile-feed", players, history, "--from-stdin",
+    ], { env: { ...process.env, PATH: "" }, input: JSON.stringify(input) }).toString());
+    load({81:expected+5000,82:expected+4000,83:expected+3000,84:expected+2000,85:expected+1000,86:expected});
+    current.exec("UPDATE pve_profile_sync_queue SET status='error',updated_at=1 WHERE aid=86");
+    statuses.set(82,404);
+    statuses.set(83,429);
+    await new Promise<void>(resolve => srv.listen(0,"127.0.0.1",resolve));
+    const drain = async (overrides = {}) => {
+      const { stdout } = await promisify(execFile)(binary, ["drain-pve-profile-queue",players,history], {
+        env: {
+          ...process.env, PATH:"", NODE_ENV:"test", AVERAGE_PUBLICATIONS_ENABLED:"false",
+          RUST_PVE_SYNC_TEST_ORIGIN: "http://127.0.0.1:" + (srv.address() as {port:number}).port,
+          PROFILE_REFRESH_SECRET:"do-not-forward-test-secret", PVE_PROFILE_SYNC_RPS:"20",
+          PVE_PROFILE_SYNC_MAX_RETRIES:"0", ...overrides,
+        },
+      });
+      return JSON.parse(stdout);
+    };
+    const summary = await drain();
+    assert.deepEqual(Object.fromEntries(["attempted","completed","notFound","stale","skipped","errors","superseded","stopReason"]
+      .map(key => [key,summary[key]])), {
+      attempted:6,completed:2,notFound:1,stale:1,skipped:1,errors:1,superseded:0,stopReason:null,
+    });
+    assert.deepEqual(attempts.map(({ aid }) => aid), [81,82,83,84,86,85]);
+    assert.ok(attempts.every(({auth}) => auth === undefined));
+    assert.ok((attempts.at(-1)?.at ?? 0) - (attempts[0]?.at ?? 0) > 180,"all upstream requests are paced, including errors");
+    assert.deepEqual(current.prepare("SELECT aid,status,attempts,http_status FROM pve_profile_sync_queue ORDER BY aid").all()
+      .map(row=>Object.values(row)),[[81,"completed",1,200],[82,"not_found",1,404],[83,"error",1,503],
+      [84,"stale",1,409],[85,"skipped",1,200],[86,"completed",1,200]]);
+    const aids = (db: DatabaseSync, table: string) => db.prepare("SELECT aid FROM " + table + " WHERE mode='pve' AND aid BETWEEN 81 AND 98 ORDER BY aid").all()
+      .map(row=>Number(row.aid));
+    assert.deepEqual(aids(old,"progression_snapshots"),[81,86]);
+    assert.deepEqual(aids(current,"mode_players"),[81,86]);
+
+    assert.equal((await drain({ PROFILE_QUEUE_DEADLINE_MS: "1" })).attempted,0);
+    assert.equal(attempts.length,6);
+    statuses.delete(83);
+    load({97:expected+6000});
+    const second = await drain();
+    assert.equal(second.superseded,1);
+    assert.equal(second.completed,1);
+    assert.deepEqual(aids(old,"progression_snapshots"),[81,83,86]);
+    assert.deepEqual(aids(current,"mode_players"),[81,83,86]);
+    assert.deepEqual(Object.values(current.prepare("SELECT status,attempts FROM pve_profile_sync_queue WHERE aid=97").get() ?? {}),["skipped",0]);
+
+    load({98:expected+7000});
+    const cut = await drain({ PROFILE_QUEUE_DEADLINE_MS: String(Date.now()+350), PVE_PROFILE_SYNC_MAX_RETRIES:"5" });
+    assert.equal(cut.stopReason,"max_run_ms");
+    assert.equal(attempts.filter(({aid})=>aid===98).length,1);
+    assert.deepEqual(Object.values(current.prepare("SELECT status,attempts FROM pve_profile_sync_queue WHERE aid=98").get() ?? {}),["pending",0]);
+    assert.equal(current.prepare("SELECT COUNT(*) AS n FROM pve_profile_sync_lease").get().n,0);
+  } finally {
+    srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
 });

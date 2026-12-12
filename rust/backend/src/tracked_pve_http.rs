@@ -21,13 +21,13 @@ const PATH: &str = "/api/operator/pve/profile-sync";
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
 #[derive(Clone)]
-struct Source {
-    client: reqwest::Client,
+pub(crate) struct Source {
+    pub(crate) client: reqwest::Client,
     #[cfg(debug_assertions)]
     test_origin: Option<String>,
 }
 impl Source {
-    fn connect() -> Option<Self> {
+    pub(crate) fn connect() -> Option<Self> {
         // Test binaries can use a controlled loopback fixture, never a request
         // URL or arbitrary host. This path is compiled out of release.
         #[cfg(debug_assertions)]
@@ -65,7 +65,7 @@ impl Source {
             test_origin: None,
         })
     }
-    fn url(&self, aid: i64) -> String {
+    pub(crate) fn url(&self, aid: i64) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {
             return format!("{origin}/pve/{aid}.json");
@@ -177,12 +177,9 @@ async fn route(State(state): State<Arc<Pve>>, request: Request) -> Response {
         aid,
         expected,
     };
-    let mut envelope = b"{\"profile\":".to_vec();
-    envelope.extend_from_slice(raw.get().as_bytes());
-    envelope.push(b'}');
     let worked = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        tracked_profile_sync::sync_with_receipt(&job, &envelope).map_err(|error| {
+        tracked_profile_sync::sync_raw(&job, &raw).map_err(|error| {
             eprintln!(
                 "native PvE profile capture failed: {:?}",
                 error

@@ -183,7 +183,7 @@ fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
     parser.end()?;
     Ok(plan)
 }
-fn connect(players: &Path, progression: &Path) -> AnyResult<Connection> {
+pub(crate) fn connect(players: &Path, progression: &Path) -> AnyResult<Connection> {
     let players = players.canonicalize()?;
     let progression = progression.canonicalize()?;
     if players == progression {
@@ -224,12 +224,12 @@ fn remove_meta(db: &Connection, key: &str) -> rusqlite::Result<()> {
     db.execute("DELETE FROM pve_profile_sync_meta WHERE key=?1", [key])?;
     Ok(())
 }
-struct Lease {
-    owner: String,
-    db: Connection,
+pub(crate) struct Lease {
+    pub(crate) owner: String,
+    pub(crate) db: Connection,
 }
 impl Lease {
-    fn get(db: Connection, now: i64) -> AnyResult<Self> {
+    pub(crate) fn get(db: Connection, now: i64) -> AnyResult<Self> {
         let owner = token()?;
         db.execute_batch(SCHEMA)?;
         let age = env::var("PVE_PROFILE_SYNC_LEASE_MS")

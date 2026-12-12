@@ -219,3 +219,11 @@ the old collector. With **--from-stdin** it reads a local fixture instead of usi
 the network, clears prior HTTP validators and does not create missing database
 files. This command handles queue reconciliation only; it does not fetch player
 profiles, seed a new history DB, drain the queue, or change the current schedule.
+
+**drain-pve-profile-queue PLAYERS PROGRESSION** processes that SQLite queue
+with the same lease and 4:1 fresh/debt ordering. It uses the public PvE
+profile source and Rust snapshot writer directly, with no operator bearer or
+HTTP to the site's backend. It respects the existing PvE request rate,
+retry and run budget variables (including **PROFILE_QUEUE_DEADLINE_MS**).
+This is an executable migration slice, not an enabled scheduler; fresh-DB
+baseline bootstrap is still separate.
