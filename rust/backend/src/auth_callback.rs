@@ -89,7 +89,7 @@ fn sign(key: &hmac::Key, user: &User, now: i64) -> String {
     format!("{prefix}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
 }
 
-fn valid_subject(sub: &str) -> bool {
+pub(crate) fn valid_subject(sub: &str) -> bool {
     (1..=128).contains(&sub.len())
         && sub
             .bytes()
@@ -115,6 +115,29 @@ impl Telemetry {
         })
     }
 
+    pub(crate) fn is_admin(&self, sub: &str) -> bool {
+        self.admin.as_deref() == Some(sub)
+    }
+
+    pub(crate) fn axis_role(&self, sub: &str) -> Option<&'static str> {
+        let db = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        db.busy_timeout(Duration::from_millis(75)).ok()?;
+        let role: String = db.query_row(
+            "SELECT role FROM (SELECT 'moderator' AS role FROM axis_kda_editors WHERE google_sub=?1
+              UNION ALL SELECT role FROM axis_match_roles WHERE google_sub=?1) LIMIT 1",
+            [sub], |row| row.get(0),
+        ).ok()?;
+        match role.as_str() {
+            "player" => Some("player"),
+            "moderator" => Some("moderator"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn record(&self, user: &User, sign_in: bool, at: i64) -> rusqlite::Result<()> {
         if !valid_subject(&user.sub) {
             return Ok(());
@@ -136,7 +159,7 @@ impl Telemetry {
             params![user.sub, visible],
         );
         let analytics = if let Some(key) = &self.key
-            && self.admin.as_deref() != Some(&user.sub)
+            && !self.is_admin(&user.sub)
             && let Some(day) = chrono::DateTime::from_timestamp_millis(at)
         {
             use std::fmt::Write as _;
@@ -354,6 +377,8 @@ async fn callback(
 }
 
 pub(crate) fn router(config: EntryAuth) -> Result<Router, Box<dyn std::error::Error>> {
+    let state = Arc::new(Callback::new(config)?);
+    let me = crate::auth_me::router(state.config.production, state.telemetry.clone());
     Ok(Router::new()
         .route(
             "/api/auth/google/callback",
@@ -362,5 +387,6 @@ pub(crate) fn router(config: EntryAuth) -> Result<Router, Box<dyn std::error::Er
                 .fallback(http::method_not_allowed),
         )
         .route("/api/auth/google/callback/", any(http::trailing))
-        .with_state(Arc::new(Callback::new(config)?)))
+        .with_state(state)
+        .merge(me))
 }

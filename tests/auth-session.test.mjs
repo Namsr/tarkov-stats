@@ -358,11 +358,13 @@ test("Rust callback verifies the state and signs a session that the existing Nex
     assert.match(session, /Max-Age=2592000; Secure; HttpOnly; SameSite=lax$/);
     const encrypted = session.split(";")[0].slice("session=".length);
     assert.deepEqual(await decryptSession(encrypted), providerUser);
+    const nativeSession = await fetch(runtime.base + "/api/auth/me", { headers: { cookie: "session=" + encrypted } });
+    assert.deepEqual((await nativeSession.json()).user, providerUser);
     assert.equal(db.prepare("SELECT name FROM axis_google_accounts WHERE google_sub=?").get(providerUser.sub).name,
       providerUser.name);
     const tags = db.prepare("SELECT subject_hash,sign_ins,activities FROM auth_activity_daily").all();
     assert.equal(tags[0].subject_hash, createHmac("sha256", "fixture-analytics-hmac").update(providerUser.sub).digest("hex"));
-    assert.deepEqual([tags[0].sign_ins, tags[0].activities], [1, 0]);
+    assert.deepEqual([tags[0].sign_ins, tags[0].activities], [1, 1]);
 
     // The operator does not count towards site analytics or expose their email
     // as a public display name when the provider sends no separate name.
@@ -380,4 +382,71 @@ test("Rust callback verifies the state and signs a session that the existing Nex
     db.close();
     process.env.AUTH_SECRET = oldSecret;
   }
+});
+
+test("Rust /api/auth/me accepts existing signed sessions and resolves AXIS roles without Next", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { SignJWT } = await import("jose");
+  const { encryptSession } = await import("../lib/auth/session.ts");
+  const { createAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
+  const { createAxisLeagueStore } = await import("../lib/admin/axis-league-db.ts");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const database = join(directory, "rust-session-reader.db");
+  const db = new DatabaseSync(database);
+  createAnalyticsStore(db);
+  const axis = createAxisLeagueStore(db);
+  axis.setAxisRole("player-sub", "player");
+  axis.setAxisRole("legacy-mod-sub", "player");
+  db.prepare("INSERT INTO axis_kda_editors(google_sub) VALUES (?)").run("legacy-mod-sub");
+  const previous = process.env.AUTH_SECRET;
+  const secret = "local-interop-secret-abcdef0123456789-abcdefghijk";
+  process.env.AUTH_SECRET = secret;
+  let runtime;
+  try {
+    runtime = await startRustBackend({
+      NODE_ENV: "production", PUBLIC_BASE_URL: "https://example.test", AUTH_SECRET: secret,
+      ADMIN_ANALYTICS_SQLITE_PATH: database, ADMIN_GOOGLE_SUB: "site-admin-sub",
+      ANALYTICS_HASH_SECRET: "fixture-analytics-hmac",
+    });
+    const path = runtime.base + "/api/auth/me";
+    const get = (token, init = {}) => fetch(path, { ...init,
+      headers: token ? { cookie: "session=" + token } : {} });
+    const anon = {user:null, isAdmin:false, canEditAxisKda:false, canSubmitAxisScreenshot:false};
+    for (const token of ["bad", undefined]) {
+      const response = await get(token);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), anon);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { sub:"site-admin-sub", email:"wrong@example.test", name:"Wrong", picture:"", iat:now, exp:now+60 };
+    const mint = (payload, key = secret) => new SignJWT(payload).setProtectedHeader({ alg: "HS256" })
+      .sign(new TextEncoder().encode(key));
+    for (const token of [
+      await mint({ ...claims, exp: now - 1 }),
+      await mint({ ...claims, nbf: now + 30 }),
+      await mint({ ...claims, exp: undefined }),
+      await mint(claims, "different-local-test-key-alone-or-whomever"),
+    ]) assert.deepEqual(await (await get(token)).json(), anon);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM auth_activity_daily").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM axis_google_accounts").get().n, 0);
+    for (const [sub, admin, edit, upload] of [
+      ["site-admin-sub", true, true, true],
+      ["player-sub", false, false, true],
+      ["legacy-mod-sub", false, true, true],
+      ["regular-sub", false, false, false],
+    ]) {
+      const user = { sub, email:"fixture@example.test", name:"Fixture", picture:"" };
+      const token = await encryptSession(user);
+      const response = await get(token);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), { user, isAdmin:admin, canEditAxisKda:edit, canSubmitAxisScreenshot:upload });
+    }
+    assert.deepEqual(db.prepare("SELECT COUNT(*) AS n,SUM(activities) AS active FROM auth_activity_daily").get(),
+      Object.assign(Object.create(null), {n:3, active:3}), "only non-admin verified users enter auth analytics");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM axis_google_accounts").get().n, 4);
+    assert.equal((await get(null, {method:"POST"})).status, 405);
+    const options = await get(null, {method:"OPTIONS"});
+    assert.equal(options.headers.get("allow"), "GET, HEAD, OPTIONS");
+  } finally { await runtime?.stop(); db.close(); process.env.AUTH_SECRET = previous; }
 });
