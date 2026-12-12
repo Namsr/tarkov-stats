@@ -27,7 +27,8 @@ import { createRequestTiming } from "@/lib/observability/request-timing";
 import { findProfileSummary } from "@/lib/profile-summary";
 import { makePlayerSnapshot } from "@/lib/ban-db";
 import { persistRegularProfileSnapshot } from "@/lib/regular-profile-capture";
-import { getProgressionStore } from "@/lib/progression-db";
+import { readNativeStoredPvpSnapshot } from "@/lib/stored-pvp-worker";
+import { getProgressionStore, type ProgressionSnapshot } from "@/lib/progression-db";
 import { progressionFlightKey, singleFlight } from "@/lib/seasonal/progression-flight";
 import {
   evaluateAndStoreRisk,
@@ -869,8 +870,22 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
   }
 
   const storedStarted = timing.now();
-  const progressionStore = await getProgressionStore("regular");
-  const stored = progressionStore ? await progressionStore.latest(aid) : null;
+  let stored: ProgressionSnapshot | null;
+  if (process.env.STORED_PVP_PROFILE_BACKEND === "rust") {
+    try {
+      stored = await readNativeStoredPvpSnapshot(aid);
+    } catch {
+      timing.finish({ operation: "player_profile", mode: "regular", outcome: "error", status: 503,
+        force, storage: "sqlite", storeReadMs: timing.elapsedMs(storedStarted) });
+      return NextResponse.json(
+        { error: "Stored profile unavailable", identity: { aid, mode, cycleId } },
+        { status: 503, headers: noStore },
+      );
+    }
+  } else {
+    const progressionStore = await getProgressionStore("regular");
+    stored = progressionStore ? await progressionStore.latest(aid) : null;
+  }
   const storeReadMs = timing.elapsedMs(storedStarted);
 
   let profileMs: number | undefined;
