@@ -14,6 +14,7 @@ mod progression_timeline;
 pub mod reference;
 mod seasonal_population;
 mod showcase;
+mod showcase_admin;
 mod storage;
 mod ui;
 
@@ -186,6 +187,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(auth_entry::router()?);
+    let app = app.merge(showcase_admin::router());
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {

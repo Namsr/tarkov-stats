@@ -234,3 +234,100 @@ for (const action of ["add", "remove", "update"]) {
     assert.deepEqual(store.listGroups(), before);
   });
 }
+
+test("native admin showcase applies every action atomically and updates the public Rust view", async () => {
+  const { existsSync } = await import("node:fs");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const dir = mkdtempSync(join(tmpdir(),"rust-admin-showcase-"));
+  const file = join(dir,"showcase.db"), missing = join(dir,"absent.db");
+  const key = "test-admin-showcase-auth-secret-over-32-bytes";
+  const origin = "https://tarkovstats.online";
+  const env = {
+    ADMIN_ANALYTICS_SQLITE_PATH:file, NODE_ENV:"production", ADMIN_GOOGLE_SUB:"admin-fixture",
+    AUTH_SECRET:key, PUBLIC_BASE_URL:origin,
+  };
+  const db = new DatabaseSync(file);
+  // A pre-mode database must be readable without doing setup work from a GET.
+  db.exec("CREATE TABLE home_showcase_groups(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,is_active INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL); INSERT INTO home_showcase_groups VALUES(1,'Legacy',1,10,20)");
+  db.exec("CREATE TABLE home_showcase_items(group_id INTEGER NOT NULL REFERENCES home_showcase_groups(id) ON DELETE CASCADE,aid INTEGER NOT NULL,sort INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1,nickname TEXT,added_at INTEGER NOT NULL,PRIMARY KEY(group_id,aid))");
+  let runtime;
+  try {
+    const sign = (sub) => new SignJWT({name:"Same",email:"same@example.test"}).setProtectedHeader({alg:"HS256"})
+      .setSubject(sub).setExpirationTime("1 hour").sign(new TextEncoder().encode(key));
+    const [admin, viewer] = await Promise.all(["admin-fixture","same-name-editor"].map(sign));
+    runtime = await startRustBackend(env);
+    const send = (payload, jwt = admin, headers = {}, path = "/api/admin/showcase") =>
+      fetch(runtime.base + path, { method:payload === undefined ? "GET" : "POST", redirect:"manual",
+        headers:{ cookie:jwt ? "session=" + jwt : "", origin,"content-type":"application/json",...headers },
+        ...(payload === undefined ? {} : {body:JSON.stringify(payload)}) });
+    const check = async (res, code) => {
+      assert.equal(res.status,code);
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      assert.equal(res.headers.get("referrer-policy"),"no-referrer");
+      assert.equal(res.headers.get("x-robots-tag"),"noindex");
+      return res.json();
+    };
+    assert.deepEqual(await check(await send(undefined,null),401),{error:"admin_access_denied"});
+    assert.deepEqual(await check(await send(undefined,viewer),403),{error:"admin_access_denied"});
+    assert.deepEqual(await check(await send({action:"create_group",name:"No"},viewer),403),{error:"Forbidden"});
+    assert.deepEqual(await check(await send({action:"create_group",name:"No"},admin,{origin:"https://other.invalid",
+      "x-forwarded-host":"other.invalid","x-forwarded-proto":"https"}),403),{error:"Invalid origin"});
+    assert.deepEqual(await check(await send({action:"create_group",name:"No"},admin,{"content-type":"text/plain"}),415),
+      {error:"Content-Type must be application/json"});
+    const old = await check(await send(),200);
+    assert.deepEqual(old,{available:true,groups:[{ id:1,name:"Legacy",isActive:true,mode:"regular",createdAt:10,updatedAt:20,items:[] }]});
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('home_showcase_groups') WHERE name='mode'").get().n,0);
+    const apply = async (data, code = 200) => check(await send(data),code);
+    const create = await apply({action:"create_group",name:" Второй ",mode:"pve"});
+    const added = create.group.id;
+    assert.equal(create.group.name,"Второй");
+    assert.equal(create.group.isActive,false);
+    assert.equal((await apply({action:"rename_group",id:added,name:"Renamed"})).group.name,"Renamed");
+    assert.equal((await apply({action:"set_group_mode",id:added,mode:"arena"})).group.mode,"arena");
+    assert.deepEqual(await apply({action:"set_group_mode",id:added,mode:"invalid"},400),{error:"invalid mode"});
+    assert.deepEqual(await apply({action:"rename_group",id:added,name:" ".repeat(4)},400),{error:"name is required"});
+    await apply({action:"add_item",groupId:added,aid:10001,nickname:" Alpha "});
+    await apply({action:"add_item",groupId:added,aid:10002,nickname:"Бета"});
+    assert.deepEqual(await apply({action:"add_item",groupId:added,aid:10002},400),{error:"already in group"});
+    assert.deepEqual(await apply({action:"reorder",groupId:added,aids:[10001,10001]},400),{error:"invalid order"});
+    const reordered = await apply({action:"reorder",groupId:added,aids:[10002,10001]});
+    assert.deepEqual(reordered.group.items.map(item => [item.aid,item.sort]),[[10002,0],[10001,1]]);
+    const state = await apply({action:"update_item",groupId:added,aid:10001,enabled:false,nickname:null});
+    assert.deepEqual(state.group.items[1],{aid:10001,nickname:null,enabled:false,sort:1});
+    const activated = await apply({action:"set_active",id:added});
+    assert.deepEqual(activated.groups.map(group => group.isActive),[false,true]);
+    db.exec("CREATE TRIGGER reject_native_switch BEFORE UPDATE OF is_active ON home_showcase_groups WHEN NEW.id=1 AND NEW.is_active=1 BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
+    assert.deepEqual(await apply({action:"set_active",id:1},503),{error:"Showcase failed"});
+    assert.equal(db.prepare("SELECT id FROM home_showcase_groups WHERE is_active=1").get().id,added);
+    db.exec("DROP TRIGGER reject_native_switch");
+
+    const publicResponse = await (await fetch(runtime.base + "/api/home/showcase")).json();
+    assert.equal(publicResponse.mode,"arena");
+    assert.deepEqual(publicResponse.aids,[10002]);
+    assert.deepEqual(await apply({action:"remove_item",groupId:999,aid:10002},400),{error:"group not found"});
+    const shared = createShowcaseStore(db);
+    assert.deepEqual(shared.listGroups(),(await check(await send(),200)).groups);
+    const removed = await apply({action:"remove_item",groupId:added,aid:10002});
+    assert.deepEqual(removed.group.items.map(item => item.aid),[10001]);
+    const deleted = await apply({action:"delete_group",id:added});
+    assert.equal(deleted.groups.length,1);
+    assert.equal(deleted.groups[0].isActive,true);
+    assert.equal(db.prepare("SELECT count(*) n FROM home_showcase_items WHERE group_id=?").get(added).n,0);
+    const traffic = await send(undefined,admin,{},"/api/admin/showcase/");
+    assert.equal(traffic.status,308);
+    // A cold private read does not create schema/database, while the first
+    // valid admin operation can initialize and write only the showcase tables.
+    await runtime.stop();
+    runtime = await startRustBackend({ ...env,ADMIN_ANALYTICS_SQLITE_PATH:missing });
+    assert.deepEqual(await check(await send(),200),{groups:[],available:false});
+    assert.equal(existsSync(missing),false);
+    const boot = await apply({action:"create_group",name:"First"});
+    assert.equal(boot.group.isActive,true);
+    const newDb = new DatabaseSync(missing,{readOnly:true});
+    try {
+      assert.deepEqual(newDb.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .all().map(row=>row.name),["home_showcase_groups","home_showcase_items"]);
+    } finally { newDb.close(); }
+  } finally { await runtime?.stop(); db.close(); rmSync(dir,{recursive:true,force:true}); }
+});
