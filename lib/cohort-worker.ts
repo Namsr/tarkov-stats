@@ -1,6 +1,5 @@
 import { resolve } from "node:path";
-import { ComputeWorker } from "./compute-worker.ts";
-import { ComputeUnavailableError } from "./compute-worker.ts";
+import { ComputeUnavailableError, ComputeWorker, type ComputeScheduling } from "./compute-worker.ts";
 import { DynamicComputeTimeoutError } from "./average-dynamic-cache.ts";
 import type { CohortJob, CohortResults } from "@/lib/cohort-compute";
 
@@ -58,22 +57,23 @@ export function stopCohortWorkersForTests(): void {
 
 export function computeCohortInBackground<Job extends CohortJob>(job: Job,
   observe?: (timing: { queueMs: number; workerMs?: number }) => void,
+  scheduling: ComputeScheduling = job.kind === "baseline" || job.kind === "arena_population" ? "fifo" : "interactive",
 ): Promise<CohortResults[Job["kind"]]> {
   // One bounded diagnostic per actual worker job, with no account IDs, filters
-  // or payloads. This identifies the head-of-line calculation before changing
-  // queue policy; cache hits do not produce jobs or extra events.
+  // or payloads. Cache hits do not produce jobs or extra events.
   const startedAt = Date.now();
   let phases: { queueMs: number; workerMs?: number; nodeFallback?: true } | undefined;
   const report = (outcome: string) => {
     try {
       console.info(JSON.stringify({ event: "cohort_job_v1", at: Date.now(), kind: job.kind,
+        ...(scheduling === "batch" ? { batch: true } : {}),
         outcome, backend: phases?.nodeFallback ? "typescript" : cohortComputeBackend(job), elapsed_ms: Date.now() - startedAt,
         ...(phases?.nodeFallback ? { fallback_from: "rust" } : {}),
         ...(phases ? { queue_ms: phases.queueMs, worker_ms: phases.workerMs } : {}),
       }));
     } catch { /* Diagnostics must not change the compute result. */ }
   };
-  return worker.computeObserved([job], (timing) => { phases = timing; observe?.(timing); }).then(
+  return worker.computeObserved([job], (timing) => { phases = timing; observe?.(timing); }, scheduling).then(
     (value) => { report("success"); return value; },
     (error: unknown) => {
       report(error instanceof ComputeUnavailableError ? error.reason : "calculation_error");
