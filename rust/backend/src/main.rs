@@ -1,3 +1,4 @@
+mod achievement_tempo;
 pub mod achievements;
 pub mod arena;
 mod arena_batch;
@@ -45,6 +46,18 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
+    {
+        match achievement_tempo::run() {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("achievement tempo failed: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {

@@ -202,3 +202,80 @@ test("dates after the saved snapshot are unavailable and a model upgrade decodes
     assert.equal(report.cohorts[0].n, 119);
   } finally { db.close(); }
 });
+
+test("Rust tempo command publishes the same generations and keeps last good output", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { mkdtempSync, linkSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { encodeStorageJson } = await import("../lib/storage-json.ts");
+  const dir = mkdtempSync(join(tmpdir(), "tempo-native-"));
+  const file = join(dir, "source.db"), nativeFile = join(dir, "native.db");
+  const analog = fixture(560);
+  analog.source.prepare("VACUUM INTO ?").run(file);
+  analog.close();
+  const source = new DatabaseSync(file);
+  const ts = new DatabaseSync(":memory:");
+  t.after(() => { source.close(); ts.close(); rmSync(dir, { recursive: true, force: true }); });
+  const season = { mode: "seasonal", cycleId: "test-cycle", startsAt: start, endsAt: null };
+  const env = { ...process.env, PROGRESSION_SQLITE_PATH: file, ACHIEVEMENT_TEMPO_SQLITE_PATH: nativeFile,
+    SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: season.cycleId, SEASONAL_STARTS_AT: String(start),
+    SEASONAL_ENDS_AT: "", SEASONAL_COLLECTION_SOURCE: "operator", SEASONAL_UPSTREAM_CONTRACT: "direct_profile" };
+  function run(override = {}) {
+    return spawnSync(rustBackendBinary(), ["materialize-achievement-tempo"], {
+      env: { ...env, ...override }, encoding: "utf8", timeout: 10000,
+    });
+  }
+  function update(id, data) {
+    source.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(data, id);
+    source.prepare("UPDATE progression_personal_revisions SET revision=revision+1 WHERE aid=?").run(id);
+  }
+  update(1, encodeStorageJson({ achievementUnlocks: { [ids[0]]: start, [ids[1]]: start + day },
+    padding: "fixture".repeat(300) }));
+  update(2, JSON.stringify({ achievementUnlocks: { [ids[0]]: "0x" + start.toString(16), [ids[1]]: start + day } }));
+  update(3, JSON.stringify({ achievementUnlocks: { [ids[0]]: false, [ids[1]]: start, [ids[2]]: start - day } }));
+  update(4, "{");
+  source.exec("INSERT INTO excluded_players VALUES (5,'fixture',1); INSERT INTO player_profiles VALUES ('seasonal','test-cycle',6,1)");
+  source.prepare("INSERT INTO progression_snapshots VALUES (10000,'seasonal','test-cycle',6,?,?,NULL)").run(now, "{}");
+  const configRows = (file) => file.prepare("SELECT mode,cycle_id,payload FROM achievement_tempo_publications ORDER BY mode").all();
+  const triggerVersion = tempoExclusions(source);
+  const compare = () => {
+    const ret = run();
+    assert.equal(ret.status, 0, ret.stderr || ret.stdout);
+    const logs = JSON.parse(ret.stdout);
+    assert.deepEqual(logs.errors, []);
+    assert.deepEqual(logs.results.map(r => r.mode), ["regular", "seasonal"]);
+    // Both implementations recognize the same trigger definitions.
+
+    const native = new DatabaseSync(nativeFile, { readOnly: true });
+    try {
+      for (const [i, row] of configRows(native).entries()) {
+        const pub = JSON.parse(row.payload);
+        const area = i === 0 ? scope : season;
+        assert.deepEqual(logs.results[i], { mode: area.mode, ...materializeTempo(source, ts, area, { now: pub.generatedAt, force: true }) });
+        assert.deepEqual(JSON.parse(configRows(ts)[i].payload), pub);
+      }
+      return configRows(native);
+    } finally { native.close(); }
+  };
+  compare();
+  initializeTempoExclusions(source);
+  assert.equal(tempoExclusions(source), triggerVersion);
+  source.prepare("UPDATE player_profiles SET confirmed_banned=1 WHERE mode='regular' AND aid=7").run();
+  assert.notEqual(tempoExclusions(source), triggerVersion);
+  const lastGood = compare();
+  update(3, JSON.stringify({__tarkovstats_storage: {magic:"tarkovstats-json"}}));
+  const failed = run();
+  assert.equal(failed.status, 1, failed.stderr || failed.stdout);
+  assert.equal(JSON.parse(failed.stdout).errors[0].mode, "regular");
+  const after = new DatabaseSync(nativeFile, { readOnly: true });
+  assert.equal(configRows(after)[0].payload, lastGood[0].payload);
+  after.close();
+  assert.equal(run({ ACHIEVEMENT_TEMPO_SQLITE_PATH: file }).status, 1);
+  if (process.platform !== "win32") {
+    const alias = join(dir, "source-alias.db");
+    linkSync(file, alias);
+    assert.match(run({ ACHIEVEMENT_TEMPO_SQLITE_PATH: alias }).stderr, /tempo_output_must_be_separate/);
+  }
+});
