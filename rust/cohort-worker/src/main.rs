@@ -1,5 +1,6 @@
 mod arena;
 mod baseline;
+mod nickname_index;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
@@ -740,6 +741,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
             }
+            "nickname_index" => nickname_index::read(databases.players()?, &job.mode, &job.args),
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
                 let Ok(db) = databases.players() else {
