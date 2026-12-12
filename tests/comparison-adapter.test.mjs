@@ -98,7 +98,7 @@ test("comparison URL builders select endpoint, identity, and optional refresh", 
   );
   assert.match(buildComparisonProfileUrl(regular, 42, { refresh: true }), /&refresh=1$/);
   assert.match(buildComparisonCohortUrl(regular, 42), /^\/api\/average\/cohort\?/);
-  assert.match(buildComparisonCohortUrl(regular, 42), /period=90d/);
+  assert.match(buildComparisonCohortUrl(regular, 42), /period=all/);
   assert.match(buildComparisonCohortUrl(arena, 42), /mode=arena/);
   assert.match(buildComparisonCohortUrl(arena, 42), /arenaMode=overall/);
   assert.match(buildComparisonCohortUrl(seasonal, 42), /^\/api\/seasonal\/cohort\?/);
@@ -366,8 +366,10 @@ test("the profile button carries its player, mode, seasonal cycle and Arena subm
       assert.equal(button.props.type, "button");
       assert.equal(button.props["aria-label"], dict[lang]["compare.button"]);
       assert.equal(button.props.title, dict[lang]["compare.button"]);
-      assert.equal(button.props.children.type, "svg");
-      assert.equal(button.props.children.props["aria-hidden"], "true");
+      const [icon, caption] = button.props.children;
+      assert.equal(icon.type, "svg");
+      assert.equal(icon.props["aria-hidden"], "true");
+      assert.equal(caption && caption.props.children, props.mode === "arena" ? false : dict[lang]["compare.button"]);
       assert.equal(button.props.disabled, false);
       button.props.onClick();
       assert.equal(destination, `/compare?${query}`);

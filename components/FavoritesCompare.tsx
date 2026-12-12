@@ -14,7 +14,10 @@ import {
 } from "@/components/arena-ui";
 import type { ArenaModeStats, ArenaProfile } from "@/types/arena";
 
+import type { SeasonalFavorite } from "@/lib/favorites/seasonal";
+
 interface Props {
+  seasonalByFavorite: Map<string, SeasonalFavorite>;
   favorites: Favorite[];
   statsByFavorite: Map<string, ArenaCardStats>;
 }
@@ -22,22 +25,23 @@ interface Props {
 interface MetricDef {
   key: string;
   labelKey: string;
-  get: (s: ParsedPlayerStats) => number;
+  get: (s: ParsedPlayerStats | SeasonalFavorite) => number | null;
   suffix?: string;
   dec: number;
 }
 
-type CompareMode = Extract<Favorite["mode"], "regular" | "pve">;
+type CompareMode = Extract<Favorite["mode"], "regular" | "pve" | "seasonal">;
 
-const COMPARE_MODES = ["regular", "pve"] as const satisfies readonly CompareMode[];
+const COMPARE_MODES = ["regular", "pve", "seasonal"] as const satisfies readonly CompareMode[];
 const MODE_LABEL_KEYS: Record<CompareMode, string> = {
   regular: "fav.mode.regular",
   pve: "fav.mode.pve",
+  seasonal: "fav.mode.seasonal",
 };
 
 interface CompareColumn {
   fav: Favorite;
-  stats: ParsedPlayerStats;
+  stats: ParsedPlayerStats | SeasonalFavorite;
 }
 
 interface ArenaCompareColumn {
@@ -59,12 +63,12 @@ const METRICS: MetricDef[] = [
   { key: "achv", labelKey: "compare.achievements", get: (s) => s.achievementsCount, dec: 0 },
 ];
 
-function fmt(v: number, dec: number): string {
-  return v.toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec });
+function fmt(v: number, dec: number, lang: string): string {
+  return v.toLocaleString(lang, { minimumFractionDigits: dec, maximumFractionDigits: dec });
 }
 
 function ComparisonTable({ mode, cols }: { mode: CompareMode; cols: CompareColumn[] }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
 
   return (
     <section className="space-y-3">
@@ -93,8 +97,8 @@ function ComparisonTable({ mode, cols }: { mode: CompareMode; cols: CompareColum
           <tbody>
             {METRICS.map((m) => {
               const values = cols.map((c) => m.get(c.stats));
-              const best = Math.max(...values);
-              const allEqual = values.every((v) => v === best);
+              const best = Math.max(...values.filter((v): v is number => v !== null));
+              const allEqual = values.every((v) => v == null || v === best);
               return (
                 <tr
                   key={m.key}
@@ -111,8 +115,7 @@ function ComparisonTable({ mode, cols }: { mode: CompareMode; cols: CompareColum
                           isBest ? "text-[var(--success)]" : "text-[var(--muted-strong)]"
                         }`}
                       >
-                        {fmt(v, m.dec)}
-                        {m.suffix ?? ""}
+                        {v == null ? t("common.notAvailable") : fmt(v, m.dec, lang) + (m.suffix ?? "")}
                       </td>
                     );
                   })}
@@ -168,13 +171,13 @@ function ArenaComparisonTable({ mode, cols }: { mode: ArenaModeStats["mode"]; co
   );
 }
 
-export default function FavoritesCompare({ favorites, statsByFavorite }: Props) {
+export default function FavoritesCompare({ favorites, statsByFavorite, seasonalByFavorite }: Props) {
   const { t } = useI18n();
   const groups = COMPARE_MODES.map((mode) => ({
     mode,
     cols: favorites
       .filter((favorite) => favorite.mode === mode)
-      .map((favorite) => ({ fav: favorite, stats: statsByFavorite.get(favoriteKey(favorite)) ?? null }))
+      .map((favorite) => ({ fav: favorite, stats: (mode === "seasonal" ? seasonalByFavorite : statsByFavorite).get(favoriteKey(favorite)) ?? null }))
       .filter((c): c is CompareColumn => c.stats !== null),
   }));
   const arenaGroups = ARENA_MODE_KEYS.map((mode) => ({

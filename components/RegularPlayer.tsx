@@ -1,5 +1,7 @@
 "use client";
 
+import ProfileEmpty from "@/components/ProfileEmpty";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { PlayerProfile, ParsedPlayerStats, SkillEntry } from "@/types/tarkov";
@@ -29,10 +31,12 @@ import {
   PlayerProfileResponseError,
 } from "@/lib/client-profile-request";
 import ArenaPlayer from "@/components/ArenaPlayer";
-import { regularProfileCards, regularProfileOverview, type RegularProfileOverview } from "@/lib/regular-profile-overview";
-import ProfilePrimaryActions, { ProfileActivity } from "@/components/ProfileActions";
+import { profileCards, profileNumber, regularProfileCards, regularProfileOverview, type RegularProfileOverview } from "@/lib/regular-profile-overview";
+import { useProfileBenchmarks } from "@/components/useProfileBenchmarks";
+import ProfilePrimaryActions, { ProfileActivity, ProfileLastPlayed } from "@/components/ProfileActions";
 
 async function pollRegularRisk(input: {
+  mode?: "regular" | "pve";
   aid: number;
   profileUpdatedAt: number;
   isCurrent: () => boolean;
@@ -42,11 +46,11 @@ async function pollRegularRisk(input: {
     await new Promise((resolve) => setTimeout(resolve, delay));
     if (!input.isCurrent()) return;
     try {
-      const response = await fetch(`/api/player/risk?aid=${input.aid}&mode=regular&cycle=persistent`, { cache: "no-store" });
+      const response = await fetch(`/api/player/risk?aid=${input.aid}&mode=${input.mode ?? "regular"}&cycle=persistent`, { cache: "no-store" });
       if (!response.ok) continue;
       const body = await response.json() as { identity?: { aid?: number; mode?: string; cycleId?: string }; risk?: PublicRiskView | null };
       if (!input.isCurrent()) return;
-      if (body.identity?.aid !== input.aid || body.identity.mode !== "regular" || body.identity.cycleId !== "persistent") return;
+      if (body.identity?.aid !== input.aid || body.identity.mode !== (input.mode ?? "regular") || body.identity.cycleId !== "persistent") return;
       if (!body.risk || (body.risk.profileUpdatedAt ?? 0) < input.profileUpdatedAt) continue;
       input.onRisk(body.risk);
       return;
@@ -76,6 +80,7 @@ interface ProfileCollectionsViewModel {
 }
 
 interface RegularProfileResponse {
+  retryAfter?: number;
   code?: string;
   error?: string;
   profile?: PlayerProfile;
@@ -125,6 +130,8 @@ function ProfileActions({
             mode={mode}
             stale={stale}
             missing={missing}
+            direct={!missing && mode !== "arena"}
+            retry={!missing && !stale && mode !== "arena"}
             onCheck={onCheck}
             className="whitespace-nowrap"
           />
@@ -169,6 +176,8 @@ function LegacyPlayer({
   const [profileSummary, setProfileSummary] = useState<ProfileSummary | null>(null);
   const [loading, setLoading] = useState(!initialResponse?.stats);
   const [error, setError] = useState("");
+  const [retryAt, setRetryAt] = useState(0);
+  const benchmarks = useProfileBenchmarks();
   const [progressionRisk, setProgressionRisk] = useState<ProgressionRiskPayload | null>(null);
   const [serverRisk, setServerRisk] = useState<PublicRiskView | null>(
     initialResponse?.viewModel?.risk ?? initialResponse?.risk ?? null,
@@ -228,6 +237,7 @@ function LegacyPlayer({
             }
             return null;
           }
+          if (status === 429 && data?.retryAfter) setRetryAt(Date.now() + data.retryAfter * 1000);
           throw new Error(status === 429 ? translate.current("player.rateLimited") : translate.current("player.loadError"));
         }
         if ((mode === "regular" || mode === "pve") && (
@@ -273,13 +283,14 @@ function LegacyPlayer({
   }, [aid, mode, profileRequestUrl]);
 
   useEffect(() => {
-    if (mode !== "regular" || !stats) return;
+    if ((mode !== "regular" && mode !== "pve") || !stats) return;
     // The profile/poll envelope validates AID; its public risk may omit that field.
-    if (serverRisk && (serverRisk.aid == null || serverRisk.aid === Number(aid)) && serverRisk.mode === "regular" && serverRisk.cycleId === "persistent" &&
+    if (serverRisk && (serverRisk.aid == null || serverRisk.aid === Number(aid)) && serverRisk.mode === mode && serverRisk.cycleId === "persistent" &&
       (serverRisk.profileUpdatedAt ?? 0) >= (Number(stats.profileUpdatedAt) || 0) &&
-      Date.now() - (serverRisk.freshnessAt ?? 0) < 5 * 60 * 60 * 1000) return;
+      (mode === "pve" || Date.now() - (serverRisk.freshnessAt ?? 0) < 5 * 60 * 60 * 1000)) return;
     let cancelled = false;
     void pollRegularRisk({
+      mode,
       aid: Number(aid),
       profileUpdatedAt: Number(stats.profileUpdatedAt) || 0,
       isCurrent: () => !cancelled,
@@ -310,6 +321,7 @@ function LegacyPlayer({
             setError("");
             return "unchanged";
           }
+          if (status === 429 && data?.retryAfter) setRetryAt(Date.now() + data.retryAfter * 1000);
           throw new Error(status === 429 ? t("player.rateLimited") : t("player.loadError"));
         }
 
@@ -360,47 +372,17 @@ function LegacyPlayer({
     return request;
   }, [aid, mode, profileUpdatedAt, stats, t]);
 
-  const initialCards = initialOverview && regularProfileCards(initialOverview, t, lang);
+  const initialCards = initialOverview && regularProfileCards(initialOverview, t, lang, mode === "pve" ? "pve" : "regular");
   if (loading) {
     return <ProfileShellLoading mode={mode} aid={Number(aid)} title={stats?.nickname ?? initialOverview?.nickname} overviewCards={initialCards} />;
   }
 
+  if ((mode === "regular" || mode === "pve") && (modeUnavailable || !stats)) {
+    return <ProfileEmpty aid={Number(aid)} mode={mode} nickname={stats?.nickname ?? initialOverview?.nickname}
+      missing={modeUnavailable} error={error} onCheck={refreshProfile} retryAt={retryAt} />;
+  }
+
   if (modeUnavailable) {
-    if (mode === "regular" || mode === "pve") {
-      const unknownValue = t("common.unknown");
-      const overviewCards = [
-        t("player.hoursPlayed"),
-        mode === "pve" ? t("player.kdAll") : t("player.pmcKd"),
-        t("player.survivalRate"),
-        mode === "pve" ? t("player.totalRaids") : t("player.pmcRaids"),
-      ].map((label) => ({ label, value: unknownValue }));
-      return (
-        <ProfileShell
-          aid={Number(aid)}
-          mode={mode}
-          cycleId="persistent"
-          kicker={`#${aid}`}
-          title={mode === "regular" ? profileSummary?.nickname : undefined}
-          prestige={mode === "regular" ? profileSummary?.prestige : undefined}
-          meta={mode === "regular" && profileSummary?.side ? <div className="profile-header__meta">{t("player.sideLabel", { side: profileSummary.side })}</div> : undefined}
-          actions={
-            <ProfileActions
-              aid={Number(aid)}
-              mode={mode}
-              nickname={mode === "regular" ? profileSummary?.nickname : undefined}
-              missing
-              onCheck={refreshProfile}
-            />
-          }
-          overviewCards={overviewCards}
-          progression={undefined}
-          risk={undefined}
-          comparison={undefined}
-          statistics={undefined}
-          statusNotice={<ProfileErrorNotice>{error || t("player.modeUnavailable")}</ProfileErrorNotice>}
-        />
-      );
-    }
     const unavailableStats = mode === "arena"
       ? [t("player.hoursPlayed"), t("arena.totalKills"), t("arena.totalDeaths"), t("arena.kdRatio")]
       : [t("player.hoursPlayed"), t("player.pmcKd"), t("player.survivalRate"), t("player.killsPerRaid")];
@@ -454,30 +436,6 @@ function LegacyPlayer({
   }
 
   if (!stats) {
-    if (mode === "regular" || mode === "pve") {
-      return (
-        <ProfileShell
-          aid={Number(aid)}
-          mode={mode}
-          cycleId="persistent"
-          kicker={`#${aid}`}
-          title={mode === "regular" ? (initialOverview?.nickname ?? profileSummary?.nickname) : undefined}
-          prestige={mode === "regular" ? profileSummary?.prestige : undefined}
-          actions={<ProfileActions aid={Number(aid)} mode={mode} nickname={mode === "regular" ? profileSummary?.nickname : undefined} onCheck={refreshProfile} />}
-          overviewCards={initialCards ?? [
-            t("player.hoursPlayed"),
-            mode === "pve" ? t("player.kdAll") : t("player.pmcKd"),
-            t("player.survivalRate"),
-            mode === "pve" ? t("player.totalRaids") : t("player.pmcRaids"),
-          ].map((label) => ({ label, value: t("common.unknown") }))}
-          progression={undefined}
-          risk={undefined}
-          comparison={undefined}
-          statistics={undefined}
-          statusNotice={<ProfileErrorNotice>{error || t("player.unknownError")}</ProfileErrorNotice>}
-        />
-      );
-    }
     return (
       <main className="page-frame">
         <Link href="/" className="text-sm text-[var(--muted)] hover:text-[var(--foreground)] transition-colors mb-8 inline-block">
@@ -507,8 +465,8 @@ function LegacyPlayer({
     mode === "arena"
       ? [
           { label: t("player.hoursPlayed"), value: stats.hoursPlayed },
-          { label: t("arena.totalKills"), value: arena?.totalKills.toLocaleString() ?? "—" },
-          { label: t("arena.totalDeaths"), value: arena?.totalDeaths.toLocaleString() ?? "—" },
+          { label: t("arena.totalKills"), value: arena?.totalKills.toLocaleString(lang) ?? "—" },
+          { label: t("arena.totalDeaths"), value: arena?.totalDeaths.toLocaleString(lang) ?? "—" },
           { label: t("arena.kdRatio"), value: arena?.kdRatio ?? "—" },
         ]
       : mode === "pve"
@@ -526,13 +484,13 @@ function LegacyPlayer({
         ];
 
   const raidStats: { label: string; value: string | number; suffix?: string }[] = [
-    { label: t("player.totalRaids"), value: stats.totalRaids },
-    { label: t("player.pmcRaids"), value: stats.pmcRaids },
-    { label: t("player.scavRaids"), value: stats.scavRaids },
-    { label: t("player.kdAll"), value: stats.kdRatio },
-    { label: t("player.totalKills"), value: stats.totalKills.toLocaleString() },
-    { label: t("player.pmcKills"), value: pvpStatsKnown ? stats.killedPmc.toLocaleString() : t("common.notAvailable") },
-    { label: t("player.deaths"), value: stats.deaths.toLocaleString() },
+    { label: t("player.totalRaids"), value: stats.totalRaids.toLocaleString(lang) },
+    { label: t("player.pmcRaids"), value: stats.pmcRaids.toLocaleString(lang) },
+    { label: t("player.scavRaids"), value: stats.scavRaids.toLocaleString(lang) },
+    { label: t("player.kdAll"), value: profileNumber(stats.kdRatio, lang, 2, t("common.notAvailable")) },
+    { label: t("player.totalKills"), value: stats.totalKills.toLocaleString(lang) },
+    { label: t("player.pmcKills"), value: pvpStatsKnown ? stats.killedPmc.toLocaleString(lang) : t("common.notAvailable") },
+    { label: t("player.deaths"), value: stats.deaths.toLocaleString(lang) },
     { label: t("player.runThroughs"), value: stats.runThrough },
     { label: t("player.outcome.killed"), value: stats.pmcExitKilled },
     { label: t("player.outcome.left"), value: stats.pmcExitLeft },
@@ -548,7 +506,7 @@ function LegacyPlayer({
     { label: t("player.level"), value: stats.level },
     { label: t("player.prestige"), value: stats.prestige },
     { label: t("player.achievements"), value: stats.achievementsCount },
-    { label: t("player.experience"), value: stats.experience.toLocaleString() },
+    { label: t("player.experience"), value: stats.experience.toLocaleString(lang) },
   ];
 
   const skills: SkillEntry[] = profile?.skills?.Common ?? [];
@@ -579,12 +537,7 @@ function LegacyPlayer({
 
   if (mode === "regular" || mode === "pve") {
     const regularOverviewCards = mode === "pve"
-      ? [
-          { label: t("player.kdAll"), value: stats.kdRatio },
-          { label: t("player.survivalRate"), value: stats.survivalRate, suffix: "%" },
-          { label: t("player.totalRaids"), value: stats.totalRaids },
-          { label: t("metric.hours"), value: stats.hoursPlayed.toLocaleString(undefined, { maximumFractionDigits: 0 }) },
-        ]
+      ? profileCards(mode, [stats.kdRatio, stats.survivalRate, stats.totalRaids, stats.hoursPlayed], t, lang)
       : regularProfileCards(regularProfileOverview(stats), t, lang);
     const regularStatistics = (
       <div><h2 className="section-heading mb-7">{t("profile.section.statistics")}</h2><div className="profile-statistics">
@@ -622,14 +575,22 @@ function LegacyPlayer({
         leaderboardRevision={`${profileUpdatedAt ?? "unknown"}:${progressionRefreshRevision}`}
         meta={
           <div className="profile-header__meta">
-            <span>{t("player.sideLabel", { side: stats.side })}</span>
+            <span>#{aid}</span>
+            <span>{stats.side?.toUpperCase()}</span>
             <span>{t("profile.levelValue", { n: stats.level })}</span>
           </div>
         }
         actions={<ProfilePrimaryActions aid={Number(aid)} mode={mode} cycleId="persistent" nickname={stats.nickname} />}
-        activity={<ProfileActivity aid={Number(aid)} mode={mode} updatedAt={profileUpdatedAt} lastPlayedAt={lastPlayedAt} onCheck={refreshProfile} />}
+        activity={<ProfileActivity aid={Number(aid)} mode={mode} updatedAt={profileUpdatedAt} onCheck={refreshProfile} />}
+        lastPlayed={<ProfileLastPlayed value={lastPlayedAt} />}
+        notes={mode === "pve" ? [
+          <span key="kills">{t("player.totalKills")} {stats.totalKills.toLocaleString(lang)} · {t("player.deaths")} {stats.deaths.toLocaleString(lang)}</span>,
+          <span key="raids">{t("player.totalRaids")} {stats.totalRaids.toLocaleString(lang)}</span>,
+          t("profile.raidSplit", { pmc: stats.pmcRaids.toLocaleString(lang), scav: stats.scavRaids.toLocaleString(lang) }),
+          t("profile.lifetime"),
+        ] : benchmarks.notes(regularProfileOverview(stats).pmcKdRatio, stats.scavRaids)}
         overviewCards={regularOverviewCards}
-        statusNotice={error && <ProfileErrorNotice>{error}</ProfileErrorNotice>}
+        statusNotice={error ? <ProfileErrorNotice>{error}</ProfileErrorNotice> : stats.totalRaids === 0 && <p role="status">{t("player.noRaids")}</p>}
         progression={<ProgressionPanel
           aid={Number(aid)}
           hours={stats.hoursPlayed}
@@ -642,7 +603,7 @@ function LegacyPlayer({
           onRiskChange={setProgressionRisk}
         />}
         risk={<div className="profile-risk"><h2 className="section-heading">{t("cheater.heading")}</h2><div className="profile-risk__reading"><CheaterScore compact risk={mode === "regular" ? serverRisk : serverRisk ?? progressionRisk} mode={mode} cycleId="persistent" /><p>{t("cheater.disclaimer")}</p></div></div>}
-        comparison={<PlayerRadarComparison aid={Number(aid)} stats={stats} mode={mode} cycleId="persistent" demo={radarDemo} />}
+        comparison={<PlayerRadarComparison onBenchmarks={mode === "regular" ? benchmarks.setGroup : undefined} aid={Number(aid)} stats={stats} mode={mode} cycleId="persistent" demo={radarDemo} />}
         statistics={regularStatistics}
         achievements={
           <ProfileAchievements

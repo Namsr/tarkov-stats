@@ -74,7 +74,7 @@ export default function ProfileModeSwitch({
   function profileHref(mode: GameMode): string {
     const routeMode = appRouteMode(mode);
     const base = page === "average" ? `/population/${routeMode}` : `/player/${routeMode}/${aid}`;
-    if (page !== "player" || (mode !== "regular" && mode !== "seasonal")) return base;
+    if (page !== "player" || (mode === "arena")) return base;
 
     const params = new URLSearchParams(searchParams.toString());
     if (mode === "seasonal") {
@@ -164,7 +164,9 @@ export default function ProfileModeSwitch({
             if (documentNavigation && !event.defaultPrevented && isPrimaryClick(event)) onNavigate();
           },
         };
-        const label = t("fav.mode." + mode);
+        const label = page === "player" && current !== "arena" && (mode === "regular" || mode === "seasonal")
+          ? t(mode === "regular" ? "profile.pvp" : "profile.pvpSeason")
+          : t("fav.mode." + mode);
         return documentNavigation ? (
           <a key={mode} {...linkProps}>{label}</a>
         ) : (

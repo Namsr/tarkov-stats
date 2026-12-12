@@ -7,6 +7,7 @@ export interface SeasonalFetchOptions {
   expectedUpdatedAt?: number;
   /** Fetch the latest JSON, bypassing both a delayed feed key and the normal slot. */
   force?: boolean;
+  signal?: AbortSignal;
   request?: typeof fetchTarkovJson;
 }
 
@@ -45,7 +46,7 @@ export async function fetchSeasonalPayload(
   const request = options.request ?? fetchTarkovJson;
   const response = await request(
     seasonalProfileCacheUrl(url, options.expectedUpdatedAt, Date.now(), options.force),
-    { cache: "no-store", signal: AbortSignal.timeout(8_000) },
+    { cache: "no-store", signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000) },
   );
   if (!response.ok) throw new SeasonalFetchError(response.status);
   return response.json();

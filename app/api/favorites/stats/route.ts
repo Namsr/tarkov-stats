@@ -3,7 +3,7 @@ import { getSession } from "@/lib/auth/session";
 import { getFavoritesStore, getStore, type Favorite } from "@/lib/db";
 import { getRateLimitHeaders } from "@/lib/rate-limiter";
 import { getClientIp } from "@/lib/client-ip";
-import { getPublicProfile, parseProfileStats, getPlayerLevels } from "@/lib/tarkov-api";
+import { getPublicProfile, pveProfileDecision, parseProfileStats, getPlayerLevels } from "@/lib/tarkov-api";
 import type { ParsedPlayerStats } from "@/types/tarkov";
 import { makePlayerSnapshot } from "@/lib/ban-db";
 import { persistRegularProfileSnapshot } from "@/lib/regular-profile-capture";
@@ -11,12 +11,21 @@ import { getArenaProfile, persistArenaProfile } from "@/lib/arena/service";
 import type { ArenaProfile } from "@/types/arena";
 import { getProgressionStore } from "@/lib/progression-db";
 
+import { favoriteKey } from "@/lib/favorites/identity";
+import { seasonalFavorite, type SeasonalFavorite } from "@/lib/favorites/seasonal";
+import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { getSeasonalStore } from "@/lib/seasonal/storage";
+import { resolveSeasonalProfile } from "@/lib/seasonal/profile-service";
+import { fetchSeasonalPayload } from "@/lib/seasonal/fetch";
+import { validateSeasonalProfile } from "@/lib/seasonal-upstream";
+
 export const runtime = "nodejs";
 
 export interface FavoriteWithStats extends Favorite {
   /** Parsed stats, or null when the profile isn't cached upstream / failed. */
   stats: ParsedPlayerStats | null;
   /** Arena uses its own nullable-counter DTO and never borrows regular stats. */
+  seasonal?: SeasonalFavorite;
   arena?: ArenaProfile | null;
   /** Legacy Arena snapshots are available but cannot safely fill the Arena DTO. */
   arenaStatus?: "legacy_incomplete";
@@ -49,6 +58,9 @@ export async function GET(request: NextRequest) {
 
   const progression = favorites.some((favorite) => favorite.mode === "regular")
     ? await getProgressionStore("regular").catch(() => null) : null;
+  const target = request.nextUrl.searchParams.get("target");
+  const cycle = favorites.some(f => f.mode === "seasonal") && isSeasonalRolloutReady() ? loadSeasonalCycleConfig() : null;
+  const seasonalStore = cycle ? await getSeasonalStore().catch(() => null) : null;
   const enriched: FavoriteWithStats[] = [];
   for (const favorite of favorites) {
     if (favorite.mode === "regular") {
@@ -65,11 +77,18 @@ export async function GET(request: NextRequest) {
       const store = await getStore("pve").catch(() => null);
       const stored = await store?.stored(favorite.aid).catch(() => null);
       enriched.push({ ...favorite, stats: stored?.stats ?? null });
+    } else if (favorite.mode === "seasonal" && cycle?.cycleId === favorite.cycleId) {
+      const profile = await seasonalStore?.getProfile({ mode: "seasonal", cycleId: favorite.cycleId, aid: favorite.aid }).catch(() => null);
+      enriched.push({ ...favorite, stats: null, seasonal: profile ? seasonalFavorite(profile) : undefined });
     } else enriched.push({ ...favorite, stats: null });
   }
 
   const indexes = favorites.flatMap((favorite, index) =>
-    (favorite.mode === "regular" && (force || !enriched[index].stats)) || (favorite.mode === "arena" && force)
+    (!target || target === favoriteKey(favorite)) && (
+      (favorite.mode === "regular" && (force || !enriched[index].stats)) ||
+      (favorite.mode === "pve" && (force || !enriched[index].stats)) ||
+      (favorite.mode === "seasonal" && cycle?.cycleId === favorite.cycleId && (force || !enriched[index].seasonal)) ||
+      (favorite.mode === "arena" && force))
       ? [index] : []);
   if (indexes.length > 0) {
     const controller = new AbortController();
@@ -82,7 +101,26 @@ export async function GET(request: NextRequest) {
         const index = indexes[next++];
         const favorite = favorites[index];
         try {
-          const fetched = await getPublicProfile(favorite.aid, { force, mode: favorite.mode === "arena" ? "arena" : "regular", signal });
+          if (favorite.mode === "seasonal") {
+            const result = await resolveSeasonalProfile({ aid: favorite.aid, cycleId: favorite.cycleId, force }, {
+              loadCycle: () => cycle,
+              getStore: async () => seasonalStore,
+              fetchPayload: ({ aid, force }) => fetchSeasonalPayload(aid, { force, signal }),
+              validatePayload: (payload, current) => validateSeasonalProfile(payload, {
+                enabled: current.enabled, confirmedContract: current.upstreamContract,
+                cycleId: current.cycleId, seasonStartsAt: current.startsAt, seasonEndsAt: current.endsAt,
+              }),
+            });
+            if (result.ok && !signal.aborted) {
+              const { nickname } = result.profile;
+              enriched[index] = { ...favorite, stats: null, nickname, seasonal: seasonalFavorite(result.profile) };
+              if (nickname && nickname !== favorite.nickname) {
+                await favStore.updateNickname(user.sub, favorite.aid, nickname, { mode: favorite.mode, cycleId: favorite.cycleId });
+              }
+            }
+            continue;
+          }
+          const fetched = await getPublicProfile(favorite.aid, { force, mode: favorite.mode, signal });
           if (signal.aborted) break;
           if (!fetched.profile) {
             // Preserve the existing explicit Regular 404 semantics. Transient
@@ -106,11 +144,17 @@ export async function GET(request: NextRequest) {
             nickname = stats.nickname;
             const ids = fetched.profile.achievements ? Object.keys(fetched.profile.achievements) : [];
             try {
-              playerStore ??= getStore();
-              await persistRegularProfileSnapshot(
-                makePlayerSnapshot(favorite.aid, stats, ids, Number(stats.profileUpdatedAt)),
-                { upsertPlayer: !fetched.fromCache, playerStore: await playerStore },
-              );
+              if (favorite.mode === "pve") {
+                if (pveProfileDecision(fetched.profile).state === "store") {
+                  await persistRegularProfileSnapshot(makePlayerSnapshot(favorite.aid, stats, ids, Number(stats.profileUpdatedAt)), { mode: "pve" });
+                }
+              } else {
+                playerStore ??= getStore();
+                await persistRegularProfileSnapshot(
+                  makePlayerSnapshot(favorite.aid, stats, ids, Number(stats.profileUpdatedAt)),
+                  { upsertPlayer: !fetched.fromCache, playerStore: await playerStore },
+                );
+              }
             } catch { /* A capture failure must not hide parsed stats or a fresh nickname. */ }
           }
           if (!fetched.fromCache && nickname && nickname !== favorite.nickname) {

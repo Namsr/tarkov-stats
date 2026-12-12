@@ -19,6 +19,7 @@ export default function RefreshButton({
   updatedAt,
   missing = false,
   className = "",
+  retry = false,
   direct = false,
   onCheck,
 }: {
@@ -28,6 +29,7 @@ export default function RefreshButton({
   updatedAt?: number | null;
   missing?: boolean;
   className?: string;
+  retry?: boolean;
   direct?: boolean;
   onCheck?: () => Promise<RefreshCheckResult>;
 }) {
@@ -84,7 +86,7 @@ export default function RefreshButton({
   const statusKey = status === "idle" ? null : `player.refreshStatus.${status}`;
 
   const buttonClassName = `ghost-button profile-refresh-button ${prominent ? "is-stale" : ""} profile-action__button !text-sm !normal-case !tracking-normal ${className}`;
-  const label = t(missing ? "player.refreshCache" : "player.refresh");
+  const label = t(retry ? "leaderboard.retry" : missing ? "player.refreshCache" : "player.refresh");
 
   return (
     <div className="profile-action">
@@ -98,6 +100,7 @@ export default function RefreshButton({
           className={buttonClassName}
         >
           {label}
+          {retry && <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M3 11a9 9 0 1 1 2.5 7M3 5v6h6" /></svg>}
         </button>
       ) : (
         <a
@@ -113,7 +116,9 @@ export default function RefreshButton({
           }}
           className={buttonClassName}
         >
+          {!missing && mode !== "arena" && <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7" /></svg>}
           {label}
+          {missing && <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6M20 4L10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5" /></svg>}
         </a>
       )}
       {onCheck && statusKey && (
@@ -125,7 +130,7 @@ export default function RefreshButton({
           {t(statusKey)}
         </p>
       )}
-      {onCheck && status !== "idle" && (
+      {onCheck && status !== "idle" && !retry && (
         <button
           type="button"
           onClick={() => void check()}

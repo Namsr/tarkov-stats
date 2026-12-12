@@ -98,6 +98,8 @@ export default function ProfileShell({
   meta,
   actions,
   activity,
+  lastPlayed,
+  notes,
   overviewCards,
   progression,
   risk,
@@ -118,6 +120,8 @@ export default function ProfileShell({
   meta?: ReactNode;
   actions: ReactNode;
   activity?: ReactNode;
+  lastPlayed?: ReactNode;
+  notes: readonly ReactNode[];
   overviewCards: readonly ProfileViewMetric[];
   progression: ReactNode;
   risk: ReactNode;
@@ -150,15 +154,14 @@ export default function ProfileShell({
   }));
 
   return (
-    <main className="page-frame profile-page" data-profile-shell-mode={mode} data-profile-cycle={cycleId}>
-      <Link
-        href="/"
-        className="profile-back"
-      >
-        {t("common.back")}
-      </Link>
+    <main className="page-frame profile-page profile-summary" data-profile-shell-mode={mode} data-profile-cycle={cycleId}>
+      <div className="profile-summary__toolbar">
+        <Link href="/" className="profile-back">{t("common.back")}</Link>
+        {activity}
+      </div>
 
       <ProfileHeader
+        summary
         aid={aid}
         mode={mode}
         seasonalCycleId={mode === "seasonal" ? cycleId : undefined}
@@ -168,10 +171,10 @@ export default function ProfileShell({
         leaderboardRevision={leaderboardRevision}
         meta={meta}
         actions={actions}
-        activity={activity}
+        activity={lastPlayed}
       >
+        <ProfileMetrics items={overviewCards} notes={notes} />
         <ProfileSectionNav label={t("profile.sectionNav")} items={sectionLinks.filter((item) => item.id !== "overview")} />
-        <ProfileMetrics items={overviewCards} />
       </ProfileHeader>
 
       {statusNotice}
@@ -193,13 +196,14 @@ export default function ProfileShell({
   );
 }
 
-function ProfileMetrics({ items }: { items: readonly ProfileViewMetric[] }) {
+function ProfileMetrics({ items, notes }: { items: readonly ProfileViewMetric[]; notes?: readonly ReactNode[] }) {
   return (
     <div className="profile-metrics">
-      {items.map((item) => (
+      {items.map((item, index) => (
         <dl key={item.label} className="profile-metric">
           <dt>{item.label}</dt>
           <dd>{item.value}{item.suffix && <span>{item.suffix}</span>}</dd>
+          {notes && <dd className="profile-metric__note">{notes[index]}</dd>}
         </dl>
       ))}
     </div>

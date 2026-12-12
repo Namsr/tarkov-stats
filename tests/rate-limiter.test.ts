@@ -42,3 +42,13 @@ test("pruning a short-window bucket preserves the long-window bucket limit", () 
   // And the short bucket still forgets on its own schedule.
   assert.equal(checkRateLimit("10.0.0.1", short, T0 + 1_100).allowed, true);
 });
+
+test("profile retry timer counts down to the first free slot", () => {
+  const options = { max: 2, windowMs: 60000, bucket: "profile-countdown" };
+  const ip = "192.0.2.52";
+  checkRateLimit(ip, options, 1000);
+  checkRateLimit(ip, options, 10000);
+  assert.equal(checkRateLimit(ip, options, 10001).retryAfter, 51);
+  assert.equal(checkRateLimit(ip, options, 60999).retryAfter, 1);
+  assert.equal(checkRateLimit(ip, options, 61000).allowed, true);
+});
