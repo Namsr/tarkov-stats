@@ -17,6 +17,8 @@ mod showcase;
 mod storage;
 mod ui;
 
+mod portrait;
+
 use axum::{
     Json, Router,
     routing::{any, get},
@@ -77,6 +79,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
+    let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
     let progression = progression::ProgressionService::new(storage.clone(), config.clone());
     let cache = cache::Cache::new(storage.clone(), worker.clone());
@@ -214,7 +217,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = http::secure(app);
+    let app = http::secure(app.merge(portrait));
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     log_json(&json!({"event":"rust_api_ready","address":listener.local_addr()?.to_string()}));
