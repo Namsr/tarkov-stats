@@ -150,7 +150,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/home/showcase/", any(http::trailing))
-                .with_state(showcase),
+                .with_state(showcase)
+                .merge(admin_health::router()),
         )
         .merge(
             Router::new()
@@ -250,6 +251,8 @@ async fn shutdown_signal() {
     }
 }
 
+mod admin_access;
+mod admin_health;
 mod auth_callback;
 mod auth_entry;
 mod auth_me;
