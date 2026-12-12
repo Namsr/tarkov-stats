@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const SCHEMA: &str = include_str!("community_reports.sql");
+pub(crate) const SCHEMA: &str = include_str!("community_reports.sql");
 const COUNTERS: &[&str] = &[
     "experience",
     "hoursPlayed",
@@ -72,7 +72,7 @@ fn path(names: &[&str], default: &str) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(default))
 }
-fn aid(value: &Value) -> Option<i64> {
+pub(crate) fn aid(value: &Value) -> Option<i64> {
     if let Some(raw) = value.as_str() {
         return config::player_id(raw);
     }
@@ -140,7 +140,7 @@ async fn parse(request: Request) -> std::result::Result<Operation, &'static str>
             .ok_or(invalid)
     }
 }
-fn open(path: &Path, write: bool, create: bool) -> rusqlite::Result<Connection> {
+pub(crate) fn open(path: &Path, write: bool, create: bool) -> rusqlite::Result<Connection> {
     let access = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
@@ -375,4 +375,5 @@ pub(crate) fn router(cfg: config::Config) -> Router {
         )
         .route("/api/community-reports/", any(http::trailing))
         .with_state(state)
+        .merge(crate::helper_reviews::router())
 }

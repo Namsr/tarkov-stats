@@ -173,3 +173,98 @@ test("Rust community reports keeps per-account ownership and verifies stored pro
     rmSync(directory,{recursive:true,force:true});
   }
 });
+
+test("native claim/vote preserves signed helper identity and writes only the intended vote", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { signHelperSession, verifyHelperSession } = await import("../lib/seasonal/helper-core.ts");
+  const { createSqliteCommunityReportsStore } = await import("../lib/community-reports-db.ts");
+  const dir = mkdtempSync(join(tmpdir(), "rust-helper-reviews-"));
+  const file = join(dir, "reports.db");
+  const missing = join(dir, "missing.db");
+  const secret = "local-helper-fixture-key-0123456789-abcdefghijk";
+  const signedInKey = new TextEncoder().encode(secret);
+  const oldHelper = "10000000-1000-4010-8000-0123456789ab";
+  const env = {
+    REPORTS_SQLITE_PATH:file, NODE_ENV:"production", COMMUNITY_REVIEW_ENABLED:"true",
+    HELPER_COOKIE_SECRET:" " + secret + " ", AUTH_SECRET:secret,
+  };
+  const db = new DatabaseSync(file);
+  const old = createSqliteCommunityReportsStore(db);
+  for (const [userSub, aid, mode, cycleId, createdAt] of [
+    ["r-a", 7, "seasonal", "s1", 50], ["r-b", 7, "arena", "", 60],
+    ["r-c", 123, "regular", "", 180], ["r-d", 150, "pve", "", 180],
+    ["r-e", 151, "seasonal", "s1", 30],
+  ]) await old.report({ userSub, aid, mode, cycleId, createdAt });
+  await old.vote({ helperId:oldHelper, aid:7, verdict:"yes", createdAt:64 });
+  const nodeToken = await signHelperSession(oldHelper, env);
+  let runtime;
+  try {
+    runtime = await startRustBackend(env);
+    const send = (route, body, token, ip = "198.51.100.18") => fetch(runtime.base + "/api/community/ban-reviews/" + route, {
+      method:"POST", headers:{ "content-type":"application/json", "x-real-ip":ip,
+        ...(token === undefined ? {} : { cookie:"seasonal_helper=" + token }) }, body:JSON.stringify(body),
+    });
+    const check = async (r, code) => {
+      assert.equal(r.status, code);
+      assert.equal(r.headers.get("cache-control"), "no-store");
+      return r.json();
+    };
+    const newSession = await send("claim", { limit:3 });
+    const setting = newSession.headers.get("set-cookie");
+    assert.match(setting, /; Path=\/; Max-Age=2592000; HttpOnly; SameSite=Lax; Secure$/);
+    const newToken = setting.split(";")[0].slice("seasonal_helper=".length);
+    const newHelper = await verifyHelperSession(newToken, env);
+    assert.match(newHelper, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(await check(newSession, 200), { candidates:await old.candidates(newHelper, 3) });
+    const reused = await send("claim", { limit:3 }, nodeToken);
+    assert.equal(reused.headers.get("set-cookie"), null);
+    assert.deepEqual(await check(reused, 200), { candidates:await old.candidates(oldHelper, 3) });
+    assert.deepEqual(await check(await send("claim", { limit:4 }, nodeToken), 400), { error:"Invalid body" });
+    for (const invalid of ["invalid", "%FF", newToken.slice(0, -8), await new SignJWT({ scope:"seasonal-helper" })
+      .setProtectedHeader({ alg:"HS256" }).setSubject(oldHelper).setExpirationTime("1 second ago").sign(signedInKey)]) {
+      const bad = await send("claim", { limit:3 }, invalid);
+      assert.equal(bad.headers.get("set-cookie"), null);
+      assert.deepEqual(await check(bad, 401), { error:"Invalid helper session" });
+    }
+    const signedInToken = await new SignJWT({ email:"primary@example.com" })
+      .setProtectedHeader({ alg:"HS256" }).setSubject(oldHelper).setExpirationTime("1 day").sign(signedInKey);
+    assert.deepEqual(await check(await send("vote", { aid:7, verdict:"yes" }, signedInToken), 401),
+      { error:"Invalid helper session" });
+    const ordinaryUrl = runtime.base + "/api/auth/me";
+    const own = await fetch(ordinaryUrl, { headers:{cookie:"session=" + signedInToken} });
+    const unrelated = await fetch(ordinaryUrl, { headers:{cookie:"session=" + newToken} });
+    assert.equal((await own.json()).user?.email, "primary@example.com");
+    assert.equal((await unrelated.json()).user, null);
+
+    assert.deepEqual(await check(await send("vote", { aid:999,verdict:"yes" }, newToken), 404),
+      { error:"Candidate not found" });
+    assert.deepEqual(await check(await send("vote", { aid:7,verdict:"other" }, newToken), 400),
+      { error:"Invalid body" });
+    const changed = await check(await send("vote", { aid:"https://tarkov.dev/players/arena/7",verdict:"no" }, newToken), 200);
+    assert.deepEqual(changed, { already:false,candidates:await old.candidates(newHelper, 3) });
+    const repeated = await check(await send("vote", { aid:7,verdict:"yes" }, newToken), 200);
+    assert.deepEqual(repeated, { already:true,candidates:changed.candidates });
+    const stored = await old.reviews(7);
+    assert.deepEqual([stored[0].reportCount, stored[0].yesCount, stored[0].noCount], [2,1,1]);
+    for (let i=0; i<10; i++) {
+      assert.equal((await send("claim", { limit:3 }, "broken", "198.51.100.22")).status, 401);
+    }
+    assert.equal((await send("claim", { limit:3 }, "broken", "198.51.100.22")).status, 429);
+    assert.equal((await send("vote", { aid:7,verdict:"no" }, newToken, "198.51.100.22")).status, 200);
+    await runtime.stop();
+
+    runtime = await startRustBackend({ ...env, REPORTS_SQLITE_PATH:missing });
+    assert.deepEqual(await check(await send("claim", { limit:3 }), 200), { candidates:[] });
+    assert.deepEqual(await check(await send("vote", { aid:7,verdict:"yes" }, newToken), 404),
+      { error:"Candidate not found" });
+    assert.equal(existsSync(missing), false);
+    await runtime.stop();
+    runtime = await startRustBackend({ ...env, HELPER_COOKIE_SECRET:"short" });
+    assert.deepEqual(await check(await send("claim", { limit:3 }, nodeToken), 404), { error:"Feature unavailable" });
+  } finally { await runtime?.stop(); db.close(); rmSync(dir, { recursive:true, force:true }); }
+});

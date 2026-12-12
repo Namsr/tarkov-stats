@@ -6,6 +6,7 @@ mod cache;
 mod community_reports;
 mod compute;
 mod config;
+mod helper_reviews;
 mod home_coverage;
 mod http;
 mod persistent;

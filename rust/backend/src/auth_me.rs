@@ -21,7 +21,7 @@ struct SessionReader {
     pending: Arc<Semaphore>,
 }
 
-pub(crate) fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
+pub(crate) fn signed_claims(key: &hmac::Key, token: &str, now: i64) -> Option<Value> {
     if token.len() > 4096 {
         return None;
     }
@@ -53,6 +53,16 @@ pub(crate) fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
             .get("iat")
             .is_some_and(|value| value.as_i64().is_none())
     {
+        return None;
+    }
+    Some(claims)
+}
+
+pub(crate) fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
+    let claims = signed_claims(key, token, now)?;
+    // A purpose-bound cookie must never create a signed-in user, even if an
+    // installation inadvertently configures identical signing secrets.
+    if claims.get("scope").is_some() {
         return None;
     }
     let sub = claims["sub"]
