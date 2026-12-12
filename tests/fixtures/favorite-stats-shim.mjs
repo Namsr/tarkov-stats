@@ -16,3 +16,10 @@ export const makePlayerSnapshot = (aid, stats, achievementIds, upstreamUpdatedAt
   return { aid, stats, achievementIds, upstreamUpdatedAt };
 };
 export const persistRegularProfileSnapshot = async (snapshot, options) => { state.captures.push({ snapshot, options }); await state.persist?.(snapshot); };
+
+export const pveProfileDecision = () => ({ state: "store" });
+export const isSeasonalRolloutReady = () => Boolean(state.cycle);
+export const loadSeasonalCycleConfig = () => state.cycle;
+export const getSeasonalStore = async () => state.seasonalStore;
+export const fetchSeasonalPayload = async (aid, options) => state.fetch(aid, options);
+export const validateSeasonalProfile = (profile) => ({ ok: true, profile });

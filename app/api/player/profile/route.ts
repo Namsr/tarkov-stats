@@ -495,7 +495,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
   timing.startProfileRequest(isGameMode(mode) ? mode : undefined);
 
   // Общий лимит профилей на IP: 120 запросов в минуту для всех режимов.
-  const { allowed, headers } = getRateLimitHeaders(ip, { bucket: "profile", max: 120 });
+  const { allowed, headers, retryAfter } = getRateLimitHeaders(ip, { bucket: "profile", max: 120 });
   // Профиль не кэшируем у браузера/CDN — иначе «Обновить»/F5 показывал бы старое.
   const noStore = { ...headers, "Cache-Control": "no-store" };
   if (!allowed) {
@@ -504,7 +504,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       ...(isGameMode(mode) ? { mode } : {}),
     });
     return NextResponse.json(
-      { error: "Rate limit exceeded" },
+      { error: "Rate limit exceeded", retryAfter },
       { status: 429, headers: noStore }
     );
   }
@@ -612,7 +612,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
     const response = NextResponse.json(
       result.ok
         ? {
-            profile: result.profile,
+            profile: { ...result.profile, seasonalStats: result.profile.seasonalStats },
             capture: result.capture,
             identity: { aid, mode, cycleId },
             risk: publicRisk,
@@ -620,7 +620,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
             viewModel: enrichedSeasonalViewModel,
           }
         : result.status === 404
-          ? { identity: { aid, mode, cycleId }, code: "mode_profile_unavailable", error: result.error }
+          ? { identity: { aid, mode, cycleId }, code: "mode_profile_unavailable", noRaids: result.noRaids, error: result.error }
           : { identity: { aid, mode, cycleId }, error: result.error },
       { status: result.ok ? 200 : result.status, headers: result.ok ? profileHeaders : noStore }
     );
@@ -984,6 +984,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       if (stored) return await storedResponse(stored);
       const response = NextResponse.json(
         {
+          code: "mode_profile_unavailable",
           error:
             "Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet — open it there once to cache it, then retry.",
           identity: { aid, mode, cycleId },

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
-const dependencies = new Set(["@/lib/auth/session", "@/lib/db", "@/lib/tarkov-api", "@/lib/ban-db", "@/lib/regular-profile-capture", "@/lib/arena/service", "@/lib/progression-db"]);
+const dependencies = new Set(["@/lib/seasonal/config", "@/lib/seasonal/storage", "@/lib/seasonal/fetch", "@/lib/seasonal-upstream", "@/lib/auth/session", "@/lib/db", "@/lib/tarkov-api", "@/lib/ban-db", "@/lib/regular-profile-capture", "@/lib/arena/service", "@/lib/progression-db"]);
 registerHooks({ resolve(specifier, context, nextResolve) {
   const file = specifier === "next/server" ? "tests/fixtures/favorite-stats-next-shim.mjs"
     : dependencies.has(specifier) ? "tests/fixtures/favorite-stats-shim.mjs"
@@ -17,9 +17,9 @@ const { state } = await import("./fixtures/favorite-stats-shim.mjs");
 let ip = 0;
 const favorite = (aid, mode = "regular") => ({ aid, mode, cycleId: mode === "seasonal" ? "cycle-one" : "persistent", nickname: "stored-name" });
 const stats = (aid, nickname = "fresh-name") => ({ aid, nickname, level: 42, profileUpdatedAt: 1783000000000 });
-const call = (force = false) => GET(new NextRequest(`http://localhost/api/favorites/stats${force ? "?refresh=1" : ""}`, { headers: { "x-real-ip": `198.51.100.${++ip}` } }));
+const call = (force = false, target = "") => GET(new NextRequest(`http://localhost/api/favorites/stats${force ? "?refresh=1&target=" + encodeURIComponent(target) : ""}`, { headers: { "x-real-ip": `198.51.100.${++ip}` } }));
 function reset(favorites) {
-  Object.assign(state, { favorites, snapshots: new Map(), stored: new Map(), arenas: new Map(), calls: [], captures: [], afters: [], levelsCalls: 0, nicknameUpdates: [], user: true, snapshotError: false, levels: undefined, persist: undefined });
+  Object.assign(state, { cycle: null, seasonalStore: null, favorites, snapshots: new Map(), stored: new Map(), arenas: new Map(), calls: [], captures: [], afters: [], levelsCalls: 0, nicknameUpdates: [], user: true, snapshotError: false, levels: undefined, persist: undefined });
   state.fetch = async (aid) => ({ profile: { aid, stats: stats(aid), achievements: { first: 1 } }, fromCache: false });
 }
 
@@ -136,4 +136,31 @@ test("parsed favorite stats survive synchronous snapshot construction failure", 
   assert.equal(rows[0].stats.nickname, "fresh-name");
   assert.equal(state.captures.length, 0);
   assert.equal(state.nicknameUpdates[0][1], 42);
+});
+
+test("favorite updates respect mode and season for identical account IDs", async () => {
+  reset([favorite(1), favorite(1, "pve"), favorite(1, "seasonal"), { ...favorite(1, "seasonal"), cycleId: "old" }]);
+  state.cycle = { enabled: true, cycleId: "cycle-one", upstreamContract: "direct_profile" };
+  const season = { aid: 1, nickname: "season", profileUpdatedAt: 12, lifetimePvpHours: 120,
+    counters: { pmcRaids: 10, scavRaids: 2, pmcDeaths: 0, pmcSurvived: 10, pmcKills: 12, killedPmc: 3 },
+    seasonalStats: { kdRatio: null, totalKills: 14, survivalRate: 90 } };
+  state.seasonalStore = {
+    getProfile: async ({ cycleId }) => { assert.equal(cycleId, "cycle-one"); return season; },
+    upsertProfile: async p => p,
+    captureSnapshot: async () => ({ status: "inserted", inserted: true }),
+  };
+  state.snapshots.set("regular:1", { stats: stats(1, "regular") });
+  const rows = (await (await call(true, "pve:persistent:1")).json()).favorites;
+  assert.equal(rows[0].stats.nickname, "regular");
+  assert.equal(rows[1].stats.nickname, "fresh-name");
+  assert.equal(rows[2].seasonal.kdRatio, null);
+  assert.equal(rows[2].seasonal.totalKills, 14);
+  assert.equal(rows[3].seasonal, undefined);
+  assert.deepEqual(state.calls.map(c => c.options.mode), ["pve"]);
+  assert.equal(state.captures[0].options.mode, "pve");
+  state.fetch = async () => ({ ...season, nickname: "new", profileUpdatedAt: 13 });
+  const updated = (await (await call(true, "seasonal:cycle-one:1")).json()).favorites;
+  assert.equal(updated[2].seasonal.nickname, "new");
+  assert.equal(updated[2].seasonal.profileUpdatedAt, 13);
+  assert.equal(state.calls.length, 1);
 });

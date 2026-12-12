@@ -36,7 +36,7 @@ export function checkRateLimit(
   ip: string,
   opts: RateLimitOptions = {},
   now: number = Date.now()
-): { allowed: boolean; remaining: number; limit: number; windowMs: number } {
+): { allowed: boolean; remaining: number; limit: number; windowMs: number; retryAfter?: number } {
   const windowMs = opts.windowMs ?? DEFAULT_WINDOW_MS;
   const max = opts.max ?? DEFAULT_MAX;
   const key = `${opts.bucket ?? "default"}:${ip}`;
@@ -48,7 +48,8 @@ export function checkRateLimit(
 
   if (timestamps.length >= max) {
     store.set(key, { windowMs, timestamps });
-    return { allowed: false, remaining: 0, limit: max, windowMs };
+    return { allowed: false, remaining: 0, limit: max, windowMs,
+      retryAfter: Math.max(1, Math.ceil((timestamps[0] + windowMs - now) / 1000)) };
   }
 
   timestamps.push(now);
@@ -61,6 +62,6 @@ export function checkRateLimit(
 // не давало фронту — он их не читает. Прячем: наружу уходит только решение
 // allowed, без заголовков. Сигнатура сохранена, чтобы роуты не трогать.
 export function getRateLimitHeaders(ip: string, opts: RateLimitOptions = {}) {
-  const { allowed } = checkRateLimit(ip, opts);
-  return { allowed, headers: {} as Record<string, string> };
+  const { allowed, retryAfter } = checkRateLimit(ip, opts);
+  return { allowed, retryAfter, headers: {} as Record<string, string> };
 }

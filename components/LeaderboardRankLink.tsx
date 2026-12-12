@@ -76,7 +76,7 @@ export default function LeaderboardRankLink({
       className="leaderboard-rank"
       aria-label={t(labelKey, { rank: text })}
     >
-      {text}
+      {mode === "arena" ? text : t("profile.rank", { rank: text })}
     </Link>
   );
 }

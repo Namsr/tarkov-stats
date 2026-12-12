@@ -189,7 +189,7 @@ export default function ComparisonDossiers({ scope, primaryAid, secondaryAid, pr
     {section("activity", "compare.activity", metricPairs(scope.mode === "arena" ? [
       { field: "hours", label: "compare.arenaAccountHours", digits: 1 }, { field: "bestArp", label: "compare.arenaAccountBestArp" },
       ...arenaCounters.map(([key, label]) => ({ field: `arena_${arenaMode}_${key}`, label: `arena.counter.${label}` })),
-    ] : activityMetrics.filter(metric => scope.mode !== "seasonal" || !metric.field.startsWith("pmcExit")), true))}
+    ] : activityMetrics.filter(metric => !metric.field.startsWith("pmcExit") || players.some(player => player?.values[metric.field] != null)), true))}
     {scope.mode !== "arena" && section("growth", "compare.growth", metricPairs(progressionMetrics))}
     {scope.mode !== "arena" && section("progression", "profile.section.progression", progression)}
     {section("comparison", "profile.section.comparison", <>

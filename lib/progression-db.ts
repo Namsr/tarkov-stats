@@ -168,13 +168,31 @@ function progressionDatabasePath(): string {
   return process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db";
 }
 
-/** Optional first-render data from an already initialized database. */
-export async function readLatestRegularSnapshot(aid: number): Promise<ProgressionSnapshot | null> {
+/** Only fetch the four visible metrics, without initializing storage on a page request. */
+export async function readSeasonalOverview(aid: number, cycleId: string) {
   let db: DatabaseSync | undefined;
   try {
     const { DatabaseSync } = await import("node:sqlite");
     db = new DatabaseSync(progressionDatabasePath(), { readOnly: true, timeout: 0 });
-    return latestSnapshot(db, "regular", aid, { requireIdentityIndex: true });
+    const row = db.prepare(`SELECT nickname, lifetime_pvp_hours AS hoursPlayed, pmc_raids AS pmcRaids,
+      1.0 * killed_pmc / NULLIF(pmc_deaths, 0) AS pmcKdRatio,
+      100.0 * pmc_survived / NULLIF(pmc_raids, 0) AS pmcSurvivalRate
+      FROM player_profiles WHERE mode = 'seasonal' AND cycle_id = ? AND aid = ?`).get(cycleId, aid);
+    return row as unknown as import("./regular-profile-overview").RegularProfileOverview | undefined;
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+/** Optional first-render data from an already initialized database. */
+export async function readLatestRegularSnapshot(aid: number, mode: PersistentProgressionMode = "regular"): Promise<ProgressionSnapshot | null> {
+  let db: DatabaseSync | undefined;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    db = new DatabaseSync(progressionDatabasePath(), { readOnly: true, timeout: 0 });
+    return latestSnapshot(db, mode, aid, { requireIdentityIndex: true });
   } catch {
     return null;
   } finally {

@@ -198,6 +198,7 @@ export default function CheaterScore({
     available: true,
   } : null;
   const normalized = normalizeRisk(risk ?? legacyRisk);
+  const combined = risk && !isPublicRisk(risk) ? risk : null;
   const modeLabel = t("fav.mode." + mode);
 
   if (loading || legacyLoading) {
@@ -283,11 +284,16 @@ export default function CheaterScore({
 
       <p className="mt-3 text-[10px] text-gray-600 text-center">{t("cheater.disclaimer")}</p>
       </>}
-      {mode === "regular" && normalized.partial && <p className="mt-3 text-xs leading-relaxed text-[var(--muted)]">{t("cheater.partial")}</p>}
-      {mode === "regular" && <details className="mt-4 text-left text-xs leading-relaxed text-[var(--muted)]">
+      {normalized.partial && <p className="mt-3 text-xs leading-relaxed text-[var(--muted)]">{t("cheater.partial")}</p>}
+      {mode !== "arena" && <details className="mt-4 text-left text-xs leading-relaxed text-[var(--muted)]">
         <summary className="cursor-pointer rounded px-1 py-2 font-medium text-[var(--foreground)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2">{t("cheater.whatMoved")}</summary>
-        <p className="mt-2">{t("cheater.statisticalScale")}</p>
-        {confidencePercent != null && <p className="mt-2">{t("cheater.evidenceCoverage", { n: confidencePercent })}</p>}
+        <p className="mt-2">{t(mode === "regular" ? "cheater.statisticalScale" : "cheater.modeScale")}</p>
+        {confidencePercent != null && <p className="mt-2">{t(mode === "regular" ? "cheater.evidenceCoverage" : "seasonal.confidenceValue", { n: confidencePercent })}</p>}
+        {combined && <p className="mt-2">{t("cheater.contributions", {
+          base: combined.staticContribution.toLocaleString(lang, { maximumFractionDigits: 1 }),
+          changes: combined.progressionContribution.toLocaleString(lang, { maximumFractionDigits: 1 }),
+        })}</p>}
+        {!combined && normalized.factors.length === 0 && <p className="mt-2">{t("cheater.noFactors")}</p>}
         {normalized.factors[0]?.hoursMultiplier != null && <p className="mt-2">{t("cheater.hoursBoost", { n: normalized.factors[0].hoursMultiplier.toFixed(2) })}</p>}
         <ul className="mt-3 space-y-3">
           {normalized.factors.map((factor, index) => {
@@ -296,15 +302,15 @@ export default function CheaterScore({
               : factor.label ?? t("metric." + factor.key);
             return <li key={`${factor.key}-${index}`}>
               <p className="font-medium text-[var(--foreground)]">{name}{factor.available !== false && factor.points != null ? ` +${factor.points.toLocaleString(lang, { maximumFractionDigits: 1 })}` : ""}</p>
-              {factor.available === false ? <p>{t(factor.reason === "missing_metric" ? "cheater.missingMetric" : factor.reason === "insufficient_owners" ? "cheater.fewOwners" : "cheater.fewPeers")}</p> : <>
-                {factor.cohortMean != null && <p>{t(factor.achievementId ? "cheater.ownerComparison" : "cheater.reference", { value: (factor.value ?? 0).toLocaleString(lang, { maximumFractionDigits: 2 }), mean: factor.cohortMean.toLocaleString(lang, { maximumFractionDigits: 2 }), n: factor.cohortN ?? 0 })}</p>}
+              {factor.available === false ? <p>{t(!factor.reason ? "cheater.factorUnavailable" : factor.reason === "missing_metric" ? "cheater.missingMetric" : factor.reason === "insufficient_owners" ? "cheater.fewOwners" : "cheater.fewPeers")}</p> : <>
+                {factor.value != null && factor.cohortMean != null && <p>{t(factor.achievementId ? "cheater.ownerComparison" : "cheater.reference", { value: factor.value.toLocaleString(lang, { maximumFractionDigits: 2 }), mean: factor.cohortMean.toLocaleString(lang, { maximumFractionDigits: 2 }), n: factor.cohortN ?? 0 })}</p>}
                 {factor.ratio != null && !factor.achievementId && <p>{t("cheater.ratio", { n: factor.ratio.toFixed(2) })}</p>}
                 {factor.p90 != null && factor.p99 != null && <p>{t("cheater.tail", { p90: factor.p90.toLocaleString(lang, { maximumFractionDigits: 2 }), p99: factor.p99.toLocaleString(lang, { maximumFractionDigits: 2 }) })}</p>}
                 {factor.cohortPercent != null && <p>{t("cheater.window", { n: factor.cohortPercent })}</p>}
                 {factor.ownerHoursP20 != null && <p>{t("cheater.ownerP20", { n: factor.ownerHoursP20.toLocaleString(lang, { maximumFractionDigits: 1 }) })}</p>}
                 {factor.achievementId && <p>{t("cheater.ownerReference")}</p>}
                 {factor.evidencePoints != null && factor.evidencePoints > 0 && factor.points === 0 && <p>{t("cheater.correlated")}</p>}
-                {factor.key === "compound_anomaly" && <p>{t("cheater.corroboration")}</p>}
+                {mode === "regular" && factor.key === "compound_anomaly" && <p>{t("cheater.corroboration")}</p>}
               </>}
             </li>;
           })}

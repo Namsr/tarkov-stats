@@ -29,7 +29,7 @@ export default function AverageMetricOverlay({
   const { t, lang } = useI18n();
   const searchParams = useSearchParams();
   const statistic = searchParams.get("statistic") === "median" ? "median" : "trimmed_mean";
-  const period = mode !== "seasonal" && searchParams.get("period") === "90d" ? "90d" : "all";
+  const period = searchParams.get("period") === "90d" ? "90d" : "all";
   const [enabled, setEnabled] = useState<Record<string, boolean>>(() =>
     Object.fromEntries(OVERLAY_METRICS.map((metric) => [metric.key, true])),
   );

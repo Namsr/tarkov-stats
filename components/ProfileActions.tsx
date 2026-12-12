@@ -40,10 +40,19 @@ export function ProfileActivity({ aid, mode, updatedAt, lastPlayedAt, onCheck }:
   const formatter = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Moscow" });
   return <div className="profile-activity">
     <div className="profile-activity__times">
-      {[["player.profileUpdated", updatedAt], ["player.lastPlayed", lastPlayedAt]].map(([key, value]) =>
+      {[[mode === "arena" ? "player.profileUpdated" : "profile.updatedShort", updatedAt], ["player.lastPlayed", lastPlayedAt]].map(([key, value]) =>
         typeof value === "number" && Number.isFinite(value) && value > 0
           ? <time key={key} dateTime={new Date(value).toISOString()}>{t(String(key), { date: formatter.format(value) })}</time> : null)}
     </div>
     <RefreshButton key={`${mode}:${aid}`} aid={aid} mode={mode} updatedAt={updatedAt} onCheck={onCheck} />
   </div>;
+}
+
+export function ProfileLastPlayed({ value }: { value?: number | null }) {
+  const { t, lang } = useI18n();
+  if (value == null || !Number.isFinite(value) || value <= 0) return null;
+  const date = new Intl.DateTimeFormat(lang, {
+    day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow",
+  }).format(value);
+  return <time dateTime={new Date(value).toISOString()}>{t("player.lastPlayed", { date })}</time>;
 }

@@ -97,6 +97,7 @@ function ReportButton({ aid, mode, cycle, authStatus }: Props & { authStatus: Fa
       title={signedOut ? undefined : label}
       className="ghost-button profile-action__button profile-report-button !text-sm !normal-case !tracking-normal disabled:cursor-not-allowed"
     >
+      {mode !== "arena" && <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M4 22V4c6-5 10 5 16 0v11c-6 5-10-5-16 0" /></svg>}
       <span>{loading || submitting ? t("common.loading") : readState === "error" ? t("report.retry") : t(reported ? "report.remove" : "profile.reportAction")}</span>{" "}
       <span className="report-count">({count})</span>
     </button>

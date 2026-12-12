@@ -13,29 +13,51 @@ function finite(value: number): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-export function regularProfileOverview(stats: ParsedPlayerStats): RegularProfileOverview {
+export function regularProfileOverview(stats: ParsedPlayerStats, mode: "regular" | "pve" = "regular"): RegularProfileOverview {
   return {
     nickname: typeof stats.nickname === "string" ? stats.nickname : "",
-    pmcKdRatio: stats.pvpStatsKnown === false ? null : finite(stats.pmcKdRatio),
-    pmcSurvivalRate: stats.regularRiskInputs?.survived === null ? null : finite(stats.pmcSurvivalRate),
-    pmcRaids: finite(stats.pmcRaids),
+    pmcKdRatio: mode === "pve" ? finite(stats.kdRatio) : stats.pvpStatsKnown === false ? null : finite(stats.pmcKdRatio),
+    pmcSurvivalRate: mode === "pve" ? finite(stats.survivalRate) : stats.regularRiskInputs?.survived === null ? null : finite(stats.pmcSurvivalRate),
+    pmcRaids: finite(mode === "pve" ? stats.totalRaids : stats.pmcRaids),
     hoursPlayed: finite(stats.hoursPlayed),
   };
+}
+
+export type ProfileMode = "regular" | "pve" | "seasonal";
+
+export function overviewLabelsFor(mode: ProfileMode, t: (key: string) => string) {
+  return [
+    t(mode === "pve" ? "player.kdAll" : "player.pmcKd"),
+    t(mode === "pve" ? "player.survivalRate" : "seasonal.pmcSurvival"),
+    t(mode === "pve" ? "player.totalRaids" : "player.pmcRaids"),
+    t("metric.hours"),
+  ];
+}
+
+export function profileNumber(value: number | null | undefined, lang: string, digits: number, fallback: string) {
+  if (value == null || !Number.isFinite(value)) return fallback;
+  return value >= 0 && value < 1000 && Number.isInteger(value)
+    ? value : value.toLocaleString(lang, { maximumFractionDigits: digits });
+}
+
+export function profileCards(
+  mode: ProfileMode,
+  values: readonly [number | null, number | null, number | null, number | null],
+  t: (key: string) => string,
+  lang: string,
+): ProfileViewMetric[] {
+  return overviewLabelsFor(mode, t).map((label, index) => ({
+    label,
+    value: profileNumber(values[index], lang, [2, 1, 0, 0][index], t("common.notAvailable")),
+    suffix: index === 1 && Number.isFinite(values[index]) ? "%" : undefined,
+  }));
 }
 
 export function regularProfileCards(
   overview: RegularProfileOverview,
   t: (key: string) => string,
   lang: string,
+  mode: ProfileMode = "regular",
 ): ProfileViewMetric[] {
-  return [
-    { label: t("player.pmcKd"), value: overview.pmcKdRatio ?? t("common.notAvailable") },
-    {
-      label: t("player.survivalRate"),
-      value: overview.pmcSurvivalRate ?? t("common.notAvailable"),
-      suffix: overview.pmcSurvivalRate == null ? undefined : "%",
-    },
-    { label: t("player.pmcRaids"), value: overview.pmcRaids ?? t("common.notAvailable") },
-    { label: t("metric.hours"), value: overview.hoursPlayed?.toLocaleString(lang, { maximumFractionDigits: 0 }) ?? t("common.notAvailable") },
-  ];
+  return profileCards(mode, [overview.pmcKdRatio, overview.pmcSurvivalRate, overview.pmcRaids, overview.hoursPlayed], t, lang);
 }
