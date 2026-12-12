@@ -346,6 +346,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/achievements/"
             | "/population/arena/"
             | "/average/arena/"
+            | "/api/auth/google/callback/"
             | "/api/auth/google/"
             | "/api/auth/logout/"
     );

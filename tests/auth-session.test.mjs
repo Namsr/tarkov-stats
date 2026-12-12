@@ -283,3 +283,101 @@ test("Rust OAuth entry matches Node and hands a valid state cookie to the existi
     assert.ok(!res.headers.get("set-cookie").split("; ").includes("Secure"));
   } finally { await local.stop(); }
 });
+
+test("Rust callback verifies the state and signs a session that the existing Next verifier accepts", async () => {
+  const { createServer } = await import("node:http");
+  const { createHmac } = await import("node:crypto");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { createAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
+  const { createAxisLeagueStore } = await import("../lib/admin/axis-league-db.ts");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const database = join(directory, "rust-callback.db");
+  const db = new DatabaseSync(database);
+  createAnalyticsStore(db);
+  createAxisLeagueStore(db);
+  const oldSecret = process.env.AUTH_SECRET;
+  const secret = "local-test-secret-0123456789-abcdefghijk";
+  process.env.AUTH_SECRET = secret;
+  const requests = [];
+  let providerStatus = 200;
+  let providerUser = { sub: "123456789", email: "fixture@example.test", name: "Fixture User", picture: "" };
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    requests.push({ method: req.method, path: req.url, body: Buffer.concat(parts).toString(),
+      contentType: req.headers["content-type"], authorization: req.headers.authorization });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/token") return res.writeHead(providerStatus).end(JSON.stringify({ access_token: "fixture-access-token" }));
+    if (req.url === "/oauth2/v3/userinfo") return res.end(JSON.stringify(providerUser));
+    return res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  let runtime;
+  try {
+    runtime = await startRustBackend({
+      NODE_ENV: "production", PUBLIC_BASE_URL: "https://example.test", GOOGLE_CLIENT_ID: "fixture-client",
+      GOOGLE_CLIENT_SECRET: "fixture-client-secret", AUTH_SECRET: secret, ANALYTICS_HASH_SECRET: "fixture-analytics-hmac",
+      ADMIN_ANALYTICS_SQLITE_PATH: database, ADMIN_GOOGLE_SUB: "987654321",
+      RUST_AUTH_TEST_ORIGIN: "http://127.0.0.1:" + server.address().port,
+    });
+    const callback = runtime.base + "/api/auth/google/callback";
+    const start = () => fetch(runtime.base + "/api/auth/google", { redirect: "manual" });
+    const auth = await start();
+    const state = new URL(auth.headers.get("location")).searchParams.get("state");
+    const stateCookie = auth.headers.get("set-cookie").split(";")[0];
+    const complete = (query, cookie) => fetch(callback + "?" + query, {
+      redirect: "manual", headers: cookie ? { cookie } : {},
+    });
+    const result = (response) => new URL(response.headers.get("location")).searchParams.get("auth_error");
+    assert.equal(result(await complete("error=access_denied")), "access_denied");
+    assert.equal(result(await complete("code=x&state=" + state)), "invalid_state");
+    assert.equal(result(await complete("code=x&state=" + state + "other", stateCookie)), "invalid_state");
+    assert.deepEqual(requests, [], "invalid state must not start a token exchange");
+
+    providerStatus = 503;
+    const failure = await complete("code=x&state=" + state, stateCookie);
+    assert.equal(result(failure), "login_failed");
+    assert.equal(failure.headers.get("cache-control"), "no-store");
+    assert.match(failure.headers.getSetCookie().join(" "), /^oauth_state=;/);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM auth_activity_daily").get().n, 0);
+
+    providerStatus = 200;
+    const success = await complete("code=fixture-code&state=" + state, stateCookie);
+    assert.equal(success.status, 307);
+    assert.equal(success.headers.get("location"), "https://example.test/");
+    assert.equal(success.headers.get("cache-control"), "no-store");
+    assert.equal(requests.at(-2).method, "POST");
+    assert.equal(requests.at(-2).contentType, "application/x-www-form-urlencoded");
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(requests.at(-2).body)), {
+      code: "fixture-code", client_id: "fixture-client", client_secret: "fixture-client-secret",
+      grant_type: "authorization_code", redirect_uri: "https://example.test/api/auth/google/callback",
+    });
+    assert.equal(requests.at(-1).authorization, "Bearer fixture-access-token");
+    const [session, cleared] = success.headers.getSetCookie();
+    assert.match(cleared, /^oauth_state=;/);
+    assert.match(session, /Max-Age=2592000; Secure; HttpOnly; SameSite=lax$/);
+    const encrypted = session.split(";")[0].slice("session=".length);
+    assert.deepEqual(await decryptSession(encrypted), providerUser);
+    assert.equal(db.prepare("SELECT name FROM axis_google_accounts WHERE google_sub=?").get(providerUser.sub).name,
+      providerUser.name);
+    const tags = db.prepare("SELECT subject_hash,sign_ins,activities FROM auth_activity_daily").all();
+    assert.equal(tags[0].subject_hash, createHmac("sha256", "fixture-analytics-hmac").update(providerUser.sub).digest("hex"));
+    assert.deepEqual([tags[0].sign_ins, tags[0].activities], [1, 0]);
+
+    // The operator does not count towards site analytics or expose their email
+    // as a public display name when the provider sends no separate name.
+    providerUser = { sub: "987654321", email: "admin@example.test" };
+    const again = await start();
+    const newState = new URL(again.headers.get("location")).searchParams.get("state");
+    const admin = await complete("code=admin-code&state=" + newState, again.headers.get("set-cookie").split(";")[0]);
+    assert.equal(admin.status, 307);
+    assert.equal(db.prepare("SELECT name FROM axis_google_accounts WHERE google_sub=?").get(providerUser.sub).name, null);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM auth_activity_daily").get().n, 1);
+  } finally {
+    await runtime?.stop();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    process.env.AUTH_SECRET = oldSecret;
+  }
+});

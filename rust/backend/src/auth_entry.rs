@@ -11,10 +11,10 @@ use std::env;
 use url::{Host, Url};
 
 #[derive(Clone)]
-struct EntryAuth {
-    production: bool,
+pub(crate) struct EntryAuth {
+    pub(crate) production: bool,
     public_base: Option<String>,
-    google_client_id: Option<String>,
+    pub(crate) google_client_id: Option<String>,
 }
 impl EntryAuth {
     fn new() -> Self {
@@ -29,7 +29,7 @@ impl EntryAuth {
         }
     }
 
-    fn base(&self, headers: &HeaderMap) -> Option<String> {
+    pub(crate) fn base(&self, headers: &HeaderMap) -> Option<String> {
         if let Some(raw) = &self.public_base {
             if raw.trim() != raw || raw.chars().any(|ch| ch.is_control()) {
                 return None;
@@ -75,7 +75,7 @@ fn uncached(mut response: Response) -> Response {
         .insert("cache-control", HeaderValue::from_static("no-store"));
     response
 }
-fn unavailable() -> Response {
+pub(crate) fn unavailable() -> Response {
     uncached(
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -84,7 +84,7 @@ fn unavailable() -> Response {
             .into_response(),
     )
 }
-fn make_redirect(url: Url) -> Option<Response> {
+pub(crate) fn make_redirect(url: Url) -> Option<Response> {
     let location = HeaderValue::from_str(url.as_str()).ok()?;
     Some(uncached(
         (StatusCode::TEMPORARY_REDIRECT, [("location", location)]).into_response(),
@@ -135,19 +135,28 @@ async fn google(State(config): State<EntryAuth>, headers: HeaderMap) -> Response
         ("access_type", "online"),
         ("prompt", "select_account"),
     ]);
-    let expires = chrono::Utc::now() + chrono::Duration::minutes(10);
-    let secure = if config.production { "Secure; " } else { "" };
-    let cookie = format!(
-        "oauth_state={state}; Path=/; Expires={}; Max-Age=600; {secure}HttpOnly; SameSite=lax",
-        expires.format("%a, %d %b %Y %H:%M:%S GMT")
-    );
-    let (Some(mut response), Ok(cookie)) = (make_redirect(url), HeaderValue::from_str(&cookie))
-    else {
+    let cookie = session_cookie("oauth_state", &state, 600, config.production);
+    let (Some(mut response), Some(cookie)) = (make_redirect(url), cookie) else {
         return unavailable();
     };
     response.headers_mut().insert("set-cookie", cookie);
     response
 }
+pub(crate) fn session_cookie(
+    name: &str,
+    value: &str,
+    age: i64,
+    production: bool,
+) -> Option<HeaderValue> {
+    let expires = chrono::Utc::now() + chrono::Duration::seconds(age);
+    let secure = if production { "Secure; " } else { "" };
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Expires={}; Max-Age={age}; {secure}HttpOnly; SameSite=lax",
+        expires.format("%a, %d %b %Y %H:%M:%S GMT")
+    ))
+    .ok()
+}
+
 async fn logout() -> Response {
     let mut response = uncached(Json(json!({"ok":true})).into_response());
     response.headers_mut().insert(
@@ -164,8 +173,9 @@ async fn logout_options() -> Response {
     response
 }
 
-pub fn router() -> Router {
-    Router::new()
+pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
+    let config = EntryAuth::new();
+    Ok(Router::new()
         .route(
             "/api/auth/google",
             get(google)
@@ -180,5 +190,6 @@ pub fn router() -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/auth/logout/", any(http::trailing))
-        .with_state(EntryAuth::new())
+        .with_state(config.clone())
+        .merge(crate::auth_callback::router(config)?))
 }
