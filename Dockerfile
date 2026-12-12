@@ -37,6 +37,24 @@ COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
+RUN mkdir -p /runtime/data /runtime/tmp && chmod 1777 /runtime/tmp
+
+# Independent API target. BuildKit skips both the web and WASM build graphs.
+FROM scratch AS rust-api
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+COPY --from=rust-api-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rust-api-builder --chown=1001:1001 /runtime/ /
+COPY --from=rust-api-builder /native/rust/backend/target/release/tarkov-backend /app/tarkov-backend
+COPY --from=rust-builder /build/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
+WORKDIR /app
+ENV RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
+    SQLITE_PATH=/data/players.db BANS_SQLITE_PATH=/data/bans.db \
+    PROGRESSION_SQLITE_PATH=/data/progression.db ADMIN_ANALYTICS_SQLITE_PATH=/data/admin-analytics.db \
+    AVERAGE_PUBLICATION_SQLITE_PATH=/data/average-publications.db LEADERBOARD_SQLITE_PATH=/data/leaderboards.db
+USER 1001:1001
+EXPOSE 3001
+ENTRYPOINT ["/app/tarkov-backend"]
 
 # ---------- 1. Установка зависимостей ----------
 FROM node:22-alpine AS deps

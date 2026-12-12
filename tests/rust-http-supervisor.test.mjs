@@ -198,9 +198,9 @@ test("home, Arena cohort and timeline selectors validate independently and requi
 test("home, Arena cohort, timeline and combined native selections start exactly one critical Rust server", { timeout: 30000 }, async (t) => {
   for (const env of [{ HOME_SHOWCASE_API_UPSTREAM: "web:3001" }, { HOME_COVERAGE_API_UPSTREAM: "web:3001" },
     { PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" }, { ARENA_COHORT_API_UPSTREAM: "web:3001" }, { ARENA_BATCH_API_UPSTREAM: "web:3001" },
-    { HOME_SHOWCASE_API_UPSTREAM: "web:3001", HOME_COVERAGE_API_UPSTREAM: "web:3001", ARENA_COHORT_API_UPSTREAM: "web:3001", ARENA_BATCH_API_UPSTREAM: "web:3001", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001", SEASONAL_API_UPSTREAM: "web:3001" }]) {
     { PLAYER_RISK_API_UPSTREAM: "web:3001" },
     { BASELINE_API_UPSTREAM: "web:3001" },
+    { HOME_SHOWCASE_API_UPSTREAM: "web:3001", HOME_COVERAGE_API_UPSTREAM: "web:3001", ARENA_COHORT_API_UPSTREAM: "web:3001", ARENA_BATCH_API_UPSTREAM: "web:3001", PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001", SEASONAL_API_UPSTREAM: "web:3001" }]) {
     const run = await fixture(t, env);
     const next = await run.waitEvent((event) => event.event === "next_fixture_ready");
     const native = run.events().filter((event) => event.event === "web_critical_process_v1" && event.name === "Rust API");

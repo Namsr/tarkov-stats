@@ -308,6 +308,20 @@ jobs:
           build-args: SOURCE_REVISION=${{ github.sha }}
           cache-from: type=gha,scope=vps-image
           cache-to: type=gha,scope=vps-image,mode=max,ignore-error=true
+      - name: Smoke test standalone Rust API without Node
+        run: |
+          docker buildx build --target rust-api --load --platform linux/amd64 \
+            --build-arg SOURCE_REVISION="$GITHUB_SHA" -t tarkovstats-api:smoke .
+          id=$(docker run -d --read-only --tmpfs /tmp --tmpfs /data:uid=1001,gid=1001 \
+            -p 127.0.0.1::3001 -e ARENA_BATCH_API_UPSTREAM=web:3001 \
+            -e BASELINE_API_UPSTREAM=web:3001 -e PLAYER_RISK_API_UPSTREAM=web:3001 tarkovstats-api:smoke)
+          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
+          base="http://$(docker port "$id" 3001/tcp)"
+          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$base/healthz" | grep -q '"service":"rust-api"'
+          for route in baseline player/risk average/cohort/batch player/search; do
+            test "$(curl -sS -X OPTIONS -o /dev/null -w '%{http_code}' "$base/api/$route")" = 204
+          done
+          docker run --rm --network none --entrypoint /app/tarkov-cohort-worker tarkovstats-api:smoke < /dev/null
       - name: Validate the VPS worker configuration
         run: |
           touch ops/.env ops/.env.private
