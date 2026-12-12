@@ -1,4 +1,4 @@
-use super::{MAX_VECTOR_BYTES, METRICS, PERCENTAGES, Population, TARGET, VectorBudget, bounds};
+use super::{MAX_VECTOR_BYTES, METRICS, Population, VectorBudget, bounds, select_window};
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
@@ -188,31 +188,14 @@ pub(super) fn compute(db: &mut Connection, input: &Input) -> Result<Value, Strin
             json!({"available":true,"result":result(input,center,30,Population::empty(),"matched",Some("no_activity"))}),
         );
     }
-    let (eligible, mut params) = parameters(input);
-    let wide = super::range_clause(params.len() + 1);
-    append_range(&mut params, center, 30);
-    let first = params.len() + 1;
-    let conditions=PERCENTAGES.iter().enumerate().map(|(index,percent)|{
-        let first=first+index*4;append_range(&mut params,center,*percent);
-        format!("SUM(CASE WHEN hours>=?{first} AND hours<=?{} AND pmc_raids>=?{} AND pmc_raids<=?{} THEN 1 ELSE 0 END)",first+1,first+2,first+3)
-    }).collect::<Vec<_>>().join(",");
-    let mut statement = tx
-        .prepare_cached(&format!(
-            "{NORMALIZED} SELECT {conditions} FROM normalized WHERE {eligible}{wide}"
-        ))
-        .map_err(|e| e.to_string())?;
-    let counts = statement
-        .query_row(rusqlite::params_from_iter(params), |row| {
-            let mut counts = [0_i64; 4];
-            for (index, count) in counts.iter_mut().enumerate() {
-                *count = row.get::<_, Option<i64>>(index)?.unwrap_or(0);
-            }
-            Ok(counts)
-        })
-        .map_err(|e| e.to_string())?;
-    drop(statement);
-    let selected = counts.iter().position(|count| *count >= TARGET as i64);
-    let percent = selected.map_or(30, |index| PERCENTAGES[index]);
+    let (eligible, params) = parameters(input);
+    let range = super::range_clause(params.len() + 1);
+    let query = format!("{NORMALIZED} SELECT 1 FROM normalized WHERE {eligible}{range}");
+    let selected = select_window(&tx, &query, params, |params, percent| {
+        append_range(params, center, percent)
+    })?
+    .percent();
+    let percent = selected.unwrap_or(30);
     let (eligible, mut params) = parameters(input);
     let range = if selected.is_some() {
         let range = super::range_clause(params.len() + 1);

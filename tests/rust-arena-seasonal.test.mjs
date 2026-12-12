@@ -97,6 +97,23 @@ test("Arena and Seasonal native jobs preserve initialized TypeScript storage con
     assert.equal(negative.target.hours, -1);
   });
 
+  await t.test("the window probe stops at twenty but both metric reads include every matched peer", async () => {
+    const peers = Array.from({ length: 37 }, (_, i) => ({ aid: i + 2 }));
+    fixture.clearArena();
+    fixture.seedArena([{ aid: 1 }, ...peers, { aid: 40, hours: 125 }]);
+    fixture.clearSeasonal();
+    fixture.seedSeasonal([{ aid: 1 }, ...peers, { aid: 40, lifetime_pvp_hours: 125 }], now);
+    for (const statistic of ["median", "trimmed_mean"]) {
+      const named = await arena({ statistic });
+      assert.equal(named.percent, 10);
+      assert.equal(named.sampleN, peers.length);
+      assert.equal(named.metrics.kd_ratio.count, peers.length);
+      const { result } = await seasonal({ statistic });
+      assert.equal(result.percent, 10);
+      assert.equal(result.n, peers.length);
+    }
+  });
+
   await t.test("Arena keeps raw floating window boundaries rather than persistent rounding", async () => {
     fixture.clearArena();
     fixture.seedArena([{ aid: 1 }, ...Array.from({ length: 19 }, (_, i) => ({ aid: i + 2 })),

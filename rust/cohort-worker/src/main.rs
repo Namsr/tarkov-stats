@@ -346,50 +346,83 @@ fn read_population(
     Ok(population)
 }
 
+enum Window {
+    Matched(u32),
+    Insufficient(i64),
+}
+
+// Check feasibility at the widest range first. Sparse profiles then need
+// just one scan, and Arena gets the exact count for an insufficient group.
+// LIMIT applies inside the aggregate, never to the metrics themselves.
+fn select_window(
+    db: &Connection,
+    query: &str,
+    mut parameters: Vec<rusqlite::types::Value>,
+    mut append: impl FnMut(&mut Vec<rusqlite::types::Value>, u32),
+) -> Result<Window, String> {
+    let sql = format!("SELECT count(*) FROM ({query} LIMIT {TARGET})");
+    let mut statement = db.prepare_cached(&sql).map_err(|e| e.to_string())?;
+    let base = parameters.len();
+    let mut probe = |percent| {
+        parameters.truncate(base);
+        append(&mut parameters, percent);
+        statement
+            .query_row(rusqlite::params_from_iter(&parameters), |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|e| e.to_string())
+    };
+    let (&widest, narrower) = PERCENTAGES.split_last().unwrap();
+    let count = probe(widest)?;
+    if count < TARGET as i64 {
+        return Ok(Window::Insufficient(count));
+    }
+    for &percent in narrower {
+        if probe(percent)? == TARGET as i64 {
+            return Ok(Window::Matched(percent));
+        }
+    }
+    Ok(Window::Matched(widest))
+}
+
+impl Window {
+    fn percent(self) -> Option<u32> {
+        match self {
+            Self::Matched(percent) => Some(percent),
+            Self::Insufficient(_) => None,
+        }
+    }
+}
+
 fn selected_percent(db: &Connection, input: &Input, cutoff: i64) -> Result<Option<u32>, String> {
-    let (table, _) = input.mode.source();
-    let (eligible, mut sql_parameters) = eligibility(input, cutoff);
-    let widest = PERCENTAGES[PERCENTAGES.len() - 1];
-    let broad = range_clause(sql_parameters.len() + 1);
-    append_range(&mut sql_parameters, input, widest);
-    let mut cases = String::new();
-    for (class, percent) in PERCENTAGES
-        .into_iter()
-        .enumerate()
-        .take(PERCENTAGES.len() - 1)
-    {
-        let start = sql_parameters.len() + 1;
-        cases.push_str(&format!(
-            " WHEN hours >= ?{start} AND hours <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{} THEN {class}",
-            start + 1, start + 2, start + 3
-        ));
-        append_range(&mut sql_parameters, input, percent);
+    let (table, index) = input.mode.source();
+    let (eligible, parameters) = eligibility(input, cutoff);
+    let range = range_clause(parameters.len() + 1);
+    let query = format!("SELECT 1 FROM {table} INDEXED BY {index} WHERE {eligible}{range}");
+    Ok(select_window(db, &query, parameters, |params, percent| {
+        append_range(params, input, percent)
+    })?
+    .percent())
+}
+
+// Only the middle one or two values need to be ordered for a median.
+// Keep the full sort for trimmed means to preserve the summation order.
+fn middle_values(values: &mut [f64]) -> &[f64] {
+    let n = values.len();
+    if n < 2 {
+        return values;
     }
-    // Classify each eligible row by its smallest window. SQLite's CASE skips
-    // wider checks after a match. The narrow class wins as soon as it reaches
-    // the threshold; a sparse request still scans the widest window once.
-    let other = PERCENTAGES.len() - 1;
-    let sql = format!("SELECT CASE{cases} ELSE {other} END FROM {table} WHERE {eligible}{broad}");
-    let mut statement = db.prepare_cached(&sql).map_err(|error| error.to_string())?;
-    let mut rows = statement
-        .query(rusqlite::params_from_iter(sql_parameters))
-        .map_err(|error| error.to_string())?;
-    let mut counts = [0usize; PERCENTAGES.len()];
-    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        let class: u8 = row.get(0).map_err(|error| error.to_string())?;
-        counts[usize::from(class)] += 1;
-        if counts[0] == TARGET {
-            return Ok(Some(PERCENTAGES[0]));
-        }
+    let mid = n / 2;
+    let (lower, _, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        let (max, _) = lower
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        lower.swap(max, mid - 1);
     }
-    let mut accumulated = 0;
-    for (percent, count) in PERCENTAGES.into_iter().zip(counts) {
-        accumulated += count;
-        if accumulated >= TARGET {
-            return Ok(Some(percent));
-        }
-    }
-    Ok(None)
+    &values[(n - 1) / 2..=mid]
 }
 
 fn average(sorted: &[f64], median: bool) -> Option<f64> {
@@ -437,12 +470,23 @@ fn result(
     let mut percentiles = Map::new();
     for (index, metric) in METRICS.iter().enumerate() {
         let values = &mut population.values[index];
-        values.sort_unstable_by(f64::total_cmp);
+        if !input.median {
+            values.sort_unstable_by(f64::total_cmp);
+        }
         let n = values.len();
         let (below, equal) = if let Some(player) = input.player[index] {
-            let below = values.partition_point(|n| *n < player);
-            let upper = values.partition_point(|n| *n <= player);
-            (below, upper - below)
+            if input.median {
+                values.iter().fold((0usize, 0usize), |(below, equal), &v| {
+                    (
+                        below + usize::from(v < player),
+                        equal + usize::from(v == player),
+                    )
+                })
+            } else {
+                let below = values.partition_point(|n| *n < player);
+                let upper = values.partition_point(|n| *n <= player);
+                (below, upper - below)
+            }
         } else {
             (0, 0)
         };
@@ -460,7 +504,12 @@ fn result(
             TARGET
         };
         let value = if n >= required {
-            average(values, input.median)
+            let ordered = if input.median {
+                middle_values(values)
+            } else {
+                values.as_slice()
+            };
+            average(ordered, input.median)
         } else {
             None
         };
@@ -832,6 +881,27 @@ mod tests {
         assert_eq!((actual.min, actual.max), (0.9, 1.3));
         let actual = bounds(100.0, 10, false);
         assert_eq!((actual.min, actual.max), (90.0, 110.0));
+    }
+
+    #[test]
+    fn selection_matches_sorted_middle_with_duplicates_and_signed_zero() {
+        let mut values = Vec::new();
+        for i in 0..256 {
+            let mut sorted = values.clone();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let mut actual = values.clone();
+            assert_eq!(
+                average(middle_values(&mut actual), true),
+                average(&sorted, true)
+            );
+            actual.sort_unstable_by(f64::total_cmp);
+            assert_eq!(actual, sorted);
+            values.push(if i % 5 == 0 {
+                -0.0
+            } else {
+                f64::from((i * 17) % 31 - 15)
+            });
+        }
     }
 
     #[test]
