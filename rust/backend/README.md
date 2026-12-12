@@ -188,6 +188,13 @@ envelope and never contacts the network. The history/current DB transactions
 are separate, so a failed current write can be retried after history commits.
 None of these commands switches the web service or scheduled worker.
 
+The internal Axum `POST /api/operator/pve/profile-sync` runs the same native
+pipeline with the existing operator Bearer and fixed public PvE source,
+using the bundled (versioned) level table just as the current PvE operator
+does. Existing response states and capture receipt remain compatible; a
+tracking version conflict does not touch either database. This path does not
+change Caddy routing or enable the Rust handler on production by itself.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

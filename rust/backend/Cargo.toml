@@ -12,6 +12,7 @@ tarkov-ui = { path = "../ui", features = ["ssr"] }
 leptos = { version = "=0.8.22", default-features = false, features = ["ssr", "islands"] }
 leptos_axum = { version = "=0.8.10", default-features = false }
 sha2 = "0.10.9"
+ring = "0.17.14"
 base64 = "0.22.1"
 brotli = "8.0.4"
 flate2 = "1"

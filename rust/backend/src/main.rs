@@ -22,6 +22,7 @@ mod stored_profile_publication;
 mod tarkov_profile_parser;
 mod tarkov_xp_reference;
 mod tracked_profile_sync;
+mod tracked_pve_http;
 mod ui;
 
 use axum::{
@@ -245,7 +246,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = http::secure(app);
+    let app = http::secure(app.merge(tracked_pve_http::router()));
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     log_json(&json!({"event":"rust_api_ready","address":listener.local_addr()?.to_string()}));

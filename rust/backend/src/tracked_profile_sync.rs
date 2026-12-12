@@ -21,17 +21,17 @@ const MAX_JSON: usize = 8 * 1024 * 1024;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 pub(crate) struct Job {
-    progression: PathBuf,
-    players: PathBuf,
-    mode: Mode,
-    aid: i64,
-    expected: i64,
+    pub(crate) progression: PathBuf,
+    pub(crate) players: PathBuf,
+    pub(crate) mode: Mode,
+    pub(crate) aid: i64,
+    pub(crate) expected: i64,
 }
 enum Source {
     Stdin,
     Static { live_levels: bool },
 }
-enum Profile {
+pub(crate) enum Profile {
     Found(Box<RawValue>),
     Missing,
 }
@@ -40,14 +40,14 @@ struct Payload<'a> {
     profile: &'a RawValue,
     levels: &'a [tarkov_profile_parser::Level],
 }
-fn url(mode: Mode, aid: i64) -> String {
+pub(crate) fn url(mode: Mode, aid: i64) -> String {
     let path = match mode {
         Mode::Regular => "profile",
         Mode::Pve => "pve",
     };
     format!("https://players.tarkov.dev/{path}/{aid}.json")
 }
-async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
+pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
     let mut response = client
         .get(source)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -106,6 +106,13 @@ fn publication_path() -> Option<PathBuf> {
     )
 }
 pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
+    let mut result = sync_with_receipt(job, source)?;
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("capture");
+    }
+    Ok(result)
+}
+pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     let candidate = snapshot_upstream::prepare_with_levels(
         source,
         job.aid,
@@ -144,7 +151,7 @@ pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
         saved["status"].clone()
     };
     Ok(
-        json!({"state":state,"profileUpdatedAt":snapshot.upstream_updated_at,"playersState":published.state}),
+        json!({"state":state,"profileUpdatedAt":snapshot.upstream_updated_at,"playersState":published.state,"capture":saved}),
     )
 }
 async fn with_network(job: &Job, live_levels: bool) -> Result<Value, Box<dyn Error>> {

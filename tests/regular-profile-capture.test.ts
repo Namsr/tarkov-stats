@@ -348,3 +348,91 @@ test("native tracked profile sync connects both databases, level reference and m
     assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+1250);
   } finally {playerDb?.close();db.close();source.close();published.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipeline", async () => {
+  const { rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const { backup } = await import("node:sqlite");
+  const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { PVE_SKILL_CUTOFF_SECONDS } = await import("../lib/tarkov-api.ts");
+  const dir=mkdtempSync(join(tmpdir(),"rust-pve-sync-http-"));
+  const history=join(dir,"history.db"),players=join(dir,"players.db");
+  const secret="test-real-operator-profile-refresh-secret-00000";
+  const expected=1_800_000_000_000;
+  const sourceDb=new DatabaseSync(playersPath),db=new DatabaseSync(history);
+  let current, runtime, events=[];
+  const requestMap=new Map();
+  const origin=createServer((req,res)=>{
+    events.push({url:req.url, auth:req.headers.authorization ?? null, method:req.method});
+    const result=requestMap.get(req.url) ?? {status:404};
+    res.writeHead(result.status ?? 200,{"content-type":"application/json"});
+    res.end(result.body === undefined ? "" : JSON.stringify(result.body));
+  });
+  const raw=(aid,version,progress=1)=>({aid,updated:version,info:{nickname:"PvE fixture",side:"Usec",experience:30400},
+    pmcStats:{eft:{ totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+      {Key:["KilledPmc"],Value:1},{Key:["ExitStatus","Survived","Pmc"],Value:7},
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:progress,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},achievements:{z:12,a:15}});
+  try {
+    createSqliteProgressionStore(db);
+    await backup(sourceDb,players);
+    current=new DatabaseSync(players);
+    await new Promise(resolve=>origin.listen(0,"127.0.0.1",resolve));
+    runtime=await startRustBackend({
+      NODE_ENV:"test",PROFILE_REFRESH_SECRET:secret,SQLITE_PATH:players,PROGRESSION_SQLITE_PATH:history,
+      AVERAGE_PUBLICATIONS_ENABLED:"false",RUST_PVE_SYNC_TEST_ORIGIN:`http://127.0.0.1:${origin.address().port}`,
+    });
+    const target=runtime.base + "/api/operator/pve/profile-sync";
+    const send=(body,auth="Bearer "+secret,tail="")=>fetch(target+tail,{
+      method:"POST",body:typeof(body)==="string"?body:JSON.stringify(body),redirect:"manual",
+      headers:{authorization:auth,"content-type":"application/json"},
+    });
+    const check=async(res,code)=>{
+      assert.equal(res.status,code);
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      assert.equal(res.headers.get("referrer-policy"),"no-referrer");
+      return res.json();
+    };
+    assert.deepEqual(await check(await send({},""),401),{error:"Unauthorized"});
+    assert.deepEqual(await check(await send({},"bearer "+secret),401),{error:"Unauthorized"});
+    assert.deepEqual(await check(await send({},"Bearer wrong"),401),{error:"Unauthorized"});
+    for(const input of [{},{aid:81},{aid:-81,expectedUpdatedAt:expected},null,"bad JSON"," ".repeat(8193)]){
+      assert.deepEqual(await check(await send(input),400),{error:"Invalid PvE capture"});
+    }
+    const redirect=await send({},"Bearer "+secret,"/");
+    assert.equal(redirect.status,308);
+    assert.equal(redirect.headers.get("location"),"/api/operator/pve/profile-sync");
+    assert.equal(events.length,0,"invalid/unauthorized input never reaches upstream");
+    assert.equal(await (await fetch(target,{method:"OPTIONS"})).headers.get("allow"),"OPTIONS, POST");
+    // Debug fixtures opt in to the local source; release binaries recognize
+    // neither the flag nor the loopback override and never call it.
+    if(process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return;
+    requestMap.set("/pve/82.json",{status:404});
+    requestMap.set("/pve/83.json",{body:raw(999,expected)});
+    requestMap.set("/pve/84.json",{body:raw(84,expected-1001)});
+    requestMap.set("/pve/85.json",{body:raw(85,expected,0)});
+    requestMap.set("/pve/86.json",{body:raw(86,expected-900)});
+    requestMap.set("/pve/87.json",{status:429});
+    const job=aid=>send({aid:String(aid),expectedUpdatedAt:String(expected)});
+    assert.deepEqual(await check(await job(82),404),{state:"not_found"});
+    assert.deepEqual(await check(await job(83),503),{error:"PvE profile capture failed"});
+    assert.deepEqual(await check(await job(84),409),{state:"stale",actualUpdatedAt:expected-1001});
+    assert.deepEqual(await check(await job(85),200),{state:"skipped_missing_skill_date",profileUpdatedAt:expected,lastSkillAccess:null});
+    assert.deepEqual(await check(await job(87),503),{error:"PvE profile capture failed"});
+    const written=await check(await job(86),200);
+    assert.deepEqual(written,{state:"updated",profileUpdatedAt:expected,capture:{
+      inserted:true,status:"baseline",previousUpdatedAt:null,currentUpdatedAt:expected,delta:null,resetFields:[],
+    }});
+    const duplicate=await check(await job(86),200);
+    assert.deepEqual(duplicate,{state:"duplicate",profileUpdatedAt:expected,capture:{
+      inserted:false,status:"duplicate",previousUpdatedAt:expected,currentUpdatedAt:expected,delta:null,resetFields:[],
+    }});
+    assert.deepEqual(db.prepare("SELECT aid,upstream_updated_at AS version FROM progression_snapshots WHERE mode='pve'").all()
+      .map(row=>({...row})),[{aid:86,version:expected}]);
+    assert.deepEqual(current.prepare("SELECT aid,profile_updated_at AS version FROM mode_players WHERE mode='pve' AND aid BETWEEN 82 AND 87").all()
+      .map(row=>({...row})),[{aid:86,version:expected}]);
+    assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
+  } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();rmSync(dir,{recursive:true,force:true});}
+});
