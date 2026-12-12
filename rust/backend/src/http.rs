@@ -339,6 +339,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/home/showcase/"
             | "/api/home/coverage/"
             | "/api/average/"
+            | "/api/community-reports/"
             | "/api/average/cohort/"
             | "/api/average/metrics/"
             | "/api/progression/average/"

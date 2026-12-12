@@ -83,3 +83,93 @@ test("DELETE shares the report write rate limit", async () => {
   for (let n = 0; n < 30; n++) assert.equal((await remove({ aid: 999 }, "203.0.113.50")).status, 200);
   assert.equal((await remove({ aid: 999 }, "203.0.113.50")).status, 429);
 });
+
+test("Rust community reports keeps per-account ownership and verifies stored profiles before write", async () => {
+  const { existsSync, rmSync } = await import("node:fs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
+  const directory=mkdtempSync(join(tmpdir(),"rust-community-reports-"));
+  const profiles=join(directory,"profiles.db");
+  const progression=join(directory,"progression.db");
+  const reports=join(directory,"reports.db");
+  const p=new DatabaseSync(profiles);
+  const x=new DatabaseSync(progression);
+  initializeSeasonalSchema(x);
+  p.exec("CREATE TABLE mode_players(mode TEXT,aid INTEGER NOT NULL,stats_json TEXT,achievements TEXT);"+
+    "CREATE VIEW pve_players AS SELECT * FROM mode_players WHERE mode='pve';"+
+    "CREATE VIEW arena_players AS SELECT * FROM mode_players WHERE mode='arena';");
+  const cross=p.prepare("INSERT INTO mode_players VALUES (?,?,?,?)");
+  cross.run("pve",951,'{"nickname":"PvE fixture"}',"[]");
+  cross.run("arena",952,'{"nickname":"Arena fixture"}',"[]");
+  cross.run("pve",954,'{}',"[]");
+  const snapshot=x.prepare("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,"+
+    "captured_at,local_date,stats_json,achievements) VALUES (?,?,?,?,?,?,'2026-01-01',?,?)");
+  for (const [mode,cycle,aid,at,stats] of [
+    ["regular","persistent",950,100,'{"nickname":"older valid"}'],
+    ["regular","persistent",950,200,"[]"],
+    ["regular","persistent",955,200,"[]"],
+    ["seasonal","current-season",950,200,'{}'],
+    ["seasonal","retired-season",953,200,'{}'],
+  ]) snapshot.run(mode,cycle,aid,at,at,at,stats,"[]");
+
+  const key="local-community-jwt-secret-0123456789-abcdefghijk";
+  const mint=(sub)=>new SignJWT({sub}).setProtectedHeader({alg:"HS256"}).setExpirationTime("10m")
+    .sign(new TextEncoder().encode(key));
+  const owner=await mint("native-alice");
+  const other=await mint("native-bob");
+  let runtime,db;
+  try {
+    runtime=await startRustBackend({NODE_ENV:"production",AUTH_SECRET:key,SQLITE_PATH:profiles,
+      PROGRESSION_SQLITE_PATH:progression,REPORTS_SQLITE_PATH:reports,
+      TRUSTED_IP_HEADER:"x-real-ip",SEASONAL_ENABLED:"true",SEASONAL_COLLECTION_SOURCE:"operator",
+      SEASONAL_CYCLE_ID:"current-season",SEASONAL_STARTS_AT:"2020-01-01",SEASONAL_ENDS_AT:"",
+      SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+      SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json"});
+    const endpoint=runtime.base+"/api/community-reports";
+    let nextIp=0;
+    const ask=(method,signed,payload,query="",ip)=>fetch(endpoint+query,{method,redirect:"manual",
+      headers:{ "x-real-ip":ip??"203.0.113."+(++nextIp),...(signed?{cookie:"session="+signed}:{}),
+        ...(payload?{"content-type":"application/json"}:{}) },
+      body:payload?JSON.stringify(payload):undefined});
+    const result=async(response)=>[response.status,await response.json()];
+    assert.deepEqual(await result(await ask("GET",null,null,"?aid=950")),[503,{error:"Storage unavailable"}]);
+    assert.equal(existsSync(reports),false);
+    assert.deepEqual(await result(await ask("POST",null,{ aid:950, mode:"regular", cycle:null })),
+      [401,{error:"Unauthorized"}]);
+
+    for(const input of [
+      {aid:953,mode:"seasonal",cycle:"retired-season"},{aid:953,mode:"seasonal",cycle:"current-season"},
+      {aid:954,mode:"pve",cycle:null},{aid:955,mode:"regular",cycle:null},{aid:952,mode:"pve",cycle:null},
+    ]) assert.deepEqual(await result(await ask("POST",owner,input)),[404,{error:"Profile not found"}]);
+    assert.equal(existsSync(reports),false,"a failed profile existence check must not write");
+    const regular={ aid:950, mode:"regular", cycle:null };
+    assert.deepEqual(await result(await ask("POST",owner,{...regular,userSub:"native-bob"})),
+      [400,{error:"Invalid report identity"}]);
+    assert.deepEqual(await result(await ask("POST",owner,regular)),[200,{already:false,count:1}]);
+    assert.deepEqual(await result(await ask("POST",owner,{aid:950,mode:"seasonal",cycle:"current-season"})),
+      [200,{already:true,count:1}]);
+    assert.deepEqual(await result(await ask("POST",other,{aid:950,mode:"seasonal",cycle:"current-season"})),
+      [200,{already:false,count:2}]);
+    for(const [aid,mode] of [[951,"pve"],[952,"arena"]]){
+      assert.deepEqual(await result(await ask("POST",owner,{aid,mode,cycle:"persistent"})),[200,{already:false,count:1}]);
+    }
+    const anon=await ask("GET",null,null,"?aid=950");
+    assert.equal(anon.headers.get("cache-control"),"no-store");
+    assert.deepEqual(await result(anon),[200,{count:2,reportedByMe:false}]);
+    assert.deepEqual(await result(await ask("GET",owner,null,"?aid=950")),[200,{count:2,reportedByMe:true}]);
+    assert.deepEqual(await result(await ask("DELETE",owner,{aid:950})),[200,{count:1}]);
+    assert.deepEqual(await result(await ask("GET",other,null,"?aid=950")),[200,{count:1,reportedByMe:true}]);
+    db=new DatabaseSync(reports);
+    const found=db.prepare("SELECT user_sub,mode,cycle_id FROM suspect_reports WHERE aid=950").get();
+    assert.deepEqual({...found},{user_sub:"native-bob",mode:"seasonal",cycle_id:"current-season"});
+    for(let i=0;i<30;i++)assert.equal((await ask("DELETE",owner,{aid:999},"","203.0.113.200")).status,200);
+    assert.equal((await ask("POST",owner,regular,"","203.0.113.200")).status,429);
+    assert.equal((await ask("GET",owner,null,"?aid=950","203.0.113.200")).status,200);
+  } finally {
+    await runtime?.stop();
+    db?.close(); x.close(); p.close();
+    rmSync(directory,{recursive:true,force:true});
+  }
+});

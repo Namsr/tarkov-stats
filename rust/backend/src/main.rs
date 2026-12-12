@@ -3,6 +3,7 @@ pub mod arena;
 mod arena_cohort;
 mod axis_stats;
 mod cache;
+mod community_reports;
 mod compute;
 mod config;
 mod home_coverage;
@@ -86,6 +87,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
+    let community_reports = community_reports::router(config.clone());
     let arena_ui = if ui_enabled {
         Some(ui::Ui::start(arena.clone(), &config).map_err(std::io::Error::other)?)
     } else {
@@ -139,7 +141,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/average/metrics/", any(http::trailing))
-                .with_state(persistent),
+                .with_state(persistent)
+                .merge(community_reports),
         )
         .merge(
             Router::new()

@@ -21,7 +21,7 @@ struct SessionReader {
     pending: Arc<Semaphore>,
 }
 
-fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
+pub(crate) fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
     if token.len() > 4096 {
         return None;
     }

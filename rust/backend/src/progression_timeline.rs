@@ -6,7 +6,7 @@ mod series;
 mod service;
 mod static_risk;
 #[path = "../../shared/stats_json.rs"]
-mod stats_json;
+pub(crate) mod stats_json;
 mod storage;
 
 use serde_json::{Map, Value, json};
