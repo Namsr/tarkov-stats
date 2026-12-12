@@ -1,0 +1,53 @@
+{
+  "donations": [
+    {
+      "id": 1,
+      "name": "DonatePay",
+      "href": "https://donatepay.ru/don/namsr"
+    },
+    {
+      "id": 2,
+      "name": "DonationAlerts",
+      "href": "https://www.donationalerts.com/r/namsr_hero"
+    }
+  ],
+  "bank": {
+    "number": "2200 7019 8380 3161",
+    "details": "Т-Банк · Намср С."
+  },
+  "crypto": [
+    {
+      "id": 1,
+      "asset": "USDT",
+      "network": "TON",
+      "address": "UQAWejo9yU6tSRQWJnkwYmJwTB4554wUGG4QojjkPc2J-S4L",
+      "qrSrc": "/support/qr/usdt-ton.png"
+    },
+    {
+      "id": 2,
+      "asset": "USDT",
+      "network": "Ethereum (ERC20)",
+      "address": "0xbff643702135f3d92f279884a7b47cc82acb4fe9",
+      "qrSrc": "/support/qr/usdt-ethereum-erc20.png"
+    },
+    {
+      "id": 3,
+      "asset": "BTC",
+      "network": "Bitcoin",
+      "address": "18cHYn7QriHgadvLEioPU7Hr1DE9JHocNG",
+      "qrSrc": "/support/qr/btc-bitcoin.png"
+    },
+    {
+      "id": 4,
+      "asset": "ETH",
+      "network": "Ethereum (ERC20)",
+      "address": "0xbff643702135f3d92f279884a7b47cc82acb4fe9",
+      "qrSrc": "/support/qr/eth-ethereum-erc20.png"
+    }
+  ],
+  "sections": {
+    "donations": true,
+    "bank": true,
+    "crypto": true
+  }
+}

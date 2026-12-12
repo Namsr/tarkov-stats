@@ -5,6 +5,7 @@ mod axis_stats;
 mod cache;
 mod compute;
 mod config;
+mod donation_payment;
 mod home_coverage;
 mod http;
 mod persistent;
@@ -184,6 +185,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(donation_payment::router());
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {
