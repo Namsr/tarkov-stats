@@ -15,6 +15,7 @@ pub mod reference;
 mod seasonal_population;
 mod showcase;
 mod storage;
+mod support_content;
 mod ui;
 
 use axum::{
@@ -214,6 +215,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(support_content::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
