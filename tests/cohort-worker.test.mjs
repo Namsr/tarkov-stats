@@ -174,6 +174,29 @@ test("HTTP responds during cohort SQL; the shared FIFO rejects overflow and reus
   assert.ok(queuedPhases.at(-1).workerMs >= 0);
 });
 
+test("a waiting Arena batch yields once without displacing active work or changing capacity", async (t) => {
+  const worker = new CohortComputeWorker({ entry: fixture, maxPending: 7 });
+  t.after(() => worker.stop());
+  const order = [];
+  const enqueue = (name, scheduling) => worker.computeObserved([job(name)], undefined, scheduling)
+    .then(({ id }) => order.push(id));
+  const pending = Promise.all([
+    enqueue("active", "batch"),
+    enqueue("mode2", "batch"),
+    enqueue("mode3", "batch"),
+    enqueue("single1", "interactive"),
+    enqueue("single2", "interactive"),
+    enqueue("mode4", "batch"),
+    enqueue("single3", "interactive"),
+  ]);
+  await assert.rejects(worker.compute(job("overflow")), (error) => error.reason === "queue_full");
+  await pending;
+  assert.deepEqual(order, [1, 4, 2, 3, 5, 7, 6]);
+  order.length = 0;
+  await Promise.all([enqueue("active"), enqueue("waiting", "batch"), enqueue("population")]);
+  assert.deepEqual(order, [8, 9, 10]);
+});
+
 test("SQL failures, crashes and stuck cohort jobs permit recovery without keeping a failed result", async (t) => {
   const worker = new CohortComputeWorker({ entry: fixture, timeoutMs: 3000 });
   t.after(() => worker.stop());

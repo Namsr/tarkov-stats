@@ -107,11 +107,12 @@ async function comparisonCohort(
   needsMatches: boolean,
   cacheVersion: number,
   metadata: Array<{ stale: boolean; generatedAt: number }>,
+  scheduling: "interactive" | "batch",
 ): Promise<ArenaCohortResult | null> {
   // Same LRU key as GET /api/average/cohort, so batch and single requests share entries.
   const loaded = await loadDynamicAverage(
     arenaCohortCacheKey(aid, mode, statistic, cacheVersion),
-    () => computeCohortInBackground({ kind: "arena", args: [aid, mode, statistic] }),
+    () => computeCohortInBackground({ kind: "arena", args: [aid, mode, statistic] }, undefined, scheduling),
     Date.now(), { fallbackKey: JSON.stringify([ARENA_PARSER_VERSION, arenaCohortCacheKey(aid, mode, statistic, 0)]) },
   );
   metadata.push(loaded);
@@ -157,6 +158,7 @@ async function batchResponse(request: NextRequest, timing: ReturnType<typeof cre
           selectedPurpose === "matches",
           cacheVersion,
           metadata,
+          modes.length > 1 ? "batch" : "interactive",
         );
         return [mode, cohort] as const;
       } catch {
