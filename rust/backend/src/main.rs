@@ -9,6 +9,7 @@ mod config;
 mod home_coverage;
 mod http;
 mod persistent;
+mod player_risk;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
@@ -182,6 +183,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
         app.merge(arena_cohort::router(state))
+    } else {
+        app
+    };
+    let app = if ui_selector("PLAYER_RISK_API_UPSTREAM")? {
+        app.merge(player_risk::router(config.clone()))
     } else {
         app
     };
