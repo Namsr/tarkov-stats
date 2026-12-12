@@ -65,11 +65,9 @@ export async function prepareLeaderboardCandidate(
     return { generation: snap.generation, generatedAt: snap.generatedAt, candidate: null };
   }
   const source = await openSourceDatabase(config);
-  // Destructuring closes the SQLite iterator after one row. Leaving it open
-  // can pin an old read snapshot on this cached connection.
-  const [row] = leaderboardSourceRows(source, config, aid);
+  const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
   return { generation: snap.generation, generatedAt: snap.generatedAt,
-    candidate: row ? materializeCandidate(row, { config, formula: snap.params.formula ?? null }) : null };
+    candidate: next.done ? null : materializeCandidate(next.value, { config, formula: snap.params.formula ?? null }) };
 }
 
 export function parseLeaderboardRequest(searchParams: URLSearchParams): {

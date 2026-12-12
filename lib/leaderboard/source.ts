@@ -211,9 +211,14 @@ function seasonalRows(db: any, config: LeaderboardScopeConfig, aid?: number): It
 }
 
 export function leaderboardSourceRows(db: any, config: LeaderboardScopeConfig, aid?: number): Iterable<LeaderboardSourceRow> {
-  if (config.mode === "arena") return arenaRows(db, config, aid);
-  if (config.mode === "pvp-season") return seasonalRows(db, config, aid);
-  return standardRows(db, config, aid);
+  const rows = config.mode === "arena" ? arenaRows(db, config, aid)
+    : config.mode === "pvp-season" ? seasonalRows(db, config, aid)
+    : standardRows(db, config, aid);
+  if (aid == null) return rows;
+  // Close a point query here so that a caller using .next() cannot keep
+  // a SQLite snapshot open across requests or source transactions.
+  const [row] = rows;
+  return row ? [row] : [];
 }
 
 export function arenaTabCounts(db: any, config?: Pick<LeaderboardScopeConfig, "arenaPeriod" | "arenaScanCutoffMs">): ArenaLeaderboardTab[] {
