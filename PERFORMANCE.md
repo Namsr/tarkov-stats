@@ -51,3 +51,49 @@
 - Общий CSS содержит стили административных и Axis-экранов. Выделение стилей по маршрутам требует проверки общих селекторов, переходов между страницами, размеров экрана и reduced motion.
 - Поиск уже использует нормализованные точные/диапазонные запросы и индексированные идентификаторы; счётчик покрытия читает метаданные вместо подсчёта многомиллионной таблицы. Средние данные и профили имеют сохранённые публикации/снимки и фоновые обновления. Для дальнейших изменений БД нужны производственные планы запросов, задержки и конкуренция записи; этот аудит не подтверждает необходимость нового индекса или переписывания этих путей.
 - Реальный сетевой waterfall, покрытие JavaScript/CSS, время гидратации и взаимодействий нужно измерить в доступном браузере при одинаковых условиях до/после. Локальные короткие ответы HTML не подтверждают ускорение VPS или мобильной сети.
+
+### Native PvP and PvE leaderboard rebuilds (opt-in)
+
+`LEADERBOARD_REGULAR_BACKEND=rust` and `LEADERBOARD_PVE_BACKEND=rust` independently
+enable the bundled worker for Regular PvP and PvE.
+It calculates scores and assigns all six ordering ordinals on full rebuilds; incremental
+runs calculate changed scores in Rust and retain the existing SQLite ordinal update.
+Public readers, reference calibration, membership filters, schema and the other modes
+stay unchanged. Switching back or forth forces a new generation for that mode.
+The native full batch accepts at most 200,000 source rows. An unavailable worker, invalid
+result, or exceeded limit fails the job without publishing a partial generation for that mode;
+remove the flag to use the default Node/SQLite path. Keep the flag off until benchmarking
+a production-size copy. Cross-platform floating point can differ in the last bits.
+
+To compare full and incremental runs with synthetic profiles after `npm run rust:build`:
+
+```sh
+LEADERBOARD_BENCH_ROWS=50000 node --test tests/leaderboard-native.test.mjs
+```
+
+### Native Seasonal PvP leaderboard rebuild (opt-in)
+
+`LEADERBOARD_SEASONAL_BACKEND=rust` enables the same worker for the active Seasonal
+PvP cycle. It uses the existing progress database read snapshot, activity cutoff
+(including the season start), exact PMC counters, and local/global exclusions.
+The flag does not enable Seasonal collection, activate a cycle, or recalculate
+previous cycles. Other modes keep their own backend selection. Use the same
+production-size parity and memory checks as Regular PvP before enabling.
+
+### Native Arena leaderboard rebuilds (opt-in)
+
+`LEADERBOARD_ARENA_BACKEND=rust` enables the bundled worker for all five Arena
+modes and both scan periods. Blast Gang keeps its composite ARP primary key,
+including the unconfirmed-season gate; Last Hero still ranks by kills per match.
+Performance, K/D, kills per match, kills and hours remain independent sorts.
+Candidate scoring and full-rebuild ordinals move to native code; the existing
+source selection, reference calibration, SQLite publication and incremental
+ordinal updates stay in place. Switching backends forces a new Arena generation.
+
+Keep the default Node path until testing an Arena-size copy and mixed write load.
+The worker and materializer must come from the same build. The 200,000-row cap
+per board and safe publication failure behavior still apply. Synthetic comparison:
+
+```sh
+LEADERBOARD_ARENA_BENCH_ROWS=5000 node --experimental-strip-types --experimental-sqlite --test tests/leaderboard-native-arena.test.mjs
+```

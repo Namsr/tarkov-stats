@@ -1,0 +1,18 @@
+[package]
+name = "tarkov-leaderboard-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libm = { version = "=0.2.16", default-features = false }
+
+[profile.release]
+panic = "abort"
+strip = true
+lto = true
+opt-level = "s"

@@ -51,9 +51,9 @@ export function sourceFingerprint(row: LeaderboardSourceRow): string {
     row.currentArp ?? "", row.bestArp ?? "", row.prestige ?? ""].join("|");
 }
 
-function statsFor(row: LeaderboardSourceRow, context: MaterializeContext): LeaderboardStats {
+function statsFor(row: LeaderboardSourceRow, context: MaterializeContext, nativeScore?: number | null): LeaderboardStats {
   const kd = kdValue(row.kills, row.deaths);
-  const score = row.activityAt != null && row.activityAt >= context.config.activityCutoffMs &&
+  const score = nativeScore !== undefined ? nativeScore : row.activityAt != null && row.activityAt >= context.config.activityCutoffMs &&
     count(row.matches) && row.matches >= context.config.minimumSample && count(row.kills) &&
     count(row.deaths) && context.formula
     ? performanceScore({ matches: row.matches, kills: row.kills, deaths: row.deaths, hours: row.hours }, context.formula)
@@ -88,9 +88,13 @@ function statusFor(row: LeaderboardSourceRow, context: MaterializeContext, stats
   return "ranked";
 }
 
-export function materializeCandidate(row: LeaderboardSourceRow, context: MaterializeContext): MaterializedCandidate {
+export function materializeCandidate(
+  row: LeaderboardSourceRow,
+  context: MaterializeContext,
+  nativeScore?: number | null,
+): MaterializedCandidate {
   if (!Number.isSafeInteger(row.aid) || row.aid <= 0) throw new Error("invalid leaderboard source aid");
-  const stats = statsFor(row, context);
+  const stats = statsFor(row, context, nativeScore);
   const status = statusFor(row, context, stats);
   const score = status !== "ranked" ? null
     : context.config.primaryMetric === "arp" ? stats.arp
