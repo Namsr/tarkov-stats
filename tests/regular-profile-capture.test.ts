@@ -892,3 +892,66 @@ test("native Arena capture publishes current, search and normalized history in o
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM mode_players WHERE mode='pve' AND aid=?").get(profile.aid).n,0);
   } finally { live?.close();old.close();average.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native Arena live capture uses the fixed profile source and rechecks the lease before writing", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  assert.ok(await getStore("arena"));
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-live-")), file=join(dir,"players.db");
+  const old=new DatabaseSync(playersPath);
+  let live;
+  const version=Date.now()-50_000;
+  const requests=[];
+  const profile=(aid,updated)=>({aid,updated,info:{nickname:"Arena source",side:"Usec"},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    const aid=Number(/^\/arena\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    requests.push({aid,nonce:url.searchParams.get("v"),credential:req.headers.authorization ?? null,method:req.method,
+      cacheControl:req.headers["cache-control"]});
+    if (aid===92101) return res.writeHead(404).end();
+    if (aid===92102) return res.end(JSON.stringify(profile(aid,version-1001)));
+    if (aid===92103) return res.end(JSON.stringify(profile(aid+1,version)));
+    if (aid===92104) {
+      live.prepare("UPDATE arena_profile_sync_lease SET owner='replaced' WHERE id=1").run();
+    }
+    res.end(JSON.stringify(profile(aid,version-900)));
+  });
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'arena-run',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const sync=async(aid,owner="arena-run")=>{
+      const {stdout}=await promisify(execFile)(binary,["sync-arena-profile",file,String(aid),String(version),"--lease-owner",owner],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+        PROFILE_REFRESH_SECRET:"do-not-forward-test-secret",
+      }});
+      return JSON.parse(stdout);
+    };
+    await assert.rejects(sync(92100,"wrong-run"),/Arena profile sync lease was lost/);
+    assert.equal(requests.length,0);
+    assert.deepEqual(await sync(92101),{state:"not_found"});
+    assert.deepEqual(await sync(92102),{state:"stale",actualUpdatedAt:version-1001});
+    await assert.rejects(sync(92103),/identity is invalid/);
+    await assert.rejects(sync(92104),/Arena profile sync lease was lost/);
+    const notSaved=live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid BETWEEN 92100 AND 92104").get().n;
+    assert.equal(notSaved,0);
+    live.prepare("UPDATE arena_profile_sync_lease SET owner='arena-run',heartbeat_at=? WHERE id=1").run(Date.now());
+    const good=await sync(92105);
+    assert.deepEqual(good,{state:"updated",profileUpdatedAt:version,schemaVersion:5,currentRows:6,historyRows:6});
+    assert.equal(live.prepare("SELECT profile_updated_at FROM mode_players WHERE mode='arena' AND aid=92105").get().profile_updated_at,version);
+    assert.equal(live.prepare("SELECT upstream_version FROM arena_mode_stats_history WHERE arena_mode='blastGang' AND aid=92105").get().upstream_version,version);
+    assert.deepEqual(requests.map(({aid})=>aid),[92101,92102,92103,92104,92105]);
+    assert.ok(requests.every(x=>x.credential===null && x.method==="GET" && /^\d+$/.test(x.nonce) && x.cacheControl.includes("no-store")));
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();rmSync(dir,{recursive:true,force:true});}
+});

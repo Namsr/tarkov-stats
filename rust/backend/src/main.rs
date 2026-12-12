@@ -55,6 +55,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profile")) {
+        std::process::exit(arena_capture::run_live());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-arena-profile")) {
         std::process::exit(arena_capture::run());
     }

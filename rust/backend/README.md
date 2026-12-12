@@ -290,3 +290,10 @@ rejected profile. Does not fetch, change shared HTTP routing or enable schedules
 Native forced profile captures use the existing public source with a unique
 request version and no-store headers. A version from updated.json is a lower
 bound for rejecting stale replies, not the CDN cache key for the fetch.
+
+**sync-arena-profile DB AID EXPECTED_UPDATED_AT [--lease-owner OWNER]**
+fetches one fresh profile from the public Arena source and invokes the
+same version-checked atomic writer. If a collector lease is supplied, it
+must still be held before the network request and at the database commit.
+No Next backend, bearer or user-facing routing is involved; there is no
+scheduler activation.

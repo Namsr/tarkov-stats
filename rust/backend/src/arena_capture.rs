@@ -18,6 +18,23 @@ struct Job {
     at: i64,
     lease: Option<String>,
 }
+impl Job {
+    fn lease(&self) -> AnyResult<Option<LeaseGuard<'_>>> {
+        let Some(owner) = self.lease.as_deref() else {
+            return Ok(None);
+        };
+        let max_age = env::var("ARENA_PROFILE_SYNC_LEASE_MS")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse::<i64>())
+            .transpose()?
+            .unwrap_or(30 * 60_000);
+        if !(1..=86_400_000).contains(&max_age) {
+            return Err("invalid Arena lease lifetime".into());
+        }
+        Ok(Some(LeaseGuard { owner, max_age }))
+    }
+}
 fn positive(v: &str) -> AnyResult<i64> {
     let n = v.parse::<i64>()?;
     if !(1..=MAX_SAFE).contains(&n) {
@@ -89,17 +106,8 @@ fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
     )?;
     db.busy_timeout(Duration::from_millis(250))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(owner) = job.lease.as_deref() {
-        let max_age = env::var("ARENA_PROFILE_SYNC_LEASE_MS")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| v.parse::<i64>())
-            .transpose()?
-            .unwrap_or(30 * 60_000);
-        if !(1..=86_400_000).contains(&max_age) {
-            return Err("invalid Arena lease lifetime".into());
-        }
-        arena_normalized_writer::lease_guard(&tx, &LeaseGuard { owner, max_age })?;
+    if let Some(lease) = job.lease()? {
+        arena_normalized_writer::lease_guard(&tx, &lease)?;
     }
     let excluded: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM excluded_players WHERE aid=?1)",
@@ -140,8 +148,38 @@ fn execute() -> AnyResult<Value> {
     }
     store(&job, &bytes)
 }
+async fn with_network(job: &Job, source: &crate::tracked_pve_http::Source) -> AnyResult<Value> {
+    if let Some(lease) = job.lease()? {
+        let db = Connection::open_with_flags(
+            &job.db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        arena_normalized_writer::lease_guard(&db, &lease)?;
+    }
+    let raw = tracked_profile_sync::fetch(&source.client, &source.arena_url(job.aid)).await?;
+    match raw {
+        tracked_profile_sync::Profile::Missing => Ok(json!({"state":"not_found"})),
+        tracked_profile_sync::Profile::Found(profile) => store(job, profile.get().as_bytes()),
+    }
+}
+fn execute_live() -> AnyResult<Value> {
+    let job = job()?;
+    let source =
+        crate::tracked_pve_http::Source::connect().ok_or("Arena public source unavailable")?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(with_network(&job, &source))
+}
+pub(crate) fn run_live() -> i32 {
+    run_result(execute_live())
+}
 pub(crate) fn run() -> i32 {
-    match execute() {
+    run_result(execute())
+}
+fn run_result(result: AnyResult<Value>) -> i32 {
+    match result {
         Ok(result) => {
             crate::log_json(&result);
             0
