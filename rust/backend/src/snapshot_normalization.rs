@@ -69,14 +69,14 @@ pub(crate) enum Mode {
     Pve,
 }
 impl Mode {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "regular" => Some(Self::Regular),
             "pve" => Some(Self::Pve),
             _ => None,
         }
     }
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Regular => "regular",
             Self::Pve => "pve",

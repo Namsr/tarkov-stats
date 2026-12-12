@@ -14,6 +14,7 @@ mod progression_timeline;
 pub mod reference;
 mod seasonal_population;
 mod showcase;
+mod snapshot_capture;
 mod snapshot_normalization;
 mod storage;
 mod ui;
@@ -45,6 +46,10 @@ fn main() {
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
         std::process::exit(progression_aggregates::run_cli());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-persistent-snapshot"))
+    {
+        std::process::exit(snapshot_capture::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("normalize-persistent-progression"))

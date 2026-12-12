@@ -134,6 +134,16 @@ replacing raw profiles. The schema must already exist. A missing identity is
 a no-op; a held write lock yields the retryable exit status 75. This command
 does not publish population averages or switch any existing service.
 
+The same native normalizer also runs inside
+`tarkov-backend capture-persistent-snapshot PATH regular|pve < snapshot.json`.
+This takes one already-normalized snapshot (`aid`, `upstreamUpdatedAt`,
+`capturedAt`, `achievementIds`, `stats`) up to 8 MiB on stdin. The native
+writer records or repairs it and refreshes only the corresponding personal
+history, atomically. It honors the existing `STORAGE_JSON_COMPRESSION` opt-in.
+It does not fetch upstream data, write the separate cross-section database
+or invalidate publication jobs. No CI, supervisor or HTTP route selects it
+automatically yet.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

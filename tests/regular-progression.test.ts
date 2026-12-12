@@ -862,3 +862,72 @@ test("native persistent history normalization matches Node without mutating othe
     assert.equal(existsSync(absent),false);
   } finally { native.close(); oracle.close(); rmSync(temp,{recursive:true,force:true}); }
 });
+
+test("native snapshot capture matches stored contracts across repairs, resets, compression and rollback", async () => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const bin = rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test persistent capture");
+  const dir = mkdtempSync(join(tmpdir(),"rust-persistent-capture-"));
+  const nativePath = join(dir,"native.db"), oraclePath = join(dir,"oracle.db"), absent = join(dir,"missing.db");
+  const native = new DatabaseSync(nativePath), oracle = new DatabaseSync(oraclePath);
+  const versions = Date.parse("2026-02-01T20:59:00Z");
+  const aid = 44901, toFail = 502;
+  const stats=(raids,extra={})=>({nickname:"Fixture",side:"Usec",level:5,prestige:0,
+    experience:1279 + 119*raids,hoursPlayed:35 + raids/3,totalRaids:raids+3,pmcRaids:raids,
+    scavRaids:3,survivedRaids:raids/2,deaths:raids/2,pmcSurvived:raids/2,pmcDeaths:raids/2,
+    totalKills:raids*2,pmcKills:raids*2,killedPmc:raids,pmcKilledPmc:raids,pmcKdRatio:2,pvpStatsKnown:true,
+    runThrough:0,longestWinStreak:2,achievementsCount:2,pvpStatsParserVersion:1,...extra});
+  const input=(offset,raids,options={})=>({aid,achievementIds:["a","b"],upstreamUpdatedAt:versions+offset,
+    capturedAt:versions+offset+250,stats:stats(raids,options)});
+  const run=(mode,value,flag="false",path=nativePath)=>spawnSync(bin,["capture-persistent-snapshot",path,mode],{
+    input:JSON.stringify(value),encoding:"utf8",timeout:5000,env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:flag},stdio:"pipe",
+  });
+  const targets=["progression_snapshots","progression_intervals","player_profiles","progression_normalizations","progression_personal_revisions"];
+  const captureState=db=>Object.fromEntries(targets.map(table=>[table,db.prepare(`SELECT * FROM ${table} ORDER BY mode,cycle_id,aid`)
+    .all().map(row=>{ if ("stats_json" in row && row.stats_json!=="bad-storage") row.stats_json=decodeStorageJson(row.stats_json); return row; })]));
+  try {
+    createSqliteProgressionStore(native);
+    const regular=createSqliteProgressionStore(oracle,"regular"), pve=createSqliteProgressionStore(oracle,"pve");
+    const verify = async (mode,entry,expect,compress=false) => {
+      const expected=await (mode==="pve"?pve:regular).recordSnapshot(entry);
+      assert.equal(expected.status,expect);
+      const result=run(mode,entry,String(compress));
+      assert.equal(result.status,0,result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout),expected);
+      assert.deepEqual(captureState(native),captureState(oracle));
+    };
+    await verify("regular",input(0,4,{filler:"same".repeat(1500)}),"baseline",true);
+    assert.ok(JSON.parse(native.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='regular'").get().stats_json).__tarkovstats_storage,
+      "storage compression must exercise the dual-readable envelope");
+    await verify("pve",input(0,20),"baseline");
+    assert.equal(JSON.parse(native.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='pve'").get().stats_json).__tarkovstats_storage,undefined);
+    await verify("regular",input(60_000,8),"progression");
+    await verify("regular",input(60_000,8,{pvpStatsParserVersion:3,pmcKilledPmc:9}),"duplicate");
+    for (const db of [native,oracle]) db.prepare("UPDATE progression_snapshots SET stats_json=json_set(stats_json,'$.pvpStatsParserVersion','3') WHERE mode='regular' AND upstream_updated_at=?").run(versions+60_000);
+    await verify("regular",input(60_000,8,{pvpStatsParserVersion:2,pmcKilledPmc:2}),"duplicate");
+    assert.equal(decodeStorageJson(native.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='regular' ORDER BY id DESC LIMIT 1").get().stats_json).pmcKilledPmc,9);
+    await verify("regular",input(25_000,7),"stale");
+    await verify("regular",input(day*2,10,{scavRaids:2}),"schema_anomaly");
+    await verify("regular",input(day*3,2),"reset");
+    for (const db of [native,oracle]) db.prepare("UPDATE progression_snapshots SET stats_json='bad-storage' WHERE mode='regular' AND upstream_updated_at=?").run(versions+day*3);
+    await verify("regular",input(day*3,2,{pvpStatsParserVersion:4}),"duplicate");
+    await verify("regular",input(day*4,5),"progression");
+    await verify("pve",input(day*4,25),"progression");
+
+    const saved=captureState(native);
+    native.exec("CREATE TRIGGER reject_native_capture BEFORE INSERT ON player_profiles WHEN NEW.aid=502 BEGIN SELECT RAISE(ABORT,'fixture capture failed'); END");
+    const rolledBack=run("regular",{...input(day*5,1),aid:toFail});
+    assert.equal(rolledBack.status,1);
+    assert.match(rolledBack.stderr,/fixture capture failed/);
+    assert.deepEqual(captureState(native),saved);
+    assert.equal(run("regular",input(day*6,1,{pmcRaids:-2})).status,1);
+    assert.equal(run("arena",input(day*6,1)).status,2);
+    assert.equal(run("regular",input(day*6,1),"false",absent).status,1);
+    assert.equal(existsSync(absent),false);
+    native.exec("BEGIN IMMEDIATE");
+    try {assert.equal(run("pve",input(day*6,31)).status,75);}
+    finally {native.exec("ROLLBACK");}
+    assert.deepEqual(captureState(native),saved);
+  } finally {native.close(); oracle.close(); rmSync(dir,{recursive:true,force:true});}
+});
