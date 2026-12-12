@@ -147,6 +147,30 @@ Deploy and rollback images must have the corresponding label for each enabled
 route: `org.tarkovstats.rust-arena-cohort-api=v1` or
 `org.tarkovstats.rust-arena-batch-api=v1`.
 
+`BASELINE_API_UPSTREAM=web:3001` routes the full `/api/baseline` endpoint
+(Regular, PvE, Arena) to Axum and the native cohort worker. It is independent
+of the legacy worker-only selector `BASELINE_COHORT_BACKEND`. Next remains
+the default (`web:3000`) until a coordinated web/Caddy switch. Verify that
+the existing player DB schema is ready and both candidate and rollback images
+carry `org.tarkovstats.rust-baseline-api=v1`. The native endpoint does not
+initialize the player schema or retry via Node. With no cached answer, missing
+storage or worker returns 503; existing stale public data is marked and retried.
+The current web container still uses the shared process supervisor.
+
+`PLAYER_RISK_API_UPSTREAM=web:3001` sends all `/api/player/risk` polls to
+Axum, without a Next fallback. This only reads existing risk results; keep
+the schema, risk writers and initial profile path operational. The selector
+defaults to Next (`web:3000`). Change web/Caddy together after checking that
+both images support `org.tarkovstats.rust-player-risk-api=v1` and verifying
+poll freshness, error rates and latency across all modes under mixed load.
+
+`ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
+(`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
+other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch
+still runs on Next; it and native HTTP share durable keys, not their in-memory
+cache or worker queue. Change web and Caddy together and use compatible images
+(label `org.tarkovstats.rust-arena-cohort-api=v1`) for both deploy and rollback.
+
 The Arena population dashboard now has a Rust SSR/WebAssembly implementation,
 including its native `/api/average?mode=arena` data path and shared public shell.
 `ARENA_UI_UPSTREAM=web:3000|web:3001` selects the complete route boundary; Next

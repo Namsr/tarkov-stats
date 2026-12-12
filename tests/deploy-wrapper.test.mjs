@@ -50,6 +50,8 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'HOME_COVERAGE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_UI_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PROGRESSION_TIMELINE_API_UPSTREAM' })),
+    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'BASELINE_API_UPSTREAM' })),
+    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PLAYER_RISK_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_COHORT_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_BATCH_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PERSISTENT_POPULATION_API_UPSTREAM' })),
@@ -80,9 +82,9 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
             esac;;
           'image inspect '*)
             case "$*" in
-              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*)
+              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*)
                 if [ "$SCENARIO" != unsupported-rollback ]; then
-                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*) echo v1;; *) echo seasonal-v1;; esac;; esac
+                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*) echo v1;; *) echo seasonal-v1;; esac;; esac
                 fi;;
               *) if [ "$SCENARIO" = revision-mismatch ]; then echo wrong; else echo remote; fi;;
             esac;;
