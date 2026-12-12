@@ -16,7 +16,7 @@ import {
 
 const { fetchTarkovJson } = await import("../lib/tarkov-api.ts");
 const { isSeasonalCollectorReady, loadSeasonalCycleConfig, seasonalUpstreamMode } = await import("../lib/seasonal/config.ts");
-const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
+const { ensureSeasonalCohortIndex, initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
 
 const runId = randomUUID();
 const feedUrls = {
@@ -79,6 +79,12 @@ async function main() {
   const startedAt = Date.now();
   acquireLease();
   leaseHeld = true;
+  try {
+    ensureSeasonalCohortIndex(db);
+  } catch (error) {
+    // The next scheduled sync retries. Collection also works without this index.
+    log("COHORT_INDEX_UNAVAILABLE", { error: message(error) });
+  }
   let feed;
   try {
     feed = await loadFeed(startedAt);
