@@ -65,9 +65,11 @@ export async function prepareLeaderboardCandidate(
     return { generation: snap.generation, generatedAt: snap.generatedAt, candidate: null };
   }
   const source = await openSourceDatabase(config);
-  const next = leaderboardSourceRows(source, config, aid)[Symbol.iterator]().next();
+  // Destructuring closes the SQLite iterator after one row. Leaving it open
+  // can pin an old read snapshot on this cached connection.
+  const [row] = leaderboardSourceRows(source, config, aid);
   return { generation: snap.generation, generatedAt: snap.generatedAt,
-    candidate: next.done ? null : materializeCandidate(next.value, { config, formula: snap.params.formula ?? null }) };
+    candidate: row ? materializeCandidate(row, { config, formula: snap.params.formula ?? null }) : null };
 }
 
 export function parseLeaderboardRequest(searchParams: URLSearchParams): {
