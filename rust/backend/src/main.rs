@@ -16,6 +16,7 @@ mod seasonal_population;
 mod showcase;
 mod storage;
 mod ui;
+mod upstream_index;
 
 use axum::{
     Json, Router,
@@ -64,6 +65,16 @@ fn main() {
                 std::process::exit(code);
             }
         }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-nickname-index")) {
+        match upstream_index::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("nickname index sync failed: {e}");
+                std::process::exit(1)
+            }
+        };
         return;
     }
     if let Err(error) = serve() {

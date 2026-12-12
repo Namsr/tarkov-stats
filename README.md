@@ -148,3 +148,12 @@ immutable UI assets. See the [Arena implementation and validation](docs/rust-are
 and the [full UI migration plan](docs/rust-ui-migration.md). Remaining pages,
 auth/support/telemetry endpoints and background tasks still require migration;
 this first interface does not complete the all-Rust goal.
+
+### Native PvE/Arena nickname-index sync
+
+From the same background job/container and under the existing data-sync lock,
+`tarkov-backend sync-nickname-index pve|arena [--force] [--dry-run]` downloads
+and publishes that mode's player nickname directory without Node. It uses
+`SQLITE_PATH`, `PVE_PLAYER_INDEX_URL` or `ARENA_PLAYER_INDEX_URL` and the
+existing SQLite tables. Only the selected index is replaced. The existing
+systemd schedule has not switched; do not run both writers concurrently.

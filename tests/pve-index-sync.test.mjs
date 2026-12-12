@@ -215,3 +215,81 @@ test("malformed PvE index leaves the last committed table untouched", async () =
     try { await rm(directory, { recursive: true, force: true }); } catch { /* SQLite keeps the adapter open. */ }
   }
 });
+
+test("Rust PvE/Arena sync matches Node output and rolls back malformed or truncated rotations", async t => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { gzipSync } = await import("node:zlib");
+  const { existsSync } = await import("node:fs");
+  const directory = await mkdtemp(join(tmpdir(), "rust-nickname-sync-"));
+  const file = join(directory, "native.db");
+  const old = join(directory, "reference.db");
+  let body = '{"42":"Raven","43":"First","42":"Raven_2","46":"Other","47":"Fourth","-5":"Bad","last":"Invalid"}';
+  let etag = '"fixture-v1"', encoding = "identity";
+  const updated = "Sun, 23 Aug 2026 12:00:00 GMT";
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.headers);
+    if (request.headers["if-none-match"] === etag) {
+      response.writeHead(304); response.end(); return;
+    }
+    response.writeHead(200, {
+      "content-type": "application/json", "etag": etag, "last-modified": updated,
+      ...(encoding === "gzip" ? { "content-encoding": "gzip" } : {}),
+    });
+    response.end(encoding === "gzip" ? gzipSync(body) : body);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(directory, { recursive: true, force: true }); });
+  const url = "http://127.0.0.1:" + server.address().port + "/index.json";
+  async function run(mode, ...flags) {
+    const { stdout } = await execFileAsync(rustBackendBinary(), ["sync-nickname-index", mode, ...flags], { env: {
+      ...process.env, SQLITE_PATH: file, PVE_PLAYER_INDEX_URL: url, ARENA_PLAYER_INDEX_URL: url,
+    }, timeout: 5000 });
+    return JSON.parse(stdout);
+  }
+  async function compareReference(mode, ...flags) {
+    const result = await execFileAsync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+      "scripts/sync-" + mode + "-index.mjs", "--db", old, "--url", url, ...flags], {
+      env: { ...process.env, NODE_NO_WARNINGS: "1" }, timeout: 5000,
+    });
+    return JSON.parse(result.stdout);
+  }
+  function rows(path, table) {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { return db.prepare("SELECT mode,aid,nickname,nickname_lower FROM " + table + " ORDER BY aid").all(); }
+    finally { db.close(); }
+  }
+  const dry = await run("pve", "--dry-run");
+  assert.equal(dry.dryRun, true); assert.equal(dry.inserted, 5);
+  assert.equal(existsSync(file), false);
+  for (const mode of ["pve", "arena"]) {
+    const expected = await compareReference(mode, "--force");
+    const result = await run(mode, "--force");
+    for (const key of ["inserted", "skipped", "sourceRows", "bytes", "url"]) assert.equal(result[key], expected[key], mode + ":" + key);
+    assert.deepEqual(rows(file, mode + "_player_index"), rows(old, mode + "_player_index"));
+    assert.equal((await run(mode)).unchanged, true);
+    assert.equal(requests.at(-1)["if-none-match"], etag);
+    assert.equal(requests.at(-1)["if-modified-since"], updated);
+  }
+
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.exec("CREATE TABLE mode_players(mode TEXT,aid INTEGER); INSERT INTO mode_players VALUES('pve',43),('arena',47)");
+  const pveBefore = rows(file, "pve_player_index");
+  const arenaBefore = rows(file, "arena_player_index");
+  for (const [invalid, error] of [['{"42":"Replacement",', /EOF/], ['{"42":"Tiny"}', /appears truncated/], ['{"42":123}', /expected a string/]]) {
+    body = invalid;
+    await assert.rejects(run("pve", "--force"), error);
+    assert.deepEqual(rows(file, "pve_player_index"), pveBefore);
+    assert.equal(db.prepare("SELECT value FROM pve_player_index_meta WHERE key='etag'").get().value, etag);
+    assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='pve_player_index_next'").get().n, 0);
+  }
+  etag = '"fixture-v2"'; encoding = "gzip"; body = '{"42":"Changed","46":"New"}';
+  await run("pve", "--force");
+  assert.deepEqual(rows(file, "pve_player_index_previous"), pveBefore);
+  assert.deepEqual(rows(file, "arena_player_index"), arenaBefore);
+  assert.deepEqual(rows(file, "pve_player_index").map(r => r.aid), [42,43,46]);
+  assert.equal(db.prepare("SELECT value FROM pve_player_index_meta WHERE key='row_count'").get().value, "3");
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'idx_pve_player_index%' ORDER BY name").all().map(row => row.name),
+    ["idx_pve_player_index_nickname_lower", "idx_pve_player_index_previous_nickname_lower"]);
+});
