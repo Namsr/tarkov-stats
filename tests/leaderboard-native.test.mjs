@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -90,10 +90,13 @@ function checkNativeMode(scope) {
               assert.equal(performanceScore, score);
               return { ...m, stats, score };
             });
-          return { generation, members, ranks };
+          const params = db.prepare("SELECT params_json FROM leaderboard_generations WHERE scope=? AND generation=?")
+            .get(scope, generation);
+          return { generation, members, ranks, formula: JSON.parse(params.params_json).formula };
         } finally { db.close(); }
       };
       const a = snapshot("node.db"), b = snapshot("rust.db");
+      assert.deepEqual(b.formula, a.formula);
       assert.deepEqual(b.ranks, a.ranks);
       assert.equal(a.members.length, b.members.length);
       for (let i = 0; i < a.members.length; i++) {
@@ -112,6 +115,22 @@ function checkNativeMode(scope) {
       assert.equal(result.selected.kind, "full");
     }
     const initial = parity();
+    if (scope === "regular" && process.platform !== "win32") {
+      // The wrapper passes the scorer-version gate but fails only calibration.
+      const brokenCalibration = join(dir, "reject-calibration");
+      writeFileSync(brokenCalibration, '#!/bin/sh\n[ "$1" = "--score-version" ] && { echo 1; exit 0; }\nexit 42\n', { mode: 0o700 });
+      const savedCursor = () => {
+        const pub = new DatabaseSync(join(dir, "rust.db"), { readOnly: true });
+        try { return pub.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='regular'").get().change_id; }
+        finally { pub.close(); }
+      };
+      const cursor = savedCursor();
+      const failed = run("rust.db", "rust", brokenCalibration, ["--recalibrate"]);
+      assert.equal(failed.status, 1);
+      assert.match(failed.stderr, /Rust leaderboard reference calculation failed/);
+      assert.equal(parity(), initial, "failed Rust calibration must not publish a new generation");
+      assert.equal(savedCursor(), cursor, "failed Rust calibration must not advance the cursor");
+    }
     if (scope === "pve") {
       const pub = new DatabaseSync(join(dir, "rust.db"), { readOnly: true });
       try {
@@ -232,5 +251,30 @@ test("the Rust full-build path crosses the IPC row limit without restarting glob
   } finally {
     source.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Rust calibration matches the reference formula on an unbounded row stream", {
+  skip: !existsSync(binary) && "Build the release Rust worker with npm run rust:build",
+}, async () => {
+  const { referenceFormula } = await import("../lib/leaderboard/materialize.ts");
+  const { nativeLeaderboardReference } = await import("../scripts/leaderboard-native-reference.mjs");
+  process.env.LEADERBOARD_RUST_BIN = binary;
+  function fixture(count) {
+    return {
+      *[Symbol.iterator]() {
+        for (let i = 1; i <= count; i++) {
+          yield {
+            activityAt: i % 21 ? 100 : null,
+            matches: i % 24 ? 20 + i % 700 : 18, kills: i % 47 ? 1 + i % 2231 : 0,
+            deaths: i % 33 ? 1 + i % 321 : null,
+          };
+        }
+      },
+    };
+  }
+  for (const rows of [[], [{ activityAt: 100, matches: 20, kills: 50, deaths: 0 }],
+    fixture(1), fixture(2), fixture(40001), fixture(200001)]) {
+    assert.deepEqual(await nativeLeaderboardReference(rows, 100), referenceFormula(rows, 100));
   }
 });

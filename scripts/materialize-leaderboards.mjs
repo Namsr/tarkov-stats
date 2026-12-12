@@ -24,6 +24,7 @@ import {
   updateLeaderboardScope,
 } from "../lib/leaderboard/publication.ts";
 import { MAX_NATIVE_ROWS, nativeCandidates, usesNativeLeaderboard, verifyNativeLeaderboardBinary } from "./leaderboard-native.mjs";
+import { nativeLeaderboardReference } from "./leaderboard-native-reference.mjs";
 import { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 
 const USAGE = "Usage: materialize-leaderboards.mjs [--full|--recalibrate]";
@@ -160,8 +161,14 @@ try {
           leaderboardConfigChanged(current?.params, config) ||
           current?.formulaVersion !== LEADERBOARD_FORMULA_VERSION ||
           current?.params.metricVersion !== LEADERBOARD_METRIC_VERSION || current?.params.exclusionFingerprint !== bans;
+        let nativeCalibrationMs;
         if (mustRecalculate || (!formula && window.changes.length > 0)) {
-          const available = referenceFormula(leaderboardSourceRows(source, config), config.activityCutoffMs);
+          const rows = leaderboardSourceRows(source, config);
+          const calibrationStarted = performance.now();
+          const available = native
+            ? await nativeLeaderboardReference(rows, config.activityCutoffMs)
+            : referenceFormula(rows, config.activityCutoffMs);
+          if (native) nativeCalibrationMs = Math.round(performance.now() - calibrationStarted);
           if (mustRecalculate || available) formula = available;
           if (!current?.params.formula && available) full = true;
         }
@@ -209,7 +216,8 @@ try {
             current.generation, metadata, candidates, startedAt, sourceCursor, current.generatedAt) };
         }
         console.log(JSON.stringify({ scope: config.scope, fullReason, sourceChanges: window.changes.length,
-          durationMs: Date.now() - startedAt, ...(native ? { backend, ...(full ? { nativeComputeMs: Math.round(nativeComputeMs) } : {}) } : {}), ...result }));
+          durationMs: Date.now() - startedAt, ...(native ? { backend,
+            nativeCalibrationMs, ...(full ? { nativeComputeMs: Math.round(nativeComputeMs) } : {}) } : {}), ...result }));
       }
       source.exec("COMMIT");
       sourceTransaction = false;
