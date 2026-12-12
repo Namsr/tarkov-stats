@@ -109,3 +109,75 @@ test("public domains supply their language default until the visitor picks a lan
     assert.equal(await resolveLang(), expected, host);
   }
 });
+
+test("Rust language endpoint matches Next cookie and redirect behavior", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { GET } = await import("../app/api/language/route.ts");
+  const server = await startRustBackend();
+  t.after(() => server.stop());
+  // Fetch rewrites Host to the bind address. Use HTTP directly to exercise
+  // the actual forwarded authority that Caddy passes to the Rust server.
+  const { get: httpGet } = await import("node:http");
+  const direct = (path, headers) => new Promise((resolve, reject) => {
+    httpGet(server.base + path, { headers }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { body += chunk; });
+      response.once("error", reject);
+      response.once("end", () => resolve({
+        status: response.statusCode,
+        headers: new Headers(Object.entries(response.headers).flatMap(([k, v]) =>
+          Array.isArray(v) ? v.map(item => [k, item]) : [[k, String(v)]])),
+        text: async () => body,
+      }));
+    }).once("error", reject);
+  });
+  const paths = [undefined, "/player/regular/42?cmp=123#history", "/a/../leaderboard?filter=1",
+    "/stats?empty=#", "/a/%2e%2e//example.invalid", "/%2Fexample.invalid", "//example.invalid",
+    "/\\example.invalid", "/\u0009/example.invalid", "/\r\nLocation: https://example.invalid",
+    "/foo\u007f", "https://example.invalid", "/api/language/?lang=en", "/a/%2e%2e/api/language",
+    "/профиль?fighter=слон#раздел"];
+  const host = "tarkov.example:8443";
+  const referers = [undefined, "https://tarkov.example:8443/compare?a=42#ignored",
+    "https://tarkov.example/compare", "https://tarkov.example:8444/compare",
+    "https://tarkov.example:8443@elsewhere.invalid/compare", "ftp://tarkov.example:8443/compare",
+    "https://tarkov.example:8443//example.invalid", "https://tarkov.example:8443/api/language",
+    "http://tarkov.example:8443/compare", "invalid"];
+  const cases = paths.flatMap(returnTo => referers.map(referer => [new URLSearchParams(
+    returnTo === undefined ? { lang: "ru" } : { lang: "en", returnTo }), referer]));
+  cases.push([new URLSearchParams("lang=en&lang=ru"), undefined], [new URLSearchParams("lang=fr&lang=en"), undefined],
+    [new URLSearchParams("lang=%65n"), undefined], [new URLSearchParams("lang="), undefined],
+    [new URLSearchParams("returnTo=/foo"), undefined]);
+  for (const [query, referer] of cases) {
+    const headers = { host, ...(referer ? { referer } : {}) };
+    const path = "/api/language?" + query;
+    const rust = await direct(path, headers);
+    const next = GET(new NextRequest("https://" + host + path, { headers }));
+    const context = path + " :: " + referer;
+    assert.equal(rust.status, next.status, context);
+    for (const key of ["location", "cache-control"]) assert.equal(rust.headers.get(key), next.headers.get(key), context);
+    assert.equal(await rust.text(), "");
+    function unpack(result) {
+      const cookie = result.headers.get("set-cookie");
+      if (!cookie) return [];
+      const expires = /Expires=([^;]+)/.exec(cookie);
+      assert.ok(expires);
+      assert.ok(Math.abs(Date.parse(expires[1]) - Date.now() - 31_536_000_000) < 5000);
+      return cookie.replace(expires[0], "Expires=one year").split("; ");
+    }
+    assert.deepEqual(unpack(rust), unpack(next), context);
+    if (rust.status === 303) {
+      const location = new URL(rust.headers.get("location"), "https://" + host);
+      assert.equal(location.host, host);
+    }
+  }
+  for (const [method, status] of [["HEAD",303],["OPTIONS",204],["POST",405]]) {
+    const response = await fetch(server.base + "/api/language?lang=en", { method, redirect: "manual" });
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), "");
+  }
+  const normalized = await fetch(server.base + "/api/language/?lang=en", { redirect: "manual" });
+  assert.equal(normalized.status, 308);
+  assert.equal(normalized.headers.get("location"), "/api/language?lang=en");
+  assert.equal(normalized.headers.get("set-cookie"), null);
+});

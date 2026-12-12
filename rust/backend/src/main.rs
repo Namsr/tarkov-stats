@@ -11,6 +11,7 @@ mod config;
 mod home_coverage;
 mod http;
 mod leaderboard;
+mod language;
 mod persistent;
 mod player_risk;
 mod progression;
@@ -117,6 +118,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = Router::new()
         .route("/api/leaderboard", get(leaderboard::get))
+        .route(
+            "/api/language",
+            get(language::get)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/language/", any(http::trailing))
         .route(
             "/api/axis-league/statistics",
             get(axis_stats::get)

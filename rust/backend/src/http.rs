@@ -339,6 +339,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/seasonal/cohort/"
             | "/api/home/showcase/"
             | "/api/home/coverage/"
+            | "/api/language/"
             | "/api/average/"
             | "/api/average/cohort/"
             | "/api/average/cohort/batch/"
