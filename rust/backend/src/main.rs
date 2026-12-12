@@ -1,6 +1,7 @@
 pub mod achievements;
 pub mod arena;
 mod arena_cohort;
+mod axis_match_photo;
 mod axis_stats;
 mod cache;
 mod compute;

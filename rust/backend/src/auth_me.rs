@@ -67,6 +67,11 @@ fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<User> {
     })
 }
 
+pub(crate) fn session_subject(key: &hmac::Key, headers: &HeaderMap, now: i64) -> Option<String> {
+    let token = cookie(headers, "session")?;
+    verify(key, &token, now / 1000).map(|user| user.sub)
+}
+
 async fn me(State(state): State<Arc<SessionReader>>, headers: HeaderMap) -> Response {
     let now = crate::now_ms();
     let user = state.signing.as_ref().and_then(|key| {

@@ -379,6 +379,7 @@ async fn callback(
 pub(crate) fn router(config: EntryAuth) -> Result<Router, Box<dyn std::error::Error>> {
     let state = Arc::new(Callback::new(config)?);
     let me = crate::auth_me::router(state.config.production, state.telemetry.clone());
+    let photo = crate::axis_match_photo::router(state.config.production);
     Ok(Router::new()
         .route(
             "/api/auth/google/callback",
@@ -388,5 +389,6 @@ pub(crate) fn router(config: EntryAuth) -> Result<Router, Box<dyn std::error::Er
         )
         .route("/api/auth/google/callback/", any(http::trailing))
         .with_state(state)
-        .merge(me))
+        .merge(me)
+        .merge(photo))
 }

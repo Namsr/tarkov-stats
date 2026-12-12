@@ -341,6 +341,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/"
             | "/api/average/cohort/"
             | "/api/average/metrics/"
+            | "/api/axis-league/match-photo/"
             | "/api/progression/average/"
             | "/api/progression/timeline/"
             | "/api/average/achievements/"
@@ -374,6 +375,16 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         ),
         ("x-dns-prefetch-control", "on"),
     ] {
+        // The global default may not relax an explicitly stricter
+        // policy chosen by a private route.
+        if key == "referrer-policy"
+            && response
+                .headers()
+                .get(key)
+                .is_some_and(|value| value == "no-referrer")
+        {
+            continue;
+        }
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static(key),
             HeaderValue::from_str(value).expect("static security header"),
