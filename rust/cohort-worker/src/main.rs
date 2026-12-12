@@ -802,6 +802,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     .as_millis() as f64;
                 population::compute_metrics(db, &input, now)
             }
+            "seasonal_publication" => {
+                seasonal_population::publication(databases.seasonal_population()?, &job.args)
+            }
             "seasonal_average" => {
                 let input = seasonal_population::parse(&job.args, false)?;
                 let Ok(db) = databases.seasonal_population() else {
