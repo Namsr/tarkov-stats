@@ -55,6 +55,7 @@ struct Operator {
     expected: Option<hmac::Tag>,
     hmac: hmac::Key,
     db: PathBuf,
+    reports: PathBuf,
     pending: Arc<Semaphore>,
 }
 impl Operator {
@@ -76,6 +77,10 @@ impl Operator {
             expected,
             hmac,
             db,
+            reports: env::var_os("REPORTS_SQLITE_PATH")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/data/community-reports.db")),
             pending: Arc::new(Semaphore::new(2)),
         })
     }
@@ -207,6 +212,52 @@ async fn get_status(
         .and_then(Result::ok);
     outcome.map_or_else(unavailable, |value| respond(StatusCode::OK, value))
 }
+const REVIEWS: &str = "SELECT r.aid,COUNT(*) AS reportCount,
+ MAX(r.created_at) AS lastReportedAt,
+ (SELECT COUNT(*) FROM ban_review_votes WHERE aid=?1 AND verdict='yes') AS yesCount,
+ (SELECT COUNT(*) FROM ban_review_votes WHERE aid=?1 AND verdict='no') AS noCount
+ FROM suspect_reports r WHERE r.aid=?1 GROUP BY r.aid";
+
+fn community_reviews(path: &Path, aid: i64) -> rusqlite::Result<Value> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    Ok(json!({"reviews": rows(&db, REVIEWS, [aid])?}))
+}
+
+async fn get_reviews(
+    State(state): State<Arc<Operator>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    if !state.authorized(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let query = config::query(raw.as_deref().unwrap_or_default());
+    let Some(raw) = query.get("aid") else {
+        return error(StatusCode::BAD_REQUEST, "aid is required");
+    };
+    let Some(aid) = config::player_id(raw) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid account ID");
+    };
+    let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "Storage unavailable");
+    let Ok(permit) = state.pending.clone().try_acquire_owned() else {
+        return unavailable();
+    };
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        community_reviews(&state.reports, aid)
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok);
+    outcome.map_or_else(unavailable, |value| respond(StatusCode::OK, value))
+}
+
 pub(crate) fn router(cfg: config::Config) -> Router {
     Router::new()
         .route(
@@ -216,5 +267,12 @@ pub(crate) fn router(cfg: config::Config) -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/operator/seasonal/status/", any(http::trailing))
+        .route(
+            "/api/operator/community-reviews",
+            get(get_reviews)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/operator/community-reviews/", any(http::trailing))
         .with_state(Operator::new(cfg))
 }

@@ -349,7 +349,10 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
     );
     let operator_status = matches!(
         request.uri().path(),
-        "/api/operator/seasonal/status" | "/api/operator/seasonal/status/"
+        "/api/operator/seasonal/status"
+            | "/api/operator/seasonal/status/"
+            | "/api/operator/community-reviews"
+            | "/api/operator/community-reviews/"
     );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.
