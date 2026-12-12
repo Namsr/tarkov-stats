@@ -298,10 +298,30 @@
 	reverse_proxy web:3000 {
 		import web_upstream 32
 	}
-	# Only a refused TCP dial proves the application has not accepted the request.
-	# Ordinary overload (503), read resets and timeouts never enter this retry pool.
 	handle_errors {
 		import response_headers
+		# Briefly wait for a slot for .ru admin page reads that carry the session
+		# cookie and never reached the backend. Next still validates the session.
+		# Use the same 32-request threshold during the wait.
+		@adminOverload {
+			host tarkovstats.ru www.tarkovstats.ru
+			method GET HEAD
+			path /admin /admin/
+			header_regexp Cookie (?:^|;[[:blank:]]*)session=[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+(?:;|$)
+			expression `{err.status_code} == 503 && {err.message} == 'no upstreams available' && !header({'RSC':'1', 'Next-Router-Prefetch':'1'})`
+		}
+		handle @adminOverload {
+			reverse_proxy web:3000 {
+				import web_upstream 32
+				lb_try_duration 2s
+				lb_try_interval 100ms
+				lb_retry_match {
+					expression false
+				}
+			}
+		}
+		# A refused TCP dial can be retried because the application did not accept it.
+		# Read resets and timeouts never use this recovery path.
 		@refused expression `{err.status_code} == 502 && {err.message}.matches('^dial tcp .*: (connect: connection refused|connectex: .*actively refused it.*)$')`
 		handle @refused {
 			@retrySeasonal path /api/seasonal/cohort /api/seasonal/cohort/
