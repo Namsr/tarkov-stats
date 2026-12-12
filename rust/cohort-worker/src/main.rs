@@ -1,6 +1,7 @@
 mod achievement_publication;
 mod arena;
 mod baseline;
+mod nickname_index;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
@@ -765,6 +766,15 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             }
             "achievement_publication" if job.args.is_empty() => {
                 achievement_publication::calculate(databases.players()?, &job.mode)
+            }
+            "nickname_index_batch" => nickname_index::batch(databases, &job.args),
+            "nickname_index" => {
+                let db = if job.mode == "seasonal" {
+                    databases.progression_raw()?
+                } else {
+                    databases.players()?
+                };
+                nickname_index::read(db, &job.mode, &job.args)
             }
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
