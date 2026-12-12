@@ -140,12 +140,12 @@ test("no player profile error response is cacheable", async () => {
   // The client requests this URL with cache: "default", so a cacheable 404 or
   // 5xx would be pinned in the browser and CDN after one transient failure.
   // The point is that every error response is noStore, and this test is what
-  // keeps it that way. 11 is the exact number of `{ status: <4xx|5xx>,
+  // keeps it that way. 12 is the exact number of `{ status: <4xx|5xx>,
   // headers: X }` sites in the route: a lower bound let an unrelated subset
   // satisfy the loop while other sites regressed to profileHeaders, and it
   // would not catch a new error response added with cacheable headers.
   const responses = [...source.matchAll(/status:\s*(4\d\d|5\d\d)\s*,\s*headers:\s*([A-Za-z_$][\w$]*)/g)];
-  assert.equal(responses.length, 11, `expected all 11 error responses, found ${responses.length}`);
+  assert.equal(responses.length, 12, `expected all 12 error responses, found ${responses.length}`);
   for (const [, status, headers] of responses) {
     assert.equal(headers, "noStore", `status ${status} must not be cacheable`);
   }
@@ -161,7 +161,7 @@ registerHooks({
   },
 });
 
-test("stored PvP GET matches Next while keeping corrupt/oversized snapshots on the legacy reader", async t => {
+test("stored PvP GET and SSR recover corrupt history and read large snapshots without a TS retry", async t => {
   const fixture = await createCohortFixture("rust-stored-pvp-");
   const { ComputeWorker } = await import("../lib/compute-worker.ts");
   const { getProgressionStore, readLatestRegularSnapshot } = await import("../lib/progression-db.ts");
@@ -203,11 +203,39 @@ test("stored PvP GET matches Next while keeping corrupt/oversized snapshots on t
     assert.equal(expected.capture.status, "stored");
     const count = calls.mock.callCount();
     assert.deepEqual(await read(aid, "rust"), expected);
-    const native = calls.mock.calls.slice(count).find(call => call.arguments[0][0].kind === "stored_pvp_snapshot");
+    const native = calls.mock.calls.slice(count).find(call => call.arguments[0][0].kind === "stored_pvp_snapshot_v2");
     assert.ok(native);
-    assert.equal((await native.result)?.aid ?? null, aid === 31 ? aid : null);
+    assert.equal((await native.result)?.aid ?? null, aid);
     assert.deepEqual((await readLatestRegularSnapshot(aid))?.stats, expected.stats);
   }
+  // A true miss may use the normal upstream lifecycle. Corrupt-only rows,
+  // missing indexes and worker failures must not be misclassified as cold.
+  const { readNativeStoredPvpSnapshot } = await import("../lib/stored-pvp-worker.ts");
+  assert.equal(await readNativeStoredPvpSnapshot(98765), null);
+  async function unavailable(aid) {
+    const response = await GET(new NextRequest("http://local/api/player/profile?mode=regular&aid=" + aid));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal((await response.json()).error, "Stored profile unavailable");
+  }
+  progression.exec("UPDATE progression_snapshots SET achievements='[42]' WHERE aid=32");
+  await unavailable(32);
+  calls.mock.mockImplementationOnce(async () => { throw new Error("worker timed out"); });
+  await unavailable(31);
+  calls.mock.mockImplementationOnce(async () => { throw new Error("worker timed out"); });
+  assert.equal(await readLatestRegularSnapshot(31), null);
+  calls.mock.mockImplementationOnce(async () => ({ aid: 999, mode: "regular" }));
+  await unavailable(31);
+  assert.equal((await readLatestRegularSnapshot(31)).aid, 31);
+  const invalid = progression.prepare(`INSERT INTO progression_snapshots
+    (mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,achievements,stats_json)
+    VALUES('regular','persistent',31,?,?,?,'2026-01-01','[]','{"pmcRaids":-1}')`);
+  for (let i = 1; i <= 7; i++) invalid.run(newest + i, newest + i, newest + i);
+  assert.equal((await readNativeStoredPvpSnapshot(31)).upstreamUpdatedAt, newest);
+  invalid.run(newest + 8, newest + 8, newest + 8);
+  await unavailable(31);
+  progression.exec("DROP INDEX idx_progression_snapshots_identity_time");
+  await unavailable(33);
   assert.ok(state.afters.length);
   assert.ok(fetch.mock.calls.every(call => !String(call.arguments[0]).includes("/profile/")), "never query upstream profiles");
 });
