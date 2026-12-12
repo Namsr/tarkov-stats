@@ -11,6 +11,7 @@ mod persistent;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
+mod pve_collector;
 mod pve_feed;
 mod pve_queue;
 mod pve_seed;
@@ -51,6 +52,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-pve-profiles")) {
+        std::process::exit(pve_collector::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("seed-pve-progression-baselines"))
     {

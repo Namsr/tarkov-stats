@@ -21,26 +21,26 @@ const FILTER: &str = "
 const SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS idx_pve_profile_sync_queue_fresh ON pve_profile_sync_queue(feed_updated_at DESC,aid) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_pve_profile_sync_queue_debt ON pve_profile_sync_queue(updated_at,aid) WHERE status IN ('pending','error');";
-struct Settings {
-    players: PathBuf,
-    progression: PathBuf,
-    attempts: usize,
-    request_timeout: Duration,
+pub(crate) struct Settings {
+    pub(crate) players: PathBuf,
+    pub(crate) progression: PathBuf,
+    pub(crate) attempts: usize,
+    pub(crate) request_timeout: Duration,
     spacing: Duration,
-    budget: Duration,
+    pub(crate) budget: Duration,
 }
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
+pub(crate) struct Summary {
     attempted: usize,
     completed: usize,
     not_found: usize,
     stale: usize,
-    skipped: usize,
+    pub(crate) skipped: usize,
     errors: usize,
     superseded: usize,
-    stop_reason: Option<&'static str>,
-    duration_ms: u128,
+    pub(crate) stop_reason: Option<&'static str>,
+    pub(crate) duration_ms: u128,
 }
 #[derive(Clone, Copy)]
 struct Work {
@@ -84,7 +84,7 @@ where
     }
 }
 impl Settings {
-    fn parse(players: PathBuf, progression: PathBuf) -> AnyResult<Self> {
+    pub(crate) fn parse(players: PathBuf, progression: PathBuf) -> AnyResult<Self> {
         let max_run = numeric("PVE_PROFILE_SYNC_MAX_RUN_MS", 720_000u64, 60_000, 780_000)?;
         let budget = match env::var("PROFILE_QUEUE_DEADLINE_MS")
             .ok()
@@ -152,7 +152,7 @@ fn next(db: &Connection, run_id: &str, count: usize) -> rusqlite::Result<Option<
     }
     Ok(None)
 }
-fn heartbeat(db: &Connection, owner: &str) -> AnyResult<()> {
+pub(crate) fn heartbeat(db: &Connection, owner: &str) -> AnyResult<()> {
     if db.execute(
         "UPDATE pve_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2",
         params![now_ms(), owner],
@@ -271,15 +271,15 @@ async fn attempt(
     };
     Ok(outcome)
 }
-async fn drain(
+pub(crate) async fn drain(
     config: &Settings,
     lease: &mut Lease,
     summary: &mut Summary,
     started: Instant,
+    source: &Source,
 ) -> AnyResult<()> {
     lease.db.execute_batch(SCHEMA)?;
     let until = started + config.budget;
-    let source = Source::connect().ok_or("PvE profile source unavailable")?;
     let mut next_fetch = Instant::now();
     loop {
         if Instant::now() >= until {
@@ -311,7 +311,7 @@ async fn drain(
             let outcome = match attempt(
                 config,
                 lease,
-                &source,
+                source,
                 work,
                 remaining.min(config.request_timeout),
             )
@@ -353,7 +353,7 @@ async fn drain(
     }
     Ok(())
 }
-async fn stop() {
+pub(crate) async fn stop() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
@@ -373,10 +373,11 @@ async fn run_job(config: Settings) -> AnyResult<Summary> {
         pve_feed::connect(&config.players, &config.progression)?,
         now_ms(),
     )?;
+    let source = Source::connect().ok_or("PvE profile source unavailable")?;
     tokio::select! {
         biased;
         _ = stop() => summary.stop_reason = Some("signal"),
-        result = drain(&config,&mut lease,&mut summary,started) => result?,
+        result = drain(&config,&mut lease,&mut summary,started,&source) => result?,
     }
     summary.duration_ms = started.elapsed().as_millis();
     Ok(summary)

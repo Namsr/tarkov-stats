@@ -19,7 +19,7 @@ use std::{
 };
 
 type AnyResult<T> = Result<T, Box<dyn Error>>;
-const FEED: &str = "https://players.tarkov.dev/pve/updated.json";
+pub(crate) const FEED: &str = "https://players.tarkov.dev/pve/updated.json";
 const POLICY: &str = "tracked-versions-v2";
 const DAY: i64 = 86_400_000;
 const MOSCOW: i64 = 3 * 3_600_000;
@@ -47,7 +47,7 @@ const COMPLETE: &str = "UPDATE pve_profile_sync_queue SET status='completed',err
     AND s.aid=pve_profile_sync_queue.aid AND s.profile_updated_at>=pve_profile_sync_queue.feed_updated_at)";
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Counts {
+pub(crate) struct Counts {
     pve_players: usize,
     source_entries: usize,
     invalid_entries: usize,
@@ -63,7 +63,7 @@ struct Counts {
     queued_versions: usize,
     queued_new_profiles: usize,
     queued_updated_profiles: usize,
-    previous_watermark: Option<i64>,
+    pub(crate) previous_watermark: Option<i64>,
     watermark: Option<i64>,
     max_feed_updated_at: i64,
     polled_at: i64,
@@ -207,7 +207,7 @@ pub(crate) fn connect(players: &Path, progression: &Path) -> AnyResult<Connectio
     db.prepare("SELECT aid FROM excluded_players LIMIT 0")?;
     Ok(db)
 }
-fn read_meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn read_meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "SELECT value FROM pve_profile_sync_meta WHERE key=?1",
         [key],
@@ -215,7 +215,7 @@ fn read_meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     )
     .optional()
 }
-fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+pub(crate) fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     db.execute("INSERT INTO pve_profile_sync_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![key,value])?;
     Ok(())
@@ -337,10 +337,10 @@ async fn download(
                 body: None,
             });
         }
-        return Err("unvalidated 304 from PvE feed".into());
+        return Err(FeedStatus(StatusCode::NOT_MODIFIED).into());
     }
     if response.status() != StatusCode::OK {
-        return Err(format!("PvE feed HTTP {}", response.status().as_u16()).into());
+        return Err(FeedStatus(response.status()).into());
     }
     check_limit(response.content_length().unwrap_or(0))?;
     let fields = response.headers();
@@ -532,31 +532,55 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     tx.commit()?;
     Ok(plan.counts)
 }
+#[derive(Debug)]
+struct FeedStatus(StatusCode);
+impl fmt::Display for FeedStatus {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "PvE feed rejected HTTP {}", self.0.as_u16())
+    }
+}
+impl Error for FeedStatus {}
+pub(crate) fn retryable(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<FeedStatus>().is_none_or(|error| {
+        error.0 == StatusCode::REQUEST_TIMEOUT
+            || error.0 == StatusCode::TOO_MANY_REQUESTS
+            || error.0.is_server_error()
+    })
+}
+pub(crate) async fn poll(
+    lease: &mut Lease,
+    client: &reqwest::Client,
+    endpoint: &str,
+    started: i64,
+) -> AnyResult<Counts> {
+    let matching = read_meta(&lease.db, "feed_source_url")?.as_deref() == Some(FEED)
+        && read_meta(&lease.db, "feed_policy")?.as_deref() == Some(POLICY);
+    let validators = if matching {
+        Validators {
+            etag: read_meta(&lease.db, "feed_etag")?.filter(|s| !s.is_empty()),
+            last_modified: read_meta(&lease.db, "feed_last_modified")?.filter(|s| !s.is_empty()),
+        }
+    } else {
+        Validators::default()
+    };
+    let feed = download(client, endpoint, &validators, started).await?;
+    apply(lease, feed, started, true)
+}
 fn work(players: &Path, progression: &Path, offline: bool) -> AnyResult<Counts> {
     let started = now_ms();
     let mut lease = Lease::get(connect(players, progression)?, started)?;
-    let feed = if offline {
-        spool_input(&mut std::io::stdin().lock())?
+    if offline {
+        let feed = spool_input(&mut std::io::stdin().lock())?;
+        apply(&mut lease, feed, started, false)
     } else {
-        let matching = read_meta(&lease.db, "feed_source_url")?.as_deref() == Some(FEED)
-            && read_meta(&lease.db, "feed_policy")?.as_deref() == Some(POLICY);
-        let validators = if matching {
-            Validators {
-                etag: read_meta(&lease.db, "feed_etag")?.filter(|s| !s.is_empty()),
-                last_modified: read_meta(&lease.db, "feed_last_modified")?
-                    .filter(|s| !s.is_empty()),
-            }
-        } else {
-            Validators::default()
-        };
         let client = tarkov_xp_reference::client()?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(download(&client, FEED, &validators, started))?
-    };
-    apply(&mut lease, feed, started, !offline)
+            .block_on(poll(&mut lease, &client, FEED, started))
+    }
 }
+
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();
     let (players, progression, offline) = match args.as_slice() {

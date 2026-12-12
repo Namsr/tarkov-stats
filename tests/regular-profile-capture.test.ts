@@ -546,3 +546,97 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     rmSync(dir,{recursive:true,force:true});
   }
 });
+
+test("native PvE collector bootstraps and drains an entire scheduled run without Node", async (t) => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE !== "1") {
+    return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  }
+  const { execFile } = await import("node:child_process");
+  const { rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const { backup } = await import("node:sqlite");
+  const { promisify } = await import("node:util");
+  const { getStore } = await import("../lib/db.ts");
+  const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
+  const { PVE_SKILL_CUTOFF_SECONDS } = await import("../lib/tarkov-api.ts");
+  const dir = mkdtempSync(join(tmpdir(), "rust-pve-collector-"));
+  const history=join(dir,"history.db"), players=join(dir,"players.db");
+  const version=Date.now()-60_000;
+  assert.ok(await getStore("pve"));
+  const sourceDb=new DatabaseSync(playersPath), old=new DatabaseSync(history);
+  let current;
+  let feedState="retry";
+  const requests=[];
+  const raw = aid => ({
+    aid, updated:version, info:{nickname:"PvE collector",side:"Usec",experience:30400},
+    pmcStats:{eft:{totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+      {Key:["KilledPmc"],Value:1},{Key:["ExitStatus","Survived","Pmc"],Value:7},
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},achievements:{x:12},
+  });
+  const srv=createServer((req,res)=>{
+    const aid=Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    requests.push({aid:aid||null,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
+    if (aid) { res.end(JSON.stringify(raw(aid))); return; }
+    assert.match(req.url ?? "",/^\/pve\/updated\.json\?v=\d+$/);
+    if (feedState==="retry") { feedState="ok"; res.writeHead(429).end(); return; }
+    if (feedState==="not-modified") { res.writeHead(304).end(); return; }
+    if (feedState==="broken") { res.end('{"108":'); return; }
+    res.setHeader("ETag",'"first"');
+    res.end(JSON.stringify({101:version,102:version}));
+  });
+  try {
+    createSqliteProgressionStore(old);
+    await backup(sourceDb,players);
+    current=new DatabaseSync(players);
+    current.exec("DELETE FROM mode_players WHERE mode='pve'");
+    const cached=current.prepare("INSERT INTO mode_players(mode,aid,nickname,side,profile_updated_at,fetched_at,stats_json,achievements) VALUES('pve',?,'cached','USEC',?,?,?, '[]')");
+    const stats=JSON.stringify({nickname:"cached",side:"USEC",experience:100,pmcRaids:4,scavRaids:0,pmcSurvived:4,pmcDeaths:0,pmcKills:3,killedPmc:0});
+    cached.run(106,version,version+1,stats);
+    await new Promise(resolve=>srv.listen(0,"127.0.0.1",resolve));
+    const invoke = async (extra={}) => {
+      const {stdout}=await promisify(execFile)(binary,["sync-pve-profiles",players,history],{env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+srv.address().port,
+        PVE_PROFILE_SYNC_RPS:"20",PVE_PROFILE_SYNC_MAX_RETRIES:"1",...extra,
+      }});
+      return JSON.parse(stdout);
+    };
+    const meta=key=>current.prepare("SELECT value FROM pve_profile_sync_meta WHERE key=?").get(key)?.value;
+    const ini=await invoke();
+    assert.equal(ini.bootstrapping,true);
+    assert.equal(ini.inserted,1);
+    assert.equal(ini.completed,2);
+    assert.equal(ini.snapshotCurrent,3);
+    assert.equal(ini.coveragePercent,100);
+    assert.deepEqual(requests.map(({aid})=>aid),[null,null,101,102]);
+    assert.deepEqual(JSON.parse(meta("last_summary")),ini);
+    assert.equal(meta("feed_etag"),'"first"');
+    assert.equal(meta("last_seeded_baselines"),"1");
+
+    cached.run(107,version,version+1,stats);
+    feedState="not-modified";
+    const next=await invoke();
+    assert.equal(next.bootstrapping,false);
+    assert.equal(next.inserted,0);
+    assert.equal(next.feedHttpStatus,304);
+    assert.equal(next.completed,1);
+    assert.equal(next.snapshotCurrent,4);
+    assert.deepEqual(requests.slice(4),[{aid:null,etag:'"first"',auth:null},{aid:107,etag:null,auth:null}]);
+    assert.deepEqual(old.prepare("SELECT aid FROM progression_snapshots WHERE mode='pve' ORDER BY aid").all()
+      .map(row=>row.aid),[101,102,106,107]);
+    assert.equal(meta("feed_etag"),'"first"');
+
+    const before=meta("last_summary");
+    feedState="broken";
+    await assert.rejects(invoke({PVE_PROFILE_SYNC_MAX_RETRIES:"0"}),/invalid PvE feed/);
+    assert.equal(meta("last_summary"),before);
+    assert.equal(meta("feed_etag"),'"first"');
+    assert.equal(current.prepare("SELECT COUNT(*) AS n FROM pve_profile_sync_lease").get().n,0);
+    const stopped=await invoke({PROFILE_QUEUE_DEADLINE_MS:"1"});
+    assert.deepEqual(stopped,{stopped:true,stopReason:"max_run_ms"});
+    assert.ok(requests.every(({auth})=>auth===null));
+  } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); rmSync(dir,{recursive:true,force:true}); }
+});

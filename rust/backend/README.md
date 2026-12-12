@@ -233,3 +233,11 @@ PvE history schema from stored player profiles. It refuses to create missing
 database files, does not replace existing histories or invent intervals for a
 single baseline, and commits new snapshots, normalizations and the refreshed
 population aggregates together. The current players database is read-only.
+
+**sync-pve-profiles PLAYERS PROGRESSION** runs all three native phases under
+one existing PvE queue lease: optional first-run seed, conditional feed
+reconciliation, then paced profile capture. It updates the legacy operational
+summary in SQLite only after an accepted feed. Feed and profile requests share
+the run deadline; a bootstrap still performs one atomic local rebuild, so plan
+a separate scratch rehearsal on large restored data before the first live run.
+The Docker/systemd schedule and existing Next routes are not changed here.

@@ -65,6 +65,13 @@ impl Source {
             test_origin: None,
         })
     }
+    pub(crate) fn feed_url(&self) -> String {
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &self.test_origin {
+            return format!("{origin}/pve/updated.json");
+        }
+        crate::pve_feed::FEED.to_owned()
+    }
     pub(crate) fn url(&self, aid: i64) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {
