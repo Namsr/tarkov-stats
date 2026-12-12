@@ -9,14 +9,16 @@ use std::{
     env,
     error::Error,
     fmt,
-    io::Read,
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Seek, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+const REGULAR_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 
 struct Index {
@@ -28,7 +30,11 @@ struct Index {
 }
 impl Index {
     fn new(mode: &'static str) -> Self {
-        let table = format!("{mode}_player_index");
+        let table = if mode == "regular" {
+            "player_index".to_owned()
+        } else {
+            format!("{mode}_player_index")
+        };
         Self {
             next: format!("{table}_next"),
             previous: format!("{table}_previous"),
@@ -60,7 +66,22 @@ impl Index {
         }
         Ok(())
     }
+    fn regular(&self) -> bool {
+        self.mode == "regular"
+    }
+    fn index_columns(&self) -> &str {
+        if self.regular() {
+            "nickname_lower"
+        } else {
+            "mode,nickname_lower,aid"
+        }
+    }
     fn count(&self, db: &Connection, table: &str) -> rusqlite::Result<usize> {
+        if self.regular() {
+            return db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0).map(|n| n as usize)
+            });
+        }
         db.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE mode=?1"),
             [self.mode],
@@ -68,6 +89,10 @@ impl Index {
         )
     }
     fn create(&self, name: &str) -> String {
+        if self.regular() {
+            return format!("CREATE TABLE IF NOT EXISTS {name} (
+                aid INTEGER PRIMARY KEY,nickname TEXT NOT NULL,nickname_lower TEXT NOT NULL,synced_at INTEGER NOT NULL);");
+        }
         format!("CREATE TABLE IF NOT EXISTS {name} (
        mode TEXT NOT NULL CHECK(mode='{mode}'), aid INTEGER NOT NULL,nickname TEXT NOT NULL,nickname_lower TEXT NOT NULL,
        synced_at INTEGER NOT NULL, PRIMARY KEY(mode,aid));",mode=self.mode)
@@ -108,6 +133,7 @@ struct Counts {
     source: usize,
     valid: usize,
     skipped: usize,
+    bytes: u64,
 }
 impl<'de> Visitor<'de> for ReadRows<'_, '_> {
     type Value = Counts;
@@ -119,6 +145,7 @@ impl<'de> Visitor<'de> for ReadRows<'_, '_> {
             source: 0,
             valid: 0,
             skipped: 0,
+            bytes: 0,
         };
         while let Some((raw, name)) = map.next_entry::<String, String>()? {
             counts.source += 1;
@@ -139,27 +166,158 @@ impl<'de> Visitor<'de> for ReadRows<'_, '_> {
                 continue;
             };
             if let Some(insert) = self.insert.as_deref_mut() {
-                insert
-                    .execute(params![
-                        self.mode,
-                        aid as i64,
-                        name,
-                        name.to_ascii_lowercase(),
-                        self.synced_at
-                    ])
-                    .map_err(M::Error::custom)?;
+                let lower = name.to_ascii_lowercase();
+                if self.mode == "regular" {
+                    insert.execute(params![aid as i64, name, lower, self.synced_at])
+                } else {
+                    insert.execute(params![self.mode, aid as i64, name, lower, self.synced_at])
+                }
+                .map_err(M::Error::custom)?;
             }
             counts.valid += 1;
         }
         Ok(counts)
     }
 }
-fn parse(bytes: &[u8], reader: ReadRows<'_, '_>) -> Result<Counts> {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let result = de.deserialize_map(reader)?;
-    de.end()?;
-    Ok(result)
+enum Input {
+    Memory(Vec<u8>),
+    Disk { spool: Spool, gzip: bool },
+}
+
+struct Spool {
+    file: Option<File>,
+    path: PathBuf,
+}
+impl Spool {
+    fn create(db: &Path) -> io::Result<Self> {
+        let directory = env::var_os("SQLITE_TMPDIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| db.parent().filter(|p| p.is_dir()).map(PathBuf::from))
+            .unwrap_or_else(env::temp_dir);
+        let id = (std::process::id(), crate::now_ms());
+        for attempt in 0..10 {
+            let path = directory.join(format!(".tarkov-nickname-{}-{}-{attempt}.part", id.0, id.1));
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(file) => {
+                    // Linux can unlink an open file, ensuring a hard-killed
+                    // worker doesn't leave a large spool on the data volume.
+                    #[cfg(unix)]
+                    fs::remove_file(&path)?;
+                    return Ok(Self {
+                        file: Some(file),
+                        path,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "nickname spool name unavailable",
+        ))
+    }
+}
+impl Drop for Spool {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+struct Limit<R> {
+    reader: R,
+    count: u64,
+    token: usize,
+    in_string: bool,
+    escaped: bool,
+}
+impl<R: Read> Read for Limit<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let allowed = (REGULAR_MAX_BYTES + 1 - self.count).min(buf.len() as u64) as usize;
+        let size = self.reader.read(&mut buf[..allowed])?;
+        self.count += size as u64;
+        if self.count > REGULAR_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decoded Regular index exceeds 512 MiB",
+            ));
+        }
+        // serde needs one token at a time; even a malformed giant nickname
+        // must not grow an unbounded allocation while parsing the spool.
+        for &byte in &buf[..size] {
+            if self.in_string {
+                self.token += 1;
+                if self.token > 16 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Regular index string exceeds 16 KiB",
+                    ));
+                }
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+            } else if byte == b'"' {
+                self.token = 0;
+                self.in_string = true;
+            }
+        }
+        Ok(size)
+    }
+}
+fn parse(input: &Input, reader: ReadRows<'_, '_>) -> Result<Counts> {
+    match input {
+        Input::Memory(bytes) => {
+            let original_size = bytes.len() as u64;
+            let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+            let mut de = serde_json::Deserializer::from_slice(bytes);
+            let mut result = de.deserialize_map(reader)?;
+            de.end()?;
+            result.bytes = original_size;
+            Ok(result)
+        }
+        Input::Disk { spool, gzip } => {
+            let mut file = spool
+                .file
+                .as_ref()
+                .expect("spool survives publication")
+                .try_clone()?;
+            file.rewind()?;
+            let decoded: Box<dyn Read> = if *gzip {
+                Box::new(MultiGzDecoder::new(file))
+            } else {
+                Box::new(file)
+            };
+            let mut limit = Limit {
+                reader: decoded,
+                count: 0,
+                token: 0,
+                in_string: false,
+                escaped: false,
+            };
+            let mut buffered = BufReader::with_capacity(64 * 1024, &mut limit);
+            use std::io::BufRead;
+            if buffered.fill_buf()?.starts_with(&[0xef, 0xbb, 0xbf]) {
+                buffered.consume(3);
+            }
+            let mut de = serde_json::Deserializer::from_reader(buffered);
+            let mut result = de.deserialize_map(reader)?;
+            de.end()?;
+            result.bytes = limit.count;
+            Ok(result)
+        }
+    }
 }
 fn verify(old: usize, new: usize) -> Result<()> {
     if new == 0 {
@@ -183,7 +341,7 @@ struct Publication<'a> {
     source: &'a Url,
     etag: Option<&'a str>,
     last_modified: Option<&'a str>,
-    bytes: &'a [u8],
+    input: &'a Input,
     synced_at: i64,
     start: Instant,
 }
@@ -193,7 +351,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
     let mode = idx.mode;
     if dry {
         let counts = parse(
-            job.bytes,
+            job.input,
             ReadRows {
                 start: job.start,
                 synced_at: job.synced_at,
@@ -221,12 +379,18 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
     ))?;
     let old = idx.count(&tx, table)?;
     let counts = {
-        let mut stmt = tx.prepare(&format!(
-            "INSERT OR REPLACE INTO {staging}(mode,aid,nickname,nickname_lower,synced_at)
-          VALUES (?1,?2,?3,?4,?5)"
-        ))?;
+        let sql = if idx.regular() {
+            format!(
+                "INSERT OR REPLACE INTO {staging}(aid,nickname,nickname_lower,synced_at) VALUES (?1,?2,?3,?4)"
+            )
+        } else {
+            format!(
+                "INSERT OR REPLACE INTO {staging}(mode,aid,nickname,nickname_lower,synced_at) VALUES (?1,?2,?3,?4,?5)"
+            )
+        };
+        let mut stmt = tx.prepare(&sql)?;
         parse(
-            job.bytes,
+            job.input,
             ReadRows {
                 start: job.start,
                 synced_at: job.synced_at,
@@ -237,23 +401,35 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
     };
     let inserted = idx.count(&tx, staging)?;
     verify(old, inserted)?;
-    if idx.exists(&tx, "mode_players")? {
+    if idx.regular() {
+        if idx.exists(&tx, "players")? {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {staging}(aid,nickname,nickname_lower,synced_at)
+                SELECT i.aid,i.nickname,i.nickname_lower,i.synced_at FROM {table} i
+                WHERE EXISTS(SELECT 1 FROM players p WHERE p.aid=i.aid)"
+                ),
+                [],
+            )?;
+        }
+    } else if idx.exists(&tx, "mode_players")? {
         tx.execute(&format!("INSERT OR IGNORE INTO {staging}(mode,aid,nickname,nickname_lower,synced_at)
           SELECT i.mode,i.aid,i.nickname,i.nickname_lower,i.synced_at
           FROM {table} i WHERE i.mode=?1 AND EXISTS(SELECT 1 FROM mode_players p WHERE p.mode=i.mode AND p.aid=i.aid)"),[mode])?;
     }
+    let columns = idx.index_columns();
     if old != 0 {
         tx.execute_batch(&format!(
             "DROP TABLE IF EXISTS {previous}; ALTER TABLE {table} RENAME TO {previous};
            DROP INDEX IF EXISTS idx_{table}_nickname_lower;
-           CREATE INDEX idx_{previous}_nickname_lower ON {previous}(mode,nickname_lower,aid);"
+           CREATE INDEX idx_{previous}_nickname_lower ON {previous}({columns});"
         ))?;
     } else {
         tx.execute_batch(&format!("DROP TABLE {table};"))?;
     }
     tx.execute_batch(&format!(
         "ALTER TABLE {staging} RENAME TO {table};
-       CREATE INDEX idx_{table}_nickname_lower ON {table}(mode,nickname_lower,aid);"
+       CREATE INDEX idx_{table}_nickname_lower ON {table}({columns});"
     ))?;
     for (key, value) in [
         ("synced_at", job.synced_at.to_string()),
@@ -261,7 +437,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
         ("row_count", idx.count(&tx, table)?.to_string()),
         ("source_rows", counts.source.to_string()),
         ("skipped", counts.skipped.to_string()),
-        ("bytes", job.bytes.len().to_string()),
+        ("bytes", counts.bytes.to_string()),
         ("duration_ms", job.start.elapsed().as_millis().to_string()),
         ("last_poll_at", crate::now_ms().to_string()),
         ("last_status", "updated".to_owned()),
@@ -275,16 +451,17 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
     Ok(summary(&job, counts, inserted, false))
 }
 fn summary(job: &Publication<'_>, counts: Counts, inserted: usize, dry: bool) -> Value {
-    json!({"sourceRows":counts.source,"inserted":inserted,"skipped":counts.skipped,"bytes":job.bytes.len(),
+    json!({"sourceRows":counts.source,"inserted":inserted,"skipped":counts.skipped,"bytes":counts.bytes,
      "unchanged":false,"dryRun":dry,"url":job.source.as_str(),"durationMs":job.start.elapsed().as_millis()})
 }
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
     let Some(mode) = args.first() else {
-        return Err("usage: sync-nickname-index pve|arena [--force] [--dry-run]".into());
+        return Err("usage: sync-nickname-index regular|pve|arena [--force] [--dry-run]".into());
     };
     let mode = match mode.as_str() {
+        "regular" => "regular",
         "pve" => "pve",
         "arena" => "arena",
         _ => return Err("invalid nickname index mode".into()),
@@ -301,16 +478,16 @@ pub async fn run(args: &[String]) -> Result<Value> {
         .filter(|p| !p.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/data/players.db".into());
-    let key = if mode == "pve" {
-        "PVE_PLAYER_INDEX_URL"
-    } else {
-        "ARENA_PLAYER_INDEX_URL"
+    let (key, upstream) = match mode {
+        "regular" => ("PLAYER_INDEX_URL", "profile"),
+        "pve" => ("PVE_PLAYER_INDEX_URL", "pve"),
+        _ => ("ARENA_PLAYER_INDEX_URL", "arena"),
     };
     let url = Url::parse(
         &env::var(key)
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("https://players.tarkov.dev/{mode}/index.json")),
+            .unwrap_or_else(|| format!("https://players.tarkov.dev/{upstream}/index.json")),
     )?;
     if !validate_origin(&url) {
         return Err("expected HTTPS nickname source (or local HTTP fixture)".into());
@@ -390,24 +567,43 @@ pub async fn run(args: &[String]) -> Result<Value> {
     if !matches!(wire_encoding, "identity" | "gzip") {
         return Err("unsupported index content encoding".into());
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
-            return Err("index download exceeds 128 MiB".into());
+    let input = if idx.regular() {
+        let mut spool = Spool::create(&path)?;
+        let file = spool.file.as_mut().expect("open regular index spool");
+        let mut size = 0u64;
+        while let Some(chunk) = response.chunk().await? {
+            size = size.saturating_add(chunk.len() as u64);
+            if size > REGULAR_MAX_BYTES {
+                return Err("Regular index download exceeds 512 MiB".into());
+            }
+            deadline(start)?;
+            file.write_all(&chunk)?;
         }
-        deadline(start)?;
-        bytes.extend_from_slice(&chunk);
-    }
-    if wire_encoding == "gzip" {
-        let mut decoded = Vec::new();
-        MultiGzDecoder::new(bytes.as_slice())
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut decoded)?;
-        if decoded.len() > MAX_BYTES {
-            return Err("decoded index exceeds 128 MiB".into());
+        Input::Disk {
+            spool,
+            gzip: wire_encoding == "gzip",
         }
-        bytes = decoded;
-    }
+    } else {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+                return Err("index download exceeds 128 MiB".into());
+            }
+            deadline(start)?;
+            bytes.extend_from_slice(&chunk);
+        }
+        if wire_encoding == "gzip" {
+            let mut decoded = Vec::new();
+            MultiGzDecoder::new(bytes.as_slice())
+                .take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut decoded)?;
+            if decoded.len() > MAX_BYTES {
+                return Err("decoded index exceeds 128 MiB".into());
+            }
+            bytes = decoded;
+        }
+        Input::Memory(bytes)
+    };
     // The network is finished before opening a write transaction. A parse,
     // truncation, SQLite or deadline error rolls staging/rotation back together.
     let value = |key| {
@@ -423,7 +619,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
             source: &url,
             etag: value(header::ETAG),
             last_modified: value(header::LAST_MODIFIED),
-            bytes: &bytes,
+            input: &input,
             synced_at: crate::now_ms(),
             start,
         },
