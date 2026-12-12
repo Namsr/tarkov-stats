@@ -6,6 +6,7 @@ mod cache;
 mod compute;
 mod config;
 mod home_coverage;
+mod home_coverage_sampler;
 mod http;
 mod persistent;
 mod progression;
@@ -40,6 +41,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
+        std::process::exit(home_coverage_sampler::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
