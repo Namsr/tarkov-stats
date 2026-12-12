@@ -21,7 +21,7 @@ async function read(job: IndexJob | BatchJob) {
   try {
     return await worker.compute(job);
   } catch {
-    // Next retains cold schema initialization, legacy and unavailable replies.
+    // The route treats null from a selected native index as unavailable.
     return null;
   }
 }
