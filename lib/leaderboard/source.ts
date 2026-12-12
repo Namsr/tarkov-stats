@@ -122,6 +122,13 @@ function arenaRows(db: any, config: LeaderboardScopeConfig, aid?: number): Itera
   const snapshots = arenaSnapshots(db, config);
   const { mode, overall } = snapshots;
   const best = cols.has("best_arp") ? overall.field("best_arp") : "NULL";
+  const raw = overall.field("raw_json");
+  // Stored numeric BestArp needs no legacy JSON. Leave unusual SQLite values
+  // to the existing JS conversion so invalid data still gets its old fallback.
+  const legacyBest = cols.has("best_arp")
+    ? `CASE WHEN typeof(${best}) IN ('integer','real') AND ${best}>=0
+        AND ${best}<=${Number.MAX_VALUE} THEN NULL ELSE ${raw} END`
+    : raw;
   const current = cols.has("current_arp") ? overall.field("current_arp") : "NULL";
   const gameplayColumn = ["gameplay_activity_at", "last_played_at"].find((name) => cols.has(name));
   const gameplay = gameplayColumn ? mode.field(gameplayColumn) : "NULL";
@@ -131,7 +138,7 @@ function arenaRows(db: any, config: LeaderboardScopeConfig, aid?: number): Itera
       ${mode.field("upstream_version")} upstream_version,${mode.field("parser_version")} parser_version,
       ${mode.field("fetched_at")} fetched_at,${gameplay} gameplay_activity_at,
       ${mode.field("games_count")} games_count,${mode.field("kills")} kills,${mode.field("deaths")} deaths,
-      ${overall.field("hours")} hours,${best} best_arp,${overall.field("raw_json")} best_arp_raw,${current} current_arp,
+      ${overall.field("hours")} hours,${best} best_arp,${legacyBest} best_arp_raw,${current} current_arp,
       COALESCE(${sourceRevision},0) source_revision
     ${snapshots.from}
     LEFT JOIN mode_players p ON p.mode='arena' AND p.aid=mode_stats.aid
