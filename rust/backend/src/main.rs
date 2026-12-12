@@ -15,6 +15,7 @@ pub mod reference;
 mod seasonal_population;
 mod showcase;
 mod showcase_admin;
+mod site_support_admin;
 mod storage;
 mod ui;
 

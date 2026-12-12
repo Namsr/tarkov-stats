@@ -348,7 +348,7 @@ fn normalized_origin(raw: &str) -> Option<Origin> {
         && url.fragment().is_none())
     .then(|| url.origin())
 }
-fn allowed_origin(headers: &HeaderMap, configured: Option<&Origin>) -> bool {
+pub(crate) fn allowed_origin(headers: &HeaderMap, configured: Option<&Origin>) -> bool {
     let origin = headers
         .get("origin")
         .and_then(|value| value.to_str().ok())
@@ -363,7 +363,7 @@ fn allowed_origin(headers: &HeaderMap, configured: Option<&Origin>) -> bool {
     matches!(&origin, Origin::Tuple(scheme,host,443)
         if scheme=="https" && matches!(host.to_string().as_str(),"tarkovstats.online"|"tarkovstats.ru"))
 }
-fn private(status: StatusCode, data: Value) -> Response {
+pub(crate) fn private(status: StatusCode, data: Value) -> Response {
     let mut res = admin_access::respond(status, data);
     res.headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
@@ -495,12 +495,15 @@ async fn options() -> Response {
     );
     res
 }
-pub(crate) fn router() -> Router {
-    let origin = env::var("PUBLIC_BASE_URL").ok().and_then(|v| {
+pub(crate) fn configured_origin() -> Option<Origin> {
+    env::var("PUBLIC_BASE_URL").ok().and_then(|v| {
         Url::parse(&v)
             .ok()
             .and_then(|url| normalized_origin(&url.origin().ascii_serialization()))
-    });
+    })
+}
+pub(crate) fn router() -> Router {
+    let origin = configured_origin();
     let path = env::var_os("ADMIN_ANALYTICS_SQLITE_PATH")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -520,4 +523,5 @@ pub(crate) fn router() -> Router {
             origin,
             pending: Arc::new(Semaphore::new(4)),
         }))
+        .merge(crate::site_support_admin::router())
 }
