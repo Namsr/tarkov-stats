@@ -654,7 +654,6 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
             }
-            "stored_pvp_snapshot" => persistent_snapshot::stored_pvp(databases, &job.args),
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
                 let Ok(db) = databases.players() else {
@@ -675,6 +674,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "seasonal_achievement_baseline" => {
                 seasonal_achievement_baseline::read(databases.progression_raw()?, &job.args)
             }
+            "stored_pvp_snapshot_v2" => persistent_snapshot::stored_pvp(databases, &job.args),
             "persistent_snapshot" => {
                 let Some(input) = persistent_snapshot::read(databases, job)? else {
                     return Ok(Value::Null);

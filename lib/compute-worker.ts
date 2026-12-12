@@ -15,6 +15,8 @@ export type ComputeWorkerOptions<Args extends unknown[] = unknown[], Result = un
   retryOnNode?: (args: Args, result: Result) => boolean;
   timeoutMs?: number;
   maxPending?: number;
+  /** Override only for workers carrying full snapshots, not cohort replies. */
+  maxNativeReplyBytes?: number;
   /** Optional end-to-end budget, including time waiting in the FIFO. */
   totalTimeoutMs?: number;
   maxOldSpaceMb?: number;
@@ -200,18 +202,22 @@ export class ComputeWorker<Args extends unknown[], Result> {
         }
         if (native) {
           let buffer = "";
+          let bufferedBytes = 0;
           child.stdout!.setEncoding("utf8");
           child.stdout!.on("data", (chunk: string) => {
             if (this.child !== child) return;
-            buffer += chunk;
-            if (Buffer.byteLength(buffer) > 128 * 1024) {
+            bufferedBytes += Buffer.byteLength(chunk);
+            if (bufferedBytes > (this.options.maxNativeReplyBytes ?? 128 * 1024)) {
               this.fail(this.unavailable(`${this.options.name} reply is too large`, "protocol_error"));
               return;
             }
+            buffer += chunk;
+            if (!chunk.includes("\n")) return;
             let newline: number;
             while ((newline = buffer.indexOf("\n")) !== -1) {
               const line = buffer.slice(0, newline);
               buffer = buffer.slice(newline + 1);
+              bufferedBytes = Buffer.byteLength(buffer);
               try { this.receive(child, JSON.parse(line)); }
               catch {
                 this.fail(this.unavailable(`${this.options.name} sent an invalid reply`, "protocol_error"));

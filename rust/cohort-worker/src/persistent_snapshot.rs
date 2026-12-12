@@ -36,49 +36,50 @@ pub(super) fn stored_pvp(databases: &mut Databases, args: &[Value]) -> Result<Va
         .filter(|aid| (1..=9_007_199_254_740_991).contains(aid))
         .ok_or("Invalid account ID")?;
     let db = databases.progression_raw()?;
-    // The Rust reader needs the stable identity index and only attempts the
-    // newest record. Next handles old schemas and recovering past corrupt rows.
-    let row = db
-        .query_row(
+    // A real miss is the only null response. Keep recovery bounded and do
+    // not let invalid history or resource limits trigger a new upstream read.
+    let mut statement = db
+        .prepare_cached(
             "SELECT id, upstream_updated_at, captured_at, series_id,
-          CASE WHEN length(CAST(stats_json AS BLOB)) <= 524288 THEN stats_json END,
-          CASE WHEN length(CAST(achievements AS BLOB)) <= 65536 THEN achievements END
+          CASE WHEN length(CAST(stats_json AS BLOB)) <= 12582912 THEN stats_json END,
+          CASE WHEN length(CAST(achievements AS BLOB)) <= 262144 THEN achievements END
          FROM progression_snapshots INDEXED BY idx_progression_snapshots_identity_time
          WHERE mode='regular' AND cycle_id='persistent' AND aid=?1
-         ORDER BY profile_updated_at DESC LIMIT 1",
-            params![aid],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            },
+         ORDER BY profile_updated_at DESC LIMIT 8",
         )
-        .optional()
         .map_err(|error| error.to_string())?;
-    let Some((id, upstream, captured, series, Some(raw), Some(achievements))) = row else {
-        return Ok(Value::Null);
-    };
-    let Some(stats) = stats_json::decode(&raw).filter(valid_counters) else {
-        return Ok(Value::Null);
-    };
-    let Ok(achievement_ids) = serde_json::from_str::<Vec<String>>(&achievements) else {
-        return Ok(Value::Null);
-    };
-    let result = json!({"id": id, "mode": "regular", "aid": aid, "upstreamUpdatedAt": upstream,
-        "capturedAt": captured, "seriesId": series, "stats": stats, "achievementIds": achievement_ids});
-    // Leave room under the existing IPC frame cap; oversized reads fall back.
-    Ok(
-        if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 96 * 1024) {
-            result
-        } else {
-            Value::Null
-        },
-    )
+    let mut rows = statement
+        .query(params![aid])
+        .map_err(|error| error.to_string())?;
+    let mut found = false;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        found = true;
+        let number = |n: usize| row.get::<_, i64>(n).map_err(|error| error.to_string());
+        let text = |n: usize| {
+            row.get_ref(n)
+                .ok()
+                .and_then(|v| v.as_str().ok())
+                .ok_or("Stored PvP field missing or too large")
+        };
+        let Some(stats) = stats_json::decode(text(4)?).filter(valid_counters) else {
+            continue;
+        };
+        let Ok(achievement_ids) = serde_json::from_str::<Vec<String>>(text(5)?) else {
+            continue;
+        };
+        let result = json!({"id":number(0)?, "mode":"regular", "aid":aid,
+            "upstreamUpdatedAt":number(1)?, "capturedAt":number(2)?, "seriesId":number(3)?,
+            "stats":stats, "achievementIds":achievement_ids});
+        if !serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 9 * 1024 * 1024) {
+            return Err("Stored PvP snapshot exceeds the reply limit".into());
+        }
+        return Ok(result);
+    }
+    if found {
+        Err("No valid recent PvP snapshot".into())
+    } else {
+        Ok(Value::Null)
+    }
 }
 
 pub(super) fn read(databases: &mut Databases, job: &Job) -> Result<Option<Input>, String> {

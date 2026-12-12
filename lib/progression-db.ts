@@ -171,8 +171,9 @@ function progressionDatabasePath(): string {
 
 /** Optional first-render data from an already initialized database. */
 export async function readLatestRegularSnapshot(aid: number): Promise<ProgressionSnapshot | null> {
-  const native = await readNativeStoredPvpSnapshot(aid);
-  if (native) return native;
+  if (process.env.STORED_PVP_PROFILE_BACKEND === "rust") {
+    return readNativeStoredPvpSnapshot(aid).catch(() => null);
+  }
   let db: DatabaseSync | undefined;
   try {
     const { DatabaseSync } = await import("node:sqlite");
