@@ -142,6 +142,13 @@ initialize the player schema or retry via Node. With no cached answer, missing
 storage or worker returns 503; existing stale public data is marked and retried.
 The current web container still uses the shared process supervisor.
 
+`PLAYER_RISK_API_UPSTREAM=web:3001` sends all `/api/player/risk` polls to
+Axum, without a Next fallback. This only reads existing risk results; keep
+the schema, risk writers and initial profile path operational. The selector
+defaults to Next (`web:3000`). Change web/Caddy together after checking that
+both images support `org.tarkovstats.rust-player-risk-api=v1` and verifying
+poll freshness, error rates and latency across all modes under mixed load.
+
 `ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
 (`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
 other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch

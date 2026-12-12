@@ -227,6 +227,13 @@
 	reverse_proxy @baseline {$BASELINE_API_UPSTREAM:web:3000} {
 		import web_upstream 32
 	}
+	@playerRisk {
+		path /api/player/risk /api/player/risk/
+		expression `'{$PLAYER_RISK_API_UPSTREAM:web:3000}' != 'web:3000'`
+	}
+	reverse_proxy @playerRisk {$PLAYER_RISK_API_UPSTREAM:web:3000} {
+		import web_upstream 32
+	}
 	@arenaCohort {
 		path /api/average/cohort /api/average/cohort/
 		expression `'{$ARENA_COHORT_API_UPSTREAM:web:3000}' != 'web:3000' && {average_first_mode}.matches('^(a|%61)(r|%72)(e|%65)(n|%6[eE])(a|%61)$')`
@@ -379,6 +386,20 @@
 			}
 			handle @retryBaseline {
 				reverse_proxy {$BASELINE_API_UPSTREAM:web:3000} {
+					import web_upstream 32
+					lb_try_duration 4s
+					lb_try_interval 100ms
+					lb_retry_match {
+						expression false
+					}
+				}
+			}
+			@retryPlayerRisk {
+				path /api/player/risk /api/player/risk/
+				expression `'{$PLAYER_RISK_API_UPSTREAM:web:3000}' != 'web:3000'`
+			}
+			handle @retryPlayerRisk {
+				reverse_proxy {$PLAYER_RISK_API_UPSTREAM:web:3000} {
 					import web_upstream 32
 					lb_try_duration 4s
 					lb_try_interval 100ms
