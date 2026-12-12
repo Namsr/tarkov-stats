@@ -194,3 +194,92 @@ test("the auth routes single-source the directive and never redirect bare", asyn
     assert.doesNotMatch(source, /NextResponse\.redirect\((?:home|authUrl)\);/);
   }
 });
+test("Rust OAuth entry matches Node and hands a valid state cookie to the existing callback", async () => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const runtime = await startRustBackend({
+    NODE_ENV: "production", PUBLIC_BASE_URL: "https://example.test/",
+    GOOGLE_CLIENT_ID: "test-client-id",
+  });
+  const request = (path, init = {}) => fetch(runtime.base + path, { ...init, redirect: "manual" });
+  try {
+    const rust = await request("/api/auth/google", { headers: {
+      "x-forwarded-host": "unused.example", "x-forwarded-proto": "http",
+    } });
+    const old = await startGoogleLogin(new NextRequest("http://local/api/auth/google"));
+    assert.equal(rust.status, old.status);
+    assert.equal(rust.headers.get("cache-control"), "no-store");
+    const google = new URL(rust.headers.get("location"));
+    const oldGoogle = new URL(old.headers.get("location"));
+    const state = google.searchParams.get("state");
+    assert.match(state, /^[a-f0-9]{8}(?:-[a-f0-9]{4})-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    google.searchParams.delete("state");
+    oldGoogle.searchParams.delete("state");
+    assert.equal(google.toString(), oldGoogle.toString());
+    assert.equal(google.searchParams.get("redirect_uri"), "https://example.test/api/auth/google/callback");
+    const cookie = rust.headers.get("set-cookie");
+    assert.equal(cookie.split(";")[0], "oauth_state=" + state);
+    for (const flag of ["Path=/", "Max-Age=600", "Secure", "HttpOnly", "SameSite=lax"]) {
+      assert.ok(cookie.split("; ").includes(flag), "missing " + flag);
+    }
+    const again = await request("/api/auth/google");
+    const nextState = new URL(again.headers.get("location")).searchParams.get("state");
+    assert.notEqual(state, nextState);
+    const callback = callbackUrl + "?code=fixture&state=" + state;
+    const fetchImpl = globalThis.fetch;
+    try {
+      globalThis.fetch = async (target) => {
+        assert.equal(String(target), "https://oauth2.googleapis.com/token");
+        return new Response(null, { status: 503 });
+      };
+      // The mocked 503 is reached only if the cookie/state pair passes the live
+      // Next callback admission. It must not be handled as invalid_state.
+      const result = await finishGoogleLogin(new NextRequest(callback, {
+        headers: { cookie: cookie.split(";")[0] },
+      }));
+      assert.equal(new URL(result.headers.get("location")).searchParams.get("auth_error"), "login_failed");
+    } finally { globalThis.fetch = fetchImpl; }
+
+    const rustLogout = await request("/api/auth/logout", { method: "POST" });
+    const nextLogout = await logout();
+    assert.equal(rustLogout.status, nextLogout.status);
+    assert.deepEqual(await rustLogout.json(), await nextLogout.json());
+    assert.equal(rustLogout.headers.get("set-cookie"), nextLogout.headers.get("set-cookie"));
+    assert.equal(rustLogout.headers.get("cache-control"), "no-store");
+    const unsupported = await request("/api/auth/logout", { method: "GET" });
+    assert.equal(unsupported.status, 405);
+    assert.equal(unsupported.headers.get("set-cookie"), null);
+    const options = await request("/api/auth/logout", { method: "OPTIONS" });
+    assert.equal(options.headers.get("allow"), "OPTIONS, POST");
+    const slash = await request("/api/auth/google/?query=one");
+    assert.equal(slash.status, 308);
+    assert.equal(slash.headers.get("location"), "/api/auth/google?query=one");
+  } finally { await runtime.stop(); }
+
+  const unconfigured = await startRustBackend({ NODE_ENV: "production", PUBLIC_BASE_URL: "https://example.test", GOOGLE_CLIENT_ID: "" });
+  try {
+    const res = await fetch(unconfigured.base + "/api/auth/google", { redirect: "manual" });
+    assert.equal(res.status, 307);
+    assert.equal(res.headers.get("location"), "https://example.test/?auth_error=not_configured");
+    assert.equal(res.headers.get("set-cookie"), null);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+  } finally { await unconfigured.stop(); }
+
+  const noOrigin = await startRustBackend({ NODE_ENV: "production", PUBLIC_BASE_URL: "", GOOGLE_CLIENT_ID: "test-client-id" });
+  try {
+    const res = await fetch(noOrigin.base + "/api/auth/google", { redirect: "manual",
+      headers: { "x-forwarded-host": "external.example", "x-forwarded-proto": "https" } });
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("location"), null);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("set-cookie"), null);
+  } finally { await noOrigin.stop(); }
+
+  const local = await startRustBackend({ NODE_ENV: "development", PUBLIC_BASE_URL: "", GOOGLE_CLIENT_ID: "test-client-id" });
+  try {
+    const res = await fetch(local.base + "/api/auth/google", { redirect: "manual" });
+    assert.equal(res.status, 307);
+    assert.equal(new URL(res.headers.get("location")).searchParams.get("redirect_uri"),
+      local.base + "/api/auth/google/callback");
+    assert.ok(!res.headers.get("set-cookie").split("; ").includes("Secure"));
+  } finally { await local.stop(); }
+});

@@ -346,6 +346,8 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/achievements/"
             | "/population/arena/"
             | "/average/arena/"
+            | "/api/auth/google/"
+            | "/api/auth/logout/"
     );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.
