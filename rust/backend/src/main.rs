@@ -182,7 +182,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .fallback(http::method_not_allowed),
             )
             .route("/api/average/achievements/", any(http::trailing))
-            .with_state(achievements),
+            .with_state(achievements)
+            .merge(axis_standings::router()?),
     );
     let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
         app.merge(arena_cohort::router(state))
@@ -245,6 +246,7 @@ fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
         _ => Err(format!("{name} must be web:3000 or web:3001").into()),
     }
 }
+mod axis_standings;
 mod axis_standings_sync;
 
 async fn shutdown_signal() {

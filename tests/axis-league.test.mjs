@@ -1246,3 +1246,99 @@ test("Rust AXIS standings CLI publishes exactly the Node player DTO and protects
     rmSync(directory,{recursive:true,force:true});
   }
 });
+
+test("Rust AXIS standings GET matches saved previews, refreshes natively and does not wait on a stale refresh", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { startRustBackend, waitForCondition } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(),"rust-axis-http-"));
+  const path = join(directory,"axis.db");
+  const coldPath = join(directory,"axis-cold.db");
+  const db = new DatabaseSync(path);
+  const old = createAxisLeagueStore(db);
+  const coldDb = new DatabaseSync(coldPath);
+  createAxisLeagueStore(coldDb);
+  const now = Date.now();
+  const first = row("1","Before");
+  const second = row("2","Other");
+  const saved = parseAxisPage(page([first,second])).players;
+  old.publish(saved,now-11*60_000);
+  old.setProfile("1",{aid:42,mode:"arena"});
+  const games = Array.from({length:8},(_,i) => ({
+    number:i+1,time:AXIS_CURRENT_SEASON_START+100*(i+1),queueId:AXIS_CHANNEL_ID,queue:"AXIS",maps:[],
+    winner:i===7 ? -2 : i%2,teams:[{name:null,players:[{id:"1",name:"Before",profile:null}]},
+      {name:null,players:[{id:"2",name:"Other",profile:null}]}],
+  }));
+  old.publishArchive({ page:1,pages:1,total:8,matches:games },now-30_000);
+  for(const match of games){
+    old.setMatchStats(match.number,[{discordId:"1",kda:{kills:3,deaths:1,assists:1},expected:null}]);
+  }
+  let waiting;
+  let hold=true;
+  const server=createServer((_req,res)=>{
+    const send=()=>{
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify(page([row("1","After"),second])));
+    };
+    if(hold) waiting=send;
+    else send();
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const fixture="http://127.0.0.1:"+server.address().port+"/standings";
+  const env=(p)=>({ADMIN_ANALYTICS_SQLITE_PATH:p,RUST_AXIS_STANDINGS_TEST_URL:fixture});
+  let runtime, cold;
+  try {
+    runtime=await startRustBackend(env(path));
+    const endpoint=runtime.base+"/api/axis-league";
+    const oldBody=old.read(now);
+    const response=await fetch(endpoint);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("cache-control"),"no-store");
+    const content=await response.json();
+    assert.deepEqual(content,oldBody);
+    assert.equal(content.stale,true);
+    assert.equal(content.currentSeason.games,8);
+    assert.equal(content.players[0].profile.aid,42);
+    assert.equal(content.players[0].recentMatches.length,6);
+    assert.equal(content.players[0].recentMatches.at(-1).won,null);
+    assert.equal(content.averageKda,4);
+    await waitForCondition(()=>Boolean(waiting),"native refresh requested");
+    assert.equal(old.read().players[0].name,"Before","stale response must finish before the upstream sends any bytes");
+    hold=false;
+    waiting();
+    await waitForCondition(()=>old.read().players[0].name==="After","native refresh published");
+    const fresh=await (await fetch(endpoint)).json();
+    assert.deepEqual(fresh,old.read());
+    assert.equal(fresh.stale,false);
+    const parallel=await Promise.all(Array.from({length:8},()=>fetch(endpoint)));
+    assert.ok(parallel.every(({status})=>status===200));
+    assert.ok((await Promise.all(parallel.map(res=>res.json()))).every(body=>body.players[0].name==="After"));
+
+    // Updating recorded K/D/A through the existing writer increments the
+    // preview revision. A cached Rust preview must see the edit immediately.
+    old.setMatchStats(8,[{discordId:"1",kda:{kills:11,deaths:0,assists:1},expected:{kills:3,deaths:1,assists:1}}]);
+    assert.deepEqual(await (await fetch(endpoint)).json(),old.read());
+    assert.equal((await (await fetch(endpoint)).json()).players[0].recentMatches.at(-1).kills,11);
+    const trailing=await fetch(endpoint+"/?x=1",{redirect:"manual"});
+    assert.equal(trailing.status,308);
+    assert.equal(trailing.headers.get("location"),"/api/axis-league?x=1");
+
+    cold=await startRustBackend(env(coldPath));
+    const firstEver=await fetch(cold.base+"/api/axis-league");
+    assert.equal(firstEver.status,200);
+    const published=await firstEver.json();
+    assert.equal(published.available,true);
+    assert.equal(published.players[0].name,"After");
+    assert.deepEqual(published,createAxisLeagueStore(coldDb).read());
+  } finally {
+    await cold?.stop();
+    await runtime?.stop();
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    coldDb.close();
+    db.close();
+    rmSync(directory,{recursive:true,force:true});
+  }
+});

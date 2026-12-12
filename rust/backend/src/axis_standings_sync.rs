@@ -10,8 +10,8 @@ use std::{
 use url::Url;
 
 const SERVER: &str = "1343726035136413716";
-const CHANNEL: &str = "1343726040421367842";
-const REFRESH_MS: i64 = 5 * 60_000;
+pub(crate) const CHANNEL: &str = "1343726040421367842";
+pub(crate) const REFRESH_MS: i64 = 5 * 60_000;
 const PAGE_LIMIT: u64 = 20;
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_SIZE: &str = "500";
