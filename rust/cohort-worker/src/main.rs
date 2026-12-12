@@ -795,12 +795,16 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 arena::cohort(db, &input)
             }
+            "arena_publication" if job.args.is_empty() => arena::publication(databases.arena()?),
             "arena_population" => {
                 let input = arena::parse_average(&job.args)?;
                 let Ok(db) = databases.arena() else {
                     return Ok(Value::Null);
                 };
                 arena::average(db, &input)
+            }
+            "persistent_publication" => {
+                population::publication(databases.population(&job.mode)?, &job.mode, &job.args)
             }
             "persistent_average" => {
                 let input = population::parse_average(&job.mode, &job.args)?;
@@ -823,6 +827,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     .map_err(|error| error.to_string())?
                     .as_millis() as f64;
                 population::compute_metrics(db, &input, now)
+            }
+            "seasonal_publication" => {
+                seasonal_population::publication(databases.seasonal_population()?, &job.args)
             }
             "seasonal_average" => {
                 let input = seasonal_population::parse(&job.args, false)?;

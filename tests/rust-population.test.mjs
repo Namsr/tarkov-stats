@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -131,6 +132,56 @@ test("native persistent population and metric batches match actual TS SQLite cal
   });
   await t.test("SQL errors after readiness reject rather than returning unavailable; subsequent work still succeeds", async () => {
     fixture.db.exec("ALTER TABLE players RENAME COLUMN kd_ratio TO temporarily_missing_metric");try{await assert.rejects(worker.compute({kind:"persistent_average",mode:"regular",args:args()}));}finally{fixture.db.exec("ALTER TABLE players RENAME COLUMN temporarily_missing_metric TO kd_ratio");}await average("regular");await metrics("regular");
+  });
+  await t.test("scheduled PvP/PvE averages preserve every variant and keep a failed scope unchanged", () => {
+    fixture.clear();
+    const now = Date.now();
+    for (const mode of ["regular", "pve"]) fixture.seed(syntheticPopulationRows(120, { mode, now }), mode, now);
+    fixture.db.exec("INSERT INTO excluded_players(aid, reason, created_at) VALUES (6, 'synthetic', 1)");
+    const path = join(fixture.directory, "persistent-publications.db");
+    function run(backend) {
+      const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+        "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-average-publications.mjs"], {
+        encoding: "utf8", timeout: 60000,
+        env: { ...process.env, RUST_COHORT_BIN: binary, AVERAGE_MATERIALIZE_ONCE: "true",
+          AVERAGE_PUBLICATIONS_ENABLED: "true", AVERAGE_PUBLICATION_SQLITE_PATH: path,
+          SEASONAL_ENABLED: "false", ARENA_PUBLICATION_BACKEND: "typescript", PERSISTENT_PUBLICATION_BACKEND: backend },
+      });
+      assert.ifError(result.error);
+      return result;
+    }
+    const original = run("typescript");
+    assert.equal(original.status, 0, original.stdout + original.stderr);
+    const db = new DatabaseSync(path);
+    try {
+      const read = mode => db.prepare(`SELECT variant, payload_json, generation FROM average_publication_payloads
+        JOIN average_publication_current USING (scope,generation) WHERE scope=? ORDER BY variant`).all(mode);
+      const expire = () => db.exec("UPDATE average_publication_current SET generated_at=1 WHERE scope IN ('regular','pve')");
+      const expected = new Map(["regular", "pve"].map(mode => [mode, read(mode)]));
+      expire();
+      const updated = run("rust");
+      assert.equal(updated.status, 0, updated.stdout + updated.stderr);
+      for (const mode of expected.keys()) {
+        const before = expected.get(mode), after = read(mode);
+        assert.equal(before.length, 4);
+        assert.equal(after.length, 4);
+        assert.ok(after[0].generation > before[0].generation);
+        for (const [i, row] of after.entries()) {
+          assert.equal(row.variant, before[i].variant);
+          assert.equal(row.generation, after[0].generation);
+          assertPopulationParity({ body: JSON.parse(row.payload_json) }, { body: JSON.parse(before[i].payload_json) }, mode + row.variant);
+        }
+      }
+      const lastPvp = read("regular"), lastPve = read("pve");
+      expire();
+      db.exec(`CREATE TRIGGER reject_pve_variant BEFORE INSERT ON average_publication_payloads
+        WHEN NEW.scope='pve' AND NEW.variant='standard:median:90d' BEGIN SELECT RAISE(ABORT,'synthetic PvE publication failure'); END`);
+      const failed = run("rust");
+      assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+      assert.match(failed.stderr, /synthetic PvE publication failure/);
+      assert.deepEqual(read("pve"), lastPve);
+      assert.ok(read("regular")[0].generation > lastPvp[0].generation);
+    } finally { db.close(); }
   });
   assert.equal(POPULATION_COLUMNS.length,17);
 });

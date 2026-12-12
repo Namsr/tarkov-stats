@@ -3,7 +3,7 @@
 use super::{MAX_VECTOR_BYTES, VectorBudget, population};
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Map, Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const PORTRAIT: &str = "WITH latest AS (
  SELECT s.* FROM progression_snapshots s JOIN (
  SELECT aid,cycle_id,MAX(profile_updated_at) AS profile_updated_at FROM progression_snapshots
@@ -318,6 +318,57 @@ pub fn average(db: &mut Connection, input: &Input) -> Result<Value, String> {
     };
     let rows = scan(db, input, &mut budget)?;
     let now = input.now.unwrap_or(now_ms()?);
+    let mut values = from_rows(&rows, input, now, &[&input.statistic], &mut budget)?;
+    Ok(json!({"available": true, "result": values.pop()}))
+}
+
+pub fn publication(db: &mut Connection, args: &[Value]) -> Result<Value, String> {
+    let [cycle, now] = args else {
+        return Err("Expected Seasonal publication cycle and timestamp".into());
+    };
+    let now = now
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or("Invalid publication time")?;
+    let mut input = parse(
+        &[
+            json!({"cycleId": cycle, "dimension": "hours", "metric": "players",
+        "period": "all", "statistic": "trimmed_mean", "now": now}),
+        ],
+        false,
+    )?;
+    let mut budget = VectorBudget {
+        used: 0,
+        limit: MAX_VECTOR_BYTES,
+    };
+    let started = Instant::now();
+    let rows = scan(db, &input, &mut budget)?;
+    let portrait_ms = started.elapsed().as_millis();
+    let mut payloads = Map::new();
+    let mut periods = Vec::new();
+    for period in ["all", "90d"] {
+        input.period = period.into();
+        let start = Instant::now();
+        let stats = ["trimmed_mean", "median"];
+        let results = from_rows(&rows, &input, now, &stats, &mut budget)?;
+        for (stat, value) in stats.into_iter().zip(results) {
+            payloads.insert(format!("standard:{stat}:{period}"), value);
+        }
+        periods.push(json!({"period": period, "sharedComputeMs": start.elapsed().as_millis()}));
+    }
+    Ok(
+        json!({"payloads": payloads, "timings": {"portraitFetchMs": portrait_ms,
+        "portraitRows": rows.len(), "periods": periods, "totalMs": started.elapsed().as_millis()}}),
+    )
+}
+
+fn from_rows(
+    rows: &[Row],
+    input: &Input,
+    now: f64,
+    statistics: &[&str],
+    budget: &mut VectorBudget,
+) -> Result<Vec<Value>, String> {
     let total = rows.iter().filter(|row| in_period(row, input, now)).count();
     let axis = coordinate(input);
     let scoped = |row: &&Row| {
@@ -329,9 +380,8 @@ pub fn average(db: &mut Connection, input: &Input) -> Result<Value, String> {
             }
     };
     let n = rows.iter().filter(scoped).count();
-    let mut averages = Map::new();
+    let mut averages = vec![json!({"n": n}); statistics.len()];
     let mut counts = Map::new();
-    averages.insert("n".into(), json!(n));
     for (i, column) in population::COLUMNS.iter().enumerate() {
         let mut values = Vec::new();
         for row in rows.iter().filter(scoped) {
@@ -341,17 +391,30 @@ pub fn average(db: &mut Connection, input: &Input) -> Result<Value, String> {
             }
         }
         counts.insert((*column).into(), json!(values.len()));
-        averages.insert(
-            (*column).into(),
-            statistic(&mut values, input.statistic == "median").map_or(Value::Null, numeric),
-        );
+        // Trim before median: small untrimmed samples preserve SQL order.
+        for (name, output) in statistics.iter().zip(&mut averages) {
+            output[*column] =
+                statistic(&mut values, *name == "median").map_or(Value::Null, numeric);
+        }
         budget.release(&values);
     }
-    let (buckets, bounds) = buckets(&rows, input, now, &input.metric, &mut budget)?;
-    Ok(
-        json!({"available":true,"result":{"mode":"seasonal","cycleId":input.cycle,"period":input.period,"statistic":input.statistic,"dimension":input.dimension,"metric":input.metric,"total":total,"averages":if total==0{Value::Null}else{Value::Object(averages)},"metricCounts":counts,"buckets":buckets,"bounds":bounds}}),
-    )
+    // Publication variants share the player-count buckets. Dynamic metrics
+    // use exactly one statistic and retain their original per-bucket behavior.
+    let (buckets, bounds) = buckets(rows, input, now, &input.metric, budget)?;
+    Ok(statistics
+        .iter()
+        .zip(averages)
+        .map(|(name, values)| {
+            json!({
+                "mode": "seasonal", "cycleId": input.cycle, "period": input.period,
+                "statistic": name, "dimension": input.dimension, "metric": input.metric,
+                "total": total, "averages": if total == 0 { Value::Null } else { values },
+                "metricCounts": counts, "buckets": buckets, "bounds": bounds
+            })
+        })
+        .collect())
 }
+
 pub fn metrics(db: &mut Connection, input: &Input) -> Result<Value, String> {
     let mut budget = VectorBudget {
         used: 0,
