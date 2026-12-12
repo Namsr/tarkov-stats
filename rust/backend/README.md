@@ -144,6 +144,14 @@ It does not fetch upstream data, write the separate cross-section database
 or invalidate publication jobs. No CI, supervisor or HTTP route selects it
 automatically yet.
 
+## Local Persistent profile parser
+
+`tarkov-backend parse-persistent-profile < source.json` accepts a raw public
+profile and an optional supplied experience table as `{profile, levels}`.
+It produces the existing stored `stats` DTO and the separate PvE cutoff
+decision. The parser does not fetch references or profiles, write SQLite or
+switch any routes. Missing exact PMC counters stay distinct from zero.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

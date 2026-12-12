@@ -17,6 +17,7 @@ mod showcase;
 mod snapshot_capture;
 mod snapshot_normalization;
 mod storage;
+mod tarkov_profile_parser;
 mod ui;
 
 use axum::{
@@ -55,6 +56,9 @@ fn main() {
         == Some(std::ffi::OsStr::new("normalize-persistent-progression"))
     {
         std::process::exit(snapshot_normalization::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-persistent-profile")) {
+        std::process::exit(tarkov_profile_parser::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-progression-population"))
