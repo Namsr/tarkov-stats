@@ -2,6 +2,7 @@ pub mod achievements;
 pub mod arena;
 mod arena_cohort;
 mod axis_stats;
+mod browser_beacon;
 mod cache;
 mod compute;
 mod config;
@@ -116,6 +117,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"status":"ok","service":"rust-api"})) }),
         )
         .with_state(state.clone())
+        .merge(browser_beacon::router())
         .merge(
             Router::new()
                 .route(

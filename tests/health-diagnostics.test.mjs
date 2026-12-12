@@ -384,3 +384,70 @@ test("browser collector bounds batches, drains final LCP, preserves mode and res
   assert.doesNotMatch(JSON.stringify(payloads), /aid=42|https:|nickname/);
   collector.cleanup(); assert.equal(collector.disconnected(), 4); assert.equal(collector.listeners.size, 0);
 });
+
+test("Axum writes only approved anonymous browser samples to the existing SQLite report", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { request } = await import("node:http");
+  const directory = mkdtempSync(join(tmpdir(), "rust-browser-performance-"));
+  const file = join(directory, "analytics.db");
+  const db = new DatabaseSync(file);
+  const old = Date.now() - 8 * 86_400_000;
+  const store = createBrowserPerformanceStore(db);
+  store.record("tarkovstats.ru", "/", [{ endpoint: null, metric: "fcp", value: 1 }], old);
+  const rust = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file, TRUSTED_IP_HEADER: "x-real-ip" });
+  t.after(async () => { await rust.stop(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const samples = [{ metric: "api_total", endpoint: "cohort", value: 60.123 }, { metric: "lcp", value: 35.127 }];
+  let counter = 0;
+  const post = (body, extra = {}, route = "/api/performance", method = "POST") => new Promise((resolve, reject) => {
+    const req = request(rust.base + route, {
+      method, headers: { host: "tarkovstats.ru", origin: "https://tarkovstats.ru", "x-real-ip": "198.51.100." + counter++, ...extra },
+    }, res => { let text = ""; res.setEncoding("utf8"); res.on("data", chunk => { text += chunk; }); res.on("end", () => resolve([res.statusCode, res.headers, text])); });
+    req.once("error", reject);
+    if (method === "POST") {
+      const input = typeof body === "string" ? body : JSON.stringify(body);
+      req.write(input.slice(0, 2048));
+      req.end(input.slice(2048));
+    } else req.end();
+  });
+  const values = () => db.prepare("SELECT host,path,endpoint,metric,value FROM browser_performance ORDER BY id").all().map(row => ({ ...row }));
+  const [status, headers, body] = await post({ path: "/player/pve/AccountSecret?token=drop", samples, visitor: "ignored" });
+  assert.equal(status, 204); assert.equal(headers["cache-control"], "no-store"); assert.equal(headers["x-robots-tag"], "noindex"); assert.equal(body, "");
+  const eligible = { path: "/average/arena", samples: [{ metric: "client_ready", value: 1.235, endpoint: null }] };
+  assert.equal((await post(eligible, {
+    "x-forwarded-host": " WWW.TarkovStats.Online:443, ignored.invalid", origin: "https://www.tarkovstats.online",
+  }))[0], 204);
+  const expected = [
+    { host: "tarkovstats.ru", path: "/player/pve/:account", endpoint: "cohort", metric: "api_total", value: 60.12 },
+    { host: "tarkovstats.ru", path: "/player/pve/:account", endpoint: null, metric: "lcp", value: 35.13 },
+    { host: "tarkovstats.online", path: "/average/arena", endpoint: null, metric: "client_ready", value: 1.24 },
+  ];
+  assert.deepEqual(values(), expected);
+  assert.equal(store.summary("15m", "all").samples, expected.length);
+  for (const [payload, headers] of [
+    [{ path: "/", samples }, { dnt: "1" }], [{ path: "/", samples }, { "user-agent": "Lighthouse test" }],
+    [{ path: "/", samples }, { "sec-fetch-site": "cross-site" }], [{ path: "/", samples }, { origin: "http://tarkovstats.ru" }],
+    [{ path: "/", samples }, { origin: "https://tarkovstats.online" }], [{ path: "/", samples }, { host: "localhost" }],
+    [{ path: "/admin", samples }, {}], [{ path: "/player/pve/" + "x".repeat(500), samples }, {}],
+    [{ path: "/", samples: [] }, {}], [{ path: "/", samples: Array(21).fill(samples[0]) }, {}],
+    [{ path: "/", samples: [...samples, { metric: "lcp", value: 20, endpoint: "profile" }] }, {}],
+    [{ path: "/", samples: [{ metric: "api_total", value: 42, endpoint: "/player/42" }] }, {}],
+    [{ path: "/", samples: [{ metric: "lcp", value: 300001 }] }, {}],
+    ["not-json", {}], [JSON.stringify({ path: "/", samples, extra: "x".repeat(8192) }), {}],
+  ]) assert.equal((await post(payload, headers))[0], 204);
+  assert.deepEqual(values(), expected, "No invalid, oversized, private, or opt-out batch may leave partial rows");
+  db.exec("CREATE TRIGGER stop_sample BEFORE INSERT ON browser_performance WHEN NEW.metric='lcp' BEGIN SELECT RAISE(FAIL,'fixture'); END;");
+  assert.equal((await post({ path: "/", samples }))[0], 204);
+  assert.deepEqual(values(), expected, "A database failure rolls back the entire native batch");
+  db.exec("DROP TRIGGER stop_sample");
+
+  for (let i = 0; i <= 20; i++) {
+    const [status, headers] = await post("ignored", { "x-real-ip": "192.0.2.9", "x-forwarded-for": "192.0.2." + i });
+    assert.equal(status, i === 20 ? 429 : 204);
+    assert.equal(headers["cache-control"], "no-store");
+  }
+  const redirect = await post("nothing", {}, "/api/performance/?x=1");
+  assert.equal(redirect[0], 308); assert.equal(redirect[1].location, "/api/performance?x=1");
+  assert.equal((await post(null, {}, "/api/performance", "GET"))[0], 405);
+  const options = await post(null, {}, "/api/performance", "OPTIONS");
+  assert.equal(options[0], 204); assert.equal(options[1].allow, "OPTIONS, POST");
+});
