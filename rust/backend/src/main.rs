@@ -13,6 +13,7 @@ mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
 mod seasonal_population;
+mod security_contact;
 mod showcase;
 mod storage;
 mod ui;
@@ -191,6 +192,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(security_contact::router());
     let app = if let Some(state) = arena_ui {
         app.merge(
             Router::new()
