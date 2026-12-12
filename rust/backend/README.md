@@ -170,6 +170,13 @@ For the current write order, record personal history with
 publication can safely be retried after that existing history commit.
 Neither command changes an active service or proxy selection.
 
+`tarkov-backend profile-levels` is the native reader for the public XP
+reference. It validates a complete bounded version and uses the same bundled
+2026-07-22 table as the legacy parser when the source is unavailable. Use
+`--offline` to print the bundled version without the network or
+`--from-stdin` to validate an already downloaded reference. It does not update
+any profile or start a scheduler.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service

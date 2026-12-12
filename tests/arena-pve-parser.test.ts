@@ -419,3 +419,34 @@ test("native raw persistent profile parser matches the full normalized TypeScrip
     assert.equal(run({profile}).status,1);
   }
 });
+
+test("native XP reference is identical to the existing fallback and validates new publications", async () => {
+  const { existsSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test XP references");
+  const run=(mode,input="")=>spawnSync(bin,["profile-levels",mode],{
+    input,encoding:"utf8",timeout:4000,env:{...process.env,PATH:""},stdio:"pipe",
+  });
+  const offline=run("--offline");
+  assert.equal(offline.status,0,offline.stderr);
+  assert.deepEqual(JSON.parse(offline.stdout),tested.PLAYER_LEVELS_V2026_07_22);
+  const versions=[
+    {data:{playerLevels:[{level:90,exp:0},{level:1,exp:0},{level:3,exp:1000.75}]}},
+    {data:{playerLevels:[...tested.PLAYER_LEVELS_V2026_07_22].reverse()}},
+  ];
+  for (const payload of versions) {
+    const fresh=run("--from-stdin",JSON.stringify(payload));
+    assert.equal(fresh.status,0,fresh.stderr);
+    assert.deepEqual(JSON.parse(fresh.stdout),tested.parsePlayerLevels(payload));
+  }
+  const exact=run("--from-stdin",'{"data":{"playerLevels":[{"level":2.0,"exp":0}]}}');
+  assert.equal(exact.status,0,exact.stderr);
+  for (const rows of [[],[{level:1,exp:0},{level:1,exp:10}],[{level:1,exp:-10}],
+    [{level:0,exp:0}],[{level:2.1,exp:0}],[{level:2,exp:"20"}]]) {
+    assert.equal(run("--from-stdin",JSON.stringify({data:{playerLevels:rows}})).status,1);
+  }
+  assert.equal(run("--from-stdin","bad upstream JSON").status,1);
+  assert.equal(run("--other").status,2);
+});

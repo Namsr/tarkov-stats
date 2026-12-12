@@ -20,6 +20,7 @@ mod snapshot_upstream;
 mod storage;
 mod stored_profile_publication;
 mod tarkov_profile_parser;
+mod tarkov_xp_reference;
 mod ui;
 
 use axum::{
@@ -64,6 +65,9 @@ fn main() {
         == Some(std::ffi::OsStr::new("normalize-persistent-progression"))
     {
         std::process::exit(snapshot_normalization::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("profile-levels")) {
+        std::process::exit(tarkov_xp_reference::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-persistent-profile")) {
         std::process::exit(tarkov_profile_parser::run());
