@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import process from "node:process";
 import { parseArgs } from "node:util";
-import { leaderboardConfigChanged, leaderboardFullReason, leaderboardScopeConfigs } from "../lib/leaderboard/config.ts";
+import { LEADERBOARD_NATIVE_SCORE_VERSION, leaderboardConfigChanged, leaderboardFullReason, leaderboardScopeConfigs } from "../lib/leaderboard/config.ts";
 import { initializeProfileChangeJournal } from "../lib/profile-change-journal.ts";
 import { initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
 import {
@@ -23,7 +23,7 @@ import {
   publishLeaderboardScope,
   updateLeaderboardScope,
 } from "../lib/leaderboard/publication.ts";
-import { MAX_NATIVE_ROWS, nativeCandidates, usesNativeLeaderboard } from "./leaderboard-native.mjs";
+import { MAX_NATIVE_ROWS, nativeCandidates, usesNativeLeaderboard, verifyNativeLeaderboardBinary } from "./leaderboard-native.mjs";
 import { arenaTabCounts, leaderboardChangeWindow, leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 
 const USAGE = "Usage: materialize-leaderboards.mjs [--full|--recalibrate]";
@@ -148,8 +148,10 @@ try {
         const current = currents.get(config.scope);
         const native = usesNativeLeaderboard(config);
         const backend = native ? "rust" : "node";
+        if (native) verifyNativeLeaderboardBinary();
         const backendChanged = Boolean(current && (current.params.backend ?? "node") !== backend);
-        const fullReason = (backendChanged ? "backend" : null) ?? leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
+        const scorerChanged = Boolean(current && native && current.params.nativeScoreVersion !== LEADERBOARD_NATIVE_SCORE_VERSION);
+        const fullReason = (backendChanged ? "backend" : scorerChanged ? "native_scorer" : null) ?? leaderboardFullReason({ current, config, formulaVersion: LEADERBOARD_FORMULA_VERSION,
           metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans, forceFull,
           journalCreated: sourceJournalCreated || !cursor.initialized });
         let full = fullReason != null;
@@ -164,7 +166,7 @@ try {
           if (!current?.params.formula && available) full = true;
         }
         const params = { ...config, formula, metricVersion: LEADERBOARD_METRIC_VERSION, exclusionFingerprint: bans,
-          ...(native ? { backend } : {}) };
+          ...(native ? { backend, nativeScoreVersion: LEADERBOARD_NATIVE_SCORE_VERSION } : {}) };
         const metadata = { formulaVersion: LEADERBOARD_FORMULA_VERSION, params,
           meta: { arenaTabs: tabsByPeriod.get(config.arenaPeriod) ?? null } };
         const finalScope = index === modeConfigs.length - 1;

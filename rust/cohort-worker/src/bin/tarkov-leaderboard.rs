@@ -4,6 +4,10 @@
 // NaN encodes missing metrics; ordinal zero means no place.
 use std::io::{self, Read, Write};
 
+#[path = "../../../shared/leaderboard_score.rs"]
+mod leaderboard_score;
+use leaderboard_score::{Formula, count, metric};
+
 const MAX_ROWS: usize = 200_000;
 const LEGACY_HEADER: usize = 10;
 const LEGACY_WIDTH: usize = 6;
@@ -18,63 +22,8 @@ enum Primary {
     KillsPerMatch,
 }
 
-fn metric(value: f64) -> bool {
-    value.is_finite() && value >= 0.0
-}
-
-fn count(value: f64) -> bool {
-    metric(value) && value <= 9_007_199_254_740_991.0 && value.fract() == 0.0
-}
-
 fn version_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid leaderboard batch")
-}
-
-struct Formula {
-    weights: [f64; 3],
-    smoothing: f64,
-    prior_kills: f64,
-    prior_deaths: f64,
-    bases: [f64; 3],
-}
-
-impl Formula {
-    fn new(f: &[f64]) -> Option<Self> {
-        let [kw, dw, rw, m, t0, k0, d0] = f else {
-            return None;
-        };
-        if !f.iter().copied().all(metric)
-            || (kw + dw + rw - 1.0).abs() > 4.0 * f64::EPSILON
-            || *m <= 0.0
-            || *t0 <= 0.0
-            || *k0 <= 0.0
-            || *d0 <= 0.0
-        {
-            return None;
-        }
-        Some(Self {
-            weights: [*kw, *dw, *rw],
-            smoothing: *m,
-            prior_kills: m * k0,
-            prior_deaths: m * d0,
-            bases: [t0.ln_1p(), (k0 / d0).ln_1p(), k0.ln_1p()],
-        })
-    }
-
-    fn score(&self, raids: f64, kills: f64, deaths: f64, hours: f64) -> f64 {
-        if !metric(deaths) || !metric(hours) {
-            return f64::NAN;
-        }
-        let [kw, dw, rw] = self.weights;
-        let [t0, kd0, k0] = self.bases;
-        let adjusted = kills + self.prior_kills;
-        let base = 100.0
-            * (kw * kills.ln_1p() / t0
-                + dw * (adjusted / (deaths + self.prior_deaths)).ln_1p() / kd0
-                + rw * (adjusted / (raids + self.smoothing)).ln_1p() / k0);
-        let result = base * (hours / (hours + 10.0));
-        if metric(result) { result } else { f64::NAN }
-    }
 }
 
 fn read(value: &[u8]) -> f64 {
@@ -249,6 +198,9 @@ fn run(input: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--score-version") {
+        return io::stdout().write_all(b"1\n");
+    }
     let mut input = Vec::new();
     io::stdin()
         .take(((MAX_ROWS * ARENA_WIDTH + ARENA_HEADER) * 8 + 1) as u64)

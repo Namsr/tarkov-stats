@@ -55,6 +55,9 @@ jobs:
           rustup default 1.98.1
       - if: steps.scope.outputs.full == 'true'
         run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
+      - name: Build the server-side Rust leaderboard scorer
+        if: steps.scope.outputs.full == 'true'
+        run: npm run rust:leaderboard:wasm
       - name: Install the verified WebAssembly binding CLI
         if: steps.scope.outputs.full == 'true'
         run: |
@@ -235,6 +238,16 @@ jobs:
           test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
           docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --experimental-strip-types --experimental-sqlite -e "require('node:sqlite'); require('discord.js'); require('node:fs').accessSync('/app/server.js'); require('node:fs').accessSync('/app/scripts/axis-discord-bot.mjs')"
           docker run --rm --network none --entrypoint /app/rust/cohort-worker/target/release/tarkov-cohort-worker "tarkovstats-web:$GITHUB_SHA" < /dev/null
+          docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { execFileSync } from "node:child_process";
+            import { readFileSync } from "node:fs";
+            const version = execFileSync("/app/rust/cohort-worker/target/release/tarkov-leaderboard", ["--score-version"], { encoding: "utf8" });
+            assert.equal(version.trim(), "1");
+            const wasm = readFileSync("/app/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm");
+            const { instance } = await WebAssembly.instantiate(wasm);
+            assert.ok(Number.isFinite(instance.exports.leaderboard_score_v1(0.4, 0.3, 0.3, 20, 300, 1.5, 0.5, 6, 30, 45, 15, 90)));
+          '
           docker network create image-smoke
           trap 'docker logs image-smoke; docker rm --force image-smoke; docker network rm image-smoke' EXIT
           docker run --detach --network image-smoke --network-alias web --memory 896m --memory-swap 1152m --env WEB_BACKGROUND_WORKERS=false --name image-smoke "tarkovstats-web:$GITHUB_SHA"
