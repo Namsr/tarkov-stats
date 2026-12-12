@@ -567,3 +567,109 @@ test("native Seasonal nickname lookup isolates cycles and falls back to the curr
   process.env.SEASONAL_ENABLED = "false";
   assert.deepEqual(await read("rust"), [503, { error: "Player nickname index is not ready" }]);
 });
+
+test("Axum search matches the real GET without Node workers or partial all-mode lists", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { getPlayerIndexStore } = await import("../lib/db.ts");
+  const { createSqliteSeasonalStore } = await import("../lib/seasonal/storage.ts");
+  const prior = { ...process.env };
+  await getPlayerIndexStore("regular");
+  const db = new DatabaseSync(process.env.SQLITE_PATH);
+  const progression = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  t.after(() => {
+    db.close(); progression.close();
+    for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+    Object.assign(process.env, prior);
+  });
+  const cycleId = "search-http";
+  Object.assign(process.env, { SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: cycleId,
+    SEASONAL_STARTS_AT: "2020-01-01", SEASONAL_ENDS_AT: "", SEASONAL_COLLECTION_SOURCE: "operator",
+    SEASONAL_UPSTREAM_CONTRACT: "direct_profile", SEASONAL_PROFILE_URL_TEMPLATE: "https://players.tarkov.dev/pvp-season/{aid}.json",
+    PLAYER_INDEX_BACKEND: "typescript", SEASONAL_PLAYER_INDEX_BACKEND: "typescript" });
+  const store = createSqliteSeasonalStore(progression);
+  const profile = { mode: "seasonal", cycleId, aid: 8001, nickname: "AxAlias",
+    profileUpdatedAt: 1800000000000, lastAccessAt: 1800000000000, lifetimePvpHours: null,
+    counters: { experience: 0, pmcRaids: 1, scavRaids: 0, pmcSurvived: 1, pmcDeaths: 0, pmcKills: 1, killedPmc: 0 } };
+  await store.upsertProfile(profile);
+  await store.upsertProfile({ ...profile, cycleId: "another-http-cycle", aid: 8019, nickname: "Ax" });
+  for (const [mode, table] of [["regular", "player_index"], ["pve", "pve_player_index"], ["arena", "arena_player_index"]]) {
+    const suffix = mode === "regular" ? "" : "mode, ";
+    const prefix = mode === "regular" ? "" : `'${mode}', `;
+    const insert = db.prepare(`INSERT INTO ${table} (${suffix} aid,nickname,nickname_lower,synced_at) VALUES (${prefix} ?,?,?,1)`);
+    const names = [mode === "regular" ? "AX" : "Changed", "Ax_1", "ax-1", "AX9", "axBan", "AX", "AxA", "Axb"];
+    for (const [i, name] of names.entries()) insert.run(8001 + i, name, name.toLowerCase());
+  }
+  db.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(8005,'fixture',1)");
+  const server = await startRustBackend({ PLAYER_SEARCH_API_UPSTREAM: "web:3001",
+    RUST_COHORT_BIN: join(directory, "no-worker"), ADMIN_ANALYTICS_SQLITE_PATH: join(directory, "axum-analytics.db"),
+    AVERAGE_PUBLICATION_SQLITE_PATH: join(directory, "axum-average.db") });
+  t.after(() => server.stop());
+  const request = async (q, ip = "198.51.100.40") =>
+    fetch(server.base + "/api/player/search?" + q, { headers: { "x-real-ip": ip } });
+  async function compare(q) {
+    const reference = await GET(new NextRequest("http://local/api/player/search?" + q,
+      { headers: { "x-real-ip": "198.51.100.40" } }));
+    const response = await request(q);
+    assert.equal(response.status, reference.status, q);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const result = await response.json();
+    assert.deepEqual(result, await reference.json(), q);
+    return result;
+  }
+  const exact = await compare("name=%20aX%20");
+  assert.deepEqual(exact.map(row => row.aid), [8001, 8006, 8002, 8003, 8004, 8007, 8008]);
+  assert.equal(exact[0].profiles.length, 4);
+  assert.equal(selectPlayerSearchProfile(exact[0].profiles, "ax").name, "AxAlias");
+  for (const mode of ["regular", "pve", "arena", "seasonal", "all"]) {
+    for (const name of ["ax", "ax_", "AX-1", "AxAlias", "absent"]) await compare("mode=" + mode + "&name=" + name);
+  }
+  for (const q of ["", "name=ax&%6eame=ax", "name=ax&mode=pve&mode=arena", "name=ax&mode=", "name=%21", "name=1234567890123456"]) {
+    await compare(q);
+  }
+  db.exec("ALTER TABLE pve_player_index RENAME TO pve_player_index_previous");
+  assert.deepEqual(await compare("name=ax"), exact);
+  db.exec("DROP TABLE pve_player_index_previous");
+  assert.deepEqual(await compare("name=ax"), { error: "Player nickname index is not ready" });
+  assert.equal((await compare("mode=seasonal&name=ax")).length, 1);
+  for (let i = 0; i <= 120; i++) {
+    const response = await request("name=!", "198.51.100.41");
+    assert.equal(response.status, i === 120 ? 429 : 400);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    await response.arrayBuffer();
+  }
+});
+
+test("Axum search refreshes tombstones and never keeps serving a replaced directory", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { renameSync } = await import("node:fs");
+  const path = join(directory, "search-before.db");
+  function seed(file, aid) {
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+      db.prepare("INSERT INTO player_index VALUES(?, 'Sample', 'sample')").run(aid);
+    } finally { db.close(); }
+  }
+  seed(path, 1);
+  const server = await startRustBackend({ PLAYER_SEARCH_API_UPSTREAM: "web:3001", SQLITE_PATH: path,
+    ADMIN_ANALYTICS_SQLITE_PATH: join(directory, "replace-analytics.db"),
+    AVERAGE_PUBLICATION_SQLITE_PATH: join(directory, "replace-average.db") });
+  t.after(() => server.stop());
+  async function ids() {
+    const response = await fetch(server.base + "/api/player/search?mode=regular&name=sample");
+    assert.equal(response.status, 200);
+    return (await response.json()).map(row => row.aid);
+  }
+  assert.deepEqual(await ids(), [1]);
+  const writer = new DatabaseSync(path);
+  try { writer.exec("INSERT INTO excluded_players VALUES (1)"); } finally { writer.close(); }
+  assert.deepEqual(await ids(), []);
+  // Windows SQLite may lock an open database against filesystem replacement.
+  if (process.platform === "win32") return;
+  const replacement = join(directory, "search-after.db");
+  seed(replacement, 2);
+  renameSync(replacement, path);
+  assert.deepEqual(await ids(), [2]);
+  const burst = await Promise.all(Array.from({ length: 16 }, ids));
+  for (const result of burst) assert.deepEqual(result, [2]);
+});

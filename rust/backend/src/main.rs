@@ -12,6 +12,7 @@ mod progression;
 mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
+mod search;
 mod seasonal_population;
 mod showcase;
 mod storage;
@@ -181,6 +182,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = if env::var("HOME_COVERAGE_API_UPSTREAM").as_deref() == Ok("web:3001") {
         app.merge(home_coverage::router())
+    } else {
+        app
+    };
+    let app = if ui_selector("PLAYER_SEARCH_API_UPSTREAM")? {
+        app.merge(search::router(config.clone()))
     } else {
         app
     };
