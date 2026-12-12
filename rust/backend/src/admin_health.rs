@@ -1,3 +1,6 @@
+#[path = "system_metrics.rs"]
+mod system_metrics;
+
 use crate::{
     admin_access::{self, AdminAuth},
     config, http,
@@ -127,4 +130,5 @@ pub(crate) fn router() -> Router {
             path,
             pending: Arc::new(Semaphore::new(4)),
         }))
+        .merge(system_metrics::router())
 }
