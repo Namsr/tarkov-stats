@@ -112,7 +112,7 @@ test("the fresh rank overlay uses the published Rust scorer without falling back
     resetLeaderboardRuntimeForTests();
     if (existsSync(process.env.LEADERBOARD_SQLITE_PATH)) (await openLeaderboardDatabase()).close();
     source.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   }
 });
 

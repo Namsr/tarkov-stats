@@ -81,7 +81,7 @@ test(name, { timeout: 90_000 }, async (t) => {
     smoothing: 20, referenceTotalKills: 500, referenceKillsPerMatch: 1, referenceDeathsPerMatch: 0.5,
   };
   const configs = leaderboardScopeConfigs();
-  const arenaTabs = configs.filter((config) => config.mode === "arena")
+  const arenaTabs = configs.filter((config) => config.arenaPeriod === "after-pve")
     .map((config) => ({ mode: config.arenaMode, knownMatchProfiles: 12 }));
   for (const config of configs) {
     const candidates = Array.from({ length: 12 }, (_, i) => materializeCandidate({
@@ -121,7 +121,8 @@ test(name, { timeout: 90_000 }, async (t) => {
   }
 
   for (const config of configs) {
-    const scope = "mode=" + config.mode + (config.arenaMode ? "&arenaMode=" + config.arenaMode : "");
+    const scope = "mode=" + config.mode + (config.arenaMode
+      ? "&arenaMode=" + config.arenaMode + "&arenaPeriod=" + config.arenaPeriod : "");
     for (const sort of ["primary", "score", "kd", "killsPerMatch", "kills", "hours"]) {
       for (const direction of ["asc", "desc"]) await compare(scope + "&sort=" + sort + "&dir=" + direction + "&limit=5");
     }
@@ -130,6 +131,7 @@ test(name, { timeout: 90_000 }, async (t) => {
     await compare(query);
   }
   for (const query of ["mode=wat", "mode=arena&arenaMode=bad", "mode=pvp-season&cycle=old", "mode=pve&cycle=x",
+    "mode=arena&arenaPeriod=unknown", "mode=regular&arenaPeriod=after-pve", "mode=arena&arenaPeriod=",
     "mode=pvp-season&cycle=%20cycle-1", "sort=bad", "dir=bad", "limit=0", "limit=01", "limit=501"]) {
     await compare(query, 400);
   }
@@ -140,6 +142,9 @@ test(name, { timeout: 90_000 }, async (t) => {
   assert.equal(regular.around, null);
   assert.deepEqual(regular.top.map((row) => row.position), Array.from({ length: 10 }, (_, i) => i + 1));
   const arena = await compare("mode=arena");
+  assert.equal(arena.meta.arenaPeriod, "after-pve");
+  assert.deepEqual(arena, await compare("mode=arena&arenaPeriod=after-pve"));
+  assert.equal((await compare("mode=arena&arenaPeriod=before-pve")).meta.arenaPeriod, "before-pve");
   assert.ok(arena.meta.arenaTabs.every((tab) => tab.knownMatchProfiles === 11));
   const pve = await compare("mode=pve&sort=hours");
   assert.equal(pve.top.find((row) => row.aid === 1).stats.prestige, null);

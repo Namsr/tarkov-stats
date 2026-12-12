@@ -170,7 +170,7 @@ function checkNativeMode(scope) {
     assert.notEqual(parity(), initial);
   } finally {
     source.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   }
 }
 
@@ -250,7 +250,7 @@ test("the Rust full-build path crosses the IPC row limit without restarting glob
     }
   } finally {
     source.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   }
 });
 

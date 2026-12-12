@@ -285,5 +285,5 @@ test("Rust achievement calculation publishes the same result through the one-sho
     assert.equal(common.unlockHours, 4);
     assert.ok(expected[0].achievements.find(row => row.ach_id === "rare").owners < 500);
     assert.ok(expected[1].achievements.every(row => row.ach_id !== "hidden"));
-  } finally { rmSync(directory, { recursive: true, force: true }); }
+  } finally { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
 });

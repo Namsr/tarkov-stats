@@ -217,7 +217,7 @@ test("Rust tempo command publishes the same generations and keeps last good outp
   analog.close();
   const source = new DatabaseSync(file);
   const ts = new DatabaseSync(":memory:");
-  t.after(() => { source.close(); ts.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { source.close(); ts.close(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const season = { mode: "seasonal", cycleId: "test-cycle", startsAt: start, endsAt: null };
   const env = { ...process.env, PROGRESSION_SQLITE_PATH: file, ACHIEVEMENT_TEMPO_SQLITE_PATH: nativeFile,
     SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: season.cycleId, SEASONAL_STARTS_AT: String(start),

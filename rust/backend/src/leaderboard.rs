@@ -12,11 +12,26 @@ use std::{
 };
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+// Same scan boundary as ARENA_PVE_SCAN_CUTOFF_MS in lib/leaderboard/config.ts.
+const ARENA_PVE_SCAN_CUTOFF_MS: i64 = 1_796_904_000_000;
+
+fn arena_scope(mode: &str, arp_id: &str, period: &str) -> String {
+    let mut scope = if mode == "blastGang" {
+        format!("arena:blastGang:{arp_id}")
+    } else {
+        format!("arena:{mode}")
+    };
+    if period == "after-pve" {
+        scope.push_str(":after-pve");
+    }
+    scope
+}
 
 struct Scope {
     scope: String,
     mode: String,
     arena: Option<String>,
+    period: Option<&'static str>,
     cycle: Option<String>,
     primary: &'static str,
     minimum: i64,
@@ -93,6 +108,12 @@ fn parse(
     } else {
         None
     };
+    let period = match (mode, q.get("arenaPeriod").map(String::as_str)) {
+        ("arena", Some("before-pve")) => Some("before-pve"),
+        ("arena", None | Some("after-pve")) => Some("after-pve"),
+        (_, None) => None,
+        _ => return Err("invalid arena period".into()),
+    };
     let cutoff = int_env("LEADERBOARD_ACTIVITY_CUTOFF_MS", 1763154000000)?;
     let arena_cutoff = int_env("LEADERBOARD_ARENA_ACTIVITY_CUTOFF_MS", 1763154000000)?;
     let regular = int_env("LEADERBOARD_REGULAR_MINIMUM_RAIDS", 6)?;
@@ -161,11 +182,7 @@ fn parse(
         "regular" => ("regular".to_string(), "performance", regular, cutoff, false),
         "pve" => ("pve".to_string(), "performance", pve, cutoff, false),
         "arena" => (
-            if blast {
-                format!("arena:blastGang:{arp_id}")
-            } else {
-                format!("arena:{}", arena.as_deref().unwrap())
-            },
+            arena_scope(arena.as_deref().unwrap(), arp_id, period.unwrap()),
             if blast {
                 "arp"
             } else if arena.as_deref() == Some("lastHero") {
@@ -194,6 +211,7 @@ fn parse(
             scope,
             mode: mode.into(),
             arena,
+            period,
             cycle,
             primary,
             minimum,
@@ -359,6 +377,12 @@ fn read_db(
     .any(|key| saved.get(*key).is_none())
         || saved["mode"] != json!(config.mode)
         || saved["arenaMode"] != json!(config.arena)
+        || saved.get("arenaPeriod") != config.period.map(Value::from).as_ref()
+        || saved.get("arenaScanCutoffMs")
+            != config
+                .period
+                .map(|_| json!(ARENA_PVE_SCAN_CUTOFF_MS))
+                .as_ref()
         || saved["cycleId"] != json!(config.cycle)
         || saved["minimumSample"].as_f64() != Some(config.minimum as f64)
         || saved["activityCutoffMs"].as_f64() != Some(config.cutoff as f64)
@@ -399,11 +423,11 @@ fn read_db(
                 ]
                 .contains(&mode)
             {
-                let scope = if mode == "blastGang" {
-                    format!("arena:blastGang:{}", config.arp_season_id)
-                } else {
-                    format!("arena:{mode}")
-                };
+                let scope = arena_scope(
+                    mode,
+                    &config.arp_season_id,
+                    config.period.unwrap_or("after-pve"),
+                );
                 let n: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM players_db.excluded_players x
                      CROSS JOIN leaderboard_current c
@@ -507,7 +531,7 @@ fn read_db(
     if current != Some((generation, generated)) {
         return Ok(None);
     }
-    Ok(Some(json!({
+    let mut response = json!({
         "meta": {
             "generation": generation,
             "generatedAt": generated,
@@ -525,7 +549,11 @@ fn read_db(
         "top": top,
         "around": null,
         "subject": null,
-    })))
+    });
+    if let Some(period) = config.period {
+        response["meta"]["arenaPeriod"] = json!(period);
+    }
+    Ok(Some(response))
 }
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
     let (scope, sort, ascending, limit) = match parse(raw.as_deref().unwrap_or(""), &app.config) {

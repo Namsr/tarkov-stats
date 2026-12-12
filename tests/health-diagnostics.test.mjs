@@ -395,7 +395,7 @@ test("Axum writes only approved anonymous browser samples to the existing SQLite
   const store = createBrowserPerformanceStore(db);
   store.record("tarkovstats.ru", "/", [{ endpoint: null, metric: "fcp", value: 1 }], old);
   const rust = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file, TRUSTED_IP_HEADER: "x-real-ip" });
-  t.after(async () => { await rust.stop(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+  t.after(async () => { await rust.stop(); db.close(); try { rmSync(directory, { recursive: true, force: true }); } catch { } });
   const samples = [{ metric: "api_total", endpoint: "cohort", value: 60.123 }, { metric: "lcp", value: 35.127 }];
   let counter = 0;
   const post = (body, extra = {}, route = "/api/performance", method = "POST") => new Promise((resolve, reject) => {

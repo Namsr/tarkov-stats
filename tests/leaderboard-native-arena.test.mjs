@@ -184,7 +184,7 @@ test("Arena Rust leaderboard preserves every period, composite key and mixed inc
     }
   } finally {
     source.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   }
 });
 
