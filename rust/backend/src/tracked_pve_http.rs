@@ -65,12 +65,18 @@ impl Source {
             test_origin: None,
         })
     }
-    pub(crate) fn feed_url(&self) -> String {
+    pub(crate) fn feed_url(&self, mode: Mode) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {
-            return format!("{origin}/pve/updated.json");
+            return format!(
+                "{origin}/{}/updated.json",
+                match mode {
+                    Mode::Pve => "pve",
+                    Mode::Regular => "profile",
+                }
+            );
         }
-        crate::pve_feed::FEED.to_owned()
+        mode.feed_url().to_owned()
     }
     pub(crate) fn url(&self, aid: i64) -> String {
         self.url_mode(Mode::Pve, aid)

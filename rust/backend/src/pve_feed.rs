@@ -22,13 +22,13 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 pub(crate) const FEED: &str = "https://players.tarkov.dev/pve/updated.json";
 pub(crate) const REGULAR_FEED: &str = "https://players.tarkov.dev/profile/updated.json";
 impl Mode {
-    fn feed_url(self) -> &'static str {
+    pub(crate) fn feed_url(self) -> &'static str {
         match self {
             Mode::Pve => FEED,
             Mode::Regular => REGULAR_FEED,
         }
     }
-    fn feed_label(self) -> &'static str {
+    pub(crate) fn feed_label(self) -> &'static str {
         match self {
             Mode::Pve => "PvE",
             Mode::Regular => "Regular",
@@ -72,12 +72,12 @@ pub(crate) struct Counts {
     #[serde(skip_serializing_if = "Option::is_none")]
     bootstrap_unknown_ignored: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tracked_excluded: Option<usize>,
+    pub(crate) tracked_excluded: Option<usize>,
     source_entries: usize,
     invalid_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     before_feed_cutoff: Option<usize>,
-    tracked_in_feed: usize,
+    pub(crate) tracked_in_feed: usize,
     unknown_in_feed: usize,
     excluded: usize,
     up_to_date: usize,
@@ -92,7 +92,7 @@ pub(crate) struct Counts {
     watermark: Option<i64>,
     max_feed_updated_at: i64,
     polled_at: i64,
-    feed_not_modified: bool,
+    pub(crate) feed_not_modified: bool,
     feed_http_status: u16,
 }
 #[derive(Clone, Copy)]
@@ -216,9 +216,6 @@ fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
     parser.end()?;
     Ok(plan)
 }
-pub(crate) fn connect(players: &Path, progression: &Path) -> AnyResult<Connection> {
-    connect_mode(players, progression, Mode::Pve)
-}
 pub(crate) fn connect_mode(
     players: &Path,
     progression: &Path,
@@ -250,9 +247,6 @@ pub(crate) fn connect_mode(
     db.prepare("SELECT aid FROM excluded_players LIMIT 0")?;
     Ok(db)
 }
-pub(crate) fn read_meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    read_mode_meta(db, key, Mode::Pve)
-}
 pub(crate) fn read_mode_meta(
     db: &Connection,
     key: &str,
@@ -265,9 +259,6 @@ pub(crate) fn read_mode_meta(
         |r| r.get(0),
     )
     .optional()
-}
-pub(crate) fn set_meta(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    set_mode_meta(db, key, value, Mode::Pve)
 }
 pub(crate) fn set_mode_meta(
     db: &Connection,
@@ -308,9 +299,6 @@ pub(crate) struct Lease {
     mode: Mode,
 }
 impl Lease {
-    pub(crate) fn get(db: Connection, now: i64) -> AnyResult<Self> {
-        Self::get_mode(db, now, Mode::Pve)
-    }
     pub(crate) fn get_mode(db: Connection, now: i64, mode: Mode) -> AnyResult<Self> {
         let owner = token()?;
         let (key, schema) = match mode {

@@ -16,7 +16,7 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 
 const DAY: i64 = 86_400_000;
 pub(crate) struct Settings {
-    mode: Mode,
+    pub(crate) mode: Mode,
     pub(crate) players: PathBuf,
     pub(crate) progression: PathBuf,
     pub(crate) attempts: usize,
@@ -91,10 +91,7 @@ where
     }
 }
 impl Settings {
-    pub(crate) fn parse(players: PathBuf, progression: PathBuf) -> AnyResult<Self> {
-        Self::for_mode(players, progression, Mode::Pve)
-    }
-    fn for_mode(players: PathBuf, progression: PathBuf, mode: Mode) -> AnyResult<Self> {
+    pub(crate) fn for_mode(players: PathBuf, progression: PathBuf, mode: Mode) -> AnyResult<Self> {
         let (prefix, default, max) = match mode {
             Mode::Pve => ("PVE", 720_000u64, 780_000),
             Mode::Regular => ("REGULAR", 3_000_000u64, 86_400_000),
@@ -177,10 +174,7 @@ fn next(db: &Connection, run_id: &str, count: usize, mode: Mode) -> rusqlite::Re
     }
     Ok(None)
 }
-pub(crate) fn heartbeat(db: &Connection, owner: &str) -> AnyResult<()> {
-    heartbeat_mode(db, owner, Mode::Pve)
-}
-fn heartbeat_mode(db: &Connection, owner: &str, mode: Mode) -> AnyResult<()> {
+pub(crate) fn heartbeat_mode(db: &Connection, owner: &str, mode: Mode) -> AnyResult<()> {
     let prefix = mode.as_str();
     if db.execute(
         &format!("UPDATE {prefix}_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2"),

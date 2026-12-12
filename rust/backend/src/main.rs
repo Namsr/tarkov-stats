@@ -52,6 +52,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-regular-profiles")) {
+        std::process::exit(pve_collector::run_regular());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("reconcile-regular-profile-feed"))
     {

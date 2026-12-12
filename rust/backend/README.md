@@ -257,3 +257,10 @@ versions and first-snapshot candidates, excludes blocked IDs, and retries
 deferred stale versions at most once per Moscow calendar day unless the feed
 or stored snapshot advances the version. HTTP validators and queue changes
 are committed together. Existing PvE history and schedules are unaffected.
+
+**sync-regular-profiles PLAYERS PROGRESSION** runs the complete Regular PvP
+collection under a single existing queue lease: conditional feed poll, paced
+direct profile capture, and the existing SQLite coverage/deferred summary.
+The queue feed and profile requests share a deadline. Unlike the PvE variant,
+Regular has no baseline import from its current player rows: the first history
+snapshot comes from the source profile. Deployment and schedules are unchanged.

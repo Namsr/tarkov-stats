@@ -714,3 +714,93 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
   } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native Regular collector composes the feed, queue and deferred coverage without Node", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  const {createSqliteProgressionStore}=await import("../lib/progression-db.ts");
+  assert.ok(await getStore("regular"));
+  const dir=mkdtempSync(join(tmpdir(),"rust-regular-collector-")), history=join(dir,"history.db"), players=join(dir,"players.db");
+  const input=new DatabaseSync(playersPath), prior=new DatabaseSync(history);
+  const recent=Date.now()-50_000, aged=recent-2*86_400_000;
+  let current;
+  let notModified=false;
+  const events=[];
+  const raw = aid => ({
+    aid,updated:aid===813?aged-2000:recent,info:{nickname:"Regular collector",side:"Usec",experience:30400},
+    pmcStats:{eft:{totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+      {Key:["KilledPmc"],Value:1},{Key:["ExitStatus","Survived","Pmc"],Value:7},
+    ]}}},achievements:{x:12},
+  });
+  const server=createServer((req,res)=>{
+    const path=req.url ?? "";
+    events.push({path,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
+    if (path==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:1000}]}}));
+    if (path.startsWith("/profile/updated.json?")) {
+      if (notModified) return res.writeHead(304).end();
+      res.setHeader("ETag",'"regular-feed"');
+      return res.end(JSON.stringify({812:recent,813:aged}));
+    }
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(path)?.[1]);
+    return res.end(JSON.stringify(raw(aid)));
+  });
+  try {
+    createSqliteProgressionStore(prior);
+    await backup(input,players);
+    current=new DatabaseSync(players);
+    current.exec("DELETE FROM players");
+    const add=current.prepare("INSERT INTO players(aid,nickname,side,profile_updated_at,fetched_at) VALUES(?,'stored','USEC',?,?)");
+    add.run(811,recent,recent+1); add.run(813,aged,aged+1);
+    await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+    const sync=async()=>{
+      const {stdout}=await promisify(execFile)(binary,["sync-regular-profiles",players,history],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+server.address().port,
+        REGULAR_PROFILE_SYNC_RPS:"20",REGULAR_PROFILE_SYNC_MAX_RETRIES:"0",
+      }});
+      return JSON.parse(stdout);
+    };
+    const meta=key=>current.prepare("SELECT value FROM regular_profile_sync_meta WHERE key=?").get(key)?.value;
+    const run=await sync();
+    assert.equal(run.bootstrapping,true);
+    assert.equal(run.completed,2);
+    assert.equal(run.stale,1);
+    assert.equal(run.deferred,1);
+    assert.equal(run.backlog,0);
+    assert.equal(run.coverageTotal,3);
+    assert.equal(run.coveragePercent,66.6667);
+    assert.equal(run.snapshotMissing,1);
+    assert.equal(run.missingFromFeed,2);
+    assert.equal(run.inserted,undefined,"Regular has no PvE baseline seed");
+    assert.deepEqual(run,JSON.parse(meta("last_summary")));
+    assert.equal(meta("feed_etag"),'"regular-feed"');
+    assert.equal(meta("last_seeded_baselines"),undefined);
+    assert.equal(events.filter(x=>x.path==="/regular/items").length,1);
+
+    notModified=true;
+    const before=events.length;
+    add.run(814,recent,recent+1);
+    const next=await sync();
+    assert.equal(next.feedHttpStatus,304);
+    assert.equal(next.bootstrapping,false);
+    assert.equal(next.completed,1);
+    assert.equal(next.deferred,1);
+    assert.equal(next.coverageTotal,4);
+    assert.equal(next.coveragePercent,75);
+    assert.equal(next.missingFromFeed,null);
+    assert.match(events[before].path,/^\/profile\/updated\.json\?v=/);
+    assert.equal(events[before].etag,'"regular-feed"');
+    assert.ok(events.slice(before).every(x=>x.path!=="/profile/813.json"));
+    assert.deepEqual(prior.prepare("SELECT aid FROM progression_snapshots WHERE mode='regular' ORDER BY aid").all()
+      .map(row=>row.aid),[811,812,814]);
+    assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
+    assert.ok(events.every(x=>x.auth===null));
+  } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();rmSync(dir,{recursive:true,force:true});}
+});
