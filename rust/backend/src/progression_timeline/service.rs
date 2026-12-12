@@ -34,6 +34,7 @@ struct App {
     revision_db: Arc<Mutex<Option<Connection>>>,
     timeline_db: Arc<Mutex<Option<Connection>>>,
     pending: Arc<Semaphore>,
+    assembly: Arc<Semaphore>,
     brotli: Arc<Semaphore>,
 }
 
@@ -57,6 +58,8 @@ pub fn router(config: Config, cache: Cache) -> Router {
             revision_db: Arc::new(Mutex::new(None)),
             timeline_db: Arc::new(Mutex::new(None)),
             pending: Arc::new(Semaphore::new(32)),
+            // Limit both CPU use and the number of decoded SQLite snapshots held between stages.
+            assembly: Arc::new(Semaphore::new(2)),
             brotli: Arc::new(Semaphore::new(2)),
         })
 }
@@ -124,37 +127,42 @@ async fn compute(
     } else {
         None
     };
-    read(app.timeline_db, app.database_path, move |db| {
-        let started = Instant::now();
+    let assembly = app.assembly.acquire_owned().await.map_err(unavailable)?;
+    let started = Instant::now();
+    let identity = request.clone();
+    let result = read(app.timeline_db, app.database_path, move |db| {
         let tx = db.transaction()?;
-        if storage::revisions(&tx, &request)? != expected {
+        if storage::revisions(&tx, &identity)? != expected {
             return Ok(Err(Failure {
                 reason: "timeline_revision",
                 message: "Timeline revision changed".into(),
             }));
         }
-        let source = storage::read(&tx, &request)?;
+        let source = storage::read(&tx, &identity)?;
         tx.commit()?;
-        let Some(source) = source else {
-            return Ok(Err(Failure {
-                reason: "timeline_not_found",
-                message: "Progression profile not found".into(),
-            }));
-        };
-        // Next synchronizes this value to SQLite on read. Rust stays read-only.
-        let Some(timeline) = full(&request, &source, starts_at) else {
-            return Ok(Err(Failure {
-                reason: "timeline_query",
-                message: "Invalid timeline details".into(),
-            }));
-        };
-        Ok(Ok(Computed {
+        Ok(source.ok_or_else(|| Failure {
+            reason: "timeline_not_found",
+            message: "Progression profile not found".into(),
+        }))
+    })
+    .await??;
+
+    // Release the database connection before gzip decode, JSON assembly and risk calculations.
+    // The blocking task owns both permits, even if the request times out while it runs.
+    tokio::task::spawn_blocking(move || {
+        let _permits = (assembly, _permit);
+        let timeline = full(&request, &result, starts_at).ok_or_else(|| Failure {
+            reason: "timeline_query",
+            message: "Invalid timeline details".into(),
+        })?;
+        Ok(Computed {
             value: json!({"status":"ready","timeline":timeline}),
             queue_ms: started.duration_since(queued).as_millis() as u64,
             worker_ms: started.elapsed().as_millis() as u64,
-        }))
+        })
     })
-    .await?
+    .await
+    .map_err(unavailable)?
 }
 
 fn valid(value: &Value, request: &TimelineRequest) -> bool {

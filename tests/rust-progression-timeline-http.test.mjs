@@ -190,6 +190,15 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
     compare(await request(backend.base, query), await request(reference.base, query), query);
   }
 
+  await t.test("concurrent cold timelines from distinct profiles match the TypeScript response", async () => {
+    const queries = Array.from({ length: 12 }, (_, i) =>
+      `mode=pve&cycle=persistent&aid=${i + 10}${i % 2 ? "&view=home" : ""}`);
+    const burst = await Promise.all(queries.map(query => request(backend.base, query)));
+    for (const [i, query] of queries.entries()) {
+      compare(burst[i], await request(reference.base, query), query);
+    }
+  });
+
   const mixed = "mode=regular&cycle=persistent&aid=2";
   const corrupt = await request(backend.base, mixed);
   compare(corrupt, await request(reference.base, mixed), "corrupt gzip checksum");
