@@ -147,3 +147,4 @@ next-env.d.ts
 !/docs/rust-arena-ui.md
 
 !/docs/rust-player-search.md
+!/docs/rust-standalone-api.md
