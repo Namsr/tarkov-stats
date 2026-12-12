@@ -297,3 +297,9 @@ same version-checked atomic writer. If a collector lease is supplied, it
 must still be held before the network request and at the database commit.
 No Next backend, bearer or user-facing routing is involved; there is no
 scheduler activation.
+
+The mixed operator write endpoint **POST /api/operator/profile-refresh/sync**
+is also implemented in standalone Axum for Regular, PvE and Arena. It keeps
+the existing Bearer and no-store contract, checks Arena leases both before
+fetching and during the write, and shares a bounded native XP cache for
+Regular/PvE. The normal site proxy is not changed by this implementation.

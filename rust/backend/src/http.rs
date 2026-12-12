@@ -343,6 +343,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/metrics/"
             | "/api/progression/average/"
             | "/api/operator/pve/profile-sync/"
+            | "/api/operator/profile-refresh/sync/"
             | "/api/progression/timeline/"
             | "/api/average/achievements/"
             | "/population/arena/"

@@ -109,12 +109,12 @@ impl Source {
         tarkov_xp_reference::URL.to_owned()
     }
 }
-struct Auth {
+pub(crate) struct Auth {
     key: hmac::Key,
     expected: Option<hmac::Tag>,
 }
 impl Auth {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let key = hmac::Key::new(hmac::HMAC_SHA256, b"tarkovstats.operator.bearer.v1");
         let expected = env::var("PROFILE_REFRESH_SECRET")
             .ok()
@@ -122,7 +122,7 @@ impl Auth {
             .map(|secret| hmac::sign(&key, secret.as_bytes()));
         Self { key, expected }
     }
-    fn allowed(&self, request: &Request) -> bool {
+    pub(crate) fn allowed(&self, request: &Request) -> bool {
         let bearer = request
             .headers()
             .get("authorization")
@@ -143,7 +143,7 @@ struct Pve {
     players: PathBuf,
     pending: Arc<Semaphore>,
 }
-fn configured_path(names: &[&str], default: &str) -> PathBuf {
+pub(crate) fn configured_path(names: &[&str], default: &str) -> PathBuf {
     names
         .iter()
         .find_map(|name| env::var_os(name).filter(|path| !path.is_empty()))

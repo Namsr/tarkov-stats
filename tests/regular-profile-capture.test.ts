@@ -955,3 +955,90 @@ test("native Arena live capture uses the fixed profile source and rechecks the l
     assert.ok(requests.every(x=>x.credential===null && x.method==="GET" && /^\d+$/.test(x.nonce) && x.cacheControl.includes("no-store")));
   } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native operator profile-sync HTTP supports Regular, PvE and Arena without a Next fallback", async (t) => {
+  if(process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const {getStore}=await import("../lib/db.ts");
+  const {createSqliteProgressionStore}=await import("../lib/progression-db.ts");
+  const {PVE_SKILL_CUTOFF_SECONDS}=await import("../lib/tarkov-api.ts");
+  assert.ok(await getStore("arena"));
+  assert.ok(await getStore("pve"));
+  const dir=mkdtempSync(join(tmpdir(),"native-mixed-operator-"));
+  const players=join(dir,"players.db"), history=join(dir,"progression.db");
+  const originDb=new DatabaseSync(playersPath), past=new DatabaseSync(history);
+  let live,runtime;
+  const expected=Date.now()-50_000, secret="native-operator-one-test-secret-more-than-32";
+  const events=[];
+  const raw=(aid,version,progress)=>({aid,updated:version,info:{nickname:"Operator Profile",side:"Usec",experience:30400},
+    pmcStats:{eft:{totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:progress,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    events.push({path:url.pathname,auth:req.headers.authorization ?? null,lease:req.headers["x-profile-refresh-run-id"]??null});
+    if (url.pathname==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:2000}]}}));
+    const aid=Number(/^\/(?:profile|pve|arena)\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    if (aid===93100) return res.writeHead(404).end();
+    if (aid===93109) return res.writeHead(503).end();
+    if (aid===93105) live.prepare("UPDATE arena_profile_sync_lease SET owner='replaced' WHERE id=1").run();
+    res.end(JSON.stringify(raw(aid,aid===93103?expected-2000:expected-500,aid===93102?0:1)));
+  });
+  try {
+    createSqliteProgressionStore(past);
+    await backup(originDb,players);
+    live=new DatabaseSync(players);
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'arena-run',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    runtime=await startRustBackend({
+      NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",SQLITE_PATH:players,PROGRESSION_SQLITE_PATH:history,
+      PROFILE_REFRESH_SECRET:secret,RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+    });
+    const target=runtime.base+"/api/operator/profile-refresh/sync";
+    const send=(input,overrides={},suffix="")=>fetch(target+suffix,{redirect:"manual",method:"POST",
+      body:typeof input==="string"?input:JSON.stringify(input),
+      headers:{authorization:"Bearer "+secret,"content-type":"application/json",...overrides},
+    });
+    const check=async(response,status)=>{
+      assert.equal(response.status,status);
+      assert.equal(response.headers.get("cache-control"),"no-store");
+      assert.equal(response.headers.get("referrer-policy"),"no-referrer");
+      return response.json();
+    };
+    assert.deepEqual(await check(await send("invalid",{authorization:"Bearer wrong"}),401),{error:"Unauthorized"});
+    assert.deepEqual(await check(await send("invalid"),400),{error:"Invalid JSON"});
+    assert.deepEqual(await check(await send({mode:"seasonal",aid:93100,expectedUpdatedAt:expected}),400),{error:"Invalid sync payload"});
+    const options=await fetch(target,{method:"OPTIONS"});
+    assert.equal(options.status,204);
+    assert.equal(options.headers.get("allow"),"OPTIONS, POST");
+    const trailing=await send({},{},"/");
+    assert.equal(trailing.status,308);
+    assert.equal(trailing.headers.get("location"),"/api/operator/profile-refresh/sync");
+    const run=(aid,mode,lease)=>send({aid:String(aid),expectedUpdatedAt:String(expected),mode},lease?{"x-profile-refresh-run-id":lease}:{});
+    assert.deepEqual(await check(await run(93104,"arena","wrong-run"),409),{state:"stale"});
+    assert.equal(events.length,0);
+
+    assert.deepEqual(await check(await run(93100),404),{state:"not_found"});
+    assert.deepEqual(await check(await run(93101),200),{state:"updated",profileUpdatedAt:expected});
+    assert.deepEqual(await check(await run(93102,"pve"),200),{state:"skipped_missing_skill_date",profileUpdatedAt:expected,lastSkillAccess:null});
+    assert.deepEqual(await check(await run(93107,"pve"),200),{state:"updated",profileUpdatedAt:expected});
+    assert.deepEqual(await check(await run(93103,"regular"),409),{state:"stale",actualUpdatedAt:expected-2000});
+    assert.deepEqual(await check(await run(93105,"arena","arena-run"),409),{state:"stale"});
+    live.prepare("UPDATE arena_profile_sync_lease SET owner='arena-run',heartbeat_at=? WHERE id=1").run(Date.now());
+    assert.deepEqual(await check(await run(93106,"arena","arena-run"),200),{state:"updated",profileUpdatedAt:expected,schemaVersion:5});
+    assert.deepEqual(await check(await run(93109,"arena"),503),{error:"Tracked profile sync failed"});
+    assert.equal(events.filter(x=>x.path==="/regular/items").length,1);
+    assert.ok(events.every(x=>x.auth===null && x.lease===null));
+    assert.deepEqual(past.prepare("SELECT mode,aid FROM progression_snapshots WHERE aid BETWEEN 93100 AND 93109 ORDER BY aid").all()
+      .map(row=>Object.values(row)),[["regular",93101],["pve",93107]]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93105").get().n,0);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93106").get().n,6);
+  } finally {await runtime?.stop();fixture.closeAllConnections();fixture.close();live?.close();originDb.close();past.close();rmSync(dir,{recursive:true,force:true});}
+});

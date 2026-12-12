@@ -74,7 +74,19 @@ pub(crate) struct LeaseGuard<'a> {
     pub(crate) owner: &'a str,
     pub(crate) max_age: i64,
 }
+#[derive(Debug)]
+pub(crate) struct LeaseLost;
+impl std::fmt::Display for LeaseLost {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Arena profile sync lease was lost")
+    }
+}
+impl Error for LeaseLost {}
 pub(crate) fn lease_guard(db: &Connection, guard: &LeaseGuard<'_>) -> AnyResult<()> {
+    let table=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='arena_profile_sync_lease' AND type='table')",[],|row|row.get::<_,bool>(0))?;
+    if !table {
+        return Err(LeaseLost.into());
+    }
     let lease: Option<(String, i64)> = db
         .query_row(
             "SELECT owner,heartbeat_at FROM arena_profile_sync_lease WHERE id=1",
@@ -87,7 +99,7 @@ pub(crate) fn lease_guard(db: &Connection, guard: &LeaseGuard<'_>) -> AnyResult<
     }) {
         Ok(())
     } else {
-        Err("Arena profile sync lease was lost".into())
+        Err(LeaseLost.into())
     }
 }
 fn write(path: &Path, raw: &Value, at: i64, lease: Option<LeaseGuard<'_>>) -> AnyResult<Summary> {

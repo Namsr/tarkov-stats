@@ -10,6 +10,7 @@ mod compute;
 mod config;
 mod home_coverage;
 mod http;
+mod operator_profile_sync;
 mod persistent;
 mod progression;
 mod progression_aggregates;
@@ -292,7 +293,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = http::secure(app.merge(tracked_pve_http::router()));
+    let app = http::secure(
+        app.merge(tracked_pve_http::router())
+            .merge(operator_profile_sync::router()),
+    );
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     log_json(&json!({"event":"rust_api_ready","address":listener.local_addr()?.to_string()}));

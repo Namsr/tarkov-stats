@@ -11,12 +11,13 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 8 * 1024 * 1024;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
-struct Job {
-    db: PathBuf,
-    aid: i64,
-    expected: i64,
-    at: i64,
-    lease: Option<String>,
+#[derive(Clone)]
+pub(crate) struct Job {
+    pub(crate) db: PathBuf,
+    pub(crate) aid: i64,
+    pub(crate) expected: i64,
+    pub(crate) at: i64,
+    pub(crate) lease: Option<String>,
 }
 impl Job {
     fn lease(&self) -> AnyResult<Option<LeaseGuard<'_>>> {
@@ -72,7 +73,7 @@ fn job() -> AnyResult<Job> {
         lease,
     })
 }
-fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
+pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
     let mut raw: Value =
         serde_json::from_slice(bytes).map_err(|_| "invalid raw Arena profile JSON")?;
     if tarkov_profile_parser::number(&raw["aid"]) != Some(job.aid as f64)
@@ -148,7 +149,7 @@ fn execute() -> AnyResult<Value> {
     }
     store(&job, &bytes)
 }
-async fn with_network(job: &Job, source: &crate::tracked_pve_http::Source) -> AnyResult<Value> {
+pub(crate) fn check_lease(job: &Job) -> AnyResult<()> {
     if let Some(lease) = job.lease()? {
         let db = Connection::open_with_flags(
             &job.db,
@@ -157,6 +158,10 @@ async fn with_network(job: &Job, source: &crate::tracked_pve_http::Source) -> An
         db.busy_timeout(Duration::from_millis(250))?;
         arena_normalized_writer::lease_guard(&db, &lease)?;
     }
+    Ok(())
+}
+async fn with_network(job: &Job, source: &crate::tracked_pve_http::Source) -> AnyResult<Value> {
+    check_lease(job)?;
     let raw = tracked_profile_sync::fetch(&source.client, &source.arena_url(job.aid)).await?;
     match raw {
         tracked_profile_sync::Profile::Missing => Ok(json!({"state":"not_found"})),
