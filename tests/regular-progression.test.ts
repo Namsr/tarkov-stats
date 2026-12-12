@@ -779,3 +779,86 @@ test("full aggregate rebuild stages intervals once, preserves targeted rebuilds 
   db.exec("DROP TRIGGER reject_daily");
   refreshSqliteProgressionAggregates(db,"regular","persistent"); assert.deepEqual(content(),full); clean();
 });
+
+test("native persistent history normalization matches Node without mutating other identities", async () => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin = rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test history normalization");
+  const temp = mkdtempSync(join(tmpdir(),"rust-normalize-history-"));
+  const nativePath = join(temp,"native.db"), oraclePath = join(temp,"oracle.db"), absent = join(temp,"absent.db");
+  const native = new DatabaseSync(nativePath), oracle = new DatabaseSync(oraclePath);
+  const iso = Date.parse("2026-02-01T20:59:00Z");
+  const first = 12567, second = 481, excluded = 1890;
+  const stats = (raids, options = {}) => ({ nickname:"Synthetic", hoursPlayed:100 + raids / 3,
+    experience:1000 + raids * 100, pmcRaids:raids,scavRaids:3,pmcSurvived:raids / 2,
+    pmcDeaths:raids / 2,pmcKills:raids * 2,killedPmc:raids, ...options });
+  const targets = ["progression_snapshots","progression_intervals","player_profiles","progression_normalizations","progression_personal_revisions"];
+  const inspect = (db,target) => db.prepare(`SELECT * FROM ${target} ORDER BY mode,cycle_id,aid`).all();
+  const snapshots = db => Object.fromEntries(targets.map(name => [name,inspect(db,name)]));
+  const run = (mode,aid,path=nativePath) => spawnSync(bin,["normalize-persistent-progression",path,mode,String(aid)], {
+    encoding:"utf8",timeout:5000,env:{...process.env,PATH:""},stdio:"pipe",
+  });
+  const success = (mode,aid) => {
+    const result = run(mode,aid);
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    for (const db of [native,oracle]) {
+      createSqliteProgressionStore(db);
+      db.prepare("INSERT INTO excluded_players (aid,reason,created_at) VALUES(?,'fixture',?)").run(excluded,iso);
+      const put = db.prepare(`INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,
+        captured_at,local_date,series_id,nickname,stats_json) VALUES(?,'persistent',?,?,?,?,'legacy',99,?,?)`);
+      const input = (mode,aid,offset,value,compact=false) => {
+        const version=iso+offset;
+        const encoded = compact ? encodeStorageJson({ ...value, filler:"repeat".repeat(1500) })
+          : typeof value === "string" ? value : JSON.stringify(value);
+        if (compact) assert.ok(JSON.parse(encoded).__tarkovstats_storage, "fixture must exercise the compressed envelope");
+        put.run(mode,aid,version,version,version+205,"Stored fallback",encoded);
+      };
+      input("regular",first,0,stats(2),true);
+      input("regular",first,60_000,stats(4));
+      input("regular",first,day*2,stats(8,{ hoursPlayed:"107.5",nickname:"" }));
+      input("regular",first,day*3,stats(9,{ scavRaids:2 }));
+      input("regular",first,day*4,stats(1));
+      input("regular",first,day*5,"bad-json");
+      input("regular",first,day*6,stats(3,{ nickname:"復元" }),true);
+      input("pve",first,0,stats(40));
+      input("pve",first,day,stats(43));
+      input("pve",first,day*2,stats(50));
+      input("regular",second,0,stats(5));
+      input("regular",second,day,stats(7));
+      input("pve",excluded,0,stats(1));
+      input("pve",excluded,day,stats(2));
+    }
+    const before = snapshots(native);
+    for (const [mode,aid] of [["regular",first],["pve",first],["pve",excluded]]) {
+      const expected = materializePersistentProgression(oracle,mode,aid,{refreshAggregates:false});
+      assert.deepEqual(success(mode,aid),expected);
+      assert.deepEqual(snapshots(native),snapshots(oracle));
+    }
+    const dates = native.prepare("SELECT local_date,series_id FROM progression_snapshots WHERE mode='regular' AND aid=? ORDER BY id").all(first);
+    assert.equal(dates[0].local_date,"2026-02-01");
+    assert.equal(dates[1].local_date,"2026-02-02");
+    const statuses=native.prepare("SELECT status FROM progression_intervals WHERE mode='regular' AND aid=? ORDER BY ended_at").all(first).map(row=>row.status);
+    assert.deepEqual(statuses,["valid","valid","schema_anomaly","reset","schema_anomaly","schema_anomaly"]);
+    assert.equal(native.prepare("SELECT confirmed_banned FROM player_profiles WHERE mode='pve' AND aid=?").get(excluded).confirmed_banned,1);
+    assert.deepEqual(inspect(native,"progression_snapshots").filter(row=>row.aid===second),before.progression_snapshots.filter(row=>row.aid===second));
+    const final = snapshots(native);
+    assert.deepEqual(success("regular",first),{snapshots:7,intervals:6});
+    assert.deepEqual(success("pve",987),{snapshots:0,intervals:0});
+    assert.deepEqual(snapshots(native),final,"rerunning is idempotent and a missing identity is a no-op");
+    native.exec("CREATE TRIGGER fail_personal_intervals BEFORE INSERT ON progression_intervals WHEN NEW.aid=481 BEGIN SELECT RAISE(ABORT,'normalization fixture failure'); END");
+    const failure=run("regular",second);
+    assert.equal(failure.status,1);
+    assert.match(failure.stderr,/normalization fixture failure/);
+    assert.deepEqual(snapshots(native),final,"all snapshot and profile changes rolled back on failure");
+    native.exec("BEGIN IMMEDIATE");
+    try { assert.equal(run("regular",first).status,75); }
+    finally { native.exec("ROLLBACK"); }
+
+    assert.equal(run("seasonal",first).status,2);
+    assert.equal(run("regular",first,absent).status,1);
+    assert.equal(existsSync(absent),false);
+  } finally { native.close(); oracle.close(); rmSync(temp,{recursive:true,force:true}); }
+});

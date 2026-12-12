@@ -124,6 +124,16 @@ with a 150 ms interval showed lower Rust p95 in every tested mode and view. In
 both [back-to-back Linux rounds](https://github.com/Namsr/tarkov-stats/actions/runs/47016617789)
 at 0.5 CPU, the full Regular view had higher Rust p95 on cache hits and misses.
 
+## Persistent snapshot normalization
+
+`tarkov-backend normalize-persistent-progression PATH regular|pve AID`
+normalizes one stored PvP or PvE profile inside a single SQLite transaction.
+It maintains the Moscow calendar date, interval/reset status, current profile,
+ban/exclusion flags and personal normalization revision, without fetching or
+replacing raw profiles. The schema must already exist. A missing identity is
+a no-op; a held write lock yields the retryable exit status 75. This command
+does not publish population averages or switch any existing service.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service
