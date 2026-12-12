@@ -34,6 +34,7 @@ async function searchPersistentMode(
   if (aids?.length === 0) return { available: true, matches: [] };
   let rows = fromBatch === undefined ? await readNativeNicknameIndex(mode, aids ?? nickname) : fromBatch;
   if (rows === null) {
+    if (process.env.PLAYER_INDEX_BACKEND === "rust") return { available: false, matches: [] };
     const index = await getPlayerIndexStore(mode);
     if (!index || !(await index.isReady())) return { available: false, matches: [] };
     rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
@@ -60,6 +61,7 @@ async function searchSeasonalMode(
   if (aids?.length === 0) return { available: true, matches: [] };
   let rows = fromBatch === undefined ? await readNativeSeasonalIndex(cycle.cycleId, aids ?? nickname) : fromBatch;
   if (rows === null) {
+    if (process.env.SEASONAL_PLAYER_INDEX_BACKEND === "rust") return { available: false, matches: [] };
     const index = await getSeasonalPlayerIndexStore(cycle.cycleId);
     if (!index || !(await index.isReady())) return { available: false, matches: [] };
     rows = aids ? await index.byIds(aids) : await index.search(nickname, SEARCH_LIMIT);
@@ -145,6 +147,13 @@ export async function GET(request: NextRequest) {
         ? searchSeasonalMode(name, aids, rows)
         : searchPersistentMode(requestedMode, name, aids, rows);
     }));
+    if (profiles.some(profile => !profile.available)) {
+      timing.finish({ operation: "player_search", outcome: "unavailable", status: 503 });
+      return NextResponse.json(
+        { error: "Player nickname index is not ready" },
+        { status: 503, headers: noStore }
+      );
+    }
     const results = groupPlayerSearchResults(profiles.flatMap((result) => result.matches), name, SEARCH_LIMIT);
     const exact = results.find((player) =>
       player.profiles.some((profile) => profile.name.trim().toLowerCase() === name.toLowerCase())

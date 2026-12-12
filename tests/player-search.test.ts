@@ -479,7 +479,15 @@ test("native nickname reads preserve the real GET, mode hydration and legacy fal
   db.exec("DELETE FROM arena_player_index");
   const previous = await query("arena", "Raven", "typescript");
   assert.ok(previous[2].length);
+  const start = calls.mock.callCount();
   assert.deepEqual(await query("arena", "Raven", "rust"), previous);
+  const reserve = calls.mock.calls.slice(start);
+  assert.equal(reserve.length, 2);
+  for (const call of reserve) {
+    const rows = await call.result;
+    assert.ok(Array.isArray(rows) && rows.length === 12, "Rust, not a TS retry, returned the reserve");
+    assert.ok(!rows.some(row => row.aid === 101));
+  }
 });
 
 test("native Seasonal nickname lookup isolates cycles and falls back to the current cycle reserve", async t => {
@@ -543,7 +551,19 @@ test("native Seasonal nickname lookup isolates cycles and falls back to the curr
     ["nickname_index_batch", "nickname_index_batch"], "one query and one hydration frame cover all four modes");
   db.exec("CREATE TABLE seasonal_player_index_previous AS SELECT * FROM seasonal_player_index");
   db.prepare("DELETE FROM seasonal_player_index WHERE cycle_id=?").run(current);
+  const reserveStart = calls.mock.callCount();
   assert.deepEqual(await read("rust"), expected);
+  const reserve = calls.mock.calls.slice(reserveStart);
+  assert.equal(reserve.length, 2);
+  for (const call of reserve) assert.deepEqual((await call.result).map(row => row.aid), [900]);
+  // The TS store can still answer. An unavailable native read must not retry
+  // there or silently return a partial result after a successful first phase.
+  calls.mock.mockImplementationOnce(async () => null);
+  assert.deepEqual(await read("rust"), [503, { error: "Player nickname index is not ready" }]);
+  calls.mock.mockImplementationOnce(async () => [{ aid: 900, name: "CycleNick", updatedAt: updated }]);
+  calls.mock.mockImplementationOnce(async () => null, calls.mock.callCount() + 1);
+  assert.deepEqual(await read("rust"), [503, { error: "Player nickname index is not ready" }]);
+  assert.deepEqual(await read("typescript"), expected);
   process.env.SEASONAL_ENABLED = "false";
   assert.deepEqual(await read("rust"), [503, { error: "Player nickname index is not ready" }]);
 });
