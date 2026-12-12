@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
-import { initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
+import { ensureSeasonalCohortIndex, initializeSeasonalSchema } from "../lib/seasonal/storage.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "seasonal-cohort-"));
 const databasePath = join(directory, "progression.db");
@@ -31,6 +31,27 @@ test.after(() => {
   else process.env.PROGRESSION_SQLITE_PATH = previousPath;
   // Both tests share one file: the cohort module keeps a single SQLite adapter.
   try { rmSync(directory, { recursive: true, force: true }); } catch { /* SQLite may retain the adapter briefly. */ }
+});
+
+test("collector installs the covering index once without requiring foreground migrations", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    initializeSeasonalSchema(db);
+    const version = () => db.prepare("PRAGMA schema_version").get().schema_version;
+    const before = version();
+    ensureSeasonalCohortIndex(db);
+    assert.equal(version(), before + 1);
+    ensureSeasonalCohortIndex(db);
+    assert.equal(version(), before + 1);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT lifetime_pvp_hours, pmc_raids, deaths,
+      total_kills, pmc_deaths, killed_pmc, total_raids, pvp_stats_version, pmc_killed_pmc,
+      pmc_survived, longest_win_streak, level FROM player_profiles
+      WHERE mode='seasonal' AND cycle_id=? AND confirmed_banned=0 AND lifetime_pvp_hours>0
+      AND pmc_raids>0 AND aid!=? AND profile_updated_at>=?
+      AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=player_profiles.aid)`);
+    assert.match(plan.all("test", 1, 0).map(row => row.detail).join(" "),
+      /COVERING INDEX idx_player_profiles_seasonal_metrics/);
+  } finally { db.close(); }
 });
 
 test("PMC kills per raid uses exact kills in the shared matched and population groups, including recorded zeros", async () => {
