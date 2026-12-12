@@ -15,11 +15,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
-    name: Quality checks (Node 22)
+  scope:
+    name: Select checks
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
+      home_counter: ${{ steps.scope.outputs.home_counter }}
+      axis_seasons: ${{ steps.scope.outputs.axis_seasons }}
+      seasonal_profile: ${{ steps.scope.outputs.seasonal_profile }}
+      ops: ${{ steps.scope.outputs.ops }}
+      proxy: ${{ steps.scope.outputs.proxy }}
+      navigation: ${{ steps.scope.outputs.navigation }}
+      cohort_worker: ${{ steps.scope.outputs.cohort_worker }}
+      risk_test: ${{ steps.scope.outputs.risk_test }}
+      progression_timeline: ${{ steps.scope.outputs.progression_timeline }}
       full: ${{ steps.scope.outputs.full }}
       image: ${{ steps.scope.outputs.image }}
       benchmarks: ${{ steps.scope.outputs.benchmarks }}
@@ -44,19 +53,54 @@ jobs:
           else
             node scripts/ci-scope.mjs
           fi
+
+  static:
+    name: Lint, translations and types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run i18n:check
+      - run: npm run lint
+      - run: npm run typecheck
+
+  audit:
+    name: Production dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm audit --omit=dev
+
+  ui:
+    name: Rust UI and WebAssembly
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ui-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: npm
       - name: Install the Rust pilot toolchain
-        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true' || steps.scope.outputs.progression_timeline == 'true'
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
-      - if: steps.scope.outputs.full == 'true'
-        run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
+      - run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
       - name: Install the verified WebAssembly binding CLI
-        if: steps.scope.outputs.full == 'true'
         run: |
           curl --fail --silent --show-error --location --retry 3 --max-time 90 \
             --output "$RUNNER_TEMP/wasm-bindgen.tar.gz" \
@@ -67,30 +111,91 @@ jobs:
           test "$("$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version)" = "wasm-bindgen 0.2.129"
           echo "$RUNNER_TEMP/wasm-bindgen" >> "$GITHUB_PATH"
           echo "WASM_BINDGEN_BIN=$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" >> "$GITHUB_ENV"
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/ui/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --features ssr --manifest-path rust/ui/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/backend/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/backend/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo fmt --manifest-path rust/axis-probability/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/axis-probability/Cargo.toml -- -D warnings
-      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
-        run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
-      - if: steps.scope.outputs.full == 'true' || steps.scope.outputs.cohort_worker == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
+      - run: cargo fmt --manifest-path rust/ui/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --features ssr --manifest-path rust/ui/Cargo.toml -- -D warnings
+      - run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
       - run: npm ci
-      - run: npm run i18n:check
-      - run: npm run lint
-      - run: npm run typecheck
+      - run: npm run precheck:ui
+      - run: tar -cf ui.tar rust/ui/target/release/examples/ui-contract public/_rust/arena
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ui.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  native:
+    name: Rust backend, worker and AXIS
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: native-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the Rust pilot toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - run: cargo fmt --manifest-path rust/backend/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path rust/backend/Cargo.toml -- -D warnings
+      - run: cargo fmt --manifest-path rust/axis-probability/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path rust/axis-probability/Cargo.toml -- -D warnings
+      - run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
+      - run: npm run precheck:native
+      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/backend/target/release/tarkov-backend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  tests:
+    name: Application tests
+    needs: [scope, native, ui]
+    if: >-
+      !cancelled() && needs.scope.result == 'success' &&
+      (needs.scope.outputs.full == 'false' ||
+       (needs.native.result == 'success' && needs.ui.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.scope.outputs.full == 'true'
+        with:
+          name: ${{ needs.native.outputs.artifact }}
+      - if: needs.scope.outputs.full == 'true'
+        run: tar -xf native.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.scope.outputs.full == 'true'
+        with:
+          name: ${{ needs.ui.outputs.artifact }}
+      - if: needs.scope.outputs.full == 'true'
+        run: tar -xf ui.tar
+      - name: Install the Rust pilot toolchain
+        if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true')
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - if: needs.scope.outputs.full != 'true' && needs.scope.outputs.cohort_worker == 'true'
+        run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
+      - if: needs.scope.outputs.full != 'true' && needs.scope.outputs.cohort_worker == 'true'
+        run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
       - name: Install the production Caddy for proxy integration tests
-        if: steps.scope.outputs.full == 'true' || steps.scope.outputs.proxy == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.proxy == 'true'
         run: |
           curl --fail --silent --show-error --location --retry 3 --max-time 90 \
             --output "$RUNNER_TEMP/caddy.tar.gz" \
@@ -100,18 +205,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP/caddy-bin" caddy
           echo "CADDY_BIN=$RUNNER_TEMP/caddy-bin/caddy" >> "$GITHUB_ENV"
       - name: Run the affected proxy and fixture tests
-        if: steps.scope.outputs.proxy == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.proxy == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/caddy-overload.test.mjs tests/rust-http-proxy.test.mjs tests/rust-arena-browser-lifecycle.test.mjs tests/cleanup-does-not-mask-assertions.test.mjs
       - name: Run the affected navigation tests
-        if: steps.scope.outputs.proxy == 'true' && steps.scope.outputs.navigation == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.proxy == 'true' && needs.scope.outputs.navigation == 'true'
         run: |
           node --experimental-strip-types --test tests/active-link-pending.test.ts tests/client-axis-league.test.mjs tests/leaderboard-ui.test.mjs
           node --experimental-strip-types --test --test-name-pattern='FAQ dialog|active navigation links|global navigation points|header dot clears' tests/profile-ui.test.mjs tests/compare-ui.test.mjs tests/support-content-ui.test.mjs
       - name: Run the affected homepage counter tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.home_counter == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.home_counter == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/public-index-coverage.test.ts tests/home-showcase-mode.test.mjs
       - name: Run the affected AXIS season and shared store tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.axis_seasons == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.axis_seasons == 'true'
         run: >-
           node --experimental-strip-types --experimental-sqlite --test
           tests/axis-league.test.mjs tests/axis-player-profile.test.mjs
@@ -121,7 +226,7 @@ jobs:
           tests/axis-discord-submission.test.mjs tests/axis-ocr-context.test.mjs
           tests/client-axis-league.test.mjs tests/auth-session.test.mjs
       - name: Run the affected Seasonal profile tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.seasonal_profile == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.seasonal_profile == 'true'
         run: >-
           node --experimental-strip-types --experimental-sqlite --test
           tests/seasonal-upstream.test.mjs tests/seasonal-profile-service.test.ts
@@ -130,12 +235,12 @@ jobs:
           tests/seasonal-routes.test.mjs tests/operator-seasonal-json-body.test.mjs
           tests/progression-population-snapshot.test.ts
       - name: Run the affected startup, operations and CI selector tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.ops == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.ops == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/background-isolation.test.mjs tests/deploy-wrapper.test.mjs tests/worker-supervisor.test.mjs tests/runtime-health.test.mjs tests/test-registry.test.mjs tests/profile-challenge.test.mjs
       - name: Run the affected Rust worker and HTTP tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.cohort_worker == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.cohort_worker == 'true'
         env:
-          SHARED_WORKER_CHANGED: ${{ steps.scope.outputs.benchmarks }}
+          SHARED_WORKER_CHANGED: ${{ needs.scope.outputs.benchmarks }}
         run: |
           npm run rust:build
           npm run rust:test
@@ -147,24 +252,38 @@ jobs:
           fi
           node --experimental-strip-types --experimental-sqlite --test "${tests[@]}"
       - name: Run the affected progression timeline tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.progression_timeline == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.progression_timeline == 'true'
         run: |
           npm run rust:build
           npm run rust:backend:build
           node --experimental-strip-types --experimental-sqlite --test tests/compressed-json-response.test.ts tests/progression-timeline.test.ts tests/rust-progression-timeline-http.test.mjs
       - name: Run the Regular risk worker tests
-        if: steps.scope.outputs.full != 'true' && steps.scope.outputs.risk_test == 'true'
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.risk_test == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/risk-latency.test.mjs
-      - if: steps.scope.outputs.full == 'true'
+      - if: needs.scope.outputs.full == 'true'
         env:
           RUST_PROGRESSION_POPULATION_PARITY: "1"
-        run: npm test
-      - run: npm audit --omit=dev
-      - if: steps.scope.outputs.full == 'true'
+        run: |
+          npm run precheck:node
+          npm --ignore-scripts test
+      - if: needs.scope.outputs.full == 'true'
         run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer
+
+  checks:
+    name: Quality checks (Node 22)
+    needs: [scope, static, audit, tests]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all quality checks
+        env:
+          RESULTS: ${{ needs.scope.result }},${{ needs.static.result }},${{ needs.audit.result }},${{ needs.tests.result }}
+        run: test "$RESULTS" = success,success,success,success
+
   image:
-    if: needs.checks.outputs.image == 'true'
-    needs: checks
+    if: needs.scope.outputs.image == 'true'
+    needs: scope
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -274,7 +393,7 @@ jobs:
               nice -n 19 node --experimental-strip-types --experimental-sqlite scripts/materialize-achievement-tempo.mjs
             '
       - name: Verify the full Rust HTTP runtime contract
-        if: needs.checks.outputs.runtime_contract == 'true'
+        if: needs.scope.outputs.runtime_contract == 'true'
         run: |
           docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
             --cap-drop ALL --security-opt no-new-privileges \
@@ -286,7 +405,7 @@ jobs:
           trap 'docker logs rust-http-smoke; docker rm --force rust-http-smoke' EXIT
           docker exec rust-http-smoke node scripts/verify-rust-http-runtime.mjs
       - name: Verify the independently enabled Rust Arena UI runtime
-        if: needs.checks.outputs.runtime_contract == 'true'
+        if: needs.scope.outputs.runtime_contract == 'true'
         run: |
           docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
             --cap-drop ALL --security-opt no-new-privileges \
@@ -304,9 +423,9 @@ jobs:
       - name: Select independent benchmark runners
         id: plan
         env:
-          HTTP: ${{ needs.checks.outputs.benchmarks }}
-          PERSISTENT: ${{ needs.checks.outputs.persistent_benchmark }}
-          ARENA: ${{ needs.checks.outputs.arena_browser }}
+          HTTP: ${{ needs.scope.outputs.benchmarks }}
+          PERSISTENT: ${{ needs.scope.outputs.persistent_benchmark }}
+          ARENA: ${{ needs.scope.outputs.arena_browser }}
         run: |
           node -e '
             const { HTTP, PERSISTENT, ARENA } = process.env;
@@ -331,7 +450,7 @@ jobs:
           path: ${{ runner.temp }}/web.tar.gz
           compression-level: 0
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   benchmark:
     needs: image
@@ -436,8 +555,8 @@ jobs:
 
   # Preserve the build gate even when the selector requested no benchmarks.
   build:
-    needs: [checks, image, benchmark]
-    if: always() && !cancelled() && needs.checks.outputs.image == 'true'
+    needs: [scope, checks, image, benchmark]
+    if: always() && !cancelled() && needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

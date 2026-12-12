@@ -207,7 +207,7 @@ test("CI workflow executes the current selector for scoped, mixed and unknown ch
   const step = workflow.indexOf("      - name: Select checks for the changed files\n");
   const marker = "        run: |\n";
   const from = workflow.indexOf(marker, step);
-  const to = workflow.indexOf("\n      - uses: actions/setup-node@", from);
+  const to = workflow.indexOf("\n\n  static:", from);
   assert.ok(step >= 0 && from > step && to > from, "execute the actual workflow scope step");
   const script = workflow.slice(from + marker.length, to).split("\n").map(line => {
     assert.ok(!line || line.startsWith("          "));

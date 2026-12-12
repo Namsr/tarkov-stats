@@ -150,23 +150,23 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
   assert.match(workflow, /else\s+node scripts\/ci-scope\.mjs/);
-  assert.match(workflow, /if: steps\.scope\.outputs\.full == 'true'\s+env:\s+RUST_PROGRESSION_POPULATION_PARITY: "1"\s+run: npm test/);
+  assert.match(workflow, /if: needs\.scope\.outputs\.full == 'true'\s+env:\s+RUST_PROGRESSION_POPULATION_PARITY: "1"\s+run: \|\s+npm run precheck:node\s+npm --ignore-scripts test/);
   assert.match(workflow, /home_counter == 'true'\s+run: node .*tests\/public-index-coverage\.test\.ts tests\/home-showcase-mode\.test\.mjs/);
   assert.match(workflow, /ops == 'true'\s+run: node .*tests\/background-isolation\.test\.mjs tests\/deploy-wrapper\.test\.mjs/);
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(timelineStep);
-  assert.match(timelineStep[1], /full != 'true' && steps\.scope\.outputs\.progression_timeline == 'true'/);
+  assert.match(timelineStep[1], /full != 'true' && needs\.scope\.outputs\.progression_timeline == 'true'/);
   assert.match(timelineStep[1], /npm run rust:build[\s\S]*?npm run rust:backend:build/);
   assert.match(timelineStep[1], /tests\/compressed-json-response\.test\.ts tests\/progression-timeline\.test\.ts tests\/rust-progression-timeline-http\.test\.mjs/);
   const axisStep = workflow.match(/- name: Run the affected AXIS season and shared store tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(axisStep);
-  assert.match(axisStep[1], /full != 'true' && steps\.scope\.outputs\.axis_seasons == 'true'/);
+  assert.match(axisStep[1], /full != 'true' && needs\.scope\.outputs\.axis_seasons == 'true'/);
   // Every existing test that imports the shared store or season detector belongs
   // in this group, including auth, access and submission callers outside history.
   for (const file of ["axis-league", "axis-player-profile", "axis-league-routes", "axis-win-probability", "axis-access", "axis-history-access", "axis-match-submission", "axis-submission-storage", "axis-discord-submission", "axis-ocr-context", "client-axis-league", "auth-session"]) {
     assert.ok(axisStep[1].includes(`tests/${file}.test.mjs`), file);
   }
-  assert.match(workflow, /if: needs\.checks\.outputs\.image == 'true'/);
+  assert.match(workflow, /if: needs\.scope\.outputs\.image == 'true'/);
   for (const [suite, name] of [
     ["cohort", "Benchmark isolated TypeScript and Rust API workloads"],
     ["http", "Benchmark production Next and Rust HTTP endpoints"],
@@ -176,7 +176,7 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
     assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
     assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.match(workflow, /needs: \[checks, image, benchmark\]/);
+  assert.match(workflow, /needs: \[scope, checks, image, benchmark\]/);
   assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
   assert.equal(workflow.match(/docker image save/g)?.length, 1);
   assert.equal(workflow.match(/echo "\$DIGEST  web.tar.gz" \| sha256sum --check/g)?.length, 2);
@@ -193,6 +193,28 @@ const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 test("parallel CI selects independent suites and refuses incomplete release checks", async () => {
   const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
+  const scripts = JSON.parse(await readFile("package.json", "utf8")).scripts;
+  const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
+    ([, key, body]) => [key, body]));
+  assert.match(jobs.image, /needs: scope\n/);
+  assert.match(jobs.tests, /needs: \[scope, native, ui\]/);
+  assert.match(jobs.checks, /needs: \[scope, static, audit, tests\]/);
+  const qualityGate = jobs.checks.split("run: ")[1];
+  for (const [results, ok] of [
+    ["success,success,success,success", true],
+    ["success,failure,success,success", false],
+    ["success,success,success,skipped", false],
+  ]) {
+    const result = spawnSync(shell, ["-e", "-c", qualityGate], { env: { ...process.env, RESULTS: results } });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, ok, results);
+  }
+  for (const key of ["native", "ui"]) {
+    assert.ok(jobs[key].includes("run: npm run precheck:" + key));
+    assert.ok(jobs.tests.includes("name: ${{ needs." + key + ".outputs.artifact }}"));
+    assert.ok(jobs.tests.includes("tar -xf " + key + ".tar"));
+  }
+  assert.deepEqual(scripts.pretest.split(" && "), ["npm run precheck:native", "npm run precheck:ui", "npm run precheck:node"]);
   const plan = workflow.split("id: plan\n")[1].split("node -e '")[1].split("' >>")[0];
   for (let mask = 0; mask < 8; mask++) {
     const result = spawnSync(process.execPath, ["-e", plan], { encoding: "utf8",

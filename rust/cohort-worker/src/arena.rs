@@ -1,4 +1,4 @@
-use super::{Bounds, MAX_VECTOR_BYTES, PERCENTAGES, TARGET, VectorBudget};
+use super::{Bounds, MAX_VECTOR_BYTES, TARGET, VectorBudget, Window, select_window};
 use rusqlite::{Connection, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -137,15 +137,15 @@ fn statistic(values: &mut [f64], median: bool) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_unstable_by(f64::total_cmp);
     let n = values.len();
     let result = if median {
-        if n % 2 == 1 {
-            values[n / 2]
-        } else {
-            (values[n / 2 - 1] + values[n / 2]) / 2.0
+        match super::middle_values(values) {
+            [one] => *one,
+            [low, high] => (low + high) / 2.0,
+            _ => unreachable!(),
         }
     } else {
+        values.sort_unstable_by(f64::total_cmp);
         let trim = if n >= TARGET {
             (n as f64 * 0.05).floor() as usize
         } else {
@@ -314,52 +314,26 @@ pub(super) fn cohort(db: &mut Connection, input: &CohortInput) -> Result<Value, 
     let mut bounds = json!({"hours":{"min":null,"max":null},"matches":{"min":10,"max":null}});
     if input.mode != "overall" {
         let h = hours.unwrap();
-        let wide_h = proportional(h, 30);
-        let wide_m = proportional(matches, 30);
-        let (where_clause, mut parameters) = condition(
-            &input.mode,
-            Some(input.aid),
-            [
-                Some(wide_h.min),
-                Some(wide_h.max),
-                Some(wide_m.min),
-                Some(wide_m.max),
-            ],
+        let (eligible, params) = condition(&input.mode, Some(input.aid), [None; 4]);
+        let query = format!(
+            "SELECT 1 FROM arena_mode_stats WHERE {eligible} AND hours BETWEEN ? AND ? AND games_count BETWEEN ? AND ?"
         );
-        let mut count_parameters = Vec::new();
-        let clauses = PERCENTAGES.iter().map(|p| {
-            let h = proportional(h,*p); let m = proportional(matches,*p);
-            count_parameters.extend([h.min,h.max,m.min,m.max].map(SqlValue::Real));
-            "SUM(CASE WHEN hours BETWEEN ? AND ? AND games_count BETWEEN ? AND ? THEN 1 ELSE 0 END)"
-        }).collect::<Vec<_>>().join(",");
-        count_parameters.append(&mut parameters);
-        let mut statement = tx
-            .prepare_cached(&format!(
-                "SELECT {clauses} FROM arena_mode_stats WHERE {where_clause}"
-            ))
-            .map_err(|e| e.to_string())?;
-        let counts = statement
-            .query_row(rusqlite::params_from_iter(count_parameters), |row| {
-                let mut counts = [0_i64; 4];
-                for (index, count) in counts.iter_mut().enumerate() {
-                    *count = row.get::<_, Option<i64>>(index)?.unwrap_or(0);
-                }
-                Ok(counts)
-            })
-            .map_err(|e| e.to_string())?;
-        let selected = counts
-            .iter()
-            .position(|count| *count >= TARGET as i64)
-            .unwrap_or(3);
-        percent = PERCENTAGES[selected];
+        let window = select_window(&tx, &query, params, |params, percent| {
+            let hr = proportional(h, percent);
+            let mr = proportional(matches, percent);
+            params.extend([hr.min, hr.max, mr.min, mr.max].map(SqlValue::Real));
+        })?;
+        if let Window::Matched(value) = window {
+            percent = value;
+        }
         let hr = proportional(h, percent);
         let mr = proportional(matches, percent);
         bounds = json!({"hours":hr.json(),"matches":mr.json()});
-        if counts[selected] < TARGET as i64 {
+        if let Window::Insufficient(count) = window {
             let mut answer = empty_cohort(input);
             answer["target"] = json!({"hours":hours,"matches":matches});
             answer["bounds"] = bounds;
-            answer["sampleN"] = json!(counts[selected]);
+            answer["sampleN"] = json!(count);
             answer["reason"] = json!("insufficient_cohort");
             return Ok(answer);
         }
