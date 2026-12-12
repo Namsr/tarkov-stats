@@ -11,6 +11,7 @@ mod persistent;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
+mod pve_feed;
 pub mod reference;
 mod seasonal_population;
 mod showcase;
@@ -48,6 +49,10 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("reconcile-pve-profile-feed"))
+    {
+        std::process::exit(pve_feed::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {

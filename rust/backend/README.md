@@ -210,3 +210,12 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+The separate one-shot command **reconcile-pve-profile-feed PLAYERS PROGRESSION**
+fetches the fixed public PvE updated feed and updates the existing lease, queue and
+feed validators without Node. It checks the raw feed before obtaining the queue
+write lock, attaches progression read-only, and honors the same queue lease as
+the old collector. With **--from-stdin** it reads a local fixture instead of using
+the network, clears prior HTTP validators and does not create missing database
+files. This command handles queue reconciliation only; it does not fetch player
+profiles, seed a new history DB, drain the queue, or change the current schedule.
