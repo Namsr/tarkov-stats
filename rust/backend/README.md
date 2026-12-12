@@ -279,3 +279,10 @@ history/current-version ordering, skips excluded accounts, and checks an
 optional current lease in the write transaction. This is only the normalized
 storage writer: it does not touch the cross-section profile, search index,
 risk or average publications, run a collector or enable any schedule.
+
+**publish-arena-profile DB AID EXPECTED_UPDATED_AT [--captured-at EPOCH_MS]
+[--lease-owner OWNER] < profile.json** writes the full version-checked Arena
+profile to an existing SQLite DB. Current profile, search nickname, normalized
+mode rows and immutable history share a writer transaction. The Arena
+average dirty flag is marked best-effort only after that commit, never on a
+rejected profile. Does not fetch, change shared HTTP routing or enable schedules.

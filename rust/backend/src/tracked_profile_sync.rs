@@ -81,7 +81,7 @@ pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Prof
         .map_err(|_| "public profile returned invalid JSON")?;
     Ok(Profile::Found(raw))
 }
-fn mark_dirty(path: &Path, mode: Mode, now: i64) -> rusqlite::Result<()> {
+fn mark_dirty(path: &Path, scope: &str, now: i64) -> rusqlite::Result<()> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -89,7 +89,7 @@ fn mark_dirty(path: &Path, mode: Mode, now: i64) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute("INSERT INTO average_publication_state(scope,dirty_at) VALUES(?1,?2)
         ON CONFLICT(scope) DO UPDATE SET dirty_at=MAX(COALESCE(average_publication_state.dirty_at,0),excluded.dirty_at)",
-        params![mode.as_str(),now])?;
+        params![scope,now])?;
     Ok(())
 }
 fn publication_path() -> Option<PathBuf> {
@@ -104,6 +104,16 @@ fn publication_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/average-publications.db")),
     )
+}
+pub(crate) fn mark_average_dirty(scope: &str, at: i64) {
+    if let Some(path) = publication_path()
+        && let Err(error) = mark_dirty(&path, scope, at)
+    {
+        eprintln!(
+            "average publication dirty marker failed: {:?}",
+            error.sqlite_error_code()
+        );
+    }
 }
 pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     let mut result = sync_with_receipt(job, source)?;
@@ -149,14 +159,8 @@ pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<d
     let is_new = saved["inserted"] == true;
     let published =
         stored_profile_publication::write(&players, job.mode, &snapshot, snapshot.captured_at);
-    if is_new
-        && let Some(path) = publication_path()
-        && let Err(error) = mark_dirty(&path, job.mode, snapshot.captured_at)
-    {
-        eprintln!(
-            "average publication dirty marker failed: {:?}",
-            error.sqlite_error_code()
-        );
+    if is_new {
+        mark_average_dirty(job.mode.as_str(), snapshot.captured_at);
     }
     let published = published?;
     let state = if is_new {

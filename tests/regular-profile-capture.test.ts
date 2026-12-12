@@ -804,3 +804,86 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
     assert.ok(events.every(x=>x.auth===null));
   } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("native Arena capture publishes current, search and normalized history in one fenced transaction", async (t) => {
+  const { existsSync, rmSync }=await import("node:fs");
+  const { spawnSync }=await import("node:child_process");
+  const { backup }=await import("node:sqlite");
+  const { rustBackendBinary }=await import("./fixtures/rust-seasonal-http.mjs");
+  const { getStore }=await import("../lib/db.ts");
+  const { parseArenaProfileStats }=await import("../lib/tarkov-api.ts");
+  const { decodeStorageJson }=await import("../lib/storage-json.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test full Arena capture");
+  const ts=await getStore("arena");
+  assert.ok(ts);
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-capture-"));
+  const file=join(dir,"players.db"), avgPath=join(dir,"average.db");
+  const old=new DatabaseSync(playersPath), average=new DatabaseSync(avgPath);
+  let live;
+  const version=Date.parse("2026-07-14T11:00:00Z");
+  const raw=(aid,updated,nickname)=>({
+    aid,updated,info:{nickname,side:"Usec",experience:30400,prestigeLevel:2},
+    stat:{totalInGameTime:4200,arenaOverAllCounters:{
+      UnrankedOverall:{Counters:{GamesCount:12,BestArp:2030,LongestWinStreak:3}},
+      UnrankedTeamFight:{Counters:{GamesCount:12,ArenaWins:6,Kills:30,Deaths:15,DamageDealt:100.5}},
+    }},
+    achievements:{z:12,"10":1,"2":3,a:20},
+  });
+  const call=(profile,aid,expected,captured=version+9000,flags=[],env={})=>spawnSync(binary,
+    ["publish-arena-profile",file,String(aid),String(expected),"--captured-at",String(captured),...flags],{
+      input:JSON.stringify(profile),encoding:"utf8",timeout:8000,env:{...process.env,PATH:"",
+        AVERAGE_PUBLICATIONS_ENABLED:"true",AVERAGE_PUBLICATION_SQLITE_PATH:avgPath,STORAGE_JSON_COMPRESSION:"true",...env},
+    });
+  const image=(db,aid)=>{
+    const tables=["mode_players","arena_player_index","arena_mode_stats","arena_mode_stats_history"];
+    return Object.fromEntries(tables.map(table=>[table,db.prepare("SELECT * FROM "+table+
+      " WHERE aid=?"+(table==="mode_players"||table==="arena_player_index"?" AND mode='arena'":" ORDER BY arena_mode,upstream_version")
+      ).all(aid).map(row=>{
+        const out={...row};
+        for(const key of ["stats_json","raw_json"]) if(key in out)out[key]=decodeStorageJson(out[key]);
+        return out;
+      })]));
+  };
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    average.exec("CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER)");
+    const nickname="  Arena Fixture  ";
+    const at=version+10000;
+    const profile=raw(91231,version-500,nickname);
+    const stored=call(profile,91231,version,at);
+    assert.equal(stored.status,0,stored.stderr);
+    assert.deepEqual(JSON.parse(stored.stdout),{state:"updated",profileUpdatedAt:version,schemaVersion:5,currentRows:6,historyRows:6});
+    const adjusted={...profile,updated:version};
+    const restore=t.mock.method(Date,"now",()=>at);
+    try { await ts.upsert(adjusted.aid,parseArenaProfileStats(adjusted),Object.keys(adjusted.achievements)); }
+    finally {restore.mock.restore();}
+    assert.deepEqual(image(live,profile.aid),image(old,profile.aid));
+    assert.deepEqual(JSON.parse(live.prepare("SELECT achievements FROM mode_players WHERE mode='arena' AND aid=?").get(profile.aid).achievements),["2","10","z","a"]);
+    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
+    const stale=call(raw(91232,version-2000,"stale"),91232,version);
+    assert.deepEqual(JSON.parse(stale.stdout),{state:"stale",actualUpdatedAt:version-2000});
+    assert.notEqual(call(raw(91233,version,"wrong"),91232,version).status,0);
+    const broken=call({...raw(91232,version,"bad counters"),stat:{}},91232,version);
+    assert.notEqual(broken.status,0);
+    assert.match(broken.stderr,/counters are missing/);
+
+    assert.deepEqual(Object.values(image(live,91232)).map(rows=>rows.length),[0,0,0,0]);
+
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'live-run',?)").run(Date.now());
+    const bad=call(raw(91234,version,"bad lease"),91234,version,at+1,["--lease-owner","dead-run"]);
+    assert.notEqual(bad.status,0);
+    assert.match(bad.stderr,/Arena profile sync lease was lost/);
+    const limit=call(raw(91234,version,"over cap"),91234,version,at+1,[],{MAX_PLAYERS:"1"});
+    assert.equal(JSON.parse(limit.stdout).state,"population_limit");
+    live.exec("CREATE TRIGGER rollback_arena_capture BEFORE INSERT ON arena_mode_stats_history WHEN NEW.arena_mode='checkpoint' BEGIN SELECT RAISE(ABORT,'forced atomic capture rollback'); END");
+    const abort=call(raw(91234,version,"rollback"),91234,version,at+1,["--lease-owner","live-run"]);
+    assert.notEqual(abort.status,0);
+    assert.match(abort.stderr,/forced atomic capture rollback/);
+    assert.deepEqual(Object.values(image(live,91234)).map(rows=>rows.length),[0,0,0,0]);
+    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM mode_players WHERE mode='pve' AND aid=?").get(profile.aid).n,0);
+  } finally { live?.close();old.close();average.close();rmSync(dir,{recursive:true,force:true});}
+});

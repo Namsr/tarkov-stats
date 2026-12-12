@@ -54,12 +54,12 @@ const SUFFIX: [&str; 5] = [
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
-    aid: i64,
-    upstream_version: i64,
-    current_rows: usize,
-    history_rows: usize,
-    excluded: bool,
+pub(crate) struct Summary {
+    pub(crate) aid: i64,
+    pub(crate) upstream_version: i64,
+    pub(crate) current_rows: usize,
+    pub(crate) history_rows: usize,
+    pub(crate) excluded: bool,
 }
 fn version(value: &Value) -> Option<i64> {
     value
@@ -70,11 +70,11 @@ fn version(value: &Value) -> Option<i64> {
 fn sql_num(v: &Value) -> SqlValue {
     v.as_f64().map_or(SqlValue::Null, SqlValue::Real)
 }
-struct LeaseGuard<'a> {
-    owner: &'a str,
-    max_age: i64,
+pub(crate) struct LeaseGuard<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) max_age: i64,
 }
-fn lease_guard(db: &Connection, guard: &LeaseGuard<'_>) -> AnyResult<()> {
+pub(crate) fn lease_guard(db: &Connection, guard: &LeaseGuard<'_>) -> AnyResult<()> {
     let lease: Option<(String, i64)> = db
         .query_row(
             "SELECT owner,heartbeat_at FROM arena_profile_sync_lease WHERE id=1",
@@ -96,9 +96,6 @@ fn write(path: &Path, raw: &Value, at: i64, lease: Option<LeaseGuard<'_>>) -> An
     let aid = version(&profile["aid"]).ok_or("Arena account ID is missing or invalid")?;
     let upstream = version(&profile["profileUpdatedAt"])
         .ok_or("Arena upstream timestamp is missing or invalid")?;
-    let parser_version = profile["parserVersion"]
-        .as_i64()
-        .ok_or("Arena parser version missing")?;
     let mut result = Summary {
         aid,
         upstream_version: upstream,
@@ -122,6 +119,22 @@ fn write(path: &Path, raw: &Value, at: i64, lease: Option<LeaseGuard<'_>>) -> An
         return Ok(result);
     }
 
+    write_rows(&tx, &parsed, at, &mut result)?;
+    tx.commit()?;
+    Ok(result)
+}
+pub(crate) fn write_rows(
+    tx: &Connection,
+    parsed: &Value,
+    at: i64,
+    result: &mut Summary,
+) -> AnyResult<()> {
+    let profile = &parsed["stats"]["arenaProfile"];
+    let aid = result.aid;
+    let upstream = result.upstream_version;
+    let parser_version = profile["parserVersion"]
+        .as_i64()
+        .ok_or("Arena parser version missing")?;
     let columns: Vec<_> = PREFIX
         .into_iter()
         .chain(COUNTERS.map(|(_, col)| col))
@@ -190,8 +203,7 @@ fn write(path: &Path, raw: &Value, at: i64, lease: Option<LeaseGuard<'_>>) -> An
     }
     drop(history);
     drop(current);
-    tx.commit()?;
-    Ok(result)
+    Ok(())
 }
 fn args() -> AnyResult<(OsString, i64, Option<String>)> {
     let mut args = env::args_os().skip(2);
