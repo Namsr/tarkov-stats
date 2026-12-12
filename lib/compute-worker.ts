@@ -9,7 +9,7 @@ export type ComputeWorkerOptions<Args extends unknown[] = unknown[], Result = un
   /** Optional native worker speaking version 1 JSONL over stdin/stdout. */
   executable?: string;
   executableArgs?: readonly string[];
-  /** Select a transport per job while retaining one shared FIFO/deadline. */
+  /** Select a transport per job while retaining one shared queue/deadline. */
   executableForArgs?: (args: Args) => string | undefined;
   /** Retry a native compatibility result in Node without leaving the FIFO or renewing the deadline. */
   retryOnNode?: (args: Args, result: Result) => boolean;
@@ -21,6 +21,8 @@ export type ComputeWorkerOptions<Args extends unknown[] = unknown[], Result = un
   unavailableError?: (message: string) => Error;
 };
 
+export type ComputeScheduling = "fifo" | "batch" | "interactive";
+
 type Job<Args extends unknown[], Result> = {
   id: number;
   args: Args;
@@ -28,6 +30,7 @@ type Job<Args extends unknown[], Result> = {
   reject: (error: Error) => void;
   deadline?: ReturnType<typeof setTimeout>;
   queuedAt: number;
+  mayYield: boolean;
   dispatchedAt?: number;
   nodeFallback?: true;
   observe?: (timing: { queueMs: number; workerMs?: number; nodeFallback?: true }) => void;
@@ -43,7 +46,7 @@ export class ComputeUnavailableError extends Error {
   }
 }
 
-// One bounded FIFO permits one active calculation across reusable transports.
+// One bounded queue permits one active calculation across reusable transports.
 // Cold ranges cannot spawn a process per request or consume every HTTP CPU.
 export class ComputeWorker<Args extends unknown[], Result> {
   private child?: ChildProcess;
@@ -62,12 +65,13 @@ export class ComputeWorker<Args extends unknown[], Result> {
     return this.computeObserved(args);
   }
 
-  computeObserved(args: Args, observe?: Job<Args, Result>["observe"]): Promise<Result> {
+  computeObserved(args: Args, observe?: Job<Args, Result>["observe"], scheduling: ComputeScheduling = "fifo"): Promise<Result> {
     if (this.jobs.length >= (this.options.maxPending ?? 16)) {
       return Promise.reject(this.unavailable(`${this.options.name} queue is full`, "queue_full"));
     }
     return new Promise((resolve, reject) => {
-      const job: Job<Args, Result> = { id: ++this.nextId, args, resolve, reject, queuedAt: performance.now(), observe };
+      const job: Job<Args, Result> = { id: ++this.nextId, args, resolve, reject, queuedAt: performance.now(), observe,
+        mayYield: scheduling === "batch" };
       if (this.options.totalTimeoutMs !== undefined) {
         job.deadline = setTimeout(() => {
           const error = this.unavailable(`${this.options.name} request timed out`, "deadline");
@@ -81,7 +85,17 @@ export class ComputeWorker<Args extends unknown[], Result> {
         }, this.options.totalTimeoutMs);
         job.deadline.unref();
       }
-      this.jobs.push(job);
+      // Only a trailing run of waiting batch items may yield. Keep the active
+      // job (including a native retry) at the head. Once passed, each item
+      // regains FIFO order so a stream of interactive calls cannot starve it.
+      let position = this.jobs.length;
+      if (scheduling === "interactive") {
+        while (position > 1 && this.jobs[position - 1].mayYield) {
+          position -= 1;
+          this.jobs[position].mayYield = false;
+        }
+      }
+      this.jobs.splice(position, 0, job);
       this.dispatch();
     });
   }
