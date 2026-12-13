@@ -205,7 +205,7 @@ pub(crate) fn router() -> Router {
             "/api/admin/axis-league/editors",
             get(route)
                 .post(route)
-                .options(http::options)
+                .options(crate::axis_access::options_read_write)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/axis-league/editors/", any(http::trailing))

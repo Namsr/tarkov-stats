@@ -296,3 +296,39 @@ pub(super) async fn route(
         .unwrap_or_else(unavailable);
     private(status, body)
 }
+
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn uploaded_review(
+    path: &std::path::Path,
+    number: i64,
+    participants: &Value,
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    let mut db = open(path)?;
+    let tx = db.transaction()?;
+    let ids = [number];
+    let mut rows = sub_rows(&tx, &ids, "?")?;
+    use rusqlite::OptionalExtension;
+    let primary = tx
+        .query_row(
+            "SELECT revision FROM axis_match_photos WHERE match_number=?1",
+            [number],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let archive = archive_rows(&tx, &ids, "?")?;
+    let stored = recorded(&tx, &ids, "?")?;
+    let Some(payload) = archive.get(&number) else {
+        return Ok(None);
+    };
+    let Some(review) = build(
+        number,
+        payload,
+        rows.remove(&number).unwrap_or_default(),
+        primary,
+        stored.get(&number),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(axis_review_names::recheck(review, participants)?))
+}

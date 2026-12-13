@@ -252,7 +252,7 @@ pub(super) fn router(axis: Arc<Axis>, production: bool) -> Router {
         .route(
             "/api/axis-league/profiles",
             post(route)
-                .options(http::options)
+                .options(crate::axis_access::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/axis-league/profiles/", any(http::trailing))
@@ -260,7 +260,7 @@ pub(super) fn router(axis: Arc<Axis>, production: bool) -> Router {
             "/api/admin/axis-league",
             get(admin_read)
                 .post(admin_write)
-                .options(http::options)
+                .options(crate::axis_access::options_read_write)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/axis-league/", any(http::trailing))
