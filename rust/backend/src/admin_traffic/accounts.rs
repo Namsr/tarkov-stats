@@ -44,11 +44,11 @@ impl Sort {
 }
 #[derive(Clone)]
 pub(super) struct Query {
-    period: Period,
+    pub(super) period: Period,
     pub(super) mode: Option<String>,
     pub(super) source: Option<String>,
     pub(super) sort: Sort,
-    cursor: Option<(i64, i64)>,
+    pub(super) cursor: Option<(i64, i64)>,
     pub(super) search: String,
     pub(super) limit: usize,
 }

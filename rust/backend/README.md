@@ -610,3 +610,5 @@ admin and ban databases must use durable rollback journals. Their authority
 and audit commit first; the players/progression WAL mirrors are repaired
 separately after the write and on backend startup. No journal mode is changed
 and no profile history is deleted. This opt-in does not switch site routing.
+
+`GET /api/admin/accounts` reuses the established admin Google subject/session gate and reads analytics, reports and saved moderation state without writing. The URL-safe account cursor and the non-paginated suspicious-source behavior match the existing console.
