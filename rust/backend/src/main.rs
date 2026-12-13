@@ -29,6 +29,7 @@ mod http;
 mod language;
 mod leaderboard;
 mod mastery_reference;
+mod nonregular_risk;
 mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
@@ -108,6 +109,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-nonregular-risk")) {
+        std::process::exit(nonregular_risk::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-regular-risk")) {
         std::process::exit(regular_risk_sql::run());
     }

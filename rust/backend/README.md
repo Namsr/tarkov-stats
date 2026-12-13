@@ -546,3 +546,9 @@ returns the retained snapshot; explicit waiting can use it when the source
 fails. It shares the profile ingress with the separate Arena flag; disabled
 modes are not executed or delegated to Node. No default proxy or deployment
 settings are changed.
+
+`tarkov-backend score-nonregular-risk` compares the PvE and Seasonal scoring
+paths offline with input `{ mode, stats, baseline?, achievements? }`.
+It preserves the PvE usable-cohort gate, Seasonal validity and its separate
+achievement clock, event exclusions and factor ordering. This command neither
+reads/writes databases nor enables any new scoring or route in a deployment.
