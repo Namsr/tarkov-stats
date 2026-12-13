@@ -44,6 +44,7 @@ mod player_risk;
 mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
+mod progression_pending;
 mod progression_timeline;
 mod pve_achievement_baseline;
 mod pve_collector;
@@ -221,6 +222,11 @@ fn main() {
         ))
     {
         std::process::exit(achievement_baseline_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-pending-progression"))
+    {
+        std::process::exit(progression_pending::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
