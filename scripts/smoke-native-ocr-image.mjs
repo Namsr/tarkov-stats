@@ -16,6 +16,10 @@ function docker(args, input) {
 }
 const expectedEnv = docker(["--entrypoint=/bin/sh", image, "-ec", [
   '[ "$(id -u)" = 1001 ]',
+  '[ "$NODE_ENV" = production ]',
+  '[ "${RUST_AXIS_SUBMISSION_API_ENABLED:-false}" = false ]',
+  '[ "${RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED:-false}" = false ]',
+  '[ "${RUST_AXIS_MATCH_STATS_API_ENABLED:-false}" = false ]',
   '! command -v node',
   '! command -v npm',
   'test -x "$RUST_COHORT_BIN"',

@@ -41,7 +41,7 @@ COPY --from=native-libraries /native/lib/ /app/native/
 COPY --from=native-libraries /native/licenses/ /usr/share/doc/tarkov-ocr/
 COPY assets/axis-ocr/ /app/assets/axis-ocr/
 WORKDIR /app
-ENV RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
+ENV NODE_ENV=production RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
     AXIS_NATIVE_VIPS_LIBRARY=/app/native/libvips-cpp.so.8.18.7 \
     AXIS_NATIVE_ONNX_LIBRARY=/app/native/libonnxruntime.so.1.30.0 \
     AXIS_NATIVE_OCR_ASSETS=/app/assets/axis-ocr \
