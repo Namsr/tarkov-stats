@@ -838,3 +838,12 @@ serving generation intact and does not suppress independent later phases.
 The CLI distinguishes deferred work, failure and signal; it has the existing
 three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
 fallback and does not change the live launcher, package, routes or timers.
+
+`maintain-analytics-retention EXISTING_ANALYTICS_SQLITE --check|--apply`
+checks or applies the existing 90-day raw request, page-view and daily
+auth activity retention. Check mode is read-only. Apply mode deletes a
+bounded batch from each table in one transaction, preserves the old hourly
+marker until all expired batches are gone, and reports `pending` when more
+work remains. Lifetime visitors, monthly archives, browser performance and VPS
+metrics keep their own policies and are not changed. No runtime or timer
+invokes this command automatically.

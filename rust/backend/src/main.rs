@@ -1,5 +1,6 @@
 mod achievement_tempo;
 pub mod achievements;
+mod analytics_retention;
 pub mod arena;
 mod arena_batch;
 mod arena_capture;
@@ -129,6 +130,11 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("maintain-analytics-retention"))
+    {
+        std::process::exit(analytics_retention::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
         std::process::exit(publication_nightly::run());
     }
