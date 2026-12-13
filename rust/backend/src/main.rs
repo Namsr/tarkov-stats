@@ -712,6 +712,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
     let population_enabled = env::var("RUST_POPULATION_SSR_ENABLED").as_deref() == Ok("true");
     let support_enabled = env::var("RUST_SUPPORT_SSR_ENABLED").as_deref() == Ok("true");
+    let admin_enabled = env::var("RUST_ADMIN_SSR_ENABLED").as_deref() == Ok("true");
     let account_enabled = env::var("RUST_ACCOUNT_SSR_ENABLED").as_deref() == Ok("true");
     let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
     let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
@@ -747,6 +748,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || population_enabled
         || account_enabled
         || support_enabled
+        || admin_enabled
     {
         Some(
             ui::Ui::start(
@@ -762,6 +764,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|ui| ui.with_population(population_enabled, ui_enabled, &config))
             .and_then(|ui| ui.with_account(account_enabled))
             .and_then(|ui| ui.with_support(support_enabled))
+            .and_then(|ui| ui.with_admin(admin_enabled))
             .map_err(std::io::Error::other)?,
         )
     } else {
@@ -1131,6 +1134,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/support/{version}/support.js",
                     get(ui::support_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if admin_enabled {
+            router = router
+                .route(
+                    "/admin",
+                    get(ui::admin_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route(
+                    "/_rust/client/admin/{version}/admin.js",
+                    get(ui::admin_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );

@@ -360,6 +360,37 @@ pub fn support_document(
     )
 }
 
+#[island]
+pub fn AdminApp(lang: Lang, return_to: String, client_path: String) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-admin-client" data-after-rust-shell="true">
+                <main class="page-frame" aria-busy="true">
+                    <h1 class="page-title">{move || language.get().t("admin.title")}</h1>
+                    <p role="status">{move || language.get().t("common.loading")}</p>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn admin_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! {<AdminApp lang return_to client_path/>},
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })

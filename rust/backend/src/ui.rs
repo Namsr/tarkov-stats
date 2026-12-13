@@ -1,4 +1,5 @@
 pub(crate) mod account_page;
+pub(crate) mod admin_page;
 mod browser;
 pub(crate) mod community;
 pub(crate) mod compare_page;
@@ -57,6 +58,7 @@ pub struct Ui {
     home: Option<browser::StyledPage>,
     player: Option<player_page::PlayerPage>,
     account: Option<browser::Module>,
+    admin: Option<admin_page::Admin>,
     support: Option<support_page::Support>,
     population: Option<population_page::Population>,
     leaderboard: Option<browser::Module>,
@@ -170,6 +172,7 @@ impl Ui {
             home: home_enabled.then(home_page::start).transpose()?,
             player: None,
             account: None,
+            admin: None,
             support: None,
             population: None,
             leaderboard: leaderboard_enabled
@@ -213,6 +216,10 @@ impl Ui {
     }
     pub(crate) fn with_support(mut self, enabled: bool) -> Result<Self, String> {
         self.support = enabled.then(support_page::Support::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_admin(mut self, enabled: bool) -> Result<Self, String> {
+        self.admin = enabled.then(admin_page::Admin::start).transpose()?;
         Ok(self)
     }
 }
