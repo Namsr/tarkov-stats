@@ -606,3 +606,10 @@ sourceCursor. It contains candidate member/order or standalone order frames,
 then exactly one final end:true frame. Live pointer, cursor, retention, ranks
 and state commit atomically. This does not select source rows or replace the
 currently scheduled materializer.
+
+write-leaderboard-delta EXISTING_SQLITE INPUT_NDJSON reuses the bounded staged
+format but requires an existing generation token. Every change has an aid, a
+member or null (remove), and that member's orders without ordinal values.
+Only changed sort keys are reranked; a revision-only change preserves rows.
+The current generation remains the same while its revision timestamp, updated
+rows, state and cursor advance atomically. Formula changes require a full run.
