@@ -56,6 +56,28 @@ test("offline native average refresh runs the actual Rust worker for all four SQ
     await assert.rejects(session("arena",players,players,worker),/distinct existing/);
     await session("arena",players,path,worker);
     assert.equal(out.prepare("SELECT last_error FROM average_publication_state WHERE scope='arena'").get().last_error,null);
+    const cycle=(executable=worker,env={})=>exec(rustBackendBinary(),[
+      "materialize-average-due",players,progression,path,executable,
+    ],{env:{PATH:"",SEASONAL_ENABLED:"true",SEASONAL_CYCLE_ID:SEASONAL_TEST_CYCLE,SEASONAL_STARTS_AT:"2020-01-01",
+      SEASONAL_UPSTREAM_CONTRACT:"direct_profile",...env},encoding:"utf8",timeout:20_000}).then(({stdout})=>JSON.parse(stdout));
+    const missing=join(f.directory,"missing-worker");
+    assert.ok((await cycle(missing)).scopes.every(s=>s.status==="skipped"));
+    f.playersDb.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL);");
+    f.playersDb.prepare("INSERT INTO arena_profile_sync_lease VALUES(1,'fixture',?)").run(Date.now());
+    await assert.rejects(cycle(),err=>err.code===75&&JSON.parse(err.stdout).deferred===true);
+    f.playersDb.prepare("UPDATE arena_profile_sync_lease SET heartbeat_at=?").run(Date.now()-31*60_000);
+    out.prepare("UPDATE average_publication_current SET generated_at=? WHERE scope='regular'").run(Date.now()-7*60*60_000);
+    out.prepare("UPDATE average_publication_state SET dirty_at=?,last_completed_at=? WHERE scope='pve'")
+      .run(Date.now()-6*60_000,Date.now()-20*60_000);
+    const processed=await cycle();
+    assert.deepEqual(processed.scopes.map(item=>[item.scope,item.status]),
+      [["regular","published"],["pve","published"],["arena","skipped"],["seasonal:"+SEASONAL_TEST_CYCLE,"skipped"]]);
+    out.prepare("UPDATE average_publication_current SET generated_at=? WHERE scope='regular'").run(Date.now()-7*60*60_000);
+    const preserved=read(out,"regular");
+    await assert.rejects(cycle(missing),err=>err.code===1&&JSON.parse(err.stdout).scopes[0].status==="failed");
+    assert.deepEqual(read(out,"regular"),preserved);
+    await assert.rejects(cycle(worker,{SEASONAL_UPSTREAM_CONTRACT:"invalid"}),/invalid cycle configuration/);
+
   }finally{
     out.close();await f.cleanup();
     for(const [key,value] of Object.entries(previous)){

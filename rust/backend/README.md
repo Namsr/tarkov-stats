@@ -728,3 +728,10 @@ SQLite and requires the configured active cycle. The offline child has a
 separate bounded response/time budget and does not share the HTTP computation
 queue. A timeout or invalid reply retains the serving generation and records
 a brief failure if that generation has not already been superseded.
+
+`materialize-average-due PLAYERS_SQLITE PROGRESSION_SQLITE PUBLICATION_SQLITE
+RUST_WORKER` performs one native due pass. It skips fresh scopes, observes the
+existing debounce/forced-refresh intervals, and defers with exit code 75
+while the Arena profile-sync lease is active. Failed scopes leave the last
+publication available and cause a nonzero exit; other due scopes are still
+attempted. This does not install or activate a timer.
