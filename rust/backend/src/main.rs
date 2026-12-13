@@ -113,6 +113,10 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-snapshot"))
+    {
+        std::process::exit(leaderboard::full_writer::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-legacy-seasonal-series"))
     {
         std::process::exit(progression_timeline::legacy::run());
