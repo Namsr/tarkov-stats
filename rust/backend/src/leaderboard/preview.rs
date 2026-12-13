@@ -1,5 +1,6 @@
 //! Narrow read-only hover card: public stored Arena snapshots and native averages.
 mod rating;
+mod seasonal;
 use super::{Scope, open, parse};
 use crate::{
     arena::{ArenaQuery, Limiter, MODES},
@@ -48,6 +49,8 @@ struct Service {
     header: String,
     limiter: Mutex<Limiter>,
     pending: Arc<Semaphore>,
+    arena_enabled: bool,
+    seasonal_enabled: bool,
 }
 pub(crate) fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -63,6 +66,10 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             header: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
             limiter: Mutex::default(),
             pending: Arc::new(Semaphore::new(4)),
+            arena_enabled: env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
+                == Ok("true"),
+            seasonal_enabled: env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
+                == Ok("true"),
         }))
 }
 
@@ -245,15 +252,20 @@ async fn preview(
     {
         return invalid();
     }
-    if mode != "arena" {
-        // Other modes remain on the existing site route until their complete
-        // profile projection is native. Never dispatch them to Node here.
+    let cycle = value("cycle").filter(|_| mode == "pvp-season");
+    if (mode == "arena" && !state.arena_enabled)
+        || (mode == "pvp-season" && !state.seasonal_enabled)
+        || matches!(mode, "regular" | "pve")
+    {
+        // These modes remain on the existing site route until their full card
+        // is native. Never dispatch to Node in the standalone server.
         return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
     }
-    let Ok((scope, _, _, _)) = parse(
-        &format!("mode=arena&arenaMode={arena_mode}"),
-        &state.app.config,
-    ) else {
+    let scope_query = cycle.map_or_else(
+        || format!("mode=arena&arenaMode={arena_mode}"),
+        |cycle| format!("mode=pvp-season&cycle={cycle}"),
+    );
+    let Ok((scope, _, _, _)) = parse(&scope_query, &state.app.config) else {
         return invalid();
     };
     let ip = headers
@@ -277,6 +289,26 @@ async fn preview(
     let Ok(permit) = state.pending.clone().try_acquire_owned() else {
         return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
     };
+    if let Some(cycle) = cycle {
+        let path = cycle.to_owned();
+        let work = tokio::task::spawn_blocking(move || {
+            let _hold = permit;
+            seasonal::profile(&scope, &path, aid)
+        });
+        let profile = match tokio::time::timeout(Duration::from_secs(3), work).await {
+            Ok(Ok(Ok(Some(profile)))) => profile,
+            Ok(Ok(Ok(None))) => return denied(StatusCode::NOT_FOUND, "preview_unavailable"),
+            _ => return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable"),
+        };
+        let Ok(averages) = seasonal::metrics(&state.app, cycle, aid).await else {
+            return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
+        };
+        return respond(
+            StatusCode::OK,
+            seasonal::render(aid, cycle, &profile, &averages),
+            Some("private, max-age=60"),
+        );
+    }
     let mode = arena_mode.to_owned();
     let work = tokio::task::spawn_blocking(move || {
         let _hold = permit;

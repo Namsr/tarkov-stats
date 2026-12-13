@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 import { createArenaSeasonalFixture, syntheticArenaRows } from "./fixtures/rust-arena-seasonal-data.mjs";
 import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
 
+// The legacy Seasonal store has extensionless relative imports; resolve them
+// the same way its Next bundler does while exercising the exported handler.
+registerHooks({resolve(specifier,context,next) {
+  try { return next(specifier,context); }
+  catch (error) {
+    if (specifier.startsWith(".") && !/\.[cm]?[jt]s$/.test(specifier)) return next(specifier+".ts",context);
+    throw error;
+  }
+}});
 const { NextRequest } = await import("next/server");
 const { GET } = await import("../app/api/leaderboard/preview/route.ts");
 const { ARENA_MODE_KEYS } = await import("../types/arena.ts");
@@ -88,7 +98,7 @@ async function fixture(t) {
   const start=async (extra={})=>{
     const app=await startRustBackend({PATH:workerPath,RUST_COHORT_BIN:rustCohortBinary(),
       AVERAGE_PUBLICATION_SQLITE_PATH:join(directory,"preview-native.db"),
-      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"true",...extra});
+      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"true",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"true",...extra});
     servers.push(app);
     return app;
   };
@@ -96,8 +106,8 @@ async function fixture(t) {
   servers.push(old);
   const app=await start();
   const get=(server,query,headers={})=>fetch(server.base+endpoint+"?"+query,{headers,signal:AbortSignal.timeout(15000)});
-  async function compare(query,status=200) {
-    const [rust,legacy]=await Promise.all([get(app,query),get(old,query)]);
+  async function compare(query,status=200,headers={}) {
+    const [rust,legacy]=await Promise.all([get(app,query,headers),get(old,query,headers)]);
     assert.equal(legacy.status,status,query);
     assert.equal(rust.status,status,query);
     assert.equal(rust.headers.get("cache-control"),legacy.headers.get("cache-control"),query);
@@ -125,8 +135,52 @@ test("Axum Arena cards match the published hover contract for five modes, zero c
   f.source.playersDb.exec("INSERT INTO excluded_players(aid, reason, created_at) VALUES(500, 'fixture', 1)");
   await f.compare("mode=arena&aid=500",404); // must not use a previous profile result
   await f.compare("mode=arena&aid=500&cycle=fixture",400);
-  const disabled=await f.start({RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+  const disabled=await f.start({RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"false",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
   assert.equal((await f.get(disabled,"mode=arena&aid=501")).status,404);
+
+
+  await t.test("Seasonal preview keeps exact PMC counters, the selected cycle, and preserved snapshots in Rust", async () => {
+    const headers={"x-real-ip":"192.0.2.31"};
+    const compare=(query,status=200)=>f.compare(query,status,headers);
+    const stamp=Date.parse("2026-07-12T12:00:00Z");
+    f.source.seedSeasonal([
+      ...Array.from({length:100},(_,i)=>({aid:7010+i,cycle_id:"fixture",nickname:"Season peer",
+        profile_updated_at:stamp,lifetime_pvp_hours:90+(i%20),pmc_raids:35+(i%12),pmc_killed_pmc:16+(i%8)})),
+      {aid:700,cycle_id:"fixture",nickname:"Exact Season",profile_updated_at:stamp,pmc_raids:37,pmc_killed_pmc:0,pmc_deaths:0},
+      {aid:701,cycle_id:"fixture",nickname:"Legacy Season",profile_updated_at:stamp,lifetime_pvp_hours:10000,pmc_raids:1000,pmc_killed_pmc:66,pvp_stats_version:0},
+      {aid:702,cycle_id:"fixture",nickname:"No Snapshot",profile_updated_at:stamp,lifetime_pvp_hours:95,pmc_raids:38,pmc_killed_pmc:28},
+      {aid:703,cycle_id:"different",nickname:"Wrong Cycle",profile_updated_at:stamp,pmc_raids:35},
+    ]);
+    const snapshot=f.source.seasonalDb.prepare(`INSERT INTO progression_snapshots
+      (mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,side,prestige,level,total_raids,
+       pmc_raids,survived,deaths,total_kills,longest_win_streak,achievements)
+      VALUES('seasonal','fixture',?,?,?,?,?,'Usec',4,37,42,37,28,14,168,7,'[]')`);
+    for (const aid of [700,701]) snapshot.run(aid,stamp,stamp,stamp,"2026-07-12");
+
+    const query="mode=pvp-season&cycle=fixture";
+    const exact=await compare(query+"&aid=700");
+    assert.equal(exact.nickname,"Exact Season");
+    assert.equal(exact.prestige,4);
+    assert.equal(exact.level,37);
+    assert.equal(exact.totals[1].value,0);
+    assert.equal(exact.metrics[0].value,0);
+    assert.equal(exact.metrics[2].percent,true);
+    assert.ok(exact.metrics.some(metric=>metric.average!==null));
+    const legacy=await compare(query+"&aid=701");
+    assert.equal(legacy.metrics[0].value,null);
+    assert.equal(legacy.totals[1].value,null);
+    const noSnapshot=await compare(query+"&aid=702");
+    assert.equal(noSnapshot.level,null);
+    assert.equal(noSnapshot.metrics[0].value,28/50);
+    await compare(query+"&aid=703",404);
+    await compare("mode=pvp-season&cycle=different&aid=703",400);
+    f.source.seasonalDb.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE mode='seasonal' AND cycle_id='fixture' AND aid=702");
+    await compare(query+"&aid=702",404);
+    f.source.playersDb.exec("INSERT INTO excluded_players (aid,reason,created_at) VALUES(700,'fixture',1)");
+    await compare(query+"&aid=700",404);
+    const seasonalDisabled=await f.start({RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+    assert.equal((await f.get(seasonalDisabled,query+"&aid=701",headers)).status,503);
+  });
 
   await t.test("rate limits and explicit unavailable without Node", async () => {
     const missing=await f.start({AVERAGE_PUBLICATION_SQLITE_PATH:join(f.directory,"cold-no-worker.db"),
