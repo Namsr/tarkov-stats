@@ -99,8 +99,14 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     Some((lower + mid) / 2.0)
 }
 fn calibrate(db: &Connection, mode: Scope<'_>, cutoff: i64) -> Result<Option<[f64; 7]>, Failure> {
+    calibrate_rows(cutoff, |use_row| mode.each(db, use_row))
+}
+pub(super) fn calibrate_rows(
+    cutoff: i64,
+    rows: impl FnOnce(&mut dyn FnMut(Source) -> Result<(), Failure>) -> Result<(), Failure>,
+) -> Result<Option<[f64; 7]>, Failure> {
     let (mut total, mut kills, mut deaths) = (Vec::new(), Vec::new(), Vec::new());
-    mode.each(db, |row: Source| -> Result<(), Failure> {
+    rows(&mut |row: Source| -> Result<(), Failure> {
         if row.activity_at.is_some_and(|at| at >= cutoff)
             && let Some(n) = row.matches.filter(|v| count(*v) && *v >= 20.0)
             && let Some(k) = row.kills.filter(|v| count(*v))
@@ -145,12 +151,12 @@ fn exclusions(db: &Connection, mode: Scope<'_>) -> Result<String, Failure> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-fn now() -> Result<i64, Failure> {
+pub(super) fn now() -> Result<i64, Failure> {
     Ok(i64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
     )?)
 }
-fn same_file(source: &Path, target: &Path) -> Result<bool, Failure> {
+pub(super) fn same_file(source: &Path, target: &Path) -> Result<bool, Failure> {
     if source.canonicalize()? == target.canonicalize()? {
         return Ok(true);
     }
@@ -164,7 +170,7 @@ fn same_file(source: &Path, target: &Path) -> Result<bool, Failure> {
     }
     Ok(false)
 }
-fn formula_json(weights: Option<[f64; 7]>) -> Value {
+pub(super) fn formula_json(weights: Option<[f64; 7]>) -> Value {
     weights.map_or(Value::Null, |[k, kd, kpm, s, t0, k0, d0]| {
         json!({"killsWeight":k,"kdWeight":kd,"killsPerMatchWeight":kpm,"smoothing":s,
             "referenceTotalKills":t0,"referenceKillsPerMatch":k0,"referenceDeathsPerMatch":d0})
@@ -378,7 +384,7 @@ fn publish(
     }
     Ok(result)
 }
-fn number(input: Option<std::ffi::OsString>) -> Option<i64> {
+pub(super) fn number(input: Option<std::ffi::OsString>) -> Option<i64> {
     input?
         .to_str()?
         .parse::<i64>()
