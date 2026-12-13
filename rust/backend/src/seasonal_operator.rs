@@ -26,6 +26,7 @@ pub(crate) struct Cycle {
     end: Option<i64>,
     contract: Contract,
     template: String,
+    feed: Url,
 }
 impl Cycle {
     pub(crate) fn settings(now: i64) -> Option<Self> {
@@ -64,13 +65,21 @@ impl Cycle {
                 _ => return None,
             }
         };
+        let feed = Url::parse(vars.get("SEASONAL_PROFILE_UPDATED_URL")?).ok()?;
         Some(Self {
             id,
             start,
             end,
             contract,
             template,
+            feed,
         })
+    }
+    pub(crate) fn starts_at(&self) -> i64 {
+        self.start
+    }
+    pub(crate) fn feed_url(&self) -> &Url {
+        &self.feed
     }
     pub(crate) fn id(&self) -> &str {
         &self.id

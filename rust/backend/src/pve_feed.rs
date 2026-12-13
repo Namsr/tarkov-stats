@@ -420,9 +420,20 @@ pub(crate) async fn download(
     caller: &Validators,
     now: i64,
 ) -> AnyResult<Feed> {
+    let mut url = url::Url::parse(endpoint).map_err(|_| "invalid public feed endpoint")?;
+    let params = url
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| key != "v")
+        .collect::<Vec<_>>();
+    url.set_query(None);
+    url.query_pairs_mut()
+        .extend_pairs(params)
+        .append_pair("v", &now.div_euclid(900_000).to_string());
     let mut request = client
-        .get(format!("{endpoint}?v={}", now.div_euclid(900_000)))
+        .get(url)
         .header(header::ACCEPT, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache, no-store, max-age=0")
         .timeout(Duration::from_secs(30));
     if let Some(value) = &caller.etag {
         request = request.header(header::IF_NONE_MATCH, value);

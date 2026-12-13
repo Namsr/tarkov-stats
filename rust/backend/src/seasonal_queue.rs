@@ -105,12 +105,22 @@ impl Lease {
             age: settings.lease_age,
         })
     }
+    pub(crate) fn transaction(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::checked(&tx, &self.cycle, &self.owner, self.age)?;
+        Ok(tx)
+    }
     pub(crate) fn guard(&self, db: &Connection) -> Result<()> {
+        Self::checked(db, &self.cycle, &self.owner, self.age)
+    }
+    fn checked(db: &Connection, cycle: &str, owner: &str, age: i64) -> Result<()> {
         let at = now_ms();
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM seasonal_profile_sync_lease
            WHERE cycle_id=?1 AND owner=?2 AND heartbeat_at BETWEEN ?3 AND ?4)",
-            params![self.cycle, self.owner, at - self.age, at],
+            params![cycle, owner, at - age, at],
             |r| r.get(0),
         )?;
         if !present {

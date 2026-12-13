@@ -366,3 +366,10 @@ selection, exact snapshot short-circuit and public-only fetches. The
 existing cycle lease is checked in the capture transaction. There is no
 call to an HTTP operator, no Node fallback, no feed polling and no timer
 activation.
+
+**poll-seasonal-profile-feed PROGRESSION [--from-stdin]** reconciles the
+confirmed Seasonal feed with the cycle's existing nickname index. It
+accepts delayed updates for tracked players and older-index backfill
+without admitting stale unknown accounts from the feed. Network failure,
+truncation or transaction failure cannot replace prior poll validators.
+It only populates the queue; there is no timer or routing activation.
