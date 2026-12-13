@@ -9,6 +9,7 @@ import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-ht
 
 const { NextRequest } = await import("next/server");
 const { GET: rank } = await import("../app/api/leaderboard/rank/route.ts");
+const { GET: page } = await import("../app/api/leaderboard/route.ts");
 const { leaderboardScope } = await import("../lib/leaderboard/config.ts");
 const { materializeCandidate } = await import("../lib/leaderboard/materialize.ts");
 const { openLeaderboardDatabase, publishLeaderboardScope } = await import("../lib/leaderboard/publication.ts");
@@ -29,7 +30,7 @@ const canCompareFresh = existsSync(wasm);
 const small = [1, 2, 3, 5, 6, 8, 18, 19, 20, 5500];
 const endpoint = "/api/leaderboard/rank";
 
-async function setup(t, withArena = false) {
+async function setup(t, withArena = false, portableRows = 20) {
   const dir = mkdtempSync(join(tmpdir(), "native-leaderboard-rank-"));
   const env = {
     PATH: "", SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: join(dir, "progression.db"),
@@ -59,7 +60,7 @@ async function setup(t, withArena = false) {
       last_played_at INTEGER,pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER);
     CREATE TABLE mode_players(mode TEXT,aid INTEGER,nickname TEXT,profile_updated_at INTEGER,pmc_deaths INTEGER,
       pmc_raids INTEGER,hours REAL,pvp_stats_known INTEGER,stats_json TEXT,PRIMARY KEY(mode,aid));
-    WITH RECURSIVE seq(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM seq WHERE aid<20)
+    WITH RECURSIVE seq(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM seq WHERE aid<${portableRows})
     INSERT INTO players SELECT aid,'Player '||aid,1,100+aid,8,CASE WHEN aid=19 THEN 3 ELSE 30 END,50,
       CASE WHEN aid=20 THEN 20 ELSE 150 END, 1,1,aid%3 FROM seq;
     INSERT INTO mode_players SELECT 'pve',aid,nickname,profile_updated_at,pmc_deaths,pmc_raids,hours,pvp_stats_known,
@@ -99,11 +100,11 @@ async function setup(t, withArena = false) {
       candidates.map(c=>c.member), candidates.flatMap(c=>c.orders), Date.now()-100, Date.now()-50);
   }
   native = await startRustBackend(env);
-  oracle = await startTsGetAdapter(rank, NextRequest);
-  const get = (base, query, options) => fetch(base + endpoint + (query ? "?" + query : ""),
+  oracle = await startTsGetAdapter(request => request.nextUrl.pathname.endsWith("/rank") ? rank(request) : page(request), NextRequest);
+  const get = (base, query, options, path = endpoint) => fetch(base + path + (query ? "?" + query : ""),
     { signal: AbortSignal.timeout(6000), ...options });
-  async function compare(query, status = 200) {
-    const [ts, rust] = await Promise.all([get(oracle.base,query),get(native.base,query)]);
+  async function compare(query, status = 200, path = endpoint) {
+    const [ts, rust] = await Promise.all([get(oracle.base,query,{},path),get(native.base,query,{},path)]);
     assert.equal(ts.status,status,query);
     assert.equal(rust.status,status,query);
     const body = await rust.json();
@@ -113,7 +114,8 @@ async function setup(t, withArena = false) {
     }
     return body;
   }
-  return { players, progression, board, compare, sourcePath: env.SQLITE_PATH, get: (query, options) => get(native.base,query,options) };
+  return { players, progression, board, compare, sourcePath: env.SQLITE_PATH,
+    comparePage: (q,s)=>compare(q,s,"/api/leaderboard"), getPage:q=>get(native.base,q,{},"/api/leaderboard"), get: (query, options) => get(native.base,query,options) };
 }
 
 test("personal rank in native HTTP matches the old route for stored rows and live exclusions", async t => {
@@ -293,4 +295,72 @@ test("Arena scores and ARP tie-breakers can move independently of the frozen bef
   assert.equal(broken.status,200);
   assert.equal((await broken.json()).subject.status,"missing_metrics");
   if (canCompareFresh) await f.compare(query+"&arenaPeriod=before-pve");
+});
+
+const sorts = ["primary","score","kd","killsPerMatch","kills","hours"];
+const directions = ["desc","asc"];
+test("native personalized lists match old top, subject and around for all modes, sorts and directions", async t => {
+  const f=await setup(t,true,150);
+  const scopes=[
+    ...modes.map(mode=>"mode="+mode),
+    ...ARENA_PERIODS.flatMap(period=>ARENA_MODES.map(mode=>"mode=arena&arenaMode="+mode+"&arenaPeriod="+period)),
+  ];
+  f.players.exec("INSERT INTO excluded_players(aid) VALUES (2),(149)");
+  f.progression.exec("INSERT INTO excluded_players(aid) VALUES (3),(148)");
+  for (const scope of scopes) {
+    for (const sort of sorts) {
+      for (const direction of directions) {
+        const base=scope+"&sort="+sort+"&dir="+direction+"&limit=7";
+        const row=await f.comparePage(base+"&aid="+(scope.includes("mode=arena")?5:70));
+        assert.equal(row.subject.selected,true);
+        assert.equal(row.top.length,scope.includes("before-pve")?6:7);
+        if (!scope.includes("mode=arena")) assert.equal(row.around.length,100);
+        const banned=await f.comparePage(base+"&aid=2");
+        assert.equal(banned.subject.status,"excluded");
+        assert.equal(banned.around,null);
+        assert.ok(banned.top.every(row=>row.aid!==2));
+      }
+    }
+  }
+  await f.comparePage("mode=regular&aid=9999",404);
+  assert.equal((await f.comparePage("mode=arena&arenaPeriod=after-pve&aid=9999")).subject,null);
+  await f.comparePage("mode=arena&aid=9999",404);
+  await f.comparePage("mode=regular&aid=0",400);
+  const defaultLimit=await f.comparePage("mode=regular&aid=1&sort=hours");
+  assert.equal(defaultLimit.top.length,100);
+  await f.comparePage("mode=regular&a%69d=70&aid=2&limit=1");
+});
+
+test("Axum replaces, removes and adds fresh rows to each personalized sort without touching publication", async t => {
+  const f=await setup(t,true,150);
+  const queries = [
+    "mode=regular&aid=70","mode=pve&aid=70","mode=pvp-season&aid=70",
+    "mode=arena&arenaMode=blastGang&arenaPeriod=before-pve&aid=5",
+    "mode=arena&arenaMode=blastGang&arenaPeriod=after-pve&aid=5","mode=regular&aid=151",
+  ];
+  f.players.exec("UPDATE players SET pmc_killed_pmc=999,hours=800 WHERE aid=70");
+  f.players.exec("UPDATE mode_players SET pmc_raids=2 WHERE aid=70 AND mode='pve'");
+  f.progression.exec("UPDATE player_profiles SET pmc_deaths=0,pmc_killed_pmc=700 WHERE aid=70");
+  f.players.exec("UPDATE arena_mode_stats_history SET current_arp=2500 WHERE aid=5 AND arena_mode='overall'");
+  f.players.exec("UPDATE arena_mode_stats SET games_count=1,deaths=0 WHERE aid=5 AND arena_mode='blastGang'");
+  f.players.exec("INSERT INTO players SELECT 151,'New player',profile_updated_at,pmc_killed_pmc,pmc_deaths,pmc_raids,hours,last_played_at,pvp_stats_known,pvp_stats_version,prestige FROM players WHERE aid=100");
+  const generationBefore=f.board.prepare("SELECT scope,generation FROM leaderboard_current ORDER BY scope").all();
+  for (const query of queries) {
+    for (const sort of sorts) {
+      for (const direction of directions) {
+        const key=query+"&sort="+sort+"&dir="+direction+"&limit=8";
+        const response=await f.getPage(key);
+        assert.equal(response.status,200,key);
+        const result=await response.json();
+        assert.equal(result.subject.selected,true,key);
+        assert.ok(result.top.filter(row=>row.selected).length<=1,key);
+        if (result.around) assert.equal(result.around.filter(row=>row.selected).length,1,key);
+        if (canCompareFresh) assert.deepEqual(result,await f.comparePage(key));
+      }
+    }
+  }
+  assert.deepEqual(f.board.prepare("SELECT scope,generation FROM leaderboard_current ORDER BY scope").all(),generationBefore);
+  f.board.exec("UPDATE leaderboard_generations SET params_json=json_remove(params_json,'$.nativeScoreVersion') WHERE scope='regular'");
+  await f.comparePage("mode=regular&aid=70",503);
+  await f.comparePage("mode=regular&aid=100");
 });

@@ -37,5 +37,7 @@ Fresh rows from an older or differently scored publication get an explicit
 503 until the compatible Rust writer publishes again. Previously published
 matching rows remain readable. The before-PvE Arena period uses the same
 historical snapshot rules and can recover Best ARP from verified archived
-payloads when not stored directly. Personalized list pages, routing and
-deployment remain unchanged.
+payloads when not stored directly. The standalone `GET /api/leaderboard?aid=...`
+uses the same subject and score, and joins the published top rows and up to
+100 neighboring rows for any supported sort or direction. It never writes
+the placement into SQLite. Routing and deployment remain unchanged.

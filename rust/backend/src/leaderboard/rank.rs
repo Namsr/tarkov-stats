@@ -228,7 +228,115 @@ enum Read {
     NotFound,
     TemporarilyUnavailable,
 }
+mod page;
 mod pool;
+
+enum Subject {
+    Excluded,
+    Published(Option<Member>),
+    Fresh(Box<Fresh>),
+    Incompatible,
+}
+struct Fresh {
+    previous: Option<Member>,
+    source: source::Source,
+    candidate: Candidate,
+}
+fn subject(
+    db: &Connection,
+    scope: &Scope,
+    generation: i64,
+    saved: &Value,
+    aid: i64,
+    exclusions: &str,
+) -> Result<Subject, DbError> {
+    let excluded: bool = db.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=?4)"),
+        params![scope.scope, generation, scope.cycle, aid],
+        |row| row.get(0),
+    )?;
+    if excluded {
+        return Ok(Subject::Excluded);
+    }
+    let previous = Member::lookup(db, scope, generation, aid)?;
+    let current = if saved["metricVersion"].as_f64() == Some(METRIC_VERSION) {
+        source::find(db, scope, aid)?
+    } else {
+        None
+    };
+    let changed = current.filter(|s| !previous.as_ref().is_some_and(|p| p.matches(s)));
+    let Some(source) = changed else {
+        return Ok(Subject::Published(previous));
+    };
+    // Never mix fresh order keys into a publication from an incompatible engine.
+    if saved["backend"] != "rust" || saved["nativeScoreVersion"].as_f64() != Some(SCORE_VERSION) {
+        return Ok(Subject::Incompatible);
+    }
+    let candidate = Candidate::from_source(&source, scope, saved);
+    Ok(Subject::Fresh(Box::new(Fresh {
+        previous,
+        source,
+        candidate,
+    })))
+}
+
+impl Subject {
+    fn counts(&self, ranked: i64, group: i64) -> Counts {
+        let (mut ranked, mut group) = (ranked, group);
+        if let Self::Fresh(fresh) = self {
+            let Fresh {
+                previous,
+                candidate,
+                ..
+            } = fresh.as_ref();
+            ranked += i64::from(candidate.status == "ranked")
+                - i64::from(previous.as_ref().is_some_and(|p| p.status == "ranked"));
+            group += i64::from(candidate.status == "insufficient_sample")
+                - i64::from(
+                    previous
+                        .as_ref()
+                        .is_some_and(|p| p.status == "insufficient_sample"),
+                );
+        }
+        Counts {
+            ranked: ranked.max(0),
+            group: group.max(0),
+        }
+    }
+}
+
+fn excluded_row(aid: i64) -> Value {
+    json!({
+        "aid":aid,"nickname":"","position":null,"primaryRank":null,"groupStart":null,"status":"excluded",
+        "score":null,"selected":true,"stats":{"raidsOrMatches":null,"kills":null,"deaths":null,"kd":null,
+          "deathless":false,"killsPerMatch":null,"hours":null,"prestige":null,"arp":null,"currentArp":null,
+          "bestArp":null,"arpSource":null}
+    })
+}
+fn fresh_row(
+    source: &source::Source,
+    candidate: &Candidate,
+    position: Option<i64>,
+    primary: Option<i64>,
+    group_start: i64,
+) -> Value {
+    json!({"aid":source.aid,"nickname":if source.nickname.is_empty(){"Unknown"}else{&source.nickname},"position":position,"primaryRank":primary,
+        "groupStart":(candidate.status=="insufficient_sample").then_some(group_start),
+        "status":candidate.status,"score":candidate.score,"stats":candidate.stats,"selected":true})
+}
+fn saved_row(
+    aid: i64,
+    previous: &Member,
+    position: Option<i64>,
+    primary: Option<i64>,
+    group_start: i64,
+) -> Result<Value, DbError> {
+    Ok(
+        json!({"aid":aid,"nickname":previous.nickname,"position":position,"primaryRank":primary,
+        "groupStart":(previous.status=="insufficient_sample").then_some(group_start),
+        "status":previous.status,"score":previous.score,"stats":normalize_stats(&previous.stats)?,"selected":true}),
+    )
+}
 
 fn read(scope: &Scope, aid: i64) -> Result<Read, DbError> {
     pool::with_db(scope, |db| read_db(db, scope, aid))
@@ -240,46 +348,22 @@ fn read_db(db: &Connection, scope: &Scope, aid: i64) -> Result<Read, DbError> {
     };
     let (generation, generated) = (publication.generation, publication.generated);
     let exclusions = exclusions(scope);
-    let excluded: bool = tx.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=?4)"),
-        params![scope.scope, generation, scope.cycle, aid],
-        |row| row.get(0),
-    )?;
+    let subject = subject(&tx, scope, generation, &saved, aid, exclusions)?;
     let (removed_ranked, removed_group) = live_counts(&tx, scope, generation, exclusions)?;
-    let mut ranked = publication.ranked - removed_ranked;
-    let mut group = publication.group - removed_group;
-    let subject = if excluded {
-        json!({
-            "aid":aid,"nickname":"","position":null,"primaryRank":null,"groupStart":null,"status":"excluded",
-            "score":null,"selected":true,"stats":{"raidsOrMatches":null,"kills":null,"deaths":null,"kd":null,
-              "deathless":false,"killsPerMatch":null,"hours":null,"prestige":null,"arp":null,"currentArp":null,
-              "bestArp":null,"arpSource":null}
-        })
-    } else {
-        let previous = Member::lookup(&tx, scope, generation, aid)?;
-        let current = if saved["metricVersion"].as_f64() == Some(METRIC_VERSION) {
-            source::find(&tx, scope, aid)?
-        } else {
-            None
-        };
-        let changed = current.filter(|s| !previous.as_ref().is_some_and(|p| p.matches(s)));
-        if let Some(fresh) = changed {
-            // Different engines can produce subtly different order keys. Do not mix
-            // fresh native values into a publication scored by an incompatible engine.
-            if saved["backend"] != "rust"
-                || saved["nativeScoreVersion"].as_f64() != Some(SCORE_VERSION)
-            {
-                return Ok(Read::TemporarilyUnavailable);
-            }
-            let candidate = Candidate::from_source(&fresh, scope, &saved);
-            ranked += i64::from(candidate.status == "ranked")
-                - i64::from(previous.as_ref().is_some_and(|p| p.status == "ranked"));
-            group += i64::from(candidate.status == "insufficient_sample")
-                - i64::from(
-                    previous
-                        .as_ref()
-                        .is_some_and(|p| p.status == "insufficient_sample"),
-                );
+    let counts = subject.counts(
+        publication.ranked - removed_ranked,
+        publication.group - removed_group,
+    );
+    let group_start = counts.ranked + 1;
+    let subject = match &subject {
+        Subject::Incompatible => return Ok(Read::TemporarilyUnavailable),
+        Subject::Excluded => excluded_row(aid),
+        Subject::Fresh(fresh) => {
+            let Fresh {
+                previous,
+                source,
+                candidate,
+            } = fresh.as_ref();
             let position = candidate
                 .key
                 .map(|key| {
@@ -294,18 +378,16 @@ fn read_db(db: &Connection, scope: &Scope, aid: i64) -> Result<Read, DbError> {
                     )
                 })
                 .transpose()?;
-            json!({"aid":fresh.aid,"nickname":if fresh.nickname.is_empty(){"Unknown"}else{&fresh.nickname},"position":position,"primaryRank":position,
-                "groupStart":(candidate.status=="insufficient_sample").then_some(ranked.max(0)+1),
-                "status":candidate.status,"score":candidate.score,"stats":candidate.stats,"selected":true})
-        } else if let Some(previous) = previous {
+            fresh_row(source, candidate, position, position, group_start)
+        }
+        Subject::Published(Some(previous)) => {
             let position = previous
                 .ordinal
                 .map(|o| adjust_position(&tx, scope, generation, o, exclusions))
                 .transpose()?;
-            json!({"aid":aid,"nickname":previous.nickname,"position":position,"primaryRank":position,
-                "groupStart":(previous.status=="insufficient_sample").then_some(ranked.max(0)+1),
-                "status":previous.status,"score":previous.score,"stats":normalize_stats(&previous.stats)?,"selected":true})
-        } else {
+            saved_row(aid, previous, position, position, group_start)?
+        }
+        Subject::Published(None) => {
             tx.commit()?;
             return if still_published(db, scope, generation, generated)? {
                 Ok(Read::NotFound)
@@ -314,23 +396,42 @@ fn read_db(db: &Connection, scope: &Scope, aid: i64) -> Result<Read, DbError> {
             };
         }
     };
-    let meta = prepare_metadata(
-        &tx,
-        scope,
-        &publication,
-        "primary",
-        Counts {
-            ranked: ranked.max(0),
-            group: group.max(0),
-        },
-        crate::now_ms(),
-    )?;
+    let meta = prepare_metadata(&tx, scope, &publication, "primary", counts, crate::now_ms())?;
     tx.commit()?;
     if still_published(db, scope, generation, generated)? {
         Ok(Read::Ready(json!({"meta":meta,"subject":subject})))
     } else {
         Ok(Read::TemporarilyUnavailable)
     }
+}
+
+pub(super) async fn get_page(app: &crate::http::App, query: &str) -> Response {
+    let (scope, sort, ascending, limit, aid) = match parse_subject(query, &app.config, true) {
+        Ok((scope, sort, ascending, limit, Some(aid))) => (scope, sort, ascending, limit, aid),
+        Ok(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_leaderboard_request",
+                "aid is required",
+            );
+        }
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_leaderboard_request", &e),
+    };
+    let show_missing =
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "arenaPeriod");
+    submit(move || {
+        page::read(
+            &scope,
+            page::Query {
+                sort: &sort,
+                ascending,
+                limit,
+                aid,
+                show_missing,
+            },
+        )
+    })
+    .await
 }
 
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
@@ -345,6 +446,10 @@ pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQue
         }
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_leaderboard_request", &e),
     };
+    submit(move || read(&scope, aid)).await
+}
+
+async fn submit(job: impl FnOnce() -> Result<Read, DbError> + Send + 'static) -> Response {
     if env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false")
         || env::var("SQLITE_PATH").map_or(true, |s| s.is_empty())
     {
@@ -356,7 +461,7 @@ pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQue
     };
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        read(&scope, aid)
+        job()
     });
     match tokio::time::timeout(Duration::from_secs(6), job).await {
         Ok(Ok(Ok(Read::Ready(value)))) => {
