@@ -132,6 +132,10 @@ fn main() {
     {
         std::process::exit(profile_parser_candidates::run_capture());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-profile-parser-debt"))
+    {
+        std::process::exit(profile_parser_candidates::run_refresh());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
         std::process::exit(profile_parser_candidates::run());
     }
