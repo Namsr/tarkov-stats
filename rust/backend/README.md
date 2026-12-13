@@ -601,3 +601,12 @@ does not initialize or write databases and cannot change reviews or bans.
 `tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
 
 The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Manual admin bans
+
+`RUST_ADMIN_BANS_API_ENABLED=true` enables the native manual ban and restore
+routes for the existing verified administrator and allowed site origins. The
+admin and ban databases must use durable rollback journals. Their authority
+and audit commit first; the players/progression WAL mirrors are repaired
+separately after the write and on backend startup. No journal mode is changed
+and no profile history is deleted. This opt-in does not switch site routing.
