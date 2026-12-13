@@ -386,3 +386,10 @@ operator authorization, evidence, active lease, account, mode and cycle checks
 apply. A confirmed Seasonal record and panel membership change atomically; the
 route does not globally ban an account or remove its history. Production route
 selection is unchanged.
+
+**prepare-seasonal-scanner PROGRESSION PLAYERS CYCLE [OBSERVED_AT]** prepares
+the optional manual Seasonal scanner without Node. It starts one batch of
+daily requeues per Moscow day and discovers a bounded deterministic page
+from the existing public player index. Candidate/task changes and cursor
+advance are atomic for each page. This does not automatically claim work,
+switch the JSON collector, or schedule the manual scanner.

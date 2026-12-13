@@ -72,7 +72,7 @@ pub(crate) fn trusted(players: &Path, aid: i64) -> Result<Option<f64>> {
         .optional()?;
     Ok(hours.filter(|h| h.is_finite()))
 }
-fn panel(db: &Connection, cycle: &str, starts: i64, at: i64) -> Result<[i64; BANDS]> {
+pub(crate) fn panel(db: &Connection, cycle: &str, starts: i64, at: i64) -> Result<[i64; BANDS]> {
     db.execute(
         "INSERT OR IGNORE INTO scan_cohorts(mode,cycle_id,name,target_size,created_at)
         VALUES('seasonal',?1,'initial-panel',?2,?3)",
