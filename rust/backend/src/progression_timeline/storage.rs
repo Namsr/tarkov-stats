@@ -167,15 +167,42 @@ pub fn home(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
     all(db, TIMELINE_SNAPSHOT_SQL, request).map(Some)
 }
 
-pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Source>> {
+pub(super) struct LegacyParts {
+    pub profile: Row,
+    pub intervals: Vec<Row>,
+    pub history: Row,
+    pub counts: Row,
+}
+pub(super) fn legacy_parts(
+    db: &Connection,
+    request: &TimelineRequest,
+) -> rusqlite::Result<Option<LegacyParts>> {
     let Some(profile) = one(db, STATIC_PROFILE_SQL, request)? else {
+        return Ok(None);
+    };
+    let detail_intervals = all(db, DETAIL_INTERVAL_SQL, request)?;
+    let history = one(db, "SELECT COUNT(*) snapshots, MIN(profile_updated_at) first_observed_at, MAX(profile_updated_at) last_observed_at FROM progression_snapshots WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
+    let counts = one(db, "SELECT COUNT(*) all_intervals, SUM(CASE WHEN status='valid' AND (experience!=0 OR pmc_raids!=0 OR scav_raids!=0 OR pmc_survived!=0 OR pmc_deaths!=0 OR pmc_kills!=0 OR killed_pmc!=0) THEN 1 ELSE 0 END) changed_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 THEN 1 ELSE 0 END) raid_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND tempo_score IS NOT NULL THEN 1 ELSE 0 END) tempo_points, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND form_score IS NOT NULL THEN 1 ELSE 0 END) form_points FROM progression_intervals WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
+    Ok(Some(LegacyParts {
+        profile,
+        intervals: detail_intervals,
+        history,
+        counts,
+    }))
+}
+
+pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Source>> {
+    let Some(LegacyParts {
+        profile,
+        intervals: detail_intervals,
+        history,
+        counts,
+    }) = legacy_parts(db, request)?
+    else {
         return Ok(None);
     };
     let snapshots = all(db, TIMELINE_SNAPSHOT_SQL, request)?;
     let intervals = all(db, TIMELINE_INTERVAL_SQL, request)?;
-    let detail_intervals = all(db, DETAIL_INTERVAL_SQL, request)?;
-    let history = one(db, "SELECT COUNT(*) snapshots, MIN(profile_updated_at) first_observed_at, MAX(profile_updated_at) last_observed_at FROM progression_snapshots WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
-    let counts = one(db, "SELECT COUNT(*) all_intervals, SUM(CASE WHEN status='valid' AND (experience!=0 OR pmc_raids!=0 OR scav_raids!=0 OR pmc_survived!=0 OR pmc_deaths!=0 OR pmc_kills!=0 OR killed_pmc!=0) THEN 1 ELSE 0 END) changed_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 THEN 1 ELSE 0 END) raid_intervals, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND tempo_score IS NOT NULL THEN 1 ELSE 0 END) tempo_points, SUM(CASE WHEN status='valid' AND pmc_raids>0 AND form_score IS NOT NULL THEN 1 ELSE 0 END) form_points FROM progression_intervals WHERE mode=? AND cycle_id=? AND aid=?", request)?.unwrap_or_default();
     let population = db.query_row("SELECT g.generation,g.generated_at,g.payload FROM progression_population_current c JOIN progression_population_generations g ON g.mode=c.mode AND g.cycle_id=c.cycle_id AND g.generation=c.generation WHERE c.mode=? AND c.cycle_id=?", params![request.mode, request.cycle], row).optional()?;
     Ok(Some(Source {
         profile,

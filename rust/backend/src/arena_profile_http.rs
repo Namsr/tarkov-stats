@@ -39,6 +39,7 @@ struct Service {
     regular_enabled: bool,
     pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
+    seasonal: Option<Arc<crate::seasonal_profile_http::Service>>,
     db: PathBuf,
     source: Option<Source>,
     trusted: String,
@@ -96,6 +97,7 @@ pub(crate) fn router(
     regular_enabled: bool,
     pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
+    seasonal: Option<Arc<crate::seasonal_profile_http::Service>>,
 ) -> Router {
     Router::new()
         .route(
@@ -111,6 +113,7 @@ pub(crate) fn router(
             regular_enabled,
             pve_enabled,
             regular,
+            seasonal,
             db: configured_path(&["SQLITE_PATH"], "/data/players.db"),
             source: Source::connect(),
             trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
@@ -521,6 +524,31 @@ async fn respond(
         )
     } else if !matches!(mode, "regular" | "pve" | "arena" | "seasonal") {
         Reply::error(StatusCode::BAD_REQUEST, "Invalid game mode")
+    } else if mode == "seasonal" {
+        if let Some(seasonal) = &state.seasonal {
+            match get("cycle")
+                .and_then(config::cycle)
+                .filter(|c| c != "persistent")
+            {
+                Some(cycle) => {
+                    seasonal
+                        .profile(
+                            &cycle,
+                            aid.unwrap(),
+                            force,
+                            get("allowStaleRisk") == Some("1"),
+                            &mut phases,
+                        )
+                        .await
+                }
+                None => Reply::error(StatusCode::BAD_REQUEST, "Invalid or missing cycle"),
+            }
+        } else {
+            Reply::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Native profile mode unavailable",
+            )
+        }
     } else if let Some(aid) = aid.filter(|_| {
         matches!(get("cycle"), None | Some(""))
             || get("cycle").map(config::trim) == Some("persistent")
@@ -555,11 +583,6 @@ async fn respond(
                 "Native profile mode unavailable",
             ),
         }
-    } else if mode == "seasonal" {
-        Reply::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Native profile mode unavailable",
-        )
     } else {
         Reply::error(StatusCode::BAD_REQUEST, "Invalid or missing cycle")
     };

@@ -59,10 +59,13 @@ mod seasonal_manual_capture;
 mod seasonal_operator;
 mod seasonal_population;
 mod seasonal_portrait;
+mod seasonal_profile_http;
 mod seasonal_queue;
 mod seasonal_reader;
 mod seasonal_refresh_http;
 mod seasonal_refresh_state;
+mod seasonal_risk_owners;
+mod seasonal_risk_sql;
 mod seasonal_scanner_prep;
 mod seasonal_scanner_run;
 mod seasonal_wire;
@@ -110,6 +113,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-legacy-seasonal-series"))
+    {
+        std::process::exit(progression_timeline::legacy::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-seasonal-risk")) {
+        std::process::exit(seasonal_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("seasonal-risk-owners")) {
+        std::process::exit(seasonal_risk_owners::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-pve-risk")) {
         std::process::exit(pve_risk_sql::run());
     }
@@ -477,15 +490,20 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
-    let app = if arena_profile || regular_profile || pve_profile {
-        let regular = (regular_profile || pve_profile)
-            .then(|| regular_profile_http::Service::new(state.clone(), worker.clone(), reference));
+    let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile || pve_profile || seasonal_profile {
+        let regular = (regular_profile || pve_profile).then(|| {
+            regular_profile_http::Service::new(state.clone(), worker.clone(), reference.clone())
+        });
+        let seasonal =
+            seasonal_profile.then(|| seasonal_profile_http::Service::new(state.clone(), reference));
         app.merge(arena_profile_http::router(
             state.clone(),
             arena_profile,
             regular_profile,
             pve_profile,
             regular,
+            seasonal,
         ))
     } else {
         app
@@ -515,6 +533,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(donation_payment::router());
     let app = app.merge(auth_entry::router()?);
     let app = app.merge(showcase_admin::router());
+    let app = app.merge(progression_timeline::legacy::router(
+        config.clone(),
+        cache.clone(),
+    ));
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {

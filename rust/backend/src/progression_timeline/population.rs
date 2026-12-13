@@ -1,7 +1,7 @@
 //! Scheduled, opt-in publisher. Node owns schema setup, due checks and retries.
 mod average;
 mod baseline;
-mod metric;
+pub(super) mod metric;
 
 use super::{
     series::{METRICS, number},

@@ -175,6 +175,30 @@ pub(crate) async fn persistent(
     enrich(view, &baseline, &metadata, &master);
 }
 
+pub(crate) async fn seasonal(
+    storage: &Storage,
+    reference: &reference::Reference,
+    cycle: &str,
+    view: &mut Value,
+) {
+    let (baseline, metadata) = tokio::join!(
+        storage.seasonal_achievement_baseline(cycle.into(), crate::now_ms()),
+        reference.get(reference::Mode::Seasonal)
+    );
+    let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
+    let master = if view["mastering"]["items"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        let path = crate::tracked_pve_http::configured_path(&["ACHIEVEMENTS_CACHE_DIR"], "/data");
+        tokio::task::spawn_blocking(move || mastery_reference::local(&path))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    enrich(view, &baseline, &metadata, &master);
+}
 fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     let db = Connection::open_with_flags(
         path,

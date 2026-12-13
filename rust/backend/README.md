@@ -566,3 +566,26 @@ summary. Stale results never invoke Next. Supported newly captured snapshots
 refresh risk in Rust; profiles that do not meet the capture contract are
 shown from the public upstream without publishing a new evaluation. Proxy,
 default flags and production are unchanged.
+
+`tarkov-backend seasonal-risk-owners CYCLE [EXCLUDE_AID]` assembles an
+offline, read-only Seasonal achievement reference from the latest eligible
+snapshots in the requested cycle. It excludes both the target and excluded
+players, retains known zero-hours/missing unlock dates, preserves the owner
+percentile thresholds, and never creates database files. It does not publish
+a score or activate a cycle.
+
+`tarkov-backend refresh-seasonal-risk CYCLE AID [EVALUATED_AT] [--publish]`
+calculates the Seasonal risk from a trusted saved profile, its own current
+cycle's neighbors and prepared achievement owner samples. It is dry-run by
+default. Persistence requires the configured active cycle, an unchanged
+source profile, and a version-fenced existing risk table. Archives, reviews,
+bans, proxy configuration and scheduling are untouched.
+
+Set `RUST_SEASONAL_PROFILE_API_ENABLED=true` to opt into active-cycle Seasonal
+profiles on the same endpoint. It reads a saved compatible portrait, validates
+and captures public upstream changes when requested, keeps the saved result
+on transient source failure, and schedules native Seasonal risk and scanner
+bookkeeping. Requires a configured and already initialized cycle. Does not
+publish archived cycles or turn on any proxy/deployment setting.
+
+GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.

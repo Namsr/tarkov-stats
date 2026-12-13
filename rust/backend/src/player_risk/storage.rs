@@ -142,13 +142,28 @@ pub(crate) fn read_pve_profile(
         Some((updated, allow_stale)),
     )
 }
+pub(crate) fn read_seasonal_profile(
+    aid: i64,
+    cycle: &str,
+    updated: i64,
+    allow_stale: bool,
+) -> Result<(Value, bool), &'static str> {
+    read_with_fence(
+        aid,
+        "seasonal",
+        cycle,
+        &mut 0,
+        None,
+        Some((updated, allow_stale)),
+    )
+}
 fn read_with_fence(
     aid: i64,
     mode: &str,
     cycle: &str,
     profile_ms: &mut u64,
     regular_fence: Option<(i64, i64)>,
-    pve: Option<(i64, bool)>,
+    display: Option<(i64, bool)>,
 ) -> Result<(Value, bool), &'static str> {
     if mode == "arena" {
         return arena_risk(aid)
@@ -189,7 +204,7 @@ fn read_with_fence(
     let optional = |name: &str| row.get::<_, Option<i64>>(name).ok().flatten();
     let version = if mode == "regular" { 4 } else { 2 };
     let current_version = integer("score_version")? == version;
-    if !current_version && !pve.is_some_and(|(_, allow)| allow) {
+    if !current_version && !display.is_some_and(|(_, allow)| allow) {
         return Err("version_stale");
     }
     let evaluated = integer("evaluated_at")?;
@@ -231,7 +246,7 @@ fn read_with_fence(
             return Err(status);
         }
     }
-    let fresh = pve.is_none_or(|(profile, _)| {
+    let fresh = display.is_none_or(|(profile, _)| {
         current_version && updated >= profile && crate::now_ms().saturating_sub(evaluated) < TTL
     });
     Ok((risk, fresh))
