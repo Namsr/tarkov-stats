@@ -877,3 +877,16 @@ serving generation intact and does not suppress independent later phases.
 The CLI distinguishes deferred work, failure and signal; it has the existing
 three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
 fallback and does not change the live launcher, package, routes or timers.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.
