@@ -176,6 +176,15 @@ pub(crate) fn project(input: &Portrait<'_>) -> Value {
 }
 
 pub(crate) fn run() -> i32 {
+    let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+    let enrich_local = match args.as_slice() {
+        [] => false,
+        [flag] if flag == "--enrich-local" => true,
+        _ => {
+            eprintln!("usage: tarkov-backend render-persistent-profile [--enrich-local]");
+            return 2;
+        }
+    };
     let input = (|| {
         let mut bytes = Vec::new();
         std::io::stdin()
@@ -197,6 +206,22 @@ pub(crate) fn run() -> i32 {
         eprintln!("invalid persistent profile portrait input");
         return 2;
     };
-    crate::log_json(&project(&input));
+    let mut result = project(&input);
+    if enrich_local {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            eprintln!("profile reference storage unavailable");
+            return 1;
+        };
+        let storage = crate::storage::Storage::start();
+        runtime.block_on(crate::profile_enrichment::local_persistent(
+            &storage,
+            input.mode,
+            &mut result["viewModel"],
+        ));
+    }
+    crate::log_json(&result);
     0
 }
