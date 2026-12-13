@@ -59,6 +59,54 @@ pub(crate) fn read(db: &Connection, aid: i64) -> rusqlite::Result<Option<StoredP
 pub(crate) fn load(path: &Path, aid: i64) -> rusqlite::Result<Option<StoredPve>> {
     read(&open(path, false)?, aid)
 }
+pub(crate) fn other_mode_summary(path: &Path, aid: i64) -> Option<Value> {
+    let db = open(path, false).ok()?;
+    for sql in [
+        "SELECT nickname,side,prestige FROM players WHERE aid=?1",
+        "SELECT nickname,side,prestige FROM mode_players WHERE mode='arena' AND aid=?1",
+    ] {
+        let row = db
+            .query_row(sql, [aid], |r| {
+                let nickname = r
+                    .get_ref(0)?
+                    .as_str()
+                    .ok()
+                    .filter(|n| !crate::config::trim(n).is_empty());
+                let side = r
+                    .get_ref(1)?
+                    .as_str()
+                    .ok()
+                    .filter(|n| !crate::config::trim(n).is_empty());
+                let prestige = match r.get_ref(2)? {
+                    rusqlite::types::ValueRef::Real(n) => Some(n),
+                    rusqlite::types::ValueRef::Integer(n) => Some(n as f64),
+                    rusqlite::types::ValueRef::Text(s) => {
+                        std::str::from_utf8(s).ok().and_then(crate::arena::number)
+                    }
+                    _ => None,
+                }
+                .filter(|n| n.is_finite());
+                Ok(nickname.map(|n| {
+                    let mut summary = json!({"nickname":n});
+                    if let Some(side) = side {
+                        summary["side"] = json!(side);
+                    }
+                    if let Some(prestige) = prestige {
+                        summary["prestige"] = json!(prestige);
+                    }
+                    summary
+                }))
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if row.is_some() {
+            return row;
+        }
+    }
+    None
+}
 fn axis(center: f64, precision: f64, percent: f64) -> (f64, f64) {
     let epsilon = 1e-9 * center.abs().max(1.0);
     (

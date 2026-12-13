@@ -476,12 +476,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
-    let app = if arena_profile || regular_profile {
-        let regular = regular_profile
+    let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile || pve_profile {
+        let regular = (regular_profile || pve_profile)
             .then(|| regular_profile_http::Service::new(state.clone(), worker.clone(), reference));
         app.merge(arena_profile_http::router(
             state.clone(),
             arena_profile,
+            regular_profile,
+            pve_profile,
             regular,
         ))
     } else {
