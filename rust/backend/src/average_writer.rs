@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
 
 const MAX_JSON: usize = 1024 * 1024;
-const MAX_INPUT: u64 = 12 * MAX_JSON as u64;
+pub(super) const MAX_INPUT: u64 = 12 * MAX_JSON as u64;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 const MODES: [&str; 5] = [
     "teamFight",
@@ -29,19 +29,19 @@ type Failure = Box<dyn std::error::Error>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Token {
+pub(super) struct Token {
     generation: i64,
     generated_at: i64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Batch {
-    scope: String,
+pub(super) struct Batch {
+    pub(super) scope: String,
     #[serde(deserialize_with = "nullable_token")]
-    expected_current: Option<Token>,
-    started_at: i64,
-    generated_at: i64,
-    payloads: BTreeMap<String, Value>,
+    pub(super) expected_current: Option<Token>,
+    pub(super) started_at: i64,
+    pub(super) generated_at: i64,
+    pub(super) payloads: BTreeMap<String, Value>,
 }
 fn nullable_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Token>, D::Error> {
     Option::<Token>::deserialize(d)
@@ -130,7 +130,56 @@ fn validate(batch: &Batch) -> Result<Vec<(&str, String)>, Failure> {
     }
     Ok(result)
 }
-fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
+fn token(db: &Connection, scope: &str) -> rusqlite::Result<Option<Token>> {
+    db.query_row(
+        "SELECT generation,generated_at FROM average_publication_current WHERE scope=?1",
+        [scope],
+        |row| {
+            Ok(Token {
+                generation: row.get(0)?,
+                generated_at: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+pub(super) fn current(path: &Path, scope: &str) -> Result<Option<Token>, Failure> {
+    if !path.is_file() {
+        return Err("average publication requires an existing explicit SQLite database".into());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let exists=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='average_publication_current')",
+        [],|row|row.get::<_,bool>(0))?;
+    Ok(if exists { token(&db, scope)? } else { None })
+}
+pub(super) fn mark_failure(
+    path: &Path,
+    scope: &str,
+    prior: Option<Token>,
+    started_at: i64,
+) -> Result<(), Failure> {
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    if token(&tx, scope)? == prior {
+        tx.execute("INSERT INTO average_publication_state(scope,last_started_at,last_error)
+            VALUES(?1,?2,'native average worker failed') ON CONFLICT(scope) DO UPDATE SET
+            last_started_at=MAX(COALESCE(average_publication_state.last_started_at,0),?2),
+            last_error=excluded.last_error WHERE COALESCE(average_publication_state.last_started_at,0)<=?2",
+            params![scope,started_at])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+pub(super) fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("average publication requires an existing explicit SQLite database".into());
     }
@@ -143,18 +192,7 @@ fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
     let scope = batch.scope.as_str();
-    let current = tx
-        .query_row(
-            "SELECT generation,generated_at FROM average_publication_current WHERE scope=?1",
-            [scope],
-            |row| {
-                Ok(Token {
-                    generation: row.get(0)?,
-                    generated_at: row.get(1)?,
-                })
-            },
-        )
-        .optional()?;
+    let current = token(&tx, scope)?;
     if current != batch.expected_current {
         return Err("average publication changed during calculation".into());
     }
