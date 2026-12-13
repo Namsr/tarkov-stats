@@ -244,3 +244,71 @@ test("an unchanged profile follow-up is not immediately requeued", async () => {
   lifecycle.finalizeTask(cycle, task.id, 3_000);
   assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id = ?").get(task.id).state, "completed");
 });
+
+test("native Seasonal post-capture lifecycle preserves cohort members and trusted hours", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-lifecycle-"));
+  const playersFile=join(dir,"players.db"), path=join(dir,"history.db");
+  const native=new DatabaseSync(path), reference=new DatabaseSync(":memory:"), players=new DatabaseSync(playersFile);
+  createSqliteSeasonalStore(native);
+  createSqliteSeasonalStore(reference);
+  const oracle=createSqliteScannerLifecycle(reference);
+  const cycle={mode:"seasonal",cycleId:"paired-cycle",startsAt:1_783_000_000_000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const cycleName=cycle.cycleId;
+  const profile={aid:9000,nickname:"target"};
+  const run=(aid,inserted,at)=>JSON.parse(execFileSync(binary,[
+    "record-seasonal-capture",path,playersFile,cycleName,String(aid),inserted?"inserted":"duplicate",String(at),
+  ],{encoding:"utf8",timeout:8000,env:{...process.env,PATH:""}}));
+  const compare=()=>{
+    for(const table of ["scan_candidates","scan_cohorts","scan_members","player_profiles","progression_personal_revisions"]){
+      assert.deepEqual(native.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),
+        reference.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),table);
+    }
+  };
+  try{
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO players VALUES(9000,30),(9001,5500),(9002,55); INSERT INTO excluded_players VALUES(9001)");
+    for(const board of [native,reference]){
+      upsertSqliteSeasonCycle(board,cycle);
+      board.exec("BEGIN IMMEDIATE");
+      const insert=board.prepare("INSERT INTO player_profiles (mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,lifetime_pvp_hours,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at) VALUES ('seasonal',?,?,?,1,1,?,0,0,0,0,0,0,0,?,1)");
+      for(let aid=1;aid<=2800;aid+=1) insert.run(cycleName,aid,"p"+aid,aid<=1000?10:aid<=2200?80:900,aid);
+      insert.run(cycleName,9000,"target",null,0);
+      insert.run(cycleName,9001,"ban",null,0);
+      insert.run(cycleName,9002,"failed",null,0);
+      board.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=9001");
+      board.exec("COMMIT");
+      const interval=board.prepare("INSERT INTO progression_intervals(mode,cycle_id,aid,from_snapshot_id,to_snapshot_id,ended_at,local_date,elapsed_days,status,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc) VALUES('seasonal',?,9000,?,?,1,'2026-07-01',1,'valid',5,1,0,0,0,0,0)");
+      interval.run(cycleName,1,2);
+      interval.run(cycleName,2,3);
+    }
+    const early=cycle.startsAt+minute;
+    const inserted=run(9000,true,early);
+    oracle.recordCapture(cycle,profile,{inserted:true},30,early);
+    assert.equal(inserted.eligible,true);
+    assert.deepEqual(inserted.targetSeats,allocateSeasonalPanelForAge([1001,1200,0,0,600,0,0,0],minute));
+    compare();
+    const late=early+72*60*minute;
+    const dupe=run(9000,false,late);
+    oracle.recordCapture(cycle,profile,{inserted:false},30,late);
+    assert.equal(dupe.targetSeats.reduce((a,b)=>a+b,0),2000);
+    compare();
+    run(9001,true,late+1);
+    oracle.recordCapture(cycle,{aid:9001,nickname:"ban"},{inserted:true},null,late+1);
+    assert.equal(native.prepare("SELECT lifetime_pvp_hours FROM scan_candidates WHERE aid=9001").get().lifetime_pvp_hours,null);
+    compare();
+    native.exec("CREATE TRIGGER simulated_lifecycle_failure BEFORE UPDATE ON player_profiles WHEN NEW.aid=9002 BEGIN SELECT RAISE(ABORT,'test lifecycle rollback'); END");
+    assert.throws(()=>run(9002,true,late+2),/test lifecycle rollback/);
+    compare();
+    assert.throws(()=>run(9010,true,late+3),/Query returned no rows/);
+    compare();
+  } finally {
+    players.close();native.close();reference.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});

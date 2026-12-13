@@ -345,3 +345,10 @@ uses the installed Seasonal SQLite schema and existing cycle only, and
 commits the profile, nickname index, snapshot and interval together.
 The standalone command does not fetch, notify scanner/average workers, or
 enable scheduling and HTTP routes.
+
+**record-seasonal-capture PROGRESSION PLAYERS CYCLE AID inserted|duplicate
+[OBSERVED_AT]** records a captured account in the Seasonal candidate and
+longitudinal panel tables, with trusted public playtime and current
+eligibility. It reads the public players DB without modifying it and does
+not claim scanner tasks or make network requests. The current Seasonal
+SQLite schema and its cycle must already exist.
