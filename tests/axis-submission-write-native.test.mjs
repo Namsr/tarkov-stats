@@ -35,7 +35,7 @@ const photos = async (label) => {
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-submission-write-")), path = join(dir, "axis.db");
   const db = new DatabaseSync(path), shadow = new DatabaseSync(":memory:");
-  t.after(() => { db.close(); shadow.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { db.close(); shadow.close(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const initialize = storage => {
     const ts = createAxisLeagueStore(storage);
     ts.publishArchive({ total: 3, page: 1, pages: 1, matches: [entry,

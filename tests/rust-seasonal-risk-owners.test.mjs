@@ -74,6 +74,6 @@ test("native Seasonal owner sample is exact across legacy JSON, owner exclusion,
     assert.equal(db.prepare("PRAGMA data_version").get().data_version, fingerprint);
   } finally {
     db.close();
-    await rm(dir, { recursive: true, force: true });
+    try { await rm(dir, { recursive: true, force: true }); } catch { }
   }
 });

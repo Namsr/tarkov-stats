@@ -56,5 +56,5 @@ test("native baseline pass repairs stale risk references but only publishes due 
     assert.deepEqual(repaired.modes.map(row=>[row.mode,row.status]),[["regular","published"],["pve","skipped"]]);
     assert.equal(repaired.regularRiskBackfill.status,"not_available");
     assert.equal(existsSync(join(dir,"not-created.db")),false);
-  }finally{source.close();db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

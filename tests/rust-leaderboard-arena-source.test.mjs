@@ -84,5 +84,5 @@ test("native Arena seeds and era tabs match TS across complete, partial, missing
     await assert.rejects(cli(modernPath,"overall","before-pve"),/invalid Arena leaderboard source selection/);
     await assert.rejects(cli(modernPath,"tabs","after-pve",1),/invalid Arena leaderboard source selection/);
     assert.equal(existsSync(absent),false);
-  }finally{for(const [,db] of schemas)db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{for(const [,db] of schemas)db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

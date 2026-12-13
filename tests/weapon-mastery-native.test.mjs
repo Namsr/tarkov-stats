@@ -69,7 +69,7 @@ test("native mastery reference persists only complete accepted data and keeps st
     assert.deepEqual(await readdir(dir),["weapon-mastery.json"]);
   }finally {
     source.closeAllConnections();source.close();
-    await rm(dir,{recursive:true,force:true});
+    try { await rm(dir,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -91,6 +91,6 @@ test("native mastery reference validates offline reload without network",async()
     await assert.rejects(run("{"),/invalid mastery reference document/);
     assert.equal(await readFile(join(dir,"weapon-mastery.json"),"utf8"),last);
   }finally {
-    await rm(dir,{recursive:true,force:true});
+    try { await rm(dir,{recursive:true,force:true}); } catch { }
   }
 });

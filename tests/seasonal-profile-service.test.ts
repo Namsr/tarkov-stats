@@ -412,7 +412,7 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     assert.throws(()=>run(broken,captured+120_000),/simulated snapshot failure/);
     compare();
   } finally{
-    rust.close();reference.close();await rm(scratch,{recursive:true,force:true});
+    rust.close();reference.close();try { await rm(scratch,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -473,7 +473,7 @@ test("native stored Seasonal reader matches legacy and current portrait projecti
     const unavailable=join(dir,"missing.db");
     assert.throws(()=>run(active,payload.aid,unavailable),/Seasonal stored profile read failed/);
     assert.equal(existsSync(unavailable),false);
-  }finally{db.close();await rm(dir,{recursive:true,force:true});}
+  }finally{db.close();try { await rm(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("Rust renders the stored Seasonal portrait and comparison metrics exactly like the view layer",async(t)=>{
@@ -524,7 +524,7 @@ test("Rust renders the stored Seasonal portrait and comparison metrics exactly l
     await oracle();
     await oracle(4050);
   }finally{
-    handle.deregister();db.close();await rm(dir,{recursive:true,force:true});
+    handle.deregister();db.close();try { await rm(dir,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -591,5 +591,5 @@ test("native enriched Seasonal portrait uses only validated local references and
     assert.equal(invalid.seasonalAchievements[0].name,"first_raid");
     assert.equal(invalid.seasonalAchievements[0].officialPercentage,null);
     assert.deepEqual(invalid.mastering.items,[]);
-  }finally{db.close();await rm(dir,{recursive:true,force:true});}
+  }finally{db.close();try { await rm(dir,{recursive:true,force:true}); } catch { }}
 });

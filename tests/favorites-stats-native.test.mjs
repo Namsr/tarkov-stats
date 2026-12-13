@@ -173,7 +173,7 @@ test("native favorite statistics router matches saved and refreshed behavior", {
   assert.equal(f.seasonalDb.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE aid IN(9103,9110)").get().n,3);
   const broken=join(mkdtempSync(join(tmpdir(),"native-fav-lock-")),"blocked");
   mkdirSync(broken);
-  t.after(()=>rmSync(join(broken,".."),{force:true,recursive:true}));
+  t.after(()=>{ try { rmSync(join(broken,".."),{force:true,recursive:true}); } catch { } });
   // A store that cannot be opened is still the authenticated empty state.
   assert.deepEqual(await f.get(await f.start({SQLITE_PATH:broken})),[200,{favorites:[]}]);
   f.playersDb.exec("DELETE FROM favorites");

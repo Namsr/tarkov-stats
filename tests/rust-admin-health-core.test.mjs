@@ -69,5 +69,5 @@ test("native detailed diagnostics preserve successful percentiles, grouped risk,
     const missing=join(dir,"missing.db");
     await assert.rejects(read({},missing),/unavailable/);
     assert.equal(existsSync(missing),false);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

@@ -95,5 +95,5 @@ test("native full leaderboard generations match TS ranks and preserve the last v
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='seasonal:fixture'").get().n,99);
     assert.equal(rust.prepare("SELECT COUNT(*) AS n FROM leaderboard_generations WHERE scope=?").get(other.scope).n,1);
     assert.equal(rust.prepare("SELECT COUNT(*) AS n FROM leaderboard_generations WHERE scope=?").get(next.scope).n,2);
-  }finally{rust.close();ts.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{rust.close();ts.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

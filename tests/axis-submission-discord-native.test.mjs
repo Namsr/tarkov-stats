@@ -25,7 +25,7 @@ function input(data, extra = {}) {
 async function fixture(t, { enabled = true, trusted = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-discord-")), path = join(dir, "axis.db");
   let db, server;
-  t.after(async () => { db?.close(); await server?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { db?.close(); await server?.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   server = await startRustBackend({
     PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: join(dir, "players.db"),
     PROGRESSION_SQLITE_PATH: join(dir, "progression.db"), NODE_ENV: "production",

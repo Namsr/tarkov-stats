@@ -267,7 +267,7 @@ test("native player publication updates real search/index and regular owners wit
     assert.deepEqual(inspect(native),unchanged,"player, search and owner changes roll back together");
     assert.equal(call("regular",row("missing schema"),version,"false",missing).status,1);
     assert.equal(existsSync(missing),false);
-  } finally {Date.now=now;native?.close();reference.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {Date.now=now;native?.close();reference.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native tracked profile sync connects both databases, level reference and monotonic dirty state", async () => {
@@ -346,7 +346,7 @@ test("native tracked profile sync connects both databases, level reference and m
     assert.deepEqual(result(job("regular",updated,version+1300)),{state:"duplicate",profileUpdatedAt:version+1200,playersState:"updated"});
     assert.equal(playerDb.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(a).profile_updated_at,version+1200);
     assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+1250);
-  } finally {playerDb?.close();db.close();source.close();published.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {playerDb?.close();db.close();source.close();published.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipeline", async () => {
@@ -438,7 +438,7 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
     assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
     assert.ok(events.every(e=>/^\d+$/.test(e.nonce ?? "") && e.cacheControl.includes("no-store")));
     assert.equal(new Set(events.map(e=>e.nonce)).size,events.length);
-  } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native PvE queue drains through fixed-source Rust profile capture without Node or operator HTTP", async (t) => {
@@ -547,7 +547,7 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM pve_profile_sync_lease").get().n,0);
   } finally {
     srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close();
-    rmSync(dir,{recursive:true,force:true});
+    try { rmSync(dir,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -642,7 +642,7 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     const stopped=await invoke({PROFILE_QUEUE_DEADLINE_MS:"1"});
     assert.deepEqual(stopped,{stopped:true,stopReason:"max_run_ms"});
     assert.ok(requests.every(({auth})=>auth===null));
-  } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); rmSync(dir,{recursive:true,force:true}); }
+  } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); try { rmSync(dir,{recursive:true,force:true}); } catch { } }
 });
 
 test("native Regular queue preserves expired stale versions and loads XP once without Node", async (t) => {
@@ -716,7 +716,7 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
     assert.ok(events.slice(before).every(x=>x.path!=="/profile/724.json"));
     assert.deepEqual(rows().find(row=>row[0]===724),[724,"error",1,409,expired-10001]);
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
-  } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();rmSync(dir,{recursive:true,force:true});}
+  } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native Regular collector composes the feed, queue and deferred coverage without Node", async (t) => {
@@ -807,7 +807,7 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
       .map(row=>row.aid),[811,812,814]);
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
     assert.ok(events.every(x=>x.auth===null));
-  } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native Arena capture publishes current, search and normalized history in one fenced transaction", async (t) => {
@@ -890,7 +890,7 @@ test("native Arena capture publishes current, search and normalized history in o
     assert.deepEqual(Object.values(image(live,91234)).map(rows=>rows.length),[0,0,0,0]);
     assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM mode_players WHERE mode='pve' AND aid=?").get(profile.aid).n,0);
-  } finally { live?.close();old.close();average.close();rmSync(dir,{recursive:true,force:true});}
+  } finally { live?.close();old.close();average.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native Arena live capture uses the fixed profile source and rechecks the lease before writing", async (t) => {
@@ -953,7 +953,7 @@ test("native Arena live capture uses the fixed profile source and rechecks the l
     assert.equal(live.prepare("SELECT upstream_version FROM arena_mode_stats_history WHERE arena_mode='blastGang' AND aid=92105").get().upstream_version,version);
     assert.deepEqual(requests.map(({aid})=>aid),[92101,92102,92103,92104,92105]);
     assert.ok(requests.every(x=>x.credential===null && x.method==="GET" && /^\d+$/.test(x.nonce) && x.cacheControl.includes("no-store")));
-  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native operator profile-sync HTTP supports Regular, PvE and Arena without a Next fallback", async (t) => {
@@ -1040,7 +1040,7 @@ test("native operator profile-sync HTTP supports Regular, PvE and Arena without 
       .map(row=>Object.values(row)),[["regular",93101],["pve",93107]]);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93105").get().n,0);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93106").get().n,6);
-  } finally {await runtime?.stop();fixture.closeAllConnections();fixture.close();live?.close();originDb.close();past.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {await runtime?.stop();fixture.closeAllConnections();fixture.close();live?.close();originDb.close();past.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native Arena queue enforces parallel claims, versioned outcomes, cap and deadline", async (t) => {
@@ -1117,5 +1117,5 @@ test("native Arena queue enforces parallel claims, versioned outcomes, cap and d
     assert.deepEqual(status().find(row=>row[0]===94105),[94105,"pending",0]);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid=94105").get().n,0);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
-  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

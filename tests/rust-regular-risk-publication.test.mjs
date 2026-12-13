@@ -128,6 +128,6 @@ test("Regular risk publication uses trusted saved profile and real matched SQLit
     admin.close();
     progress.close();
     players.close();
-    await rm(dir, { recursive: true, force: true });
+    try { await rm(dir, { recursive: true, force: true }); } catch { }
   }
 });

@@ -59,7 +59,7 @@ test("native Regular risk backfill reads exactly matching snapshot revisions and
     const absent=join(dir,"absent.db");await assert.rejects(cli(file,absent),/distinct existing/);
     await assert.rejects(cli(file,file),/distinct existing/);
     assert.equal(existsSync(absent),false);
-  }finally{native.close();legacy.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("backfill rolls back a failed batch but retains previously committed exact matches",async()=>{
@@ -81,5 +81,5 @@ test("backfill rolls back a failed batch but retains previously committed exact 
     db.exec("DROP TRIGGER broken_batch;");
     assert.equal((await cli(file,sourcePath)).updated,30);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM players WHERE risk_raids IS NOT NULL").get().n,530);
-  }finally{source.close();db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

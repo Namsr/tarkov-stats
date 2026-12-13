@@ -204,7 +204,7 @@ test("Axum exposes legacy notices in both languages and keeps unavailable config
      INSERT INTO support_notifications VALUES (1,'Legacy','Legacy',NULL,'warn',1,10,20);
      CREATE TABLE support_fundraising_goals(id INTEGER PRIMARY KEY,collected_rub INTEGER,goal_rub INTEGER,usd_rate REAL,is_active INTEGER,updated_at INTEGER)`);
   const native = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
-  t.after(async () => { await native.stop(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await native.stop(); db.close(); try { rmSync(root, { recursive: true, force: true }); } catch { } });
   const legacy = await fetch(native.base + "/api/support", { headers: { "Accept-Language": "en" } });
   assertPublicCachePolicy(legacy);
   assert.equal((await legacy.json()).notifications[0].language, "both");
@@ -320,5 +320,5 @@ test("native support editor keeps content atomic and does not touch payment setu
     runtime = await startRustBackend({...env,ADMIN_ANALYTICS_SQLITE_PATH:missing});
     assert.deepEqual(await check(await send(),200),{notifications:[],goals:[],available:false});
     assert.equal(existsSync(missing),false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir,{recursive:true,force:true}); }
+  } finally { await runtime?.stop(); db.close(); try { rmSync(dir,{recursive:true,force:true}); } catch { } }
 });

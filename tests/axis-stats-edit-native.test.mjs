@@ -19,7 +19,7 @@ const player = id => ({ id, name: "Name " + id, mmr: 1000 + Number(id), change: 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-stats-")), path = join(dir, "axis.db");
   let db, oracle;
-  t.after(() => { db?.close(); oracle?.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { db?.close(); oracle?.close(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const catalogs = () => (db ??= new DatabaseSync(path));
   const reference = () => (oracle ??= new DatabaseSync(":memory:"));
   const invoke = (edit, mode = "--apply", who = actor) => {

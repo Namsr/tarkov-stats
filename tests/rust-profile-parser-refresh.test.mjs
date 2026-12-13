@@ -130,5 +130,5 @@ test("native replay resumes the legacy checkpoint and safely refreshes four prof
     await assert.rejects(run(),/native parser refresh failed/);
     assert.equal(readFileSync(checkpoint,"utf8"),"damaged state");
     assert.equal(existsSync(lock),false);
-  }finally{server.closeAllConnections();server.close();current?.close();history.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{server.closeAllConnections();server.close();current?.close();history.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

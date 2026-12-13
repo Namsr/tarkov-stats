@@ -25,7 +25,7 @@ test("native health sources match browser, host metrics and publication health i
   }
   const main=new DatabaseSync(file("analytics"));
   const system=new DatabaseSync(file("system"));
-  t.after(()=>{resetAveragePublicationForTests();main.close();system.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(()=>{resetAveragePublicationForTests();main.close();system.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }});
   const now=1_800_000_004_000,day=86_400_000;
   const store=createAnalyticsStore(main,{progressionDbPath:null});
   const systemStore=createSystemMetricsStore(system);

@@ -48,7 +48,7 @@ test("native backup archive restores live WAL data and Arena content without tou
     assert.deepEqual(readFileSync(wal),live);
     assert.deepEqual(staged(dir),[]);
     assert.equal(existsSync(restored+"-wal"),false);
-  }finally{source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native backup preserves existing archives and does not expose a failed or partial output",async()=>{
@@ -79,5 +79,5 @@ test("native backup preserves existing archives and does not expose a failed or 
     assert.equal(existsSync(failed),false);
     assert.deepEqual(readFileSync(packed),previous);
     assert.deepEqual(staged(dir),[]);
-  }finally{source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

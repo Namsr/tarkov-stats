@@ -284,6 +284,6 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
     await runtime.stop();
     oldDb?.close();
     db?.close();
-    rmSync(path, { force: true });
+    try { rmSync(path, { force: true }); } catch { }
   }
 });

@@ -144,5 +144,5 @@ test("Rust Seasonal operator status is read-only and matches the current SQLite 
       { headers:{authorization:"Bearer " + secret} });
     assert.equal(reply.status, 503);
     assert.equal(existsSync(missing), false);
-  } finally { await absent.stop(); rmSync(directory, { recursive:true, force:true }); }
+  } finally { await absent.stop(); try { rmSync(directory, { recursive:true, force:true }); } catch { } }
 });

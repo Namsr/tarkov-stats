@@ -20,7 +20,7 @@ const now = Date.parse("2026-12-13T04:30:00Z");
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-capture-")), path = join(dir, "axis.db");
   const db = new DatabaseSync(path), shadow = new DatabaseSync(":memory:");
-  t.after(() => { db.close(); shadow.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { db.close(); shadow.close(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const prep = sql => {
     const store = createAxisLeagueStore(sql);
     const team = n => ({ name: null, players: Array.from({ length: 5 }, (_, i) => ({

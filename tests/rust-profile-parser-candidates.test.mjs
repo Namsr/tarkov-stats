@@ -85,5 +85,5 @@ test("actual Rust parser-debt CLI matches the old scan, with read-only bounded c
     assert.throws(()=>run("pvp-season","../bad"),/invalid parser scan cycle/);
     assert.throws(()=>run("regular","-",{cursor:{pivot:10,after:2,wrapped:false}}),/invalid bounded scan cursor/);
     assert.deepEqual([players.prepare("PRAGMA data_version").get(),progression.prepare("PRAGMA data_version").get()],before);
-  }finally{players.close();progression.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{players.close();progression.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

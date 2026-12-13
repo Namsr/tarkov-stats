@@ -24,7 +24,7 @@ test("native support config write is admin-only and QR revisions are published a
   const native=await startRustBackend({AUTH_SECRET:secret,ADMIN_GOOGLE_SUB:"fixture-admin",AXIS_GOOGLE_SUBS:"fixture-editor",
     ADMIN_ANALYTICS_SQLITE_PATH:file,APP_ORIGIN:target,NEXT_PUBLIC_SITE_URL:target,PATH:""});
   let db;
-  t.after(async()=>{if(db)db.close();await native.stop();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{if(db)db.close();await native.stop();try { rmSync(dir,{recursive:true,force:true}); } catch { }});
   const admin=await cookie("fixture-admin");
   const editor=await cookie("fixture-editor");
   const request=(body,headers={},stream=false)=>fetch(native.base+route,{

@@ -72,7 +72,7 @@ test("Rust atomically publishes five verified WAL backups without Node or clobbe
     assert.ok(lstatSync(join(concurrent, ".complete")).isFile());
   } finally {
     for (const db of files) db.close();
-    rmSync(root, { recursive: true, force: true });
+    try { rmSync(root, { recursive: true, force: true }); } catch { }
   }
 });
 
@@ -126,5 +126,5 @@ test("native restore verifies the full set before any scratch directory is visib
     const attempts = await Promise.allSettled([restore(concurrent), restore(concurrent)]);
     assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
     assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch", "scratch-race"]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { try { rmSync(root, { recursive: true, force: true }); } catch { } }
 });

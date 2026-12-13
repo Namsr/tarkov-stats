@@ -65,6 +65,6 @@ test("native admin events list matches Unicode-safe filtering, rank cursor and l
     assert.equal(existsSync(missing),false);
   }finally{
     analytics.close();history.close();
-    rmSync(dir,{recursive:true,force:true});
+    try { rmSync(dir,{recursive:true,force:true}); } catch { }
   }
 });

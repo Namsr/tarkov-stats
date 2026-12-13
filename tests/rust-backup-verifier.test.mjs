@@ -45,7 +45,7 @@ test("read-only native backup verification matches SQLite and TS Arena represent
     await assert.rejects(check(invalid),/backup verification failed/);
     const missing=join(dir,"absent.db");await assert.rejects(check(missing),/requires an existing SQLite/);
     assert.equal(existsSync(missing),false);
-  }finally{source.close();other.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();other.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("backup history corruption rejects exactly the suspect members instead of suppressing bad payloads",async()=>{
@@ -78,5 +78,5 @@ test("backup history corruption rejects exactly the suspect members instead of s
     db.exec("DELETE FROM arena_history_payload_chunks");
     await nativeAndTsReject(refs[0],/missing or has incompatible metadata/);
     await nativeAndTsReject(null,/absent or exceeds/);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

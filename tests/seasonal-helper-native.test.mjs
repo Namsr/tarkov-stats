@@ -17,7 +17,7 @@ const nextOwner = "50652418-e2f9-49f0-84ec-d83cb0687d41";
 
 async function fixture(t, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-seasonal-helper-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const path = join(dir, "progress.db");
   const server = await startRustBackend({
     PATH: "", RUST_COHORT_BIN: join(dir, "no-cohort-worker"),
@@ -296,7 +296,7 @@ test("native helper claim discovers through the Rust scanner and rolls back an i
   const dir = mkdtempSync(join(tmpdir(),"native-helper-index-"));
   const pathPlayers=join(dir,"players.db");
   const source=new DatabaseSync(pathPlayers);
-  t.after(()=>{ source.close(); rmSync(dir,{recursive:true,force:true}); });
+  t.after(()=>{ source.close(); try { rmSync(dir,{recursive:true,force:true}); } catch { } });
   source.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT); CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL);"+
     "CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO player_index VALUES(20,'observed'),(21,'unseen'),(22,'excluded'); "+
     "INSERT INTO players VALUES(20,480.0),(22,540.0); INSERT INTO excluded_players VALUES(22)");
@@ -371,7 +371,7 @@ test("Seasonal helper verify uses the stored lease's two native providers and fe
     SEASONAL_STARTS_AT:String(begins),SEASONAL_ENDS_AT:String(ends)};
   const live=await fixture(t,env);
   db=new DatabaseSync(live.path);
-  t.after(()=>{upstream.closeAllConnections();upstream.close();db.close();players.close();rmSync(dir,{recursive:true,force:true});});
+  t.after(()=>{upstream.closeAllConnections();upstream.close();db.close();players.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }});
   createSqliteHelperStore(db);
   upsertSqliteSeasonCycle(db,{cycleId:"fixture",mode:"seasonal",startsAt:begins,endsAt:ends,enabled:true,upstreamContract:"direct_profile"});
   const add=db.prepare("INSERT INTO scan_tasks (id,mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,"+

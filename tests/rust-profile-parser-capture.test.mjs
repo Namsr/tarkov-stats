@@ -94,5 +94,5 @@ test("four legacy candidates fetch directly and persist through native validator
     await assert.rejects(run("pvp-season","archived",774),error=>error.code===1);
     assert.equal(paths.length,noArchiveRequest);
     assert.deepEqual(proof(),saved);
-  }finally{server.closeAllConnections();server.close();current?.close();history.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{server.closeAllConnections();server.close();current?.close();history.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

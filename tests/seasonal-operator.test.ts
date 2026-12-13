@@ -242,5 +242,5 @@ test("native explicit Seasonal refresh state matches the existing operator store
     assert.equal(claim(staleAt+3).candidate.aid,7);
     assert.throws(()=>invoke("restart",staleAt+4,{candidates:[{aid:7,updatedAt:0}]}),/invalid Seasonal refresh candidate/);
     same();
-  }finally{reference.close();db.close();await rm(dir,{recursive:true,force:true});}
+  }finally{reference.close();db.close();try { await rm(dir,{recursive:true,force:true}); } catch { }}
 });

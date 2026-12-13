@@ -63,7 +63,7 @@ test("native pending normalization processes only the outdated persistent identi
     const missing=join(dir,"missing.db");await assert.rejects(ready(missing,"regular"),/existing progression SQLite/);
     await assert.rejects(ready(file,"regular",0),/invalid pending normalization limit/);
     assert.equal(existsSync(missing),false);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("interrupted pending normalization preserves already committed players and is retryable",async()=>{
@@ -80,5 +80,5 @@ test("interrupted pending normalization preserves already committed players and 
     db.exec("DROP TRIGGER stop_batch;");
     assert.deepEqual(await ready(file,"regular"),{mode:"regular",attempted:2,normalized:2,remaining:false});
     assert.deepEqual(db.prepare("SELECT aid FROM progression_normalizations ORDER BY aid").all().map(row=>row.aid),[11,12,13]);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

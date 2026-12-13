@@ -108,5 +108,5 @@ test("one native night runs real collectors and their legacy-parser replay under
       assert.equal(JSON.parse(stdout).reason,"signal");
       assert.equal(current.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
     } finally { if(child.exitCode==null)child.kill("SIGKILL"); }
-  }finally{server.closeAllConnections();server.close();current?.close();history.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{server.closeAllConnections();server.close();current?.close();history.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

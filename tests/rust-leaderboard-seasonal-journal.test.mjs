@@ -61,7 +61,7 @@ test("native Seasonal journal is identical to TS across current and archived cyc
         leaderboardChangeWindow(native,"pvp-season",2,cycle),leaderboardChangeWindow(legacy,"pvp-season",2,cycle),cycle+":"+sql);
     }
     assert.deepEqual(revisions(native).map(row=>[row.cycle_id,row.revision]),[["current",3],["archive",4]]);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("Seasonal repair increments only its own revision and is atomic if downstream SQLite fails",async()=>{
@@ -90,5 +90,5 @@ test("Seasonal repair increments only its own revision and is atomic if downstre
     assert.equal(revisions(native)[0].revision,2);
     const missing=join(dir,"absent.db");await assert.rejects(cli(missing),/requires an existing/);
     assert.equal(existsSync(missing),false);
-  }finally{native.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

@@ -103,5 +103,5 @@ test("complete Seasonal native refresh uses only the configured cycle and protec
     await cli(["install-leaderboard-seasonal-journal",file],"current");
     assert.equal((await refresh()).fullReason,"journal_revision");parity(source,target,"current");
     await assert.rejects(refresh("current","current",global),/exclusion database as its destination/);
-  }finally{target.close();source.close();players.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{target.close();source.close();players.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

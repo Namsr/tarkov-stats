@@ -67,5 +67,5 @@ test("native Seasonal legacy cumulative/tempo/form keep stored scores, history r
       }
     }
     assert.equal(db.prepare("PRAGMA data_version").get().data_version,version);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

@@ -202,7 +202,7 @@ test("opt-in Rust About serves the existing localized body and shared shell with
   const servers = [];
   t.after(async () => {
     for (const server of servers) await server.stop();
-    rmSync(directory, { recursive: true, force: true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   });
   const start = async extra => {
     const server = await startRustBackend({ ...configured, ...extra });

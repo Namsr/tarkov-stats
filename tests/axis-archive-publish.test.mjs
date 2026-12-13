@@ -32,7 +32,7 @@ function fixture(t, two = true) {
   const legacy = legacyDb && createAxisLeagueStore(legacyDb);
   assert.equal(native.claimArchiveRefresh(lease), true);
   if (legacy) assert.equal(legacy.claimArchiveRefresh(lease), true);
-  t.after(() => { nativeDb.close(); legacyDb?.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { nativeDb.close(); legacyDb?.close(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   return { dir, file, nativeDb, legacyDb, native, legacy };
 }
 function call(path, pages, claim = lease, now = lease + 20) {

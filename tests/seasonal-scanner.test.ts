@@ -309,7 +309,7 @@ test("native Seasonal post-capture lifecycle preserves cohort members and truste
     compare();
   } finally {
     players.close();native.close();reference.close();
-    await rm(dir,{recursive:true,force:true});
+    try { await rm(dir,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -383,7 +383,7 @@ test("native scanner prep matches daily priorities, deterministic discovery and 
     traces();
     assert.deepEqual(run(now+4),{supported:true,discovered:0,dailyRequeued:false});
     traces();
-  }finally{native.close();reference.close();players.close();await rm(root,{recursive:true,force:true});}
+  }finally{native.close();reference.close();players.close();try { await rm(root,{recursive:true,force:true}); } catch { }}
 });
 
 test("native linked PvP enrichment matches Seasonal versioning and never changes combat history",async(t)=>{
@@ -441,5 +441,5 @@ test("native linked PvP enrichment matches Seasonal versioning and never changes
     compare();
     assert.equal(native.prepare("SELECT experience FROM player_profiles WHERE cycle_id=?").get(cycle.cycleId).experience,1234);
     assert.equal(native.prepare("SELECT lifetime_pvp_hours FROM player_profiles WHERE cycle_id='other-cycle'").get().lifetime_pvp_hours,null);
-  }finally{native.close();reference.close();players.close();await rm(root,{recursive:true,force:true});}
+  }finally{native.close();reference.close();players.close();try { await rm(root,{recursive:true,force:true}); } catch { }}
 });

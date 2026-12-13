@@ -55,7 +55,7 @@ async function fixture(t) {
     server.closeAllConnections();
     await new Promise((done) => server.close(done));
     db.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   });
   await new Promise((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
   const origin = `http://127.0.0.1:${server.address().port}/archive`;

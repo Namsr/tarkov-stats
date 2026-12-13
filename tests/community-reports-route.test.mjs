@@ -170,7 +170,7 @@ test("Rust community reports keeps per-account ownership and verifies stored pro
   } finally {
     await runtime?.stop();
     db?.close(); x.close(); p.close();
-    rmSync(directory,{recursive:true,force:true});
+    try { rmSync(directory,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -266,5 +266,5 @@ test("native claim/vote preserves signed helper identity and writes only the int
     await runtime.stop();
     runtime = await startRustBackend({ ...env, HELPER_COOKIE_SECRET:"short" });
     assert.deepEqual(await check(await send("claim", { limit:3 }, nodeToken), 404), { error:"Feature unavailable" });
-  } finally { await runtime?.stop(); db.close(); rmSync(dir, { recursive:true, force:true }); }
+  } finally { await runtime?.stop(); db.close(); try { rmSync(dir, { recursive:true, force:true }); } catch { } }
 });

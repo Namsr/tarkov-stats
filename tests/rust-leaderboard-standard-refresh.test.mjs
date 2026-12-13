@@ -105,7 +105,7 @@ test("complete native refresh safely chooses full vs incremental and matches TS 
     await assert.rejects(refresh("regular","50"),/repair stale triggers/);
     assert.equal((await cli("install-leaderboard-profile-journal",file)).journalRevision,2);
     assert.equal((await refresh("regular","50")).fullReason,"journal_revision");parity(source,target,"regular");
-  }finally{target.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{target.close();source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native refresh recalibrates an unavailable reference only when a source change creates it",async()=>{
@@ -127,5 +127,5 @@ test("native refresh recalibrates an unavailable reference only when a source ch
     assert.equal((await refresh()).fullReason,"reference_available");
     parity(source,target,"regular");
     assert.ok(serving(target,"regular").members.every(row=>row.status==="ranked"));
-  }finally{target.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{target.close();source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

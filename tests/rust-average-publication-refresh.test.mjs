@@ -99,6 +99,6 @@ test("offline native average worker timeout or malformed response never writes p
     assert.equal(out.prepare("SELECT COUNT(*) AS n FROM average_publication_payloads").get().n,0);
     assert.equal(out.prepare("SELECT COUNT(*) AS n FROM average_publication_current").get().n,0);
   }finally{
-    input.close();out.close();rmSync(directory,{recursive:true,force:true});
+    input.close();out.close();try { rmSync(directory,{recursive:true,force:true}); } catch { }
   }
 });

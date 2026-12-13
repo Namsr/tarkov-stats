@@ -265,6 +265,6 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    await rm(directory, { recursive: true, force: true });
+    try { await rm(directory, { recursive: true, force: true }); } catch { }
   }
 });

@@ -51,5 +51,5 @@ test("native Regular and PvE ranking sources match old and current SQLite shapes
     await assert.rejects(read("missing.db","regular"),/unavailable/);
     await assert.rejects(read("current.db","arena"),/read-leaderboard-standard-source/);
     assert.equal(existsSync(file("missing.db")),false);
-  }finally{older.close();modern.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{older.close();modern.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

@@ -59,7 +59,7 @@ test("actual Rust PvE display achievement publication preserves TS eligibility a
     db.exec("UPDATE mode_players SET achievements='not-json' WHERE aid=535 AND mode='pve'");
     await assert.rejects(cli(file,worker),/malformed JSON/);
     assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),served);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("PvE achievement publication failure preserves the previous generation and never uses Node",async()=>{
@@ -80,5 +80,5 @@ test("PvE achievement publication failure preserves the previous generation and 
     }
     await cli(file,worker);
     assert.ok(readPublishedAchievementBaseline(db,"pve").generation>before.generation);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

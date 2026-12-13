@@ -74,7 +74,7 @@ async function fixture(t, configured = true) {
     await app?.stop();
     mock.closeAllConnections();
     await new Promise((resolve) => mock.close(resolve));
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   });
   await new Promise((resolve, reject) => {
     mock.once("error", reject);

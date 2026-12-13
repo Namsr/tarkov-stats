@@ -94,5 +94,5 @@ test("profile queue passes all four real native collectors and bounds failure an
       try { assert.equal(check.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0); }
       finally{check.close();}
     }finally{if(worker.exitCode==null)worker.kill("SIGKILL");}
-  }finally{server.closeAllConnections();server.close();history.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{server.closeAllConnections();server.close();history.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

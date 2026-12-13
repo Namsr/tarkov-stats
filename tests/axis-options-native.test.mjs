@@ -15,7 +15,7 @@ test("the AXIS preflight advertises the actual methods without touching data",{
     RUST_AXIS_SUBMISSION_API_ENABLED:"true",RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED:"true",
     RUST_AXIS_MATCH_STATS_API_ENABLED:"true",
   });
-  t.after(async()=>{await app.stop();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{await app.stop();try { rmSync(dir,{recursive:true,force:true}); } catch { }});
   for(const [path,allow] of [
     ["/api/admin/axis-league/editors","GET, HEAD, OPTIONS, POST"],
     ["/api/admin/axis-league/match-stats","OPTIONS, POST"],

@@ -81,7 +81,7 @@ test("complete average scopes match TS commits, retention and dirty-during-calcu
     if(original===undefined)delete process.env.AVERAGE_PUBLICATION_SQLITE_PATH;else process.env.AVERAGE_PUBLICATION_SQLITE_PATH=original;
     if(enabled===undefined)delete process.env.AVERAGE_PUBLICATIONS_ENABLED;else process.env.AVERAGE_PUBLICATIONS_ENABLED=enabled;
     if(playersPath===undefined)delete process.env.SQLITE_PATH;else process.env.SQLITE_PATH=playersPath;
-    native.close();old.close();rmSync(dir,{recursive:true,force:true});
+    native.close();old.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }
   }
 });
 
@@ -112,5 +112,5 @@ test("incomplete, superseded or rejected average batches cannot replace serving 
     const race=await Promise.allSettled([run(next),run(next)]);
     assert.equal(race.filter(row=>row.status==="fulfilled").length,1);
     assert.equal(race.filter(row=>row.status==="rejected").length,1);
-  }finally{native.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

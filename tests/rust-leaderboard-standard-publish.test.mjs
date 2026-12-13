@@ -98,7 +98,7 @@ test("complete native Regular/PvE full publication recalibrates and matches TS s
     assert.equal(source.prepare("PRAGMA data_version").get().data_version,sourceVersion);
     assert.equal(source.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='leaderboard_current'").get().n,0);
     assert.equal(native.prepare("PRAGMA quick_check").get().quick_check,"ok");
-  }finally{source.close();native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native full run never advances or replaces a serving generation after an interrupted write or stale source",async()=>{
@@ -126,5 +126,5 @@ test("native full run never advances or replaces a serving generation after an i
     await assert.rejects(call("regular",sourcePath,join(dir,"missing.db")),/distinct existing/);
     assert.equal(existsSync(join(dir,"missing.db")),false);
     assert.deepEqual(inspect(dest),before);
-  }finally{source.close();dest.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source.close();dest.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

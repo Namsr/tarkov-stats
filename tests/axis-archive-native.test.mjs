@@ -14,7 +14,7 @@ async function fixture(t) {
   const path = join(dir, "analytics.db");
   let db;
   let server;
-  t.after(async () => { db?.close(); await server?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { db?.close(); await server?.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   server = await startRustBackend({
     PATH: "", RUST_COHORT_BIN: join(dir, "no-worker"),
     ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: join(dir, "players.db"),

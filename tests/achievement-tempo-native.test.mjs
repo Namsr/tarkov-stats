@@ -22,7 +22,7 @@ async function fixture(t, enabled = true, other = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-achievement-tempo-"));
   const sourcePath = join(dir, "progression.db"), outputPath = join(dir, "achievement-tempo.db");
   let source, output, app;
-  t.after(async () => { source?.close(); output?.close(); await app?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { source?.close(); output?.close(); await app?.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
   const auth = await cookie("tempo-admin");
   app = await startRustBackend({ PATH: "", NODE_ENV: "production", ADMIN_GOOGLE_SUB: "tempo-admin", AUTH_SECRET: secret,
     SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: sourcePath, ACHIEVEMENT_TEMPO_SQLITE_PATH: "",

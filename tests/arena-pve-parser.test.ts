@@ -576,5 +576,5 @@ test("normalized Arena Rust writer matches SQLite history, version ordering and 
     const none=exec(raw(174,version,40),version+5000,[],missing);
     assert.equal(none.status,1);
     assert.equal(existsSync(missing),false);
-  } finally { old.close();live.close();rmSync(dir,{recursive:true,force:true}); }
+  } finally { old.close();live.close();try { rmSync(dir,{recursive:true,force:true}); } catch { } }
 });

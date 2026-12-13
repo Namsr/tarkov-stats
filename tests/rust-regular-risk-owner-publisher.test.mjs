@@ -58,7 +58,7 @@ test("native Regular owners and revision triggers match TS and keep live invalid
     assert.deepEqual(info(native),info(legacy));
     assert.deepEqual(readRegularRiskOwnerRevisions(native,targets).entries,previousRevision);
     assert.ok(native.prepare("PRAGMA schema_version").get().schema_version>oldSchema);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("native owner rebuild rolls back old owner rows, revision triggers and totals on SQLite failure",async()=>{
@@ -80,5 +80,5 @@ test("native owner rebuild rolls back old owner rows, revision triggers and tota
     assert.equal(info(db).owners.find(row=>row.aid===1).ach_id,"changed");
     const missing=join(dir,"absent.db");await assert.rejects(cli(missing),/existing players SQLite/);
     assert.equal(existsSync(missing),false);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

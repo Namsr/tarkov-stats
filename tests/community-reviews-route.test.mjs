@@ -171,5 +171,5 @@ test("native operator reviews reads exactly one authorized aggregate without wri
     assert.deepEqual(await check(await fetch(runtime.base + "/api/operator/community-reviews?aid=7",
       { headers:{authorization:"Bearer " + secret} }), 503), { error:"Storage unavailable" });
     assert.equal(existsSync(missing), false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir, { recursive:true, force:true }); }
+  } finally { await runtime?.stop(); db.close(); try { rmSync(dir, { recursive:true, force:true }); } catch { } }
 });

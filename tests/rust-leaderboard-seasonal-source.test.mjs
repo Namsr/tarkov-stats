@@ -68,5 +68,5 @@ test("native Seasonal candidates match older and current source SQLite by cycle 
     await assert.rejects(cli("../current",file("modern.sqlite"),global),/read-leaderboard-seasonal-source/);
     await assert.rejects(cli("current",file("modern.sqlite"),global,0),/invalid Seasonal/);
     assert.equal(existsSync(file("not-found.sqlite")),false);
-  }finally{old.close();modern.close();players.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{old.close();modern.close();players.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

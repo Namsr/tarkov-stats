@@ -93,7 +93,7 @@ test("all Arena mode/era leaderboards are recalibrated and published atomically 
     }
     source.exec("DELETE FROM leaderboard_profile_changes;");
     await assert.rejects(cli(file,dest),/precedes the published cursor/);
-  }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{out.close();source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("Arena incremental consumes one atomic change window across all scopes and reuses calibration", {timeout:45_000},async()=>{
@@ -166,5 +166,5 @@ test("Arena incremental consumes one atomic change window across all scopes and 
     const repaired=await refresh();
     assert.ok(repaired.scopes.every(s=>s.kind==="full"&&s.fullReason==="journal_revision"));
     for(const {scope} of repaired.scopes)check(source,out,scope);
-  }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{out.close();source.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

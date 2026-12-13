@@ -246,5 +246,5 @@ test("native AXIS photo reads only authorized exact revisions and observes revoc
     check(await get("?match=9&meta=1",admin),503);
     check(await get("?match=9&meta=1",player),403);
     assert.equal(existsSync(missing),false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir,{ recursive:true, force:true }); }
+  } finally { await runtime?.stop(); db.close(); try { rmSync(dir,{ recursive:true, force:true }); } catch { } }
 });

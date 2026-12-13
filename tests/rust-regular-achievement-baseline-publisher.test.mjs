@@ -70,7 +70,7 @@ test("Regular display baseline and indexed owners commit in one native transacti
     check(saved(db).baseline,tsLegacy);
     assert.deepEqual(saved(db).pve,before.pve);
 
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("changes during Regular worker calculation prevent mismatched reference and display snapshots", {skip:process.platform==="win32"},async()=>{
@@ -97,6 +97,6 @@ printf '%s\\n' '{"id":1,"result":{"mode":"regular","total":1,"achievements":[{"a
     assert.deepEqual(saved(db),original);
   }finally{
     writeFileSync(release,"");
-    db.close();rmSync(dir,{recursive:true,force:true});
+    db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }
   }
 });

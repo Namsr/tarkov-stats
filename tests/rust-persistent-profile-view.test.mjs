@@ -181,5 +181,5 @@ test("persistent enrichment reads mode-specific publications with shared referen
       ]);
       assert.ok(!(await readdir(directory)).includes("missing.db"));
     } finally { db.close(); }
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  } finally { try { await rm(directory, { recursive: true, force: true }); } catch { } }
 });

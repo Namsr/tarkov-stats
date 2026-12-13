@@ -46,7 +46,7 @@ async function provider(t, broken = false) {
     mock.closeAllConnections();
     await new Promise((done) => mock.close(done));
     db.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch { }
   });
   await new Promise((done, reject) => { mock.once("error", reject); mock.listen(0, "127.0.0.1", done); });
   const server = `http://127.0.0.1:${mock.address().port}`;

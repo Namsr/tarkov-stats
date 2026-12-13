@@ -67,7 +67,7 @@ test("native profile journal bootstrap preserves the TS trigger definitions and 
     assert.equal(revision(native).length,3);
     assert.ok(revision(native).every(row=>row.revision===3));
     assert.ok(native.prepare("SELECT MIN(changed_at) AS n FROM leaderboard_profile_changes").get().n>1_000_000_000_000);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
 
 test("stale or absent watched triggers require a full rebuild; failed repair leaves prior schema and cursor",async()=>{
@@ -113,5 +113,5 @@ test("stale or absent watched triggers require a full rebuild; failed repair lea
       await assert.rejects(call(bad),/change journal schema is incompatible/);
       assert.equal(ddl(wrong).length,1);
     }finally{wrong.close();}
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native.close();legacy.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

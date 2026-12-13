@@ -62,5 +62,5 @@ test("due progression runs native normalization, aggregate refresh and saved pop
     assert.deepEqual(recovered.scopes.map(item=>[item.mode,item.status]),
       [["regular","published"],["pve","skipped"],["seasonal","skipped"]]);
     assert.deepEqual(latest(db,"pve"),savedPve);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

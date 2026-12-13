@@ -91,5 +91,5 @@ test("native leaderboard delta preserves dense mixed-sort ordinals, revisions an
     assert.equal(rust.prepare("SELECT generation AS n FROM leaderboard_current WHERE scope='regular'").get().n,1200);
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='regular'").get().n,25);
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='pve'").get().n,7);
-  }finally{rust.close();ts.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{rust.close();ts.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });

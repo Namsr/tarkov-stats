@@ -87,5 +87,5 @@ test("native support config edits remain atomic and match the original store",{
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM support_donation_links").get().n<=12,true);
     assert.equal(db.prepare("SELECT COUNT(DISTINCT sort_order) AS n FROM support_donation_links WHERE name LIKE 'Fixture %'").get().n,
       db.prepare("SELECT COUNT(*) AS n FROM support_donation_links WHERE name LIKE 'Fixture %'").get().n);
-  }finally{db.close();ts.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();ts.close();try { rmSync(dir,{recursive:true,force:true}); } catch { }}
 });
