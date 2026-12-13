@@ -51,19 +51,19 @@ test("native detailed diagnostics preserve successful percentiles, grouped risk,
     for(const period of ["15m","24h","7d","30d","90d"]){
       for(const domain of ["all","tarkovstats.ru","tarkovstats.online"]){
         const {health}=store.summary(period,domain,now);
-        const {operations,...expected}=health;
+        const expected=health;
         const actual=await read({period,domain});
-        const grouped=operations.flatMap(({operation,mode,series})=>series.map(point=>({...point,operation,mode})));
-        const stable=points=>points.sort((a,b)=>a.at-b.at||a.operation.localeCompare(b.operation)||String(a.mode).localeCompare(String(b.mode)));
-        assert.deepEqual(stable(actual.operationSeries),stable(grouped));
-        delete actual.operationSeries;
         assert.deepEqual(actual,Object.fromEntries(Object.keys(actual).map(key=>[key,expected[key]])),period+":"+domain);
       }
     }
     const data=await read({period:"7d",domain:"tarkovstats.online"});
     assert.ok(!data.issues.some(row=>row.operation==="risk_evaluation"));
     assert.ok(data.slowRequests.some(row=>row.operation==="risk_evaluation"));
-    assert.ok(data.operationSeries.some(row=>row.operation==="risk_evaluation"));
+    const risk=data.operations.find(row=>row.operation==="risk_evaluation");
+    assert.equal(risk.p95Ms,4500);
+    assert.equal(risk.allLatencyMs.max,8000);
+    assert.equal(risk.failurePhases.find(row=>row.phase==="range_bounds").p95Ms,0);
+    assert.ok(data.operations.some(row=>row.operation==="risk_evaluation" && row.series.length>0));
     assert.equal(db.prepare("PRAGMA data_version").get().data_version,version);
     const missing=join(dir,"missing.db");
     await assert.rejects(read({},missing),/unavailable/);

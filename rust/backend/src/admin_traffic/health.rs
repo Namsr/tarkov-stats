@@ -1,6 +1,7 @@
 //! Read-only latency series and actionable failures used by the private report.
 //! Risk evaluation is a background operation: keep it in grouped views and
 //! slow samples, but not in the primary site signal or total latency.
+mod operations;
 use super::{Query, summary};
 use crate::{now_ms, tracked_pve_http::configured_path};
 use rusqlite::{Connection, Row, params};
@@ -144,7 +145,7 @@ fn read(db: &Connection, w: Window) -> rusqlite::Result<Value> {
         "statusSinceAt":since,"activeIssueCount":active,
         "recentIssueCount":issues.iter().filter_map(|row|row["count"].as_i64()).sum::<i64>(),
         "issues":issues,"slowRequests":slow(db,w)?,"series":select_points(db,w,false)?,
-        "operationSeries":select_points(db,w,true)?}),
+        "operations":operations::read(db,w,select_points(db,w,true)?)?}),
     )
 }
 pub(crate) fn run() -> i32 {
