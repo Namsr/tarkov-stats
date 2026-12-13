@@ -1,4 +1,4 @@
-use super::Axis;
+use super::{Axis, current_view};
 use crate::{
     auth_callback::signing_key,
     auth_me::session_subject,
@@ -10,9 +10,9 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
-    routing::{any, post},
+    routing::{any, get, post},
 };
 use ring::hmac;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -155,6 +155,29 @@ fn update(
     Ok(Updated::Saved(view))
 }
 async fn route(State(state): State<Arc<Links>>, request: Request) -> Response {
+    save(state, request, false).await
+}
+async fn admin_write(State(state): State<Arc<Links>>, request: Request) -> Response {
+    save(state, request, true).await
+}
+async fn admin_read(State(state): State<Arc<Links>>, headers: HeaderMap) -> Response {
+    let sub = state
+        .key
+        .as_ref()
+        .and_then(|key| session_subject(key, &headers, crate::now_ms()));
+    match sub {
+        None => return error(StatusCode::UNAUTHORIZED, "admin_access_denied"),
+        Some(sub) if state.admin.as_deref() != Some(&sub) => {
+            return error(StatusCode::FORBIDDEN, "admin_access_denied");
+        }
+        _ => {}
+    }
+    match current_view(&state.axis).await {
+        Some(view) => private(StatusCode::OK, view.body),
+        None => unavailable(),
+    }
+}
+async fn save(state: Arc<Links>, request: Request, admin_only: bool) -> Response {
     let Some(sub) = state
         .key
         .as_ref()
@@ -163,6 +186,9 @@ async fn route(State(state): State<Arc<Links>>, request: Request) -> Response {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized");
     };
     let admin = state.admin.as_deref() == Some(&sub);
+    if admin_only && !admin {
+        return error(StatusCode::FORBIDDEN, "Forbidden");
+    }
     let Ok(permit) = state.axis.reader.clone().try_acquire_owned() else {
         return unavailable();
     };
@@ -230,6 +256,14 @@ pub(super) fn router(axis: Arc<Axis>, production: bool) -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/axis-league/profiles/", any(http::trailing))
+        .route(
+            "/api/admin/axis-league",
+            get(admin_read)
+                .post(admin_write)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/admin/axis-league/", any(http::trailing))
         .with_state(Arc::new(Links {
             axis,
             key: signing_key(production),

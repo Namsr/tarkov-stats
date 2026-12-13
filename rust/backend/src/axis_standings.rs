@@ -299,25 +299,15 @@ fn result(status: StatusCode, body: Value) -> Response {
         .insert("cache-control", HeaderValue::from_static("no-store"));
     res
 }
-async fn route(State(state): State<Arc<Axis>>) -> Response {
-    let unavailable = || {
-        result(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"axis_league_unavailable"}),
-        )
-    };
-    let Ok(_admission) = state.admission.try_acquire() else {
-        return unavailable();
-    };
+async fn current_view(state: &Arc<Axis>) -> Option<View> {
+    let _admission = state.admission.try_acquire().ok()?;
     let now = crate::now_ms();
-    let Some(initial) = state.load(now).await else {
-        return unavailable();
-    };
+    let initial = state.load(now).await?;
     if initial.available {
         if now.saturating_sub(initial.attempted) >= axis_standings_sync::REFRESH_MS {
             drop(state.start());
         }
-        return result(StatusCode::OK, initial.body);
+        return Some(initial);
     }
     // Cold requests may wait briefly for the native publisher, but it can
     // finish a bounded retry in the background if the HTTP caller leaves.
@@ -329,14 +319,22 @@ async fn route(State(state): State<Arc<Axis>>) -> Response {
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(14), first).await;
-    let final_view = state.load(crate::now_ms()).await.unwrap_or(initial);
+    Some(state.load(crate::now_ms()).await.unwrap_or(initial))
+}
+async fn route(State(state): State<Arc<Axis>>) -> Response {
+    let Some(view) = current_view(&state).await else {
+        return result(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"axis_league_unavailable"}),
+        );
+    };
     result(
-        if final_view.available {
+        if view.available {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        final_view.body,
+        view.body,
     )
 }
 pub(crate) fn router(production: bool) -> Result<Router, Box<dyn std::error::Error>> {
