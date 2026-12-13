@@ -34,7 +34,7 @@ pub(crate) struct Prepared {
     pub(crate) source_crop: Crop,
 }
 impl Image<'_> {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.width > 0
             && self.height > 0
             && self
