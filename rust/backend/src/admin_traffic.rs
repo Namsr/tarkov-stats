@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 
 mod cloudflare;
 mod local;
+mod summary;
 const DAY: i64 = 86_400_000;
 
 #[derive(Clone, Copy)]
@@ -115,6 +116,13 @@ pub(crate) fn router() -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/traffic/", any(http::trailing))
+        .route(
+            "/api/admin/summary",
+            get(summary::route)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/admin/summary/", any(http::trailing))
         .with_state(Arc::new(Traffic {
             auth: AdminAuth::new(),
             cloud: cloudflare::Client::new(),
