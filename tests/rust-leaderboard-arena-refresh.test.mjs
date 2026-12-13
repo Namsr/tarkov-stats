@@ -95,3 +95,76 @@ test("all Arena mode/era leaderboards are recalibrated and published atomically 
     await assert.rejects(cli(file,dest),/precedes the published cursor/);
   }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test("Arena incremental consumes one atomic change window across all scopes and reuses calibration", {timeout:45_000},async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"rust-arena-leaderboard-delta-"));
+  const file=join(dir,"profiles.db"),dest=join(dir,"publication.db");
+  const source=new DatabaseSync(file),out=new DatabaseSync(dest);
+  const native=(...args)=>exec(rustBackendBinary(),args,{env:{PATH:""},encoding:"utf8",timeout:20_000})
+    .then(({stdout})=>JSON.parse(stdout));
+  const refresh=()=>native("refresh-leaderboard-arena",file,dest,"9000","6","20","initial","false");
+  const readAll=()=>({
+    generations:out.prepare("SELECT * FROM leaderboard_generations ORDER BY scope,generation").all(),
+    current:out.prepare("SELECT * FROM leaderboard_current ORDER BY scope").all(),
+    cursor:out.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='arena'").get().change_id,
+  });
+  try{
+    const fields="aid INTEGER,nickname TEXT,profile_updated_at INTEGER,fetched_at INTEGER,pmc_killed_pmc INTEGER,"+
+      "pmc_raids INTEGER,pmc_deaths INTEGER,hours REAL,last_played_at INTEGER,pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER";
+    source.exec(`
+      CREATE TABLE players(${fields},PRIMARY KEY(aid));
+      CREATE TABLE mode_players(mode TEXT,${fields},stats_json TEXT,PRIMARY KEY(mode,aid));
+      CREATE TABLE arena_mode_stats(aid INTEGER NOT NULL,arena_mode TEXT NOT NULL,upstream_version INTEGER,
+        parser_version INTEGER,fetched_at INTEGER,gameplay_activity_at INTEGER,games_count INTEGER,kills INTEGER,
+        deaths INTEGER,hours REAL,best_arp REAL,current_arp REAL,raw_json TEXT,PRIMARY KEY(aid,arena_mode));
+      CREATE TABLE arena_mode_stats_history AS SELECT * FROM arena_mode_stats WHERE 0;
+      CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+    `);
+    await assert.rejects(refresh(),/install-leaderboard-profile-journal/);
+    await native("install-leaderboard-profile-journal",file);
+    const insert=source.prepare("INSERT INTO arena_mode_stats VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    const archive=source.prepare("INSERT INTO arena_mode_stats_history VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    for(let i=1;i<=38;i++){
+      source.prepare("INSERT INTO mode_players(mode,aid,nickname,profile_updated_at,fetched_at) VALUES('arena',?,?,?,?)")
+        .run(i,"Arena "+i,13000+i,CUTOFF+100);
+      for(const [index,mode] of ["overall",...MODE_KEYS].entries()){
+        insert.run(i,mode,4,6,CUTOFF+100,12000,i*3,i*2+index,i%10,i*2.5,1600+i,1400+i,"{}");
+        archive.run(i,mode,2,5,CUTOFF-100,12000,i*2,i*3+index,i%8,i*2,1200+i,null,"{}");
+      }
+    }
+    const first=await refresh();
+    assert.equal(first.kind,"refresh");
+    assert.ok(first.scopes.every(s=>s.kind==="full"&&s.fullReason==="initial"));
+    const old=readAll();
+    const config=(scope)=>JSON.parse(out.prepare("SELECT g.params_json FROM leaderboard_generations g JOIN leaderboard_current c"+
+      " ON c.scope=g.scope AND c.generation=g.generation WHERE c.scope=?").get(scope).params_json);
+    const formula=config("arena:checkpoint:after-pve").formula;
+    source.exec("UPDATE arena_mode_stats SET kills=810 WHERE aid=2 AND arena_mode='checkpoint';"+
+      "UPDATE mode_players SET fetched_at=fetched_at+1,nickname='Name changed' WHERE aid=2 AND mode='arena';"+
+      "DELETE FROM arena_mode_stats WHERE aid=3; DELETE FROM mode_players WHERE aid=3 AND mode='arena';"+
+      "INSERT INTO mode_players(mode,aid,nickname,fetched_at) VALUES('pve',41,'irrelevant',20000);");
+    out.exec("CREATE TRIGGER stop_late_delta BEFORE UPDATE ON leaderboard_generations WHEN NEW.scope='arena:teamFight:after-pve'"+
+      " BEGIN SELECT RAISE(ABORT,'late delta failure'); END;");
+    await assert.rejects(refresh(),/late delta failure/);
+    assert.deepEqual(readAll(),old);
+    out.exec("DROP TRIGGER stop_late_delta;");
+    const pending=await refresh();
+    assert.ok(pending.scopes.every(s=>s.kind==="incremental"&&s.changedMembers===2));
+    const after=readAll();
+    assert.ok(after.cursor>old.cursor);
+    assert.deepEqual(after.current.map(r=>r.generation),old.current.map(r=>r.generation));
+    assert.deepEqual(config("arena:checkpoint:after-pve").formula,formula);
+    for(const {scope} of pending.scopes)check(source,out,scope);
+    const noops=await Promise.all([refresh(),refresh()]);
+    assert.ok(noops.every(r=>r.scopes.every(s=>s.kind==="incremental"&&s.changedMembers===0)));
+    source.exec("INSERT INTO excluded_players VALUES (11);");
+    assert.ok((await refresh()).scopes.every(s=>s.kind==="full"&&s.fullReason==="exclusions"));
+    source.exec("DROP TRIGGER trg_mode_players_leaderboard_change_update;"+
+      "UPDATE mode_players SET nickname='After broken trigger' WHERE aid=4 AND mode='arena';");
+    await assert.rejects(refresh(),/repair stale triggers/);
+    assert.equal((await native("install-leaderboard-profile-journal",file)).journalRevision,2);
+    const repaired=await refresh();
+    assert.ok(repaired.scopes.every(s=>s.kind==="full"&&s.fullReason==="journal_revision"));
+    for(const {scope} of repaired.scopes)check(source,out,scope);
+  }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
+});

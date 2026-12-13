@@ -37,13 +37,22 @@ impl Journal {
         }
     }
 }
-fn stored(db: &Connection, kind: &str, name: &str) -> rusqlite::Result<Option<String>> {
+fn stored_in(
+    db: &Connection,
+    arena: bool,
+    kind: &str,
+    name: &str,
+) -> rusqlite::Result<Option<String>> {
+    let schema = if arena { "players_db" } else { "main" };
     db.query_row(
-        "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
+        &format!("SELECT sql FROM {schema}.sqlite_schema WHERE type=?1 AND name=?2"),
         [kind, name],
         |row| row.get(0),
     )
     .optional()
+}
+fn stored(db: &Connection, kind: &str, name: &str) -> rusqlite::Result<Option<String>> {
+    stored_in(db, false, kind, name)
 }
 fn normalized(ddl: &str) -> String {
     ddl.split_ascii_whitespace()
@@ -116,8 +125,14 @@ fn check_source(db: &Connection, journal: Journal) -> Result<(), Failure> {
     Ok(())
 }
 pub(super) fn checked_revision(db: &Connection, journal: Journal) -> Result<i64, Failure> {
+    checked_revision_in(db, journal, false)
+}
+pub(super) fn checked_arena_revision(db: &Connection) -> Result<i64, Failure> {
+    checked_revision_in(db, Journal::Standard, true)
+}
+fn checked_revision_in(db: &Connection, journal: Journal, arena: bool) -> Result<i64, Failure> {
     let spec = journal.definition();
-    let Some(table) = stored(db, "table", spec.table)? else {
+    let Some(table) = stored_in(db, arena, "table", spec.table)? else {
         return Err(format!("prepare the source with {} before refreshing", spec.command).into());
     };
     let mut blocks = spec.ddl.split("-- trigger:\n");
@@ -132,7 +147,7 @@ pub(super) fn checked_revision(db: &Connection, journal: Journal) -> Result<i64,
     }
     for ddl in blocks {
         let name = trigger_name(ddl)?;
-        if stored(db, "trigger", name)?
+        if stored_in(db, arena, "trigger", name)?
             .as_deref()
             .is_none_or(|sql| normalized(sql) != normalized(ddl))
         {
@@ -143,7 +158,7 @@ pub(super) fn checked_revision(db: &Connection, journal: Journal) -> Result<i64,
             .into());
         }
     }
-    epoch(db, spec.state)
+    epoch(db, spec.state, arena)
 }
 fn trigger_name(ddl: &str) -> Result<&str, Failure> {
     ddl.strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
@@ -154,10 +169,11 @@ fn trigger_name(ddl: &str) -> Result<&str, Failure> {
         })
         .ok_or_else(|| "invalid native leaderboard journal trigger definition".into())
 }
-fn epoch(db: &Connection, state: &str) -> Result<i64, Failure> {
-    if stored(db, "table", state)?.is_some() {
+fn epoch(db: &Connection, state: &str, arena: bool) -> Result<i64, Failure> {
+    let schema = if arena { "players_db" } else { "main" };
+    if stored_in(db, arena, "table", state)?.is_some() {
         let revision = db.query_row(
-            &format!("SELECT revision FROM {state} WHERE singleton=1"),
+            &format!("SELECT revision FROM {schema}.{state} WHERE singleton=1"),
             [],
             |row| row.get::<_, i64>(0),
         )?;
@@ -236,7 +252,7 @@ fn install(path: &Path, journal: Journal) -> Result<Value, Failure> {
         ); INSERT INTO {state} VALUES (1,1)
         ON CONFLICT(singleton) DO UPDATE SET revision=revision+1;"))?;
     }
-    let revision = epoch(&tx, spec.state)?;
+    let revision = epoch(&tx, spec.state, false)?;
     tx.commit()?;
     Ok(
         json!({"journalCreated":created,"indexChanged":old_index.is_none()||repair_index,

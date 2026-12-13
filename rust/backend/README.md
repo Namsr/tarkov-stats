@@ -691,3 +691,10 @@ Arena recalibration. The five modes and two before/after eras plus the shared
 cursor publish in one transaction. Source snapshots stay read-only, and a
 failure late in any scope leaves all published scope pointers and the cursor
 unchanged. This does not yet auto-select incremental updates for Arena.
+
+`refresh-leaderboard-arena` accepts the same arguments as
+`publish-leaderboard-arena` but requires the installed profile journal and
+chooses full or incremental refresh for each scope. It reads a single source
+change window and never commits only part of the resulting ten-scope update.
+Configuration/exclusion changes, journal repairs and a newly available
+calibration require a full refresh for the affected scopes.

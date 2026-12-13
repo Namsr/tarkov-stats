@@ -338,23 +338,55 @@ pub(in super::super) fn each(
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params![aid, mode, cutoff])?;
     while let Some(row) = rows.next()? {
-        let value = read(db, row)?;
-        visit(super::super::candidate::Source {
-            aid: value.aid,
-            nickname: value.nickname,
-            source_updated_at: whole(value.source_updated_at)?,
-            source_revision: Some(row.get(13)?),
-            parser_version: whole(value.parser_version)?,
-            activity_at: value.activity_at.map(whole).transpose()?,
-            activity_source: value.activity_source.map(str::to_owned),
-            matches: value.matches,
-            kills: value.kills,
-            deaths: value.deaths,
-            hours: value.hours,
-            current_arp: value.current_arp,
-            best_arp: value.best_arp,
-            prestige: None,
-        })?;
+        visit(to_candidate(db, row)?)?;
+    }
+    Ok(())
+}
+fn to_candidate(
+    db: &Connection,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<super::super::candidate::Source> {
+    let value = read(db, row)?;
+    Ok(super::super::candidate::Source {
+        aid: value.aid,
+        nickname: value.nickname,
+        source_updated_at: whole(value.source_updated_at)?,
+        source_revision: Some(row.get(13)?),
+        parser_version: whole(value.parser_version)?,
+        activity_at: value.activity_at.map(whole).transpose()?,
+        activity_source: value.activity_source.map(str::to_owned),
+        matches: value.matches,
+        kills: value.kills,
+        deaths: value.deaths,
+        hours: value.hours,
+        current_arp: value.current_arp,
+        best_arp: value.best_arp,
+        prestige: None,
+    })
+}
+pub(in super::super) fn changed(
+    db: &Connection,
+    mode: &str,
+    period: &'static str,
+    cutoff: i64,
+    window: (i64, i64),
+    mut visit: impl FnMut(i64, Option<super::super::candidate::Source>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let sql = query(db, period, true, true)?;
+    let mut lookup = db.prepare(&sql)?;
+    let mut statement = db.prepare(
+        "SELECT aid FROM players_db.leaderboard_profile_changes
+        WHERE mode='arena' AND change_id>?1 AND change_id<=?2 ORDER BY change_id",
+    )?;
+    let mut ids = statement.query(params![window.0, window.1])?;
+    while let Some(record) = ids.next()? {
+        let aid = record.get::<_, i64>(0)?;
+        visit(
+            aid,
+            lookup
+                .query_row(params![aid, mode, cutoff], |row| to_candidate(db, row))
+                .optional()?,
+        )?;
     }
     Ok(())
 }

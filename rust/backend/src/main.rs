@@ -159,7 +159,10 @@ fn main() {
         std::process::exit(leaderboard::arena_candidates::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-leaderboard-arena")) {
-        std::process::exit(leaderboard::arena_publish::run());
+        std::process::exit(leaderboard::arena_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-leaderboard-arena")) {
+        std::process::exit(leaderboard::arena_publish::run(true));
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));

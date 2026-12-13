@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const FORMULA_VERSION: i64 = 3;
+pub(super) const FORMULA_VERSION: i64 = 3;
 const LIMIT: usize = 4_000_000;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 #[derive(Clone, Copy)]
@@ -176,7 +176,7 @@ pub(super) fn formula_json(weights: Option<[f64; 7]>) -> Value {
             "referenceTotalKills":t0,"referenceKillsPerMatch":k0,"referenceDeathsPerMatch":d0})
     })
 }
-fn parse_formula(value: &Value) -> Option<Formula> {
+pub(super) fn parse_formula(value: &Value) -> Option<Formula> {
     let keys = [
         "killsWeight",
         "kdWeight",
@@ -187,6 +187,41 @@ fn parse_formula(value: &Value) -> Option<Formula> {
         "referenceDeathsPerMatch",
     ];
     Formula::new(&keys.map(|key| value[key].as_f64().unwrap_or(f64::NAN)))
+}
+pub(super) fn full_reason(
+    refresh: bool,
+    prior: Option<&(i64, Value)>,
+    has_window: bool,
+    params: &Value,
+) -> Result<Option<&'static str>, Failure> {
+    Ok(if !refresh {
+        Some("requested")
+    } else if let Some((version, previous)) = prior {
+        if !has_window {
+            Some("journal_initialized")
+        } else if *version != FORMULA_VERSION {
+            Some("formula_version")
+        } else if previous["nativeJournalRevision"] != params["nativeJournalRevision"] {
+            Some("journal_revision")
+        } else if previous["exclusionFingerprint"] != params["exclusionFingerprint"] {
+            Some("exclusions")
+        } else if params
+            .as_object()
+            .ok_or("invalid native leaderboard configuration")?
+            .iter()
+            .any(|(key, value)| previous.get(key) != Some(value))
+        {
+            Some("config")
+        } else if previous.get("formula").is_none()
+            || (!previous["formula"].is_null() && parse_formula(&previous["formula"]).is_none())
+        {
+            Some("formula_invalid")
+        } else {
+            None
+        }
+    } else {
+        Some("initial")
+    })
 }
 fn publish(
     mode: Scope<'_>,
@@ -277,34 +312,7 @@ fn publish(
     } else {
         None
     };
-    let mut full_reason = if !refresh {
-        Some("requested")
-    } else if let Some((version, previous)) = prior.as_ref() {
-        if window.is_none() {
-            Some("journal_initialized")
-        } else if *version != FORMULA_VERSION {
-            Some("formula_version")
-        } else if previous["nativeJournalRevision"] != params["nativeJournalRevision"] {
-            Some("journal_revision")
-        } else if previous["exclusionFingerprint"] != params["exclusionFingerprint"] {
-            Some("exclusions")
-        } else if params
-            .as_object()
-            .ok_or("invalid native leaderboard configuration")?
-            .iter()
-            .any(|(key, value)| previous.get(key) != Some(value))
-        {
-            Some("config")
-        } else if previous.get("formula").is_none()
-            || (!previous["formula"].is_null() && parse_formula(&previous["formula"]).is_none())
-        {
-            Some("formula_invalid")
-        } else {
-            None
-        }
-    } else {
-        Some("initial")
-    };
+    let mut full_reason = full_reason(refresh, prior.as_ref(), window.is_some(), &params)?;
     let (mut value, mut formula) = if full_reason.is_none() {
         let value = prior
             .as_ref()
