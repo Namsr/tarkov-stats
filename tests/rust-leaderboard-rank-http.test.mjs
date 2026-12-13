@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import "./fixtures/rust-cohort-data.mjs";
+import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
+
+const { NextRequest } = await import("next/server");
+const { GET: rank } = await import("../app/api/leaderboard/rank/route.ts");
+const { leaderboardScope } = await import("../lib/leaderboard/config.ts");
+const { materializeCandidate } = await import("../lib/leaderboard/materialize.ts");
+const { openLeaderboardDatabase, publishLeaderboardScope } = await import("../lib/leaderboard/publication.ts");
+const { leaderboardSourceRows } = await import("../lib/leaderboard/source.ts");
+const { resetLeaderboardRuntimeForTests } = await import("../lib/leaderboard/runtime.ts");
+const { nativeLeaderboardScore } = await import("../lib/leaderboard/native-score.ts");
+
+const modes = ["regular", "pve", "pvp-season"];
+const area = { regular: "players", pve: "mode_players", "pvp-season": "player_profiles" };
+const formula = { killsWeight: 0.4, kdWeight: 0.3, killsPerMatchWeight: 0.3, smoothing: 20,
+  referenceTotalKills: 500, referenceKillsPerMatch: 1.25, referenceDeathsPerMatch: 0.54 };
+const wasm = process.env.LEADERBOARD_RUST_WASM_PATH ?? resolve("rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm");
+const canCompareFresh = existsSync(wasm);
+const small = [1, 2, 3, 5, 6, 8, 18, 19, 20, 5500];
+const endpoint = "/api/leaderboard/rank";
+
+async function setup(t) {
+  const dir = mkdtempSync(join(tmpdir(), "native-leaderboard-rank-"));
+  const env = {
+    PATH: "", SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: join(dir, "progression.db"),
+    LEADERBOARD_SQLITE_PATH: join(dir, "leaderboards.db"), LEADERBOARD_ENABLED: "true",
+    LEADERBOARD_RUST_WASM_PATH: wasm, LEADERBOARD_ACTIVITY_CUTOFF_MS: "100",
+    SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: "cycle-1", SEASONAL_STARTS_AT: "0.1",
+    SEASONAL_ENDS_AT: "", SEASONAL_COLLECTION_SOURCE: "operator", SEASONAL_UPSTREAM_CONTRACT: "direct_profile",
+  };
+  const lookup = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  let native, oracle, board, players, progression;
+  t.after(async () => {
+    await native?.stop(); await oracle?.stop();
+    resetLeaderboardRuntimeForTests();
+    board?.close(); players?.close(); progression?.close();
+    for (const [key,value] of Object.entries(lookup)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* cached handles may retain files on Windows */ }
+  });
+  players = new DatabaseSync(env.SQLITE_PATH);
+  players.exec(`
+    CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+    CREATE TABLE players(aid INTEGER PRIMARY KEY,nickname TEXT,profile_updated_at INTEGER,
+      pmc_killed_pmc INTEGER,pmc_deaths INTEGER,pmc_raids INTEGER,hours REAL,
+      last_played_at INTEGER,pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER);
+    CREATE TABLE mode_players(mode TEXT,aid INTEGER,nickname TEXT,profile_updated_at INTEGER,pmc_deaths INTEGER,
+      pmc_raids INTEGER,hours REAL,pvp_stats_known INTEGER,stats_json TEXT,PRIMARY KEY(mode,aid));
+    WITH RECURSIVE seq(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM seq WHERE aid<20)
+    INSERT INTO players SELECT aid,'Player '||aid,1,100+aid,8,CASE WHEN aid=19 THEN 3 ELSE 30 END,50,
+      CASE WHEN aid=20 THEN 20 ELSE 150 END, 1,1,aid%3 FROM seq;
+    INSERT INTO mode_players SELECT 'pve',aid,nickname,profile_updated_at,pmc_deaths,pmc_raids,hours,pvp_stats_known,
+       json_object('pmcKilledPmc',pmc_killed_pmc,'lastPlayedAt',last_played_at,'pvpStatsVersion',pvp_stats_version)
+      FROM players;
+  `);
+  progression = new DatabaseSync(env.PROGRESSION_SQLITE_PATH);
+  progression.prepare("ATTACH DATABASE ? AS players_db").run(env.SQLITE_PATH);
+  progression.exec(`
+    CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+    CREATE TABLE player_profiles(mode TEXT, cycle_id TEXT, aid INTEGER, nickname TEXT,profile_updated_at INTEGER,
+      pmc_killed_pmc INTEGER,pmc_deaths INTEGER,pmc_raids INTEGER,lifetime_pvp_hours REAL,leaderboard_activity_at INTEGER,
+      pvp_stats_version INTEGER,pvp_stats_parser_version INTEGER,confirmed_banned INTEGER,
+      PRIMARY KEY(mode,cycle_id,aid));
+    CREATE TABLE progression_snapshots(id INTEGER PRIMARY KEY,mode TEXT,cycle_id TEXT,aid INTEGER,profile_updated_at INTEGER,prestige INTEGER);
+    INSERT INTO player_profiles SELECT 'seasonal','cycle-1',aid,nickname,profile_updated_at,pmc_killed_pmc,
+      pmc_deaths,pmc_raids,hours,last_played_at,1,4,0 FROM players_db.players;
+    INSERT INTO progression_snapshots SELECT aid,'seasonal','cycle-1',aid,profile_updated_at,prestige FROM players_db.players;
+    INSERT INTO progression_snapshots VALUES(1001,'seasonal','cycle-1',1,1,7),(1002,'seasonal','wrong',1,999,11);
+  `);
+  board = await openLeaderboardDatabase();
+  for (const mode of modes) {
+    const config = leaderboardScope(mode,null);
+    const candidates = [];
+    for (const row of leaderboardSourceRows(mode === "pvp-season" ? progression : players,config)) {
+      const nativeScore = canCompareFresh ? await nativeLeaderboardScore(row, config, formula) : undefined;
+      candidates.push(materializeCandidate(row,{config,formula},nativeScore));
+    }
+    publishLeaderboardScope(board, config.scope, { formulaVersion:3, params:{...config,formula,
+      backend:"rust",nativeScoreVersion:1,metricVersion:7},meta:{arenaTabs:null} },
+      candidates.map(c=>c.member), candidates.flatMap(c=>c.orders), Date.now()-100, Date.now()-50);
+  }
+  native = await startRustBackend(env);
+  oracle = await startTsGetAdapter(rank, NextRequest);
+  const get = (base, query, options) => fetch(base + endpoint + (query ? "?" + query : ""),
+    { signal: AbortSignal.timeout(6000), ...options });
+  async function compare(query, status = 200) {
+    const [ts, rust] = await Promise.all([get(oracle.base,query),get(native.base,query)]);
+    assert.equal(ts.status,status,query);
+    assert.equal(rust.status,status,query);
+    const body = await rust.json();
+    assert.deepEqual(body, await ts.json(), query);
+    for (const key of ["content-type","cache-control","retry-after"]) {
+      assert.equal(rust.headers.get(key),ts.headers.get(key),query + " " + key);
+    }
+    return body;
+  }
+  return { players, progression, board, compare, sourcePath: env.SQLITE_PATH, get: (query, options) => get(native.base,query,options) };
+}
+
+test("personal rank in native HTTP matches the old route for stored rows and live exclusions", async t => {
+  const f = await setup(t);
+  for (const mode of modes) {
+    for (const aid of small) {
+      const response = await f.compare("mode="+mode+"&aid="+aid,aid===5500?404:200);
+      if (aid===19) assert.equal(response.subject.status,"insufficient_sample");
+      if (aid===20) assert.equal(response.subject.status,"inactive");
+      if (aid===1 && mode==="pvp-season") assert.equal(response.subject.stats.prestige,7);
+    }
+  }
+  for (const query of ["","aid=","aid=0","aid=01","aid=%2B1","aid=9007199254740992","aid=1&mode=bad",
+    "aid=1&mode=pvp-season&cycle=wrong","aid=1&limit=501","aid=1&dir=bad","aid=1&sort=bad"]) {
+    await f.compare(query,400);
+  }
+  f.players.exec("INSERT INTO excluded_players VALUES (18),(19)");
+  f.progression.exec("INSERT INTO excluded_players VALUES (17),(18); UPDATE player_profiles SET confirmed_banned=1 WHERE aid=16");
+  for (const mode of modes) {
+    for (const aid of [1, 2, 16, 17, 18, 19]) {
+      const row = await f.compare("mode="+mode+"&aid="+aid);
+      if (aid>=18 || mode==="pvp-season" && aid>=16) {
+        assert.equal(row.subject.status,"excluded");
+        assert.equal(row.subject.nickname,"");
+      }
+    }
+  }
+  await f.compare("mode=regular&mode=pve&aid=1&aid=2");
+  const arena = await f.get("mode=arena&aid=1");
+  assert.equal(arena.status,503);
+  assert.equal(arena.headers.get("retry-after"),"300");
+});
+
+test("Axum applies fresh personal ranks in all three modes without calling a worker or using an incompatible score", async t => {
+  const f = await setup(t);
+  const update = (mode, sql) => (mode==="pvp-season"?f.progression:f.players).exec(sql);
+  for (const mode of modes) {
+    const table = area[mode], query = "mode="+mode+"&aid=1";
+    update(mode, mode==="pve"
+      ? "UPDATE mode_players SET stats_json=json_set(stats_json,'$.pmcKilledPmc',1000),hours=750 WHERE aid=1"
+      : "UPDATE "+ table +" SET pmc_killed_pmc=1000,"+(mode==="regular"?"hours":"lifetime_pvp_hours")+"=750 WHERE aid=1");
+    const result = await f.get(query);
+    assert.equal(result.status,200,query);
+    const fresh = await result.json();
+    assert.equal(fresh.subject.position,1,query);
+    assert.equal(fresh.subject.stats.kills,1000,query);
+    assert.equal(fresh.subject.nickname,"Player 1");
+    if (canCompareFresh) await f.compare(query);
+    // Drop out of the ranked list, removing the old place and increasing the live group count.
+    update(mode,"UPDATE "+table+" SET pmc_raids=2 WHERE aid=1");
+    const grouped = await f.get(query).then(r=>r.json());
+    assert.equal(grouped.subject.status,"insufficient_sample");
+    assert.equal(grouped.subject.groupStart,grouped.meta.rankedCount+1);
+    assert.equal(grouped.meta.rankedCount,fresh.meta.rankedCount-1);
+    assert.equal(grouped.meta.groupCount,fresh.meta.groupCount+1);
+    if (canCompareFresh) await f.compare(query);
+    update(mode, {
+      regular: "INSERT INTO players SELECT 31,'New tied profile',profile_updated_at,pmc_killed_pmc,pmc_deaths,pmc_raids,hours,last_played_at,pvp_stats_known,pvp_stats_version,prestige FROM players WHERE aid=14",
+      pve: "INSERT INTO mode_players SELECT mode,31,'New tied profile',profile_updated_at,pmc_deaths,pmc_raids,hours,pvp_stats_known,stats_json FROM mode_players WHERE aid=14",
+      "pvp-season": "INSERT INTO player_profiles SELECT mode,cycle_id,31,'New tied profile',profile_updated_at,pmc_killed_pmc,pmc_deaths,pmc_raids,lifetime_pvp_hours,leaderboard_activity_at,pvp_stats_version,pvp_stats_parser_version,confirmed_banned FROM player_profiles WHERE aid=14",
+    }[mode]);
+    const tiedQuery = "mode="+mode+"&aid=31";
+    const [existingTie, insertedTie] = await Promise.all([f.get("mode="+mode+"&aid=14"), f.get(tiedQuery)]);
+    assert.equal(insertedTie.status,200);
+    const [existing, inserted] = await Promise.all([existingTie.json(), insertedTie.json()]);
+    assert.equal(inserted.subject.position,existing.subject.position + 1);
+    assert.equal(inserted.subject.nickname,"New tied profile");
+    if (canCompareFresh) await f.compare(tiedQuery);
+    const scope = leaderboardScope(mode,null).scope;
+    f.board.prepare("UPDATE leaderboard_generations SET params_json=json_remove(params_json,'$.nativeScoreVersion') WHERE scope=?").run(scope);
+    await f.compare(query,503);
+    await f.compare("mode="+mode+"&aid=2");
+    // A rebuild can replace the scorer. Never lie about readiness while there is no publication.
+    f.board.prepare("DELETE FROM leaderboard_current WHERE scope=?").run(scope);
+    await f.compare(query,503);
+  }
+});
+
+test("the native rank pool reopens a replaced source database instead of serving the former inode", {
+  skip: process.platform === "win32" && "atomic SQLite inode replacement is a Linux server behavior",
+}, async t => {
+  const f = await setup(t);
+  const query = "aid=1&mode=regular";
+  assert.equal((await (await f.get(query)).json()).subject.nickname,"Player 1");
+  const swap = f.sourcePath + ".replacement";
+  f.players.prepare("VACUUM INTO ?").run(swap);
+  const replacement = new DatabaseSync(swap);
+  try { replacement.exec("UPDATE players SET nickname='After restore',hours=750 WHERE aid=1"); }
+  finally { replacement.close(); }
+  renameSync(swap,f.sourcePath);
+  const response = await f.get(query);
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).subject.nickname,"After restore");
+});

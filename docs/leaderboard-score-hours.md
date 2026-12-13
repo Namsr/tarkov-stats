@@ -25,3 +25,15 @@ Two public PvP top-500 windows (primary and K/D) yielded 676 unique players, inc
 These figures isolate the multiplier, not the exact full-rebuild outcome: rebuilding can update reference values and the published generation may predate the current repository formula. Ten hours is a product setting illustrating the intended strong reduction for new accounts, not a statistically optimal estimate. A high K/D can still contribute a high score; ranking cannot validate implausible upstream counters or establish cheating.
 
 Formula version 3 and metric version 4 force a full rebuild on the next materialization, including reference formulas for BlastGang and Last Hero. Focused requests do not insert freshly calculated values into an older metric generation. Source activity checks, live exclusions, atomic publication and stable account-ID tie-breaking remain in place.
+
+### Standalone personal-rank route
+
+The Axum `GET /api/leaderboard/rank` implementation covers Regular PvP,
+PvE, and Seasonal PvP. It reads a single publication and applies current
+exclusions before returning a position. If the selected player's saved
+profile has changed, it runs the same native scorer as the publication and
+inserts the player into the published order without modifying the database.
+Fresh rows from an older or differently scored publication get an explicit
+503 until the compatible Rust writer publishes again. Previously published
+matching rows remain readable. Arena's two eras and personalized list pages
+are not switched by this change; routing and deployment are unchanged.

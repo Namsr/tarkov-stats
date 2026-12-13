@@ -319,6 +319,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/api/leaderboard", get(leaderboard::get))
         .route(
+            "/api/leaderboard/rank",
+            get(leaderboard::rank)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/leaderboard/rank/", any(http::trailing))
+        .route(
             "/api/language",
             get(language::get)
                 .options(http::options)

@@ -1,3 +1,7 @@
+mod rank;
+mod source;
+pub use rank::get as rank;
+
 use axum::{
     Json,
     extract::{RawQuery, State},
@@ -83,6 +87,16 @@ fn parse(
     raw: &str,
     seasonal: &crate::config::Config,
 ) -> Result<(Scope, String, bool, usize), String> {
+    parse_subject(raw, seasonal, false)
+        .map(|(scope, sort, ascending, limit, _)| (scope, sort, ascending, limit))
+}
+
+type ParsedQuery = (Scope, String, bool, usize, Option<i64>);
+fn parse_subject(
+    raw: &str,
+    seasonal: &crate::config::Config,
+    rank: bool,
+) -> Result<ParsedQuery, String> {
     let q = crate::config::query(raw);
     let mode = q.get("mode").map(String::as_str).unwrap_or("regular");
     if !["regular", "pve", "arena", "pvp-season"].contains(&mode) {
@@ -158,10 +172,20 @@ fn parse(
     if !["primary", "score", "kd", "killsPerMatch", "kills", "hours"].contains(&sort) {
         return Err("invalid sort".into());
     }
-    // This lane is deliberately never routed requests containing an aid.
-    if q.contains_key("aid") {
-        return Err("unsupported leaderboard subject".into());
-    }
+    let aid = match q.get("aid") {
+        Some(_) if !rank => return Err("unsupported leaderboard subject".into()),
+        Some(raw) => Some(
+            raw.parse::<i64>()
+                .ok()
+                .filter(|n| {
+                    (1..=MAX_SAFE_INTEGER as i64).contains(n)
+                        && !raw.starts_with('0')
+                        && raw.bytes().all(|n| n.is_ascii_digit())
+                })
+                .ok_or("invalid aid")?,
+        ),
+        None => None,
+    };
     let dir = q.get("dir").map(String::as_str).unwrap_or("desc");
     if dir != "asc" && dir != "desc" {
         return Err("invalid direction".into());
@@ -177,6 +201,9 @@ fn parse(
     } else {
         500
     };
+    if rank && aid.is_none() {
+        return Err("aid is required".into());
+    }
     let blast = arena.as_deref() == Some("blastGang");
     let (scope, primary, minimum, cutoff, confirmed) = match mode {
         "regular" => ("regular".to_string(), "performance", regular, cutoff, false),
@@ -222,6 +249,7 @@ fn parse(
         sort.into(),
         dir == "asc",
         limit,
+        aid,
     ))
 }
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -304,18 +332,10 @@ struct Publication {
     last_error: Option<String>,
 }
 
-fn read_db(
-    db: &Connection,
-    config: &Scope,
-    sort: &str,
-    ascending: bool,
-    limit: usize,
-) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
-    // Read the list, counts and ban ordinals from one SQLite snapshot. The
-    // generation check after commit still rejects concurrent publications.
-    let tx = db.unchecked_transaction()?;
-    let now = crate::now_ms();
-    let snapshot = tx
+type DbError = Box<dyn std::error::Error + Send + Sync>;
+
+fn snapshot(db: &Connection, config: &Scope) -> Result<Option<(Publication, Value)>, DbError> {
+    let snapshot = db
         .query_row(
             "SELECT c.generation,c.generated_at,g.formula_version,g.ranked_count,g.group_count,
                 g.params_json,g.meta_json,s.last_started_at,s.last_completed_at,s.last_error
@@ -339,23 +359,10 @@ fn read_db(
             },
         )
         .optional()?;
-    let Some(Publication {
-        generation,
-        generated,
-        version,
-        ranked,
-        group,
-        params_json,
-        meta_json,
-        started,
-        completed,
-        last_error,
-    }) = snapshot
-    else {
+    let Some(publication) = snapshot else {
         return Ok(None);
     };
-    let saved: Value = serde_json::from_str(&params_json)?;
-    let mut meta: Value = serde_json::from_str(&meta_json)?;
+    let saved: Value = serde_json::from_str(&publication.params_json)?;
     if saved.is_null() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -391,26 +398,63 @@ fn read_db(
     {
         return Ok(None);
     }
-    let exclusions = if config.mode == "pvp-season" {
+    Ok(Some((publication, saved)))
+}
+
+fn exclusions(config: &Scope) -> &'static str {
+    if config.mode == "pvp-season" {
         "SELECT aid FROM players_db.excluded_players
          UNION SELECT aid FROM progression_db.excluded_players
          UNION SELECT aid FROM progression_db.player_profiles
            WHERE mode='seasonal' AND cycle_id=?3 AND confirmed_banned=1"
     } else {
         "SELECT aid FROM players_db.excluded_players WHERE ?3 IS ?3"
-    };
+    }
+}
+
+fn live_counts(
+    db: &Connection,
+    config: &Scope,
+    generation: i64,
+    exclusions: &str,
+) -> rusqlite::Result<(i64, i64)> {
     let banned_sql = format!(
         "SELECT COALESCE(SUM(m.status='ranked'),0), COALESCE(SUM(m.status='insufficient_sample'),0)
          FROM ({exclusions}) x
          CROSS JOIN leaderboard_members m ON m.scope=?1 AND m.generation=?2 AND m.aid=x.aid"
     );
-    let (removed_ranked, removed_group): (i64, i64) = tx.query_row(
+    let (removed_ranked, removed_group): (i64, i64) = db.query_row(
         &banned_sql,
         params![config.scope, generation, config.cycle],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let ranked = (ranked - removed_ranked).max(0);
-    let group = (group - removed_group).max(0);
+    Ok((removed_ranked, removed_group))
+}
+
+struct Counts {
+    ranked: i64,
+    group: i64,
+}
+
+fn prepare_metadata(
+    db: &Connection,
+    config: &Scope,
+    publication: &Publication,
+    sort: &str,
+    counts: Counts,
+    now: i64,
+) -> Result<Value, DbError> {
+    let Publication {
+        generation,
+        generated,
+        version,
+        started,
+        completed,
+        last_error,
+        ..
+    } = publication;
+    let Counts { ranked, group } = counts;
+    let mut meta: Value = serde_json::from_str(&publication.meta_json)?;
     if let Some(tabs) = meta.get_mut("arenaTabs").and_then(Value::as_array_mut) {
         for tab in tabs {
             if let Some(mode) = tab.get("mode").and_then(Value::as_str)
@@ -428,7 +472,7 @@ fn read_db(
                     &config.arp_season_id,
                     config.period.unwrap_or("after-pve"),
                 );
-                let n: i64 = tx.query_row(
+                let n: i64 = db.query_row(
                     "SELECT COUNT(*) FROM players_db.excluded_players x
                      CROSS JOIN leaderboard_current c
                      CROSS JOIN leaderboard_members m
@@ -443,6 +487,92 @@ fn read_db(
             }
         }
     }
+    let status = if last_error.is_some() {
+        "error"
+    } else if started.is_some_and(|n| n > completed.unwrap_or(0)) {
+        "publishing"
+    } else if now.saturating_sub(*generated) > 26 * 60 * 60_000 {
+        "stale"
+    } else {
+        "ready"
+    };
+    let mut response = json!({
+        "generation": generation,
+        "generatedAt": generated,
+        "formulaVersion": version,
+        "publicationStatus": status,
+        "mode": config.mode,
+        "arenaMode": config.arena,
+        "cycleId": config.cycle,
+        "sort": sort,
+        "primaryMetric": config.primary,
+        "rankedCount": ranked,
+        "groupCount": group,
+        "arenaTabs": meta.get("arenaTabs").filter(|tabs| tabs.is_array()),
+    });
+    if let Some(period) = config.period {
+        response["arenaPeriod"] = json!(period);
+    }
+    Ok(response)
+}
+
+fn still_published(
+    db: &Connection,
+    config: &Scope,
+    generation: i64,
+    generated: i64,
+) -> rusqlite::Result<bool> {
+    let current: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?",
+            [&config.scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(current == Some((generation, generated)))
+}
+
+fn normalize_stats(stats: &str) -> serde_json::Result<Value> {
+    let mut stats: Value = serde_json::from_str(stats)?;
+    if !stats.is_object() {
+        stats = json!({});
+    }
+    let prestige = stats
+        .get("prestige")
+        .and_then(Value::as_f64)
+        .filter(|value| (0.0..=MAX_SAFE_INTEGER).contains(value) && value.fract() == 0.0)
+        .map(|value| value as i64);
+    stats["prestige"] = json!(prestige);
+    Ok(stats)
+}
+
+fn read_db(
+    db: &Connection,
+    config: &Scope,
+    sort: &str,
+    ascending: bool,
+    limit: usize,
+) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+    // Read the list, counts and ban ordinals from one SQLite snapshot. The
+    // generation check after commit still rejects concurrent publications.
+    let tx = db.unchecked_transaction()?;
+    let now = crate::now_ms();
+    let Some((publication, _)) = snapshot(&tx, config)? else {
+        return Ok(None);
+    };
+    let (generation, generated) = (publication.generation, publication.generated);
+    let exclusions = exclusions(config);
+    let (removed_ranked, removed_group) = live_counts(&tx, config, generation, exclusions)?;
+    let ranked = (publication.ranked - removed_ranked).max(0);
+    let group = (publication.group - removed_group).max(0);
+    let meta = prepare_metadata(
+        &tx,
+        config,
+        &publication,
+        sort,
+        Counts { ranked, group },
+        now,
+    )?;
     let bans_sql = format!(
         "SELECT o.ordinal FROM ({exclusions}) x
          CROSS JOIN leaderboard_order o ON o.scope=?1 AND o.generation=?2 AND o.sort=?4 AND o.aid=x.aid
@@ -490,16 +620,7 @@ fn read_db(
     tx.commit()?;
     let mut top = Vec::with_capacity(rows.len());
     for (aid, nickname, ordinal, primary, status, score, stats) in rows {
-        let mut stats: Value = serde_json::from_str(&stats)?;
-        if !stats.is_object() {
-            stats = json!({});
-        }
-        let prestige = stats
-            .get("prestige")
-            .and_then(Value::as_f64)
-            .filter(|value| (0.0..=MAX_SAFE_INTEGER).contains(value) && value.fract() == 0.0)
-            .map(|value| value as i64);
-        stats["prestige"] = json!(prestige);
+        let stats = normalize_stats(&stats)?;
         top.push(json!({
             "aid": aid,
             "nickname": nickname,
@@ -512,48 +633,12 @@ fn read_db(
             "selected": false,
         }));
     }
-    let status = if last_error.is_some() {
-        "error"
-    } else if started.is_some_and(|n| n > completed.unwrap_or(0)) {
-        "publishing"
-    } else if now.saturating_sub(generated) > 26 * 60 * 60_000 {
-        "stale"
-    } else {
-        "ready"
-    };
-    let current: Option<(i64, i64)> = db
-        .query_row(
-            "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?",
-            [&config.scope],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if current != Some((generation, generated)) {
+    if !still_published(db, config, generation, generated)? {
         return Ok(None);
     }
-    let mut response = json!({
-        "meta": {
-            "generation": generation,
-            "generatedAt": generated,
-            "formulaVersion": version,
-            "publicationStatus": status,
-            "mode": config.mode,
-            "arenaMode": config.arena,
-            "cycleId": config.cycle,
-            "sort": sort,
-            "primaryMetric": config.primary,
-            "rankedCount": ranked,
-            "groupCount": group,
-            "arenaTabs": meta.get("arenaTabs").filter(|tabs| tabs.is_array()),
-        },
-        "top": top,
-        "around": null,
-        "subject": null,
-    });
-    if let Some(period) = config.period {
-        response["meta"]["arenaPeriod"] = json!(period);
-    }
-    Ok(Some(response))
+    Ok(Some(
+        json!({"meta":meta,"top":top,"around":null,"subject":null}),
+    ))
 }
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
     let (scope, sort, ascending, limit) = match parse(raw.as_deref().unwrap_or(""), &app.config) {
