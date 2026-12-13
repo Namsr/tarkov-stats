@@ -739,3 +739,12 @@ but the operator locks are still needed to freeze a common publication point.
 Budget disk for all compressed archives and the largest temporary database
 during backup, and the complete uncompressed set plus the reserve on the
 verified restore target. Prefer a separate storage target for a near-full host.
+
+This v2 package is bounded to the core application SQLite set plus
+publications; it is not an inventory of every persisted file on a host.
+Account separately for operational history such as `system-metrics.db`
+(verify its independent SQLite archive) and retain the separate Discord
+bot's volume and `axis-discord.db` without starting another bot instance.
+Inventory any parser checkpoints and reference caches needed for recovery
+as well. Do not mix deployment credentials or service configuration into
+the SQLite archive set.
