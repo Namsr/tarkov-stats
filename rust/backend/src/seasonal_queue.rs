@@ -322,6 +322,7 @@ pub(crate) async fn drain(
                                                 Some(seasonal_capture::Lifecycle {
                                                     hours,
                                                     fence: Some(&fence),
+                                                    finish: None,
                                                 }),
                                             )
                                         },

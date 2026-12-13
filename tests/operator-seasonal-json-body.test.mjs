@@ -417,3 +417,116 @@ test("native manual Seasonal capture fences both raw and linked PvP jobs",async(
     await rm(root,{recursive:true,force:true});
   }
 });
+
+test("native Seasonal targeted refresh settles its candidate in the same transaction as capture",async(t)=>{
+  if(!process.env.RUST_BACKEND_BIN||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend and controlled HTTP fixture required");
+  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createServer}=await import("node:http");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-targeted-refresh-"));
+  const path=join(dir,"progression.db"),playersPath=join(dir,"players.db"),avgPath=join(dir,"averages.db");
+  const db=new DatabaseSync(path),players=new DatabaseSync(playersPath),avg=new DatabaseSync(avgPath);
+  createSqliteSeasonalStore(db);
+  const sample=JSON.parse(await readFile(new URL("fixtures/seasonal-direct-profile.json",import.meta.url),"utf8"));
+  const now=Date.now(),cycleId="targeted-refresh-fixture",owner="fixture-worker";
+  const cycle={mode:"seasonal",cycleId,startsAt:sample.updated-86_400_000,endsAt:now+86_400_000,enabled:true,upstreamContract:"direct_profile"};
+  const calls=[];
+  let behavior="fresh";
+  const source=createServer((req,res)=>{
+    const url=new URL(req.url,"http://127.0.0.1");
+    const aid=Number(/\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    calls.push([aid,req.headers.authorization??null,url.searchParams.getAll("v").length]);
+    if(behavior==="503"){res.writeHead(503).end();return;}
+    if(behavior==="404"){res.writeHead(404).end();return;}
+    if(behavior==="invalid"){res.end("{");return;}
+    if(behavior==="steal")db.prepare("UPDATE seasonal_progression_refresh_candidates SET lease_owner='other' WHERE aid=?").run(aid);
+    res.end(JSON.stringify({...sample,aid}));
+  });
+  try{
+    upsertSqliteSeasonCycle(db,cycle);
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);");
+    avg.exec("CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER)");
+    await new Promise(resolve=>source.listen(0,"127.0.0.1",resolve));
+    const token="synthetic refresh bearer token with valid length";
+    const env={PATH:"",NODE_ENV:"test",PROFILE_REFRESH_SECRET:token,PROGRESSION_SQLITE_PATH:path,SQLITE_PATH:playersPath,
+      AVERAGE_PUBLICATIONS_ENABLED:"true",AVERAGE_PUBLICATION_SQLITE_PATH:avgPath,RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+source.address().port,
+      SEASONAL_CYCLE_ID:cycleId,SEASONAL_ENABLED:"true",SEASONAL_COLLECTION_SOURCE:"operator",
+      SEASONAL_STARTS_AT:String(cycle.startsAt),SEASONAL_ENDS_AT:String(cycle.endsAt),
+      SEASONAL_UPSTREAM_CONTRACT:"direct_profile",SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json"};
+    const backend=await startRustBackend(env);
+    try{
+      const send=async(body,secret=token)=>{
+        const response=await fetch(backend.base+"/api/operator/seasonal/refresh",{
+          method:"POST",body:JSON.stringify(body),headers:{Authorization:"Bearer "+secret,"Content-Type":"application/json"},
+          signal:AbortSignal.timeout(5000),
+        });
+        assert.equal(response.headers.get("cache-control"),"no-store");
+        assert.equal(response.headers.get("referrer-policy"),"no-referrer");
+        return [response.status,await response.json()];
+      };
+      const restart=async(aids)=>{
+        const [status,body]=await send({action:"restart",owner,cycleId,candidates:aids.map((aid,i)=>({aid,updatedAt:i+1}))});
+        assert.equal(status,200);assert.equal(body.received,aids.length);assert.equal(body.accepted,aids.length);
+      };
+      const claim=async()=>{
+        const [status,body]=await send({action:"claim",owner,cycleId});
+        assert.equal(status,200);
+        return {action:"capture",runId:body.run.id,candidateId:body.candidate.id,aid:body.candidate.aid,owner,cycleId};
+      };
+      const progress=(input)=>db.prepare("SELECT state,outcome FROM seasonal_progression_refresh_candidates WHERE id=?").get(input.candidateId);
+      const snapshots=(aid)=>db.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='seasonal' AND aid=?").get(aid).n;
+      assert.deepEqual(await send({action:"claim",owner},"bad"),[401,{error:"Unauthorized"}]);
+      assert.deepEqual(await send(null),[400,{error:"Invalid JSON"}]);
+      assert.deepEqual(await send({action:"claim",owner,cycleId:"retired"}),[409,{error:"Seasonal cycle changed"}]);
+      assert.deepEqual(await send({action:"restart",owner,candidates:[]}),[400,{error:"Seasonal refresh candidate list is empty"}]);
+      await restart([701]);
+      let input=await claim();
+      assert.deepEqual(await send({...input,owner:"other"}),[409,{error:"Active Seasonal refresh lease not found"}]);
+      assert.deepEqual(calls,[]);
+      db.exec("CREATE TRIGGER fail_refresh_completion BEFORE UPDATE ON seasonal_progression_refresh_candidates WHEN NEW.state='completed' BEGIN SELECT RAISE(ABORT,'simulated completion failure'); END");
+      assert.deepEqual(await send(input),[503,{error:"Seasonal profile storage unavailable"}]);
+      assert.equal(snapshots(701),0);
+      assert.equal(progress(input).state,"leased");
+      assert.equal(avg.prepare("SELECT COUNT(*) AS n FROM average_publication_state").get().n,0);
+      db.exec("DROP TRIGGER fail_refresh_completion");
+      assert.deepEqual(await send(input),[200,{state:"updated",profileUpdatedAt:sample.updated,capture:{inserted:true,status:"baseline"}}]);
+      assert.equal(snapshots(701),1);
+      assert.equal(progress(input).outcome,"completed");
+      assert.ok(avg.prepare("SELECT dirty_at FROM average_publication_state WHERE scope=?").get("seasonal:"+cycleId).dirty_at>=now);
+      behavior="503";
+      await restart([701]);
+      input=await claim();
+      assert.deepEqual(await send(input),[200,{state:"stored",profileUpdatedAt:sample.updated,capture:{inserted:false,status:"stored"}}]);
+      assert.equal(snapshots(701),1);
+      assert.equal(progress(input).outcome,"completed");
+      behavior="404";
+      await restart([702]);
+      input=await claim();
+      assert.deepEqual(await send(input),[200,{state:"not_found",capture:{inserted:false,status:"not_found"}}]);
+      assert.equal(progress(input).outcome,"not_found");
+      behavior="invalid";
+      await restart([703]);
+      input=await claim();
+      assert.deepEqual(await send(input),[502,{error:"Invalid Seasonal profile payload"}]);
+      assert.equal(progress(input).state,"leased");
+      assert.deepEqual(await send({...input,action:"release"}),[200,{released:true}]);
+      input=await claim();
+      assert.deepEqual(await send({...input,action:"skip",outcome:"skipped"}),[200,{state:"skipped"}]);
+      assert.equal(progress(input).outcome,"skipped");
+      behavior="steal";
+      await restart([704]);
+      input=await claim();
+      assert.deepEqual(await send(input),[409,{error:"Active Seasonal refresh lease not found"}]);
+      assert.equal(progress(input).state,"leased");
+      assert.equal(snapshots(704),0);
+      assert.ok(calls.every(([,token,keys])=>token===null&&keys===1));
+    }finally{await backend.stop();}
+  }finally{
+    source.closeAllConnections();source.close();db.close();players.close();avg.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});

@@ -419,3 +419,9 @@ with explicit cycle, owner and action (claim, restart, release, lease or
 outcome). It operates the existing targeted refresh candidate queue with
 version order, exclusion filtering and exact lease fencing. It does not
 fetch profiles or enable the HTTP refresh route by itself.
+
+Standalone Axum **POST /api/operator/seasonal/refresh** handles explicit
+progression refreshes. It honors candidate ownership and validates the
+confirmed upstream profile. New history and queue completion share a
+transaction; an already saved eligible Seasonal profile can satisfy the
+same job when the source fails. No Node or production routing change.

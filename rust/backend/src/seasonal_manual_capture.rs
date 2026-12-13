@@ -108,7 +108,7 @@ fn id(value: &Value, key: &str) -> Option<i64> {
         .map(|n| n as i64)
 }
 use crate::tarkov_profile_parser;
-fn options(cycle: &str, config: &config::Config) -> Option<Options> {
+pub(crate) fn options(cycle: &str, config: &config::Config) -> Option<Options> {
     let start = config.cycle_starts_at(cycle)?;
     let end = env::var("SEASONAL_ENDS_AT")
         .ok()
@@ -163,6 +163,7 @@ fn write_profile(state: &Operator, job: &Job, profile: &Value, options: &Options
         Some(seasonal_capture::Lifecycle {
             hours,
             fence: Some(&fence),
+            finish: None,
         }),
     )
 }

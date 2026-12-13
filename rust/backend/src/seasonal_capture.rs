@@ -292,6 +292,7 @@ fn execute(path: &Path) -> Result<Value> {
 type Fence<'a> = &'a dyn Fn(&Connection) -> Result<()>;
 pub(crate) struct Lifecycle<'a> {
     pub(crate) fence: Option<Fence<'a>>,
+    pub(crate) finish: Option<Fence<'a>>,
     pub(crate) hours: Option<f64>,
 }
 pub(crate) fn store(
@@ -364,6 +365,9 @@ pub(crate) fn store(
             params![cycle, aid],
             |r| r.get(0),
         )?;
+        if let Some(finish) = lifecycle.finish {
+            finish(&tx)?;
+        }
     }
     tx.commit()?;
     Ok(

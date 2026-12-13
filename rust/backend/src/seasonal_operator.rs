@@ -91,7 +91,7 @@ impl Cycle {
         Options::collector(self.id.clone(), self.start, self.end, self.contract)
     }
 }
-fn endpoint(template: &str, aid: i64) -> Option<Url> {
+pub(crate) fn endpoint(template: &str, aid: i64) -> Option<Url> {
     if !template.contains("{aid}") {
         return None;
     }
@@ -192,7 +192,11 @@ async fn route(State(state): State<Arc<Operator>>, request: Request) -> Response
             aid,
             expected,
             at,
-            Some(seasonal_capture::Lifecycle { hours, fence: None }),
+            Some(seasonal_capture::Lifecycle {
+                hours,
+                fence: None,
+                finish: None,
+            }),
         )
         .ok()?;
         if result["capture"]["inserted"] == true {
