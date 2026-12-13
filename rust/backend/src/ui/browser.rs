@@ -83,8 +83,7 @@ impl Module {
 #[derive(Clone)]
 pub(super) struct StyledPage {
     hash: String,
-    script: Asset,
-    css: Asset,
+    files: std::collections::HashMap<String, Asset>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +105,7 @@ impl StyledPage {
         label: &str,
         env: &str,
         default_root: &str,
+        extra_images: &[&str],
     ) -> Result<Self, String> {
         let root = PathBuf::from(std::env::var(env).unwrap_or_else(|_| default_root.into()));
         let mut encoded = Vec::new();
@@ -120,7 +120,10 @@ impl StyledPage {
             return Err(bad());
         }
         let manifest: StyledManifest = serde_json::from_slice(&encoded).map_err(|_| bad())?;
-        if manifest.version != 2 || !hash(&manifest.hash) || manifest.files.len() != 2 {
+        if manifest.version != 2
+            || !hash(&manifest.hash)
+            || manifest.files.len() != 2 + extra_images.len()
+        {
             return Err(bad());
         }
         let mut combined = Sha256::new();
@@ -148,26 +151,43 @@ impl StyledPage {
                 etag: HeaderValue::from_str(&format!("{:?}", info.sha256)).map_err(|_| bad())?,
             })
         };
-        let script = load(format!("{name}.js"), "text/javascript; charset=utf-8")?;
-        let css = load(format!("{name}.css"), "text/css; charset=utf-8")?;
+        let mut files = std::collections::HashMap::new();
+        for (file, kind) in [
+            (format!("{name}.js"), "text/javascript; charset=utf-8"),
+            (format!("{name}.css"), "text/css; charset=utf-8"),
+        ]
+        .into_iter()
+        .chain(
+            extra_images
+                .iter()
+                .map(|name| (name.to_string(), "image/webp")),
+        ) {
+            let asset = load(file.clone(), kind)?;
+            files.insert(file, asset);
+        }
         if format!("{:x}", combined.finalize()) != manifest.hash {
             return Err(format!("{label} browser bundle checksum mismatch"));
         }
         Ok(Self {
             hash: manifest.hash,
-            script,
-            css,
+            files,
         })
     }
 
     pub(super) fn paths(&self, name: &str) -> (String, String) {
-        let stem = format!("/_rust/client/{name}/{}/{name}", self.hash);
-        (format!("{stem}.js"), format!("{stem}.css"))
+        let dir = self.directory(name);
+        (format!("{dir}/{name}.js"), format!("{dir}/{name}.css"))
     }
 
-    pub(super) fn respond(&self, version: &str, headers: &HeaderMap, css: bool) -> Response {
-        if self.hash == version {
-            asset_response(if css { &self.css } else { &self.script }, headers)
+    pub(super) fn directory(&self, name: &str) -> String {
+        format!("/_rust/client/{name}/{}", self.hash)
+    }
+
+    pub(super) fn respond(&self, version: &str, headers: &HeaderMap, file: &str) -> Response {
+        if self.hash == version
+            && let Some(asset) = self.files.get(file)
+        {
+            asset_response(asset, headers)
         } else {
             StatusCode::NOT_FOUND.into_response()
         }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,6 +31,14 @@ export async function seedComparePageFixture() {
       source.listen(0,"127.0.0.1",resolve);
     });
     const now=Date.now();
+    // A real, fresh, tiny publication keeps fixture requests fully offline.
+    writeFileSync(join(f.directory,"achievements-regular.json"),JSON.stringify({
+      version:2,mode:"regular",savedAt:now,entries:[{
+        id:"fixture-achievement",name:"Fixture Achievement",nameEn:"Fixture Achievement",nameRu:null,
+        descriptionEn:null,descriptionRu:null,imageUrl:null,side:"all",rarity:"common",
+        playersCompletedPercent:null,adjustedPlayersCompletedPercent:null,
+      }],
+    }));
     const progress = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
     try {
       for (const mode of ["regular","pve"]) {

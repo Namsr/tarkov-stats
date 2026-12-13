@@ -1,6 +1,7 @@
 mod browser;
 pub(crate) mod community;
 pub(crate) mod compare_page;
+pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
 
 use crate::{
@@ -49,6 +50,7 @@ pub struct Ui {
     about_contact: Option<String>,
     community: Option<community::Community>,
     compare: Option<compare_page::Compare>,
+    home: Option<browser::StyledPage>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -64,6 +66,7 @@ impl Ui {
         about_enabled: bool,
         community_enabled: bool,
         compare_enabled: bool,
+        home_enabled: bool,
         leaderboard_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
@@ -156,6 +159,7 @@ impl Ui {
             compare: compare_enabled
                 .then(|| compare_page::Compare::start(config))
                 .transpose()?,
+            home: home_enabled.then(home_page::start).transpose()?,
             leaderboard: leaderboard_enabled
                 .then(|| {
                     browser::Module::load(

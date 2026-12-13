@@ -15,22 +15,7 @@ pub(super) struct Compare {
 }
 impl Compare {
     pub(super) fn start(config: &Config) -> Result<Self, String> {
-        let true_in_env = |name| env::var(name).as_deref() == Ok("true");
-        let native_in_env = |name| env::var(name).as_deref() == Ok("web:3001");
-        if ![
-            "RUST_REGULAR_PROFILE_API_ENABLED",
-            "RUST_PVE_PROFILE_API_ENABLED",
-            "RUST_ARENA_PROFILE_API_ENABLED",
-            "RUST_SEASONAL_PROFILE_API_ENABLED",
-            "RUST_PERSISTENT_COHORT_API_ENABLED",
-        ]
-        .into_iter()
-        .all(true_in_env)
-            || !native_in_env("ARENA_COHORT_API_UPSTREAM")
-            || !native_in_env("PLAYER_RISK_API_UPSTREAM")
-            || !(native_in_env("PROGRESSION_TIMELINE_API_UPSTREAM")
-                || true_in_env("RUST_PROGRESSION_TIMELINE_ENABLED"))
-        {
+        if !profile_consumers_native() {
             return Err(
                 "Compare SSR requires native profile, cohort, risk and progression APIs".into(),
             );
@@ -40,12 +25,31 @@ impl Compare {
             "Compare",
             "RUST_COMPARE_UI_ASSETS",
             "public/_rust/client/compare",
+            &[],
         )?;
         Ok(Self {
             config: config.clone(),
             bundle,
         })
     }
+}
+
+pub(super) fn profile_consumers_native() -> bool {
+    let true_in_env = |name| env::var(name).as_deref() == Ok("true");
+    let native_in_env = |name| env::var(name).as_deref() == Ok("web:3001");
+    [
+        "RUST_REGULAR_PROFILE_API_ENABLED",
+        "RUST_PVE_PROFILE_API_ENABLED",
+        "RUST_ARENA_PROFILE_API_ENABLED",
+        "RUST_SEASONAL_PROFILE_API_ENABLED",
+        "RUST_PERSISTENT_COHORT_API_ENABLED",
+    ]
+    .into_iter()
+    .all(true_in_env)
+        && native_in_env("ARENA_COHORT_API_UPSTREAM")
+        && native_in_env("PLAYER_RISK_API_UPSTREAM")
+        && (native_in_env("PROGRESSION_TIMELINE_API_UPSTREAM")
+            || true_in_env("RUST_PROGRESSION_TIMELINE_ENABLED"))
 }
 
 pub(crate) async fn page(State(ui): State<Ui>, request: Request<Body>) -> Response {
@@ -119,5 +123,9 @@ fn asset(ui: Ui, version: &str, headers: &HeaderMap, css: bool) -> Response {
     let Some(compare) = ui.compare else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    compare.bundle.respond(version, headers, css)
+    compare.bundle.respond(
+        version,
+        headers,
+        if css { "compare.css" } else { "compare.js" },
+    )
 }

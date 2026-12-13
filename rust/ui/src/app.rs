@@ -118,6 +118,59 @@ pub fn compare_document(
     )
 }
 
+#[island]
+pub fn HomeApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    assets: String,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    let responsive = [480, 768, 1280, 1920]
+        .map(|width| format!("{assets}/hero-{width}.webp {width}w"))
+        .join(", ");
+    let fallback = format!("{assets}/hero-1280.webp");
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-home-client" data-after-rust-shell="true">
+                <main class="home-page" aria-busy="true">
+                    <section class="home-search-hero" id="search">
+                        <div class="home-hero-art" aria-hidden="true">
+                            <img src=fallback srcset=responsive sizes="(max-width: 760px) 100vw, 70vw"
+                                style="position:absolute;inset:0;width:100%;height:100%" fetchpriority="high" alt=""/>
+                        </div>
+                        <div class="home-wrap home-hero-inner">
+                            <h1>{move || language.get().t("home.title")}<br/>{move || language.get().t("home.game")}</h1>
+                            <p role="status">{move || language.get().t("common.loading")}</p>
+                        </div>
+                    </section>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn home_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    style: String,
+    assets: String,
+) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        false,
+        Some(style),
+        view! {
+            <HomeApp lang return_to client_path assets/>
+        },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })

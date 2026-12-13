@@ -710,6 +710,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
+    let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
     let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
     let leaderboard_enabled = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
     if leaderboard_enabled && env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false") {
@@ -737,6 +738,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || community_enabled
         || leaderboard_enabled
         || compare_enabled
+        || home_enabled
     {
         Some(
             ui::Ui::start(
@@ -745,6 +747,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 about_enabled,
                 community_enabled,
                 compare_enabled,
+                home_enabled,
                 leaderboard_enabled,
             )
             .map_err(std::io::Error::other)?,
@@ -1030,6 +1033,21 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/compare/{version}/compare.css",
                     get(ui::compare_page::style)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if home_enabled {
+            router = router
+                .route(
+                    "/",
+                    get(ui::home_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route(
+                    "/_rust/client/home/{version}/{name}",
+                    get(ui::home_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );
