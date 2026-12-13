@@ -24,3 +24,13 @@ Results compare exact text/values and tolerate small CPU-vs-WASM confidence
 differences. Before cutover run real screenshot replay and verify cold/warm
 resource use, model receipts, encoded-image normalization and the writable
 moderation/receipt paths; the CLI only accepts decoded buffers.
+
+The separate `axis-ocr-vips` feature exposes
+`tarkov-backend normalize-axis-photo <absolute-libvips-8.18.7-path>`. It
+accepts one canonical base64-encoded PNG, JPEG or WebP on stdin and returns
+PNG bytes, dimensions and the SHA-256 revision. Use a matching libvips
+8.18.7 library with the same codecs as the current implementation; version
+equality alone does not establish parity across independently packaged
+codec builds. Tests require `RUST_AXIS_TEST_VIPS_LIBRARY` and compare
+PNG bytes before switching any mixed-ingest workflow. The feature makes
+no library downloads and leaves the default backend untouched.

@@ -2549,6 +2549,7 @@ dependencies = [
  "icu_normalizer",
  "leptos",
  "leptos_axum",
+ "libloading",
  "ort",
  "percent-encoding",
  "reqwest",
