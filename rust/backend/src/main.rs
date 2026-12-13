@@ -708,6 +708,12 @@ fn main() {
         };
         return;
     }
+    // Only the argument-free container entrypoint is allowed to start HTTP.
+    // Unknown or unavailable worker commands must not start a second listener.
+    if env::args_os().nth(1).is_some() {
+        eprintln!("Unknown tarkov-backend command; start HTTP with no arguments");
+        std::process::exit(2);
+    }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
@@ -733,6 +739,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
+    if env::var("RUST_REQUIRE_COHORT_CONTRACT").as_deref() == Ok("true")
+        && let Err(failure) = worker.require_native_contract().await
+    {
+        worker.stop().await;
+        return Err(std::io::Error::other(format!(
+            "Rust cohort worker does not satisfy the required native contract ({})",
+            failure.reason
+        ))
+        .into());
+    }
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
     let portrait = portrait::router(config.clone())?;

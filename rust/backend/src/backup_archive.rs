@@ -198,6 +198,64 @@ const BACKUP_DATABASES: &[&str] = &[
     "community-reports",
     "admin-analytics",
 ];
+#[cfg(target_os = "linux")]
+const PUBLICATION_DATABASES: &[&str] =
+    &["leaderboards", "average-publications", "achievement-tempo"];
+#[cfg(target_os = "linux")]
+const FULL_MARKER: &str = ".complete-v2";
+#[cfg(target_os = "linux")]
+const FULL_FORMAT: &[u8] = b"tarkovstats-sqlite-backup-v2\n";
+
+#[cfg(target_os = "linux")]
+fn database_names(with_publications: bool) -> impl Iterator<Item = &'static str> {
+    let extra = if with_publications {
+        PUBLICATION_DATABASES
+    } else {
+        &[]
+    };
+    BACKUP_DATABASES.iter().chain(extra).copied()
+}
+
+#[cfg(target_os = "linux")]
+fn marker_exists(path: &Path) -> Result<bool, Failure> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err("backup completion marker is not a regular file".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn completed_layout(source: &Path) -> Result<bool, Failure> {
+    use std::io::Read;
+    if !source.symlink_metadata()?.is_dir() {
+        return Err("restore requires a completed regular backup directory".into());
+    }
+    let full = source.join(FULL_MARKER);
+    match (
+        marker_exists(&source.join(".complete"))?,
+        marker_exists(&full)?,
+    ) {
+        (true, false) => Ok(false),
+        (false, true) => {
+            let input = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(full)?;
+            let mut format = Vec::new();
+            input
+                .take(FULL_FORMAT.len() as u64 + 1)
+                .read_to_end(&mut format)?;
+            if format != FULL_FORMAT {
+                return Err("unknown or invalid SQLite backup format".into());
+            }
+            Ok(true)
+        }
+        (true, true) => Err("ambiguous SQLite backup completion markers".into()),
+        (false, false) => Err("restore requires a SQLite backup completion marker".into()),
+    }
+}
 
 /// The visible directory is the commit boundary. A competing writer cannot
 /// overwrite even an empty directory or dangling symlink.
@@ -225,7 +283,12 @@ fn publish_directory(stage: &Path, output: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Failure> {
+fn archive_set(
+    source: &Path,
+    output: &Path,
+    reserve: u64,
+    with_publications: bool,
+) -> Result<Value, Failure> {
     let name = output
         .file_name()
         .and_then(|name| name.to_str())
@@ -244,8 +307,12 @@ fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     if !parent.is_dir() {
         return Err("backup destination parent does not exist".into());
     }
-    for name in BACKUP_DATABASES {
-        if !fs::symlink_metadata(source.join(format!("{name}.db")))?.is_file() {
+    for name in database_names(with_publications) {
+        let metadata =
+            fs::symlink_metadata(source.join(format!("{name}.db"))).map_err(|error| {
+                io::Error::new(error.kind(), format!("backup source {name}: {error}"))
+            })?;
+        if !metadata.is_file() {
             return Err(format!("backup source {name} must be a regular SQLite file").into());
         }
     }
@@ -254,7 +321,7 @@ fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     let staged = work.0.join("set");
     DirBuilder::new().mode(0o700).create(&staged)?;
     let mut results = serde_json::Map::new();
-    for &name in BACKUP_DATABASES {
+    for name in database_names(with_publications) {
         let verified = archive(
             &source.join(format!("{name}.db")),
             &staged.join(format!("{name}.db.gz")),
@@ -262,11 +329,18 @@ fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
         )?;
         results.insert(name.into(), verified);
     }
-    let marker = OpenOptions::new()
+    let mut marker = OpenOptions::new()
         .mode(0o600)
         .create_new(true)
         .write(true)
-        .open(staged.join(".complete"))?;
+        .open(staged.join(if with_publications {
+            FULL_MARKER
+        } else {
+            ".complete"
+        }))?;
+    if with_publications {
+        marker.write_all(FULL_FORMAT)?;
+    }
     marker.sync_all()?;
     File::open(&staged)?.sync_all()?;
     File::open(&work.0)?.sync_all()?;
@@ -277,11 +351,7 @@ fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
 
 #[cfg(target_os = "linux")]
 fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Failure> {
-    if !source.symlink_metadata()?.is_dir()
-        || !source.join(".complete").symlink_metadata()?.is_file()
-    {
-        return Err("restore requires a completed regular backup directory".into());
-    }
+    let with_publications = completed_layout(source)?;
     no_existing_output(output)?;
     let parent = output
         .parent()
@@ -290,7 +360,7 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     if !parent.is_dir() {
         return Err("restore destination parent does not exist".into());
     }
-    for name in BACKUP_DATABASES {
+    for name in database_names(with_publications) {
         let metadata = source.join(format!("{name}.db.gz")).symlink_metadata()?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(format!("restore source {name} must be a nonempty regular archive").into());
@@ -301,7 +371,7 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     let staged = work.0.join("restore");
     DirBuilder::new().mode(0o700).create(&staged)?;
     let mut results = serde_json::Map::new();
-    for &name in BACKUP_DATABASES {
+    for name in database_names(with_publications) {
         let archived = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -341,8 +411,9 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
 #[cfg(target_os = "linux")]
 pub(crate) fn run_set() -> i32 {
     run_set_operation(
-        "archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]",
+        "archive-sqlite-backup-set [--with-publications] EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]",
         "SQLite backup set",
+        true,
         archive_set,
     )
 }
@@ -352,7 +423,8 @@ pub(crate) fn run_restore() -> i32 {
     run_set_operation(
         "restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]",
         "SQLite backup restore",
-        restore_set,
+        false,
+        |source, output, reserve, _| restore_set(source, output, reserve),
     )
 }
 
@@ -360,10 +432,17 @@ pub(crate) fn run_restore() -> i32 {
 fn run_set_operation(
     usage: &str,
     name: &str,
-    run: impl FnOnce(&Path, &Path, u64) -> Result<Value, Failure>,
+    allow_publications: bool,
+    run: impl FnOnce(&Path, &Path, u64, bool) -> Result<Value, Failure>,
 ) -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
-    let (source, output, reserve) = match &args[..] {
+    let (with_publications, args) =
+        if allow_publications && args.first().is_some_and(|s| s == "--with-publications") {
+            (true, &args[1..])
+        } else {
+            (false, &args[..])
+        };
+    let (source, output, reserve) = match args {
         [source, output] => (source, output, DEFAULT_RESERVE),
         [source, output, reserve] => match reserve.to_str().and_then(|s| s.parse().ok()) {
             Some(reserve) => (source, output, reserve),
@@ -377,7 +456,12 @@ fn run_set_operation(
             return 2;
         }
     };
-    match run(Path::new(source), Path::new(output), reserve) {
+    match run(
+        Path::new(source),
+        Path::new(output),
+        reserve,
+        with_publications,
+    ) {
         Ok(result) => {
             println!("{result}");
             0

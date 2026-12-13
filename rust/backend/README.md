@@ -961,3 +961,37 @@ does not issue cookies; DNS exceptions, saturation and timeouts treat
 crawlers as unverified. Provider redirects are never followed. Deployment
 tests use the production-shaped listener with a local synthetic verifier;
 they do not call the external website or require a real widget key.
+
+Pass `--with-publications` before the source directory to stage a v2
+`archive-sqlite-backup-set` that also requires `leaderboards.db`,
+`average-publications.db` and `achievement-tempo.db`. These can preserve
+the exact last serving results alongside the original five databases. Point
+the command at a verified inventory of the real filenames; a missing
+publication file fails rather than creating an empty replacement.
+
+The v2 set has a separate `.complete-v2` marker. The updated restore command
+recognizes both formats and verifies every archive in the declared format
+before the new scratch directory becomes visible. Older tooling must not
+treat v2 as a complete five-file set and cannot restore it. Existing v1 sets,
+the legacy backup timer and retention rules remain unchanged.
+
+This is opt-in, not scheduled. Run under the existing exclusive worker/backup
+locks when later authorized: the individual SQLite snapshots are consistent,
+but the operator locks are still needed to freeze a common publication point.
+Budget disk for all compressed archives and the largest temporary database
+during backup, and the complete uncompressed set plus the reserve on the
+verified restore target. Prefer a separate storage target for a near-full host.
+
+### Optional readiness check for the paired cohort worker
+
+Set `RUST_REQUIRE_COHORT_CONTRACT=true` when rehearsing the assembled native
+release. Before binding HTTP, Axum sends a bounded, database-free contract
+request to the configured native worker over the ordinary worker protocol.
+Missing, old, mismatched and unresponsive worker processes prevent readiness.
+Build both binaries from the same reviewed tree and verify their release
+asset hashes as well: the probe is protocol compatibility, not a signature
+or a substitute for checking the intended Caddy upstream and saved data.
+
+The check is off by default for legacy configurations. This change does
+not alter a scheduled job, live proxy, readiness URL or worker result
+fallback. There is no separate public contract endpoint.

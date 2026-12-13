@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+#[path = "../../shared/native_worker_contract.rs"]
+mod worker_contract;
 use std::{env, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -61,6 +63,7 @@ pub fn valid_lookup(value: &Value, input: &Value) -> bool {
 }
 #[derive(Clone, Copy)]
 pub enum Kind {
+    Contract,
     Baseline,
     Seasonal,
     SeasonalAverage,
@@ -78,6 +81,7 @@ pub enum Kind {
 impl Kind {
     pub fn from_job(job: &Value) -> Option<Self> {
         match job.get("kind")?.as_str()? {
+            "native_worker_contract" => Some(Self::Contract),
             "baseline" => Some(Self::Baseline),
             "seasonal" => Some(Self::Seasonal),
             "seasonal_average" => Some(Self::SeasonalAverage),
@@ -96,6 +100,7 @@ impl Kind {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Contract => "native_worker_contract",
             Self::Baseline => "baseline",
             Self::Seasonal => "seasonal",
             Self::SeasonalAverage => "seasonal_average",
@@ -113,6 +118,7 @@ impl Kind {
     }
     pub fn ttl_ms(self) -> f64 {
         match self {
+            Self::Contract => 0.0,
             Self::Baseline => 60_000.0,
             Self::StoredRegularProfile => 0.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
@@ -129,6 +135,7 @@ impl Kind {
     }
     fn deadline_ms(self) -> u64 {
         match self {
+            Self::Contract => 2_000,
             Self::PersistentAverage => 30_000,
             _ => 15_000,
         }
@@ -151,6 +158,10 @@ impl Kind {
                                 .iter()
                                 .all(|key| value[*key].as_i64().is_some())))
             }),
+            Self::Contract => {
+                input.as_u64() == Some(1)
+                    && value.as_str() == Some(worker_contract::NATIVE_WORKER_CONTRACT)
+            }
             Self::Baseline => crate::baseline::valid(value),
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
@@ -189,6 +200,7 @@ impl Kind {
     }
     pub fn accepted(self, value: &Value) -> bool {
         match self {
+            Self::Contract => value.as_str() == Some(worker_contract::NATIVE_WORKER_CONTRACT),
             Self::Seasonal => {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
@@ -452,6 +464,12 @@ impl Worker {
             .map_err(|_| Failure::new("deadline", "Cohort request timed out"))?
             .map_err(|_| Failure::new("worker_exit", "Cohort worker unavailable"))?
     }
+    pub async fn require_native_contract(&self) -> Result<(), Failure> {
+        self.compute(json!({"kind":"native_worker_contract", "args":[1]}))
+            .await?;
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(true);
     }

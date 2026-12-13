@@ -133,10 +133,17 @@ test("native Arena player profile preserves the public mode-specific contract", 
     policy="new";release();
     const cold=await Promise.all(pending);
     assert.ok(cold.every(item=>item.status===200),JSON.stringify(cold.map(item=>item.data)));
+    // A request reaching SQLite after the shared capture commits can legally
+    // receive the same new card as a stored response, without upstream JSON.
+    assert.ok(cold.some(item=>item.data.capture.status==="updated"));
     for(const item of cold) {
-      assert.equal(item.data.profile.info.nickname,"New Arena");
       assert.equal(item.data.arena.nickname,"New Arena");
-      assert.equal(item.data.capture.status,"updated");
+      if(item.data.capture.status==="stored"){
+        assert.equal(item.data.profile,null);
+      }else{
+        assert.equal(item.data.capture.status,"updated");
+        assert.equal(item.data.profile.info.nickname,"New Arena");
+      }
     }
     assert.deepEqual(requested.map(x=>x.slice(0,2)),[[8102,""]]);
     requested=[];policy="hold";paused=barrier();
