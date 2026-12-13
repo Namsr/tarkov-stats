@@ -11,14 +11,14 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAFE: u64 = 9_007_199_254_740_991;
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Page {
     pub(crate) matches: Vec<Match>,
     pub(crate) page: u64,
     pub(crate) pages: u64,
     pub(crate) total: u64,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Match {
     pub(crate) number: u64,
@@ -29,12 +29,12 @@ pub(crate) struct Match {
     pub(crate) teams: Vec<Team>,
     pub(crate) winner: Option<i64>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 pub(crate) struct Team {
     pub(crate) name: Option<String>,
     pub(crate) players: Vec<Player>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Player {
     pub(crate) id: String,
