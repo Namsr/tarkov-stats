@@ -389,7 +389,7 @@ pub(super) fn router(inner: Arc<Submit>) -> Router {
         .route(
             "/api/integrations/discord/axis-submission",
             post(route)
-                .options(http::options)
+                .options(crate::axis_access::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route(

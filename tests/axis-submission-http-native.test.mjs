@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -48,13 +49,21 @@ async function fixture(t, { enabled = true, config = true } = {}) {
         c.enqueue(new TextEncoder().encode(payload.slice(1)));
         c.close();
       } }), signal: AbortSignal.timeout(15000) }),
-    chunked: (auth) => fetch(url, { method: "POST", duplex: "half",
-      headers: { origin, "content-type": "application/json", cookie: auth },
-      body: new ReadableStream({ start(c) {
-        c.enqueue(new Uint8Array(8 * 1024 * 1024));
-        c.enqueue(new Uint8Array(8 * 1024 * 1024));
-        c.close();
-      } }), signal: AbortSignal.timeout(15000) }),
+    chunked: (auth) => new Promise((resolve, reject) => {
+      // The server intentionally replies before draining the rejected stream.
+      // Keep reading the response even when the last upload chunk is not consumed.
+      const request = httpRequest(url, { method: "POST", timeout: 15000,
+        headers: { origin, "content-type": "application/json", cookie: auth, "transfer-encoding": "chunked" },
+      }, response => {
+        let data = "";
+        response.on("data", chunk => { data += chunk; });
+        response.on("end", () => resolve(new Response(data, { status: response.statusCode, headers: response.headers })));
+      });
+      request.once("error", reject);
+      request.once("timeout", () => request.destroy(new Error("AXIS oversize fixture timed out")));
+      request.write(Buffer.alloc(8 * 1024 * 1024));
+      request.end(Buffer.alloc(8 * 1024 * 1024));
+    }),
   };
 }
 function prepare(db) {

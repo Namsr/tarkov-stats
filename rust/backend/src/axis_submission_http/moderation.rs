@@ -152,7 +152,7 @@ pub(super) fn router(state: Arc<Submit>) -> Router {
         .route(
             "/api/admin/axis-league/match-stats",
             post(route)
-                .options(http::options)
+                .options(crate::axis_access::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/axis-league/match-stats/", any(http::trailing))
