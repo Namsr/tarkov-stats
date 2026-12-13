@@ -43,16 +43,12 @@ struct Api {
     width: Property,
     height: Property,
     pages: Property,
-    #[cfg(feature = "axis-ocr-onnx")]
     has_alpha: Property,
-    #[cfg(feature = "axis-ocr-onnx")]
     bands: Property,
-    #[cfg(feature = "axis-ocr-onnx")]
     pixel_format: Property,
-    #[cfg(feature = "axis-ocr-onnx")]
     add_alpha: Autoro,
-    #[cfg(feature = "axis-ocr-onnx")]
     pixel_memory: unsafe extern "C" fn(Pointer, *mut usize) -> Pointer,
+    thumbnail: unsafe extern "C" fn(Pointer, *mut Pointer, c_int, ...) -> c_int,
     interpretation: Property,
     has_property: unsafe extern "C" fn(Pointer, *const c_char) -> usize,
     unref: Release,
@@ -153,16 +149,12 @@ impl Api {
             width: sym(&library, b"vips_image_get_width\0")?,
             height: sym(&library, b"vips_image_get_height\0")?,
             pages: sym(&library, b"vips_image_get_n_pages\0")?,
-            #[cfg(feature = "axis-ocr-onnx")]
             has_alpha: sym(&library, b"vips_image_hasalpha\0")?,
-            #[cfg(feature = "axis-ocr-onnx")]
             bands: sym(&library, b"vips_image_get_bands\0")?,
-            #[cfg(feature = "axis-ocr-onnx")]
             pixel_format: sym(&library, b"vips_image_get_format\0")?,
-            #[cfg(feature = "axis-ocr-onnx")]
             add_alpha: sym(&library, b"vips_addalpha\0")?,
-            #[cfg(feature = "axis-ocr-onnx")]
             pixel_memory: sym(&library, b"vips_image_write_to_memory\0")?,
+            thumbnail: sym(&library, b"vips_thumbnail_image\0")?,
             interpretation: sym(&library, b"vips_image_get_interpretation\0")?,
             has_property: sym(&library, b"vips_image_get_typeof\0")?,
             unref: sym(&library, b"g_object_unref\0")?,
@@ -379,12 +371,24 @@ pub(crate) fn run(args: &[String]) -> std::result::Result<Value, Box<dyn std::er
 
 #[cfg(feature = "axis-ocr-onnx")]
 pub(crate) fn rgba(path: &Path, photo: &Photo) -> Result<Vec<u8>> {
-    Api::open(path)?.pixels(photo)
+    Ok(Api::open(path)?.pixels(photo, false)?.2)
 }
 
-#[cfg(feature = "axis-ocr-onnx")]
+pub(crate) fn capture(path: &Path, encoded: &str) -> Result<Option<Photo>> {
+    let photo = normalize(path, encoded)?;
+    let (width, height, data) = Api::open(path)?.pixels(&photo, true)?;
+    let preview = crate::axis_ocr_tensor::Image {
+        width,
+        height,
+        data: &data,
+    };
+    Ok(crate::axis_ocr_layout::detect(&preview, true)
+        .is_some()
+        .then_some(photo))
+}
+
 impl Api {
-    fn pixels(&self, photo: &Photo) -> Result<Vec<u8>> {
+    fn pixels(&self, photo: &Photo, preview: bool) -> Result<(usize, usize, Vec<u8>)> {
         let end = ptr::null::<c_char>();
         let image = self.image(unsafe {
             (self.load)(
@@ -403,8 +407,34 @@ impl Api {
         {
             return Err(PhotoError::Invalid);
         }
+        let thumb = if preview && (width > 1600 || height > 1000) {
+            let mut out = ptr::null_mut();
+            if unsafe {
+                (self.thumbnail)(
+                    image.ptr(),
+                    &mut out,
+                    1600,
+                    c"height".as_ptr(),
+                    1000_i32,
+                    c"size".as_ptr(),
+                    2_i32,
+                    end,
+                )
+            } != 0
+            {
+                return Err(self.invalid());
+            }
+            Some(self.image(out)?)
+        } else {
+            None
+        };
+        let source = thumb.as_ref().unwrap_or(&image);
+        let (width, height) = self.require_image_size(source)?;
+        if preview && (width > 1600 || height > 1000) {
+            return Err(PhotoError::Invalid);
+        }
         let mut colored = ptr::null_mut();
-        if unsafe { (self.colour)(image.ptr(), &mut colored, SRGB, end) } != 0 {
+        if unsafe { (self.colour)(source.ptr(), &mut colored, SRGB, end) } != 0 {
             return Err(self.invalid());
         }
         let colored = self.image(colored)?;
@@ -434,7 +464,9 @@ impl Api {
             return Err(PhotoError::Invalid);
         }
         // vips owns the allocated memory until Bytes drops, so copy before release.
-        Ok(unsafe { slice::from_raw_parts(bytes.ptr.as_ptr().cast::<u8>(), length) }.to_vec())
+        let bytes =
+            unsafe { slice::from_raw_parts(bytes.ptr.as_ptr().cast::<u8>(), length) }.to_vec();
+        Ok((width, height, bytes))
     }
 }
 

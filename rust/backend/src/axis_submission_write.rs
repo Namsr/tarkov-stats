@@ -257,7 +257,19 @@ fn archived(tx: &Connection, number: i64) -> Result<Option<Archived>> {
             ordered.push((id, name));
         }
     }
-    let fingerprint = roster_from_people(&json!(people)).ok_or("unsupported archived roster")?;
+    let mut fingerprint = Vec::with_capacity(people.len());
+    if people.len() > 1600 {
+        return Err("archived roster exceeds limit".into());
+    }
+    for player in people {
+        let team = self::number(&player["teamIndex"], 0, 1600).ok_or("invalid archived team")?;
+        fingerprint.push((
+            team,
+            short(&player, "discordId").ok_or("invalid archived identity")?,
+            short(&player, "historyName").ok_or("invalid archived label")?,
+        ));
+    }
+    fingerprint.sort_unstable();
     Ok(Some((fingerprint, ordered)))
 }
 fn kda_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Kda> {
@@ -473,4 +485,142 @@ pub(crate) fn run(args: &[String]) -> Result<Value> {
             Outcome::Unavailable => json!({"error":"ocr_unavailable"}),
         },
     )
+}
+
+#[cfg(feature = "axis-ocr-vips")]
+mod capture {
+    use super::*;
+    use crate::axis_ocr_photo::{self, PhotoError};
+
+    struct Request {
+        number: i64,
+        actor: String,
+        data: String,
+    }
+    fn output(number: i64, photo: &PhotoMeta) -> Value {
+        json!({"ok":true,"captured":true,"matchNumber":number,"photo":photo})
+    }
+    fn fail(id: &str) -> Value {
+        json!({"error":id})
+    }
+    fn capture(
+        path: &Path,
+        vips: &Path,
+        input: Request,
+        now: i64,
+        override_acl: bool,
+        dry_run: bool,
+    ) -> Result<Value> {
+        let id = input.number;
+        let account = &input.actor;
+        let (fingerprint, ordered) = {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            if !override_acl && !can_submit(&db, account) {
+                return Ok(fail("Forbidden"));
+            }
+            let Some(found) = archived(&db, id)? else {
+                return Ok(fail("match_not_found"));
+            };
+            found
+        };
+        let photo = match axis_ocr_photo::capture(vips, &input.data) {
+            Ok(Some(photo)) => photo,
+            Ok(None) => return Ok(fail("not_scoreboard")),
+            Err(PhotoError::TooLarge) => return Ok(fail("photo_too_large")),
+            Err(PhotoError::Invalid) => return Ok(fail("invalid_submission")),
+            Err(PhotoError::Unavailable) => return Ok(fail("ocr_unavailable")),
+        };
+        let meta = PhotoMeta {
+            revision: photo.revision,
+            width: i64::try_from(photo.width)?,
+            height: i64::try_from(photo.height)?,
+        };
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !override_acl && !can_submit(&tx, account) {
+            return Ok(fail("Forbidden"));
+        }
+        let Some((current, _)) = archived(&tx, id)? else {
+            return Ok(fail("match_not_found"));
+        };
+        if current != fingerprint {
+            return Ok(fail("submission_conflict"));
+        }
+        let prior:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM axis_match_submissions WHERE match_number=?1 AND photo_revision=?2)",
+            params![id,meta.revision],|row|row.get(0))?;
+        if !prior {
+            tx.execute("INSERT OR IGNORE INTO axis_match_submissions(match_number,photo_revision,width,height,data,
+                recognized_names,unmatched_names,missing_discord_ids,conflicts,round_conflict,google_sub,uploaded_at)
+                SELECT match_number,revision,width,height,data,'[]','[]','[]','[]',NULL,'legacy',0
+                FROM axis_match_photos WHERE match_number=?1 AND revision<>?2", params![id,meta.revision])?;
+            let missing =
+                serde_json::to_string(&ordered.iter().map(|(id, _)| id).collect::<Vec<_>>())?;
+            tx.execute("INSERT INTO axis_match_submissions(match_number,photo_revision,width,height,data,recognized_names,
+                unmatched_names,missing_discord_ids,conflicts,round_conflict,google_sub,uploaded_at,processing_status)
+                VALUES(?1,?2,?3,?4,?5,'[]','[]',?6,'[]',NULL,?7,?8,'captured')",
+                params![id,meta.revision,meta.width,meta.height,photo.bytes,missing,account,now])?;
+            tx.execute("INSERT INTO axis_match_photos(match_number,revision,width,height,data) VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(match_number) DO UPDATE SET revision=excluded.revision,width=excluded.width,height=excluded.height,data=excluded.data",
+                params![id,meta.revision,meta.width,meta.height,photo.bytes])?;
+        }
+        if dry_run {
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
+        Ok(output(id, &meta))
+    }
+    pub(super) fn run(args: &[String]) -> Result<Value> {
+        let [database, mode, now, vips] = args else {
+            return Err("usage: capture-axis-upload <prepared database> (--dry-run|--apply) <now-ms> <absolute libvips> < input.json".into());
+        };
+        let dry_run = match mode.as_str() {
+            "--dry-run" => true,
+            "--apply" => false,
+            _ => return Err("select --dry-run or --apply".into()),
+        };
+        let now = now.parse::<i64>()?;
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut input)?;
+        if input.len() as u64 > MAX_INPUT {
+            return Err("AXIS capture exceeds input limit".into());
+        }
+        let raw: Value = serde_json::from_slice(&input)?;
+        let number =
+            number(&raw["matchNumber"], 1, 9_007_199_254_740_991).ok_or("invalid match number")?;
+        let actor = short(&raw["actor"], "sub")
+            .filter(|s| valid_subject(s))
+            .ok_or("invalid actor")?;
+        let data = raw["photoData"]
+            .as_str()
+            .ok_or("invalid encoded photo")?
+            .into();
+        let admin = env::var("ADMIN_GOOGLE_SUB").is_ok_and(|s| s == actor);
+        Ok(capture(
+            Path::new(database),
+            Path::new(vips),
+            Request {
+                number,
+                actor,
+                data,
+            },
+            now,
+            admin,
+            dry_run,
+        )
+        .unwrap_or_else(|_| fail("ocr_unavailable")))
+    }
+}
+#[cfg(feature = "axis-ocr-vips")]
+pub(crate) fn capture_cli(args: &[String]) -> Result<Value> {
+    capture::run(args)
 }

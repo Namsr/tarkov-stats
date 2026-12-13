@@ -55,3 +55,10 @@ return a service-unavailable response instead of invoking Node.
 The endpoint limits concurrent input and uses one cached native OCR model.
 Before switching Caddy, replay real screenshots and verify the configured
 origin, runtime codec versions and the target memory/latency limits.
+
+The photo-only operation `tarkov-backend capture-axis-upload <prepared-db>
+(--dry-run|--apply) <now-ms> <absolute-libvips-path>` runs with `axis-ocr-vips`
+alone. It detects a scoreboard on a non-enlarged 1600×1000 preview but stores
+the full normalized PNG. It reads a JSON packet with matchNumber, a trusted
+local actor and photoData, and rejects actor/roster changes before saving.
+It deliberately does not run ONNX, credit stats, or change existing forecasts.
