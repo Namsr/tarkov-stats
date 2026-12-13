@@ -804,7 +804,8 @@ are not rewritten.
 `materialize-progression-due EXISTING_PROGRESSION_SQLITE` performs one native
 pass over due Regular/PvE persistent and saved enabled Seasonal cycles. Regular
 first finishes pending history normalization; all due scopes refresh aggregate
-rows and publish a complete population generation. Unsupported stored format
-does not invoke Node or replace the last generation. The command expects
+rows and publish a complete population generation. Legacy achievement IDs and
+coercible timestamps use native ICU/numeric handling; malformed rows stay
+unknown rather than counting as empty collections. The command expects
 an initialized progression schema and respects the existing six-hour cadence;
 it neither activates cycles nor installs a timer.

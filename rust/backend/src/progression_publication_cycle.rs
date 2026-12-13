@@ -111,10 +111,6 @@ fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
                     json!({"mode":mode,"cycleId":cycle,"status":"published","publication":v}),
                 );
             }
-            Ok(v) if v["fallback"] == true => {
-                failed = true;
-                outcomes.push(json!({"mode":mode,"cycleId":cycle,"status":"failed","phase":"unsupported_population_storage"}));
-            }
             _ => {
                 failed = true;
                 outcomes.push(

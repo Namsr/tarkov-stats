@@ -37,6 +37,13 @@ const EVENTS: &[&str] = &[
 ];
 
 pub(super) fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
+    unlocks_by(rows, |timestamp| coerced(Some(timestamp)))
+}
+
+pub(super) fn unlocks_by(
+    rows: &[Value],
+    timestamp_number: impl Fn(&Value) -> Option<f64>,
+) -> Option<HashMap<&str, Option<f64>>> {
     let mut result = HashMap::new();
     for row in rows {
         let (id, time) = if let Some(id) = row.as_str() {
@@ -45,7 +52,7 @@ pub(super) fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
             let id = row.get("id")?.as_str()?;
             let time = match row.get("unlockedAt") {
                 None | Some(Value::Null) => None,
-                value => Some(coerced(value).filter(|n| *n > 0.0)?.trunc()),
+                Some(timestamp) => Some(timestamp_number(timestamp).filter(|n| *n > 0.0)?.trunc()),
             };
             (id, time)
         };
