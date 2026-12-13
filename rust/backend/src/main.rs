@@ -94,6 +94,7 @@ fn main() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
+    let site_entry_enabled = env::var("RUST_SITE_ENTRY_ENABLED").as_deref() == Ok("true");
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
@@ -107,7 +108,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
-    let site_ui = if ui_enabled || about_enabled {
+    let site_ui = if ui_enabled || about_enabled || site_entry_enabled {
         Some(ui::Ui::start(arena.clone(), &config, about_enabled).map_err(std::io::Error::other)?)
     } else {
         None
@@ -280,7 +281,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/about/", any(http::trailing));
         }
-        app.merge(router.with_state(state))
+        if site_entry_enabled {
+            router = router
+                .route("/favicon.ico", get(ui::site_entry::brand_asset))
+                .route("/icon.svg", get(ui::site_entry::brand_asset))
+                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset));
+            // Install the document fallback only after merging the real API
+            // and page routes. It cannot catch responses from matched routes.
+            app.merge(router.with_state(state.clone()))
+                .fallback(move |request| ui::site_entry::missing(state.clone(), request))
+        } else {
+            app.merge(router.with_state(state))
+        }
     } else {
         app
     };

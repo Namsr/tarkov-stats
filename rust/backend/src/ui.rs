@@ -1,3 +1,4 @@
+pub(crate) mod site_entry;
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
