@@ -413,3 +413,9 @@ matching live task lease, checked again in SQLite before writing. The linked
 public projection may commit before the Seasonal transaction because they
 live in separate database files; a versioned retry is safe. No production
 route selection or scanner configuration changes.
+
+**manage-seasonal-refresh PROGRESSION** accepts a bounded JSON job on stdin
+with explicit cycle, owner and action (claim, restart, release, lease or
+outcome). It operates the existing targeted refresh candidate queue with
+version order, exclusion filtering and exact lease fencing. It does not
+fetch profiles or enable the HTTP refresh route by itself.
