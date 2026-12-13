@@ -113,6 +113,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("list-admin-accounts")) {
+        std::process::exit(admin_traffic::accounts::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-seasonal-risk")) {
         std::process::exit(seasonal_risk_sql::run());
     }

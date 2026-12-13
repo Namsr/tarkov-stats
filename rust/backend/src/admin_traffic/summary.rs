@@ -39,7 +39,7 @@ fn bucket(query: Query) -> i64 {
         _ => 21_600_000,
     }
 }
-fn connect(path: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -145,7 +145,7 @@ fn pageviews(
         json!({"available":true,"visits":visits,"pageviews":pageviews,"visitors":visitors,"series":series,"pages":pages,"referrers":referrers}),
     )
 }
-fn attach(db: &Connection, alias: &str, path: &Path) -> rusqlite::Result<bool> {
+pub(super) fn attach(db: &Connection, alias: &str, path: &Path) -> rusqlite::Result<bool> {
     if !path.is_file() {
         return Ok(false);
     }
