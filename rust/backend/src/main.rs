@@ -13,6 +13,8 @@ mod axis_match_edits;
 mod axis_match_photo;
 mod axis_ocr_context;
 mod axis_ocr_layout;
+#[cfg(feature = "axis-ocr-onnx")]
+mod axis_ocr_onnx;
 mod axis_ocr_tensor;
 mod axis_player_route;
 mod axis_player_summary;
@@ -76,6 +78,20 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-ocr")) {
+        #[cfg(feature = "axis-ocr-onnx")]
+        let result = axis_ocr_onnx::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-onnx"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-onnx feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native OCR failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("axis-ocr-layout")) {
         match axis_ocr_layout::run(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(result) => println!("{result}"),
