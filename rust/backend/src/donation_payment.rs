@@ -1,7 +1,6 @@
 //! Public support payment metadata and revision-addressed QR bytes. No writes.
-#[cfg(debug_assertions)]
+mod admin;
 pub(crate) mod edit;
-#[cfg(debug_assertions)]
 mod normalize;
 #[cfg(debug_assertions)]
 pub(crate) mod normalize_fixture;
@@ -57,6 +56,7 @@ pub fn router() -> Router {
         .route("/api/support/payment/", any(http::trailing))
         .route("/api/support/qr/", any(http::trailing))
         .with_state(state)
+        .merge(admin::router())
 }
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {

@@ -98,6 +98,7 @@ pub(super) fn from_base64(value: &str) -> Result<Qr, Invalid> {
     }
     normalize(input)
 }
+#[cfg(any(debug_assertions, test))]
 pub(super) fn from_bytes(input: Vec<u8>) -> Result<Qr, Invalid> {
     normalize(input)
 }
