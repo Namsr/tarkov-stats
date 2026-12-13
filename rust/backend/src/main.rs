@@ -41,6 +41,7 @@ mod progression_timeline;
 mod pve_collector;
 mod pve_feed;
 mod pve_queue;
+mod pve_risk_sql;
 mod pve_seed;
 pub mod reference;
 mod regular_profile_http;
@@ -109,6 +110,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-pve-risk")) {
+        std::process::exit(pve_risk_sql::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-nonregular-risk")) {
         std::process::exit(nonregular_risk::run());
     }

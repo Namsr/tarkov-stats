@@ -552,3 +552,9 @@ paths offline with input `{ mode, stats, baseline?, achievements? }`.
 It preserves the PvE usable-cohort gate, Seasonal validity and its separate
 achievement clock, event exclusions and factor ordering. This command neither
 reads/writes databases nor enables any new scoring or route in a deployment.
+
+`tarkov-backend refresh-pve-risk AID [EVALUATED_AT] [--publish]` computes
+the PvE estimate from the last trusted `mode_players` snapshot, its own
+PvE cohort, and the published PvE achievement sample. Dry-run is default;
+`--publish` updates only the version-fenced PvE risk row. Nothing is made
+public, scheduled, or migrated by this command.
