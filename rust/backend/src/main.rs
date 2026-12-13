@@ -9,6 +9,7 @@ mod axis_archive_sync;
 mod axis_archive_wire;
 mod axis_editors;
 mod axis_history;
+mod axis_match_edits;
 mod axis_match_photo;
 mod axis_ocr_context;
 mod axis_player_route;
@@ -73,6 +74,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("edit-axis-stats")) {
+        match axis_match_edits::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS manual match edit failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recheck-axis-review")) {
         match axis_review_names::run(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(result) => println!("{result}"),
