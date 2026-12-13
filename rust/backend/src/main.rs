@@ -709,6 +709,7 @@ fn main() {
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
+    let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
@@ -724,8 +725,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
     let community_reports = community_reports::router(config.clone());
-    let site_ui = if ui_enabled || about_enabled {
-        Some(ui::Ui::start(arena.clone(), &config, about_enabled).map_err(std::io::Error::other)?)
+    let site_ui = if ui_enabled || about_enabled || community_enabled {
+        Some(
+            ui::Ui::start(arena.clone(), &config, about_enabled, community_enabled)
+                .map_err(std::io::Error::other)?,
+        )
     } else {
         None
     };
@@ -956,6 +960,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/about/", any(http::trailing));
+        }
+        if community_enabled {
+            router = router
+                .route(
+                    "/community",
+                    get(ui::community::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/community/", any(http::trailing))
+                .route(
+                    "/_rust/client/community/{version}/community.js",
+                    get(ui::community::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
         }
         app.merge(router.with_state(state))
     } else {

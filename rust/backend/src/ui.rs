@@ -1,3 +1,5 @@
+pub(crate) mod community;
+
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
@@ -42,6 +44,7 @@ pub struct Ui {
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
     about_contact: Option<String>,
+    community: Option<community::Community>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -54,6 +57,7 @@ impl Ui {
         service: ArenaService,
         config: &Config,
         about_enabled: bool,
+        community_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
             let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
@@ -139,6 +143,9 @@ impl Ui {
             assets,
             cycle: config.available_cycle.clone(),
             about_contact,
+            community: community_enabled
+                .then(|| community::Community::start(config))
+                .transpose()?,
         })
     }
 }
@@ -383,6 +390,9 @@ pub async fn asset(
     let Some(asset) = ui.assets.get(&name).filter(|_| version == ui.hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    asset_response(asset, &headers)
+}
+fn asset_response(asset: &Asset, headers: &HeaderMap) -> Response {
     let fresh = headers.get("if-none-match") == Some(&asset.etag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()

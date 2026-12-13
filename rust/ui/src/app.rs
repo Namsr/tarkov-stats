@@ -24,6 +24,29 @@ pub fn AboutApp(
     view! {<SiteShell lang=language return_to><crate::about::About lang=language contact contact_label/></SiteShell>}
 }
 
+pub use crate::community::CommunityFeatures;
+
+#[island]
+pub fn CommunityApp(lang: Lang, return_to: String, features: CommunityFeatures) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {<SiteShell lang=language return_to><crate::community::Community lang=language features/></SiteShell>}
+}
+
+#[cfg(feature = "ssr")]
+pub fn community_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    features: CommunityFeatures,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <CommunityApp lang return_to features/> },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })
