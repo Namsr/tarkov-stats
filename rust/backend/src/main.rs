@@ -219,6 +219,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(admin_data_audit::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -255,6 +256,7 @@ async fn shutdown_signal() {
 }
 
 mod admin_access;
+mod admin_data_audit;
 mod admin_health;
 mod auth_callback;
 mod auth_entry;
