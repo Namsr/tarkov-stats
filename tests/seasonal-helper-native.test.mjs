@@ -217,3 +217,112 @@ test("skip rechecks the lease expiry after SQLite acquires its write lock", asyn
   assert.equal((await pending).status, 409);
   assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id=1").get().state, "leased");
 });
+
+test("Seasonal helper claim matches the existing scheduler and never overbooks concurrent helper requests", async (t) => {
+  const { call, path } = await fixture(t);
+  const db = new DatabaseSync(path);
+  const mirror = new DatabaseSync(":memory:");
+  t.after(() => { db.close(); mirror.close(); });
+  const { createSqliteSeasonalStore } = await import("../lib/seasonal/storage.ts");
+  const current = Date.now();
+  function seed(target) {
+    const helper = createSqliteHelperStore(target);
+    helper.touchSession(owner, current - 200_000);
+    target.prepare("INSERT INTO season_cycles VALUES('seasonal','fixture',?,NULL,1,'direct_profile')").run(current - 86400000);
+    target.prepare("INSERT INTO scan_discovery_state VALUES('seasonal','fixture',-1,0,1,?)").run(current);
+    const put = target.prepare("INSERT INTO scan_tasks (mode,cycle_id,aid,kind,priority,state,previous_profile_updated_at,"+
+      "lease_owner,leased_until,attempts,available_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    const add = (aid, kind, priority, input = {}) => put.run(input.mode ?? "seasonal", input.cycle ?? "fixture", aid,
+      kind, priority, input.state ?? "queued", input.previous ?? null, input.sub ?? null, input.until ?? null,
+      input.attempts ?? 0, input.available ?? current-100, current-500, current-500);
+    add(600,"profile",4,{state:"leased",sub:owner,until:current+180000,attempts:1});
+    add(601,"ban_check",1);
+    add(602,"profile",1,{cycle:"retired"});
+    add(603,"profile",1,{mode:"arena"});
+    add(604,"linked_pvp",2);
+    add(605,"profile",2,{state:"leased",sub:nextOwner,until:current-1,attempts:1,available:current-200,previous:44});
+    add(606,"profile",2,{state:"leased",sub:nextOwner,until:current+200000,attempts:1});
+    add(607,"profile",1,{available:current+60000});
+    add(608,"profile",3);
+    add(609,"profile",3);
+    add(610,"profile",3);
+    return helper;
+  }
+  seed(db);
+  const old = seed(mirror);
+  const scheduler = createSqliteSeasonalStore(mirror);
+  const token = await signHelperSession(owner, valid);
+  const other = await signHelperSession(nextOwner, valid);
+  const claim = (query = "", raw = token, ip = "192.0.2.3") => call("claim"+query, {
+    method:"POST", headers:{...headersFor(raw),"x-fixture-ip":ip},
+  });
+  const before = db.prepare("SELECT last_seen_at FROM helper_sessions WHERE helper_id=?").get(owner).last_seen_at;
+  assert.equal((await claim("", "bad")).status,401);
+  for (const invalid of ["","0","4","1.5","false","Infinity"]) {
+    assert.equal((await claim("?limit="+invalid)).status,400);
+  }
+  assert.equal(db.prepare("SELECT last_seen_at FROM helper_sessions WHERE helper_id=?").get(owner).last_seen_at,before);
+  const first = await claim("?limit=0x2&limit=3");
+  assert.equal(first.status,200,await first.clone().text());
+  assert.equal(first.headers.get("cache-control"),"no-store");
+  const bundle = await first.json();
+  const now = bundle.pollingUntil - 180000;
+  const previous = old.listLeases(owner,"fixture",now);
+  const claimed = await scheduler.claimTasks({mode:"seasonal",cycleId:"fixture",actor:"helper",owner,limit:1,now});
+  assert.deepEqual(bundle.tasks,[...previous,...claimed]);
+  assert.deepEqual(bundle.tasks.map((task)=>task.aid),[600,605]);
+  assert.equal(bundle.tasks[1].attempts,2);
+  assert.equal(bundle.tasks[1].leasedUntil,now+300000);
+  assert.equal(db.prepare("SELECT created_at FROM helper_sessions WHERE helper_id=?").get(owner).created_at, current-200000);
+  const simultaneous = await Promise.all(Array.from({length:5},()=>claim("?limit=3",token,"192.0.2.4")));
+  for (const response of simultaneous) {
+    assert.equal(response.status,200,await response.clone().text());
+    assert.deepEqual((await response.json()).tasks.map((task)=>task.aid).sort((a,b)=>a-b),[600,604,605]);
+  }
+  const neighbor = await claim("?limit=3",other,"192.0.2.5");
+  assert.equal(neighbor.status,200,await neighbor.clone().text());
+  assert.deepEqual((await neighbor.json()).tasks.map((task)=>task.aid),[606,608,609]);
+  const handful = db.prepare("SELECT COUNT(*) AS n FROM scan_tasks WHERE state='leased' AND lease_owner=?").get(owner);
+  assert.equal(handful.n,3);
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE aid=601").get().state,"queued");
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE aid=602").get().state,"queued");
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE aid=607").get().state,"queued");
+  for (let i=0;i<6;i++) await claim("?limit=1",token,"192.0.2.4");
+  assert.equal((await claim("?limit=1",token,"192.0.2.4")).status,429);
+  assert.equal((await call("status",{headers:{...headersFor(token),"x-fixture-ip":"192.0.2.4"}})).status,200);
+});
+
+test("native helper claim discovers through the Rust scanner and rolls back an interrupted assignment", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(),"native-helper-index-"));
+  const pathPlayers=join(dir,"players.db");
+  const source=new DatabaseSync(pathPlayers);
+  t.after(()=>{ source.close(); rmSync(dir,{recursive:true,force:true}); });
+  source.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT); CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL);"+
+    "CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO player_index VALUES(20,'observed'),(21,'unseen'),(22,'excluded'); "+
+    "INSERT INTO players VALUES(20,480.0),(22,540.0); INSERT INTO excluded_players VALUES(22)");
+  const { call, path } = await fixture(t,{SQLITE_PATH:pathPlayers});
+  const db=new DatabaseSync(path);
+  t.after(()=>db.close());
+  const helper=createSqliteHelperStore(db);
+  const now=Date.now();
+  const deadline=helper.touchSession(owner,now-300000);
+  db.prepare("INSERT INTO season_cycles VALUES('seasonal','fixture',?,NULL,1,'direct_profile')").run(now-86400000);
+  db.exec("CREATE TRIGGER blocked_lease BEFORE UPDATE OF state ON scan_tasks WHEN new.state='leased' AND new.aid=21 "+
+    "BEGIN SELECT RAISE(ABORT,'fixture interrupted assignment'); END");
+  const raw=await signHelperSession(owner,valid);
+  const claim=()=>call("claim",{method:"POST",headers:headersFor(raw)});
+  assert.equal((await claim()).status,503);
+  assert.equal(helper.getSession(owner).polling_until,deadline);
+  assert.deepEqual(db.prepare("SELECT aid,kind,state,attempts FROM scan_tasks ORDER BY aid").all().map(row=>({...row})),[
+    {aid:20,kind:"profile",state:"queued",attempts:0},{aid:21,kind:"linked_pvp",state:"queued",attempts:0},
+  ]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM scan_daily_requeues").get().n,1);
+  db.exec("DROP TRIGGER blocked_lease");
+  const loaded=await claim();
+  assert.equal(loaded.status,200,await loaded.clone().text());
+  const bundle=await loaded.json();
+  assert.deepEqual(bundle.tasks.map(task=>task.aid).sort(),[20,21]);
+  assert.ok(bundle.pollingUntil > deadline);
+  assert.ok(bundle.tasks.every(task=>task.attempts===1));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM scan_daily_requeues").get().n,1);
+});
