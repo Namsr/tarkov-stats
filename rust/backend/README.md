@@ -656,3 +656,10 @@ full recalibration. Otherwise it reuses the saved reference and refreshes only
 the affected player records, keeping atomic global rank ordering and the
 source cursor. An incompatible/stale source journal fails explicitly and
 does not publish. No current process or schedule calls this command.
+
+`read-leaderboard-seasonal-source CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE [AID]`
+exports saved Seasonal ranking candidates from two existing read-only
+databases. The explicit cycle or optional AID never selects data from another
+cycle. Global and Seasonal exclusions and confirmed bans all apply; the latest
+qualifying prestige snapshot is selected within the requested cycle. This
+command neither recalculates nor publishes a leaderboard.

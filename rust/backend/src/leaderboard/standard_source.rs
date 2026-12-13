@@ -34,7 +34,7 @@ impl Mode {
         }
     }
 }
-fn numeric(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
+pub(super) fn numeric(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
     Ok(match row.get_ref(column)? {
         ValueRef::Null | ValueRef::Blob(_) => None,
         ValueRef::Integer(i) => Some(i as f64),
@@ -43,13 +43,13 @@ fn numeric(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
     }
     .filter(|n| n.is_finite()))
 }
-fn optional(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
+pub(super) fn optional(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
     Ok(numeric(row, column)?.filter(|n| *n >= 0.0))
 }
-fn count(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
+pub(super) fn count(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<f64>> {
     Ok(optional(row, column)?.filter(|n| n.fract() == 0.0 && *n <= 9_007_199_254_740_991.0))
 }
-fn integer(row: &Row<'_>, column: &str) -> rusqlite::Result<i64> {
+pub(super) fn integer(row: &Row<'_>, column: &str) -> rusqlite::Result<i64> {
     let n = numeric(row, column)?.unwrap_or(0.0);
     if n.fract() != 0.0 || n.abs() > 9_007_199_254_740_991.0 {
         return Err(rusqlite::Error::InvalidQuery);
