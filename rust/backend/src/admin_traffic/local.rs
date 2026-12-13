@@ -47,6 +47,25 @@ pub(super) fn read(path: &Path, query: Query, from: i64, now: i64) -> rusqlite::
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_millis(250))?;
     let tx = db.transaction()?;
+    let value = read_parts(&tx, query, from, now, true)?;
+    tx.commit()?;
+    Ok(value)
+}
+pub(super) fn read_without_engagement(
+    db: &Connection,
+    query: Query,
+    from: i64,
+    now: i64,
+) -> rusqlite::Result<Audience> {
+    read_parts(db, query, from, now, false)
+}
+fn read_parts(
+    tx: &Connection,
+    query: Query,
+    from: i64,
+    now: i64,
+    engagement_enabled: bool,
+) -> rusqlite::Result<Audience> {
     let start_day = day(from);
     let end_day = day(now);
     let auth = tx.query_row(
@@ -61,7 +80,7 @@ pub(super) fn read(path: &Path, query: Query, from: i64, now: i64) -> rusqlite::
             )
         },
     )?;
-    let engagement = if query.window > 7 * DAY {
+    let engagement = if !engagement_enabled || query.window > 7 * DAY {
         Value::Null
     } else {
         tx.query_row("WITH ordered AS (SELECT visitor_id,occurred_at,
@@ -88,7 +107,7 @@ pub(super) fn read(path: &Path, query: Query, from: i64, now: i64) -> rusqlite::
         })?
     };
     let users = growth(
-        &tx,
+        tx,
         "SELECT first_day,COUNT(*) FROM auth_users WHERE first_day<=?1
         GROUP BY first_day",
         &[&end_day],
@@ -96,7 +115,7 @@ pub(super) fn read(path: &Path, query: Query, from: i64, now: i64) -> rusqlite::
         now,
     )?;
     let visitors = growth(
-        &tx,
+        tx,
         "SELECT first_day,COUNT(*) FROM (SELECT visitor_id,MIN(first_day) AS first_day
         FROM audience_visitors WHERE (?1='all' OR host=?1) GROUP BY visitor_id) WHERE first_day<=?2
         GROUP BY first_day",

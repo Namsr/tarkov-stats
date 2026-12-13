@@ -350,3 +350,16 @@ for a separate refresh; this command does not download it. It writes coverage,
 backlog and last-run metadata for the existing operator dashboards. The
 index-only option avoids a feed request, not the fresh individual profile
 requests for queued accounts. No schedule or routing is switched.
+
+`GET /api/admin/summary` is read-only and requires the configured signed
+administrator session. It combines independent current/previous Cloudflare
+windows, private local SQLite totals, first seen/auth aggregates and compact
+moderation counts; periods over 7 days omit detailed event comparisons. It
+does not initialize or write databases and cannot change reviews or bans.
+
+`tarkov-backend list-admin-accounts QUERY [GENERATED_AT]` reads a bounded page of private analytics accounts from the configured SQLite database for offline parity verification. This command never creates or updates the analytics database; its output is not public.
+
+`GET /api/admin/accounts` reuses the established admin Google subject/session gate and reads analytics, reports and saved moderation state without writing. The URL-safe account cursor and the non-paginated suspicious-source behavior match the existing console.
+tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares private diagnostic series, status and slow requests with the legacy report. This read-only CLI does not mount a route. Do not expose its output publicly.
+
+GET /api/admin/health-report uses the existing signed admin-subject gate. It keeps two background workers, at most three filter selections, and preserves the previous report during refresh/failure. Linux samples process RSS/CPU and host pressure/swap, not Node event-loop utilization; those fields are intentionally null. Polling is read-only and never creates missing databases.

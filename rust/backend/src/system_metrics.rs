@@ -327,6 +327,26 @@ fn range(
     )
 }
 
+pub(crate) fn report_system_metrics(now: i64, span: i64, bucket: i64) -> Value {
+    let path = crate::tracked_pve_http::configured_path(
+        &["SYSTEM_METRICS_SQLITE_PATH"],
+        "/data/system-metrics.db",
+    );
+    let configured = env::var("SYSTEM_METRICS_INGEST_TOKEN")
+        .ok()
+        .is_some_and(|token| config::trim(&token).encode_utf16().count() >= 32);
+    let data = range(&path, now, span, bucket, configured)
+        .ok()
+        .map(|mut value| {
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("available");
+                obj.remove("configured");
+            }
+            value
+        });
+    json!({"available":data.is_some(),"configured":configured,"scope":"host","data":data})
+}
+
 struct Metrics {
     path: PathBuf,
     admin: AdminAuth,
