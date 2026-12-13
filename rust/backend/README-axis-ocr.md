@@ -62,3 +62,12 @@ alone. It detects a scoreboard on a non-enlarged 1600×1000 preview but stores
 the full normalized PNG. It reads a JSON packet with matchNumber, a trusted
 local actor and photoData, and rejects actor/roster changes before saving.
 It deliberately does not run ONNX, credit stats, or change existing forecasts.
+
+The existing Discord bot can retain its current protocol and configuration.
+The native server handler mounts only with both OCR features and the separate
+explicit `RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED=true`. It shares the browser
+handler's single OCR engine and uses a separate capture admission limit.
+The existing `AXIS_DISCORD_SECRET`, `AXIS_DISCORD_GUILD_ID` and
+`AXIS_DISCORD_CHANNEL_IDS` settings still define the allowed intake scope.
+Never place the bearer value into repository files or example logs.
+Shared proxy and bot code are not changed by this option.

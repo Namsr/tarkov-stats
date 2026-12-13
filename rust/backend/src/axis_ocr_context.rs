@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod review;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) use review::uploaded_review;
 
 const MAX_MATCH: i64 = 1024 * 1024;
 struct ContextState {

@@ -577,6 +577,29 @@ mod capture {
         }
         Ok(output(id, &meta))
     }
+    #[cfg(feature = "axis-ocr-onnx")]
+    pub(super) fn service(
+        path: &Path,
+        vips: &Path,
+        number: i64,
+        actor: String,
+        data: String,
+        now: i64,
+    ) -> Value {
+        capture(
+            path,
+            vips,
+            Request {
+                number,
+                actor,
+                data,
+            },
+            now,
+            true,
+            false,
+        )
+        .unwrap_or_else(|_| fail("ocr_unavailable"))
+    }
     pub(super) fn run(args: &[String]) -> Result<Value> {
         let [database, mode, now, vips] = args else {
             return Err("usage: capture-axis-upload <prepared database> (--dry-run|--apply) <now-ms> <absolute libvips> < input.json".into());
@@ -623,4 +646,16 @@ mod capture {
 #[cfg(feature = "axis-ocr-vips")]
 pub(crate) fn capture_cli(args: &[String]) -> Result<Value> {
     capture::run(args)
+}
+
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn capture_service(
+    path: &Path,
+    vips: &Path,
+    number: i64,
+    actor: String,
+    data: String,
+    now: i64,
+) -> Value {
+    capture::service(path, vips, number, actor, data, now)
 }

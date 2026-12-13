@@ -13,8 +13,10 @@ use crate::{
 };
 use axum::{
     Router,
+    body::Bytes,
     body::to_bytes,
     extract::{Request, State},
+    http::HeaderMap,
     http::StatusCode,
     response::Response,
     routing::{any, post},
@@ -30,6 +32,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use url::Origin;
+
+mod discord;
 
 const BODY_LIMIT: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4 + 1024;
 type Reply = (StatusCode, Value);
@@ -101,43 +105,81 @@ fn parse(raw: &[u8]) -> Option<(i64, String)> {
     }
     Some((number as i64, image.into()))
 }
+fn recognize(
+    state: &Submit,
+    input: &str,
+) -> Result<
+    (
+        crate::axis_ocr_photo::Photo,
+        crate::axis_ocr_onnx::Recognized,
+    ),
+    Reply,
+> {
+    let env = state.env.as_ref().ok_or_else(unavailable)?;
+    let mut model = state.model.lock().map_err(|_| unavailable())?;
+    if model.is_none() {
+        let engine = Recognizer::new(&env.onnx, &env.assets).map_err(|_| unavailable())?;
+        *model = Some(engine);
+    }
+    let engine = model.as_mut().ok_or_else(unavailable)?;
+    axis_ocr_upload::upload(&env.vips, engine, input).map_err(|error| {
+        match error.downcast_ref::<PhotoError>() {
+            Some(PhotoError::TooLarge) => deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large"),
+            Some(PhotoError::Invalid) => invalid(),
+            Some(PhotoError::Unavailable) => unavailable(),
+            None if error.to_string() == "could not detect the Axis scoreboard" => mismatch(),
+            None => unavailable(),
+        }
+    })
+}
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+async fn read_bounded(request: Request) -> Result<Bytes, Reply> {
+    if request
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > BODY_LIMIT)
+    {
+        return Err(deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large"));
+    }
+    let raw = tokio::time::timeout(
+        Duration::from_secs(8),
+        to_bytes(request.into_body(), BODY_LIMIT),
+    )
+    .await;
+    match raw {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err))
+            if std::error::Error::source(&err)
+                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+        {
+            Err(deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large"))
+        }
+        _ => Err(unavailable()),
+    }
+}
+
 fn process(state: &Submit, auth: &str, number: i64, input: &str) -> Reply {
-    let Some(env) = &state.env else {
+    if state.env.is_none() {
         return unavailable();
-    };
+    }
     let roster = match axis_ocr_context::for_upload(&state.archive, &state.players, number) {
         Ok(UploadRoster::Found(people)) => people,
         Ok(UploadRoster::Missing) => return deny(StatusCode::NOT_FOUND, "match_not_found"),
         Ok(UploadRoster::Unsupported) => return mismatch(),
         Err(_) => return unavailable(),
     };
-    let Ok(mut model) = state.model.lock() else {
-        return unavailable();
+    let (photo, result) = match recognize(state, input) {
+        Ok(v) => v,
+        Err(reply) => return reply,
     };
-    if model.is_none() {
-        let Ok(engine) = Recognizer::new(&env.onnx, &env.assets) else {
-            return unavailable();
-        };
-        *model = Some(engine);
-    }
-    let Some(engine) = model.as_mut() else {
-        return unavailable();
-    };
-    let (photo, result) = match axis_ocr_upload::upload(&env.vips, engine, input) {
-        Ok(found) => found,
-        Err(error) => {
-            return match error.downcast_ref::<PhotoError>() {
-                Some(PhotoError::TooLarge) => {
-                    deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large")
-                }
-                Some(PhotoError::Invalid) => invalid(),
-                Some(PhotoError::Unavailable) => unavailable(),
-                None if error.to_string() == "could not detect the Axis scoreboard" => mismatch(),
-                None => unavailable(),
-            };
-        }
-    };
-    drop(model);
     let Some(actor) = user(state, auth) else {
         return deny(StatusCode::UNAUTHORIZED, "Unauthorized");
     };
@@ -183,13 +225,7 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
             return response(deny(StatusCode::FORBIDDEN, "Forbidden"));
         }
     }
-    let is_json = request
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    if !is_json(request.headers()) {
         return response(deny(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type must be application/json",
@@ -198,29 +234,9 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
     if !allowed_origin(request.headers(), state.origin.as_ref()) {
         return response(deny(StatusCode::FORBIDDEN, "Invalid origin"));
     }
-    if request
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_some_and(|n| n > BODY_LIMIT)
-    {
-        return response(deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large"));
-    }
-    let raw = tokio::time::timeout(
-        Duration::from_secs(8),
-        to_bytes(request.into_body(), BODY_LIMIT),
-    )
-    .await;
-    let bytes = match raw {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err))
-            if std::error::Error::source(&err)
-                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
-        {
-            return response(deny(StatusCode::PAYLOAD_TOO_LARGE, "photo_too_large"));
-        }
-        _ => return response(unavailable()),
+    let bytes = match read_bounded(request).await {
+        Ok(bytes) => bytes,
+        Err(reply) => return response(reply),
     };
     let Some((number, input)) = parse(&bytes) else {
         return response(invalid());
@@ -234,7 +250,9 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
     response(done.unwrap_or_else(|_| unavailable()))
 }
 pub(crate) fn router() -> Router {
-    if env::var("RUST_AXIS_SUBMISSION_API_ENABLED").as_deref() != Ok("true") {
+    let browser = env::var("RUST_AXIS_SUBMISSION_API_ENABLED").as_deref() == Ok("true");
+    let discord = env::var("RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED").as_deref() == Ok("true");
+    if !browser && !discord {
         return Router::new();
     }
     let path = |key, default: &str| {
@@ -251,24 +269,33 @@ pub(crate) fn router() -> Router {
         })
     };
     let config = env();
-    Router::new()
-        .route(
-            "/api/axis-league/match-submission",
-            post(route)
-                .options(http::options)
-                .fallback(http::method_not_allowed),
-        )
-        .route("/api/axis-league/match-submission/", any(http::trailing))
-        .with_state(Arc::new(Submit {
-            key: signing_key(std::env::var("NODE_ENV").as_deref() == Ok("production")),
-            admin: std::env::var("ADMIN_GOOGLE_SUB")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            archive: path("ADMIN_ANALYTICS_SQLITE_PATH", "/data/admin-analytics.db"),
-            players: path("SQLITE_PATH", "/data/players.db"),
-            origin: configured_origin(),
-            env: config,
-            model: Mutex::default(),
-            pending: Arc::new(Semaphore::new(2)),
-        }))
+    let state = Arc::new(Submit {
+        key: signing_key(std::env::var("NODE_ENV").as_deref() == Ok("production")),
+        admin: std::env::var("ADMIN_GOOGLE_SUB")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        archive: path("ADMIN_ANALYTICS_SQLITE_PATH", "/data/admin-analytics.db"),
+        players: path("SQLITE_PATH", "/data/players.db"),
+        origin: configured_origin(),
+        env: config,
+        model: Mutex::default(),
+        pending: Arc::new(Semaphore::new(2)),
+    });
+    let mut app = Router::new();
+    if browser {
+        let browser_routes = Router::new()
+            .route(
+                "/api/axis-league/match-submission",
+                post(route)
+                    .options(http::options)
+                    .fallback(http::method_not_allowed),
+            )
+            .route("/api/axis-league/match-submission/", any(http::trailing))
+            .with_state(state.clone());
+        app = app.merge(browser_routes);
+    }
+    if discord {
+        app = app.merge(discord::router(state));
+    }
+    app
 }
