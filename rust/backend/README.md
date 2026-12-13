@@ -152,3 +152,13 @@ the query. The server verifies the UI manifest before announcing readiness.
 No live Caddy rule, environment default, or automatic rollout is changed.
 The shell still expects same-origin auth, telemetry and static assets; this
 is a single-page SSR slice, not a fully Node-free runtime image.
+
+For a local two-process rehearsal, start the Rust backend with
+`RUST_API_BIND=127.0.0.1:38081`, the About selector and the synthetic
+`RUST_ABOUT_CONTACT_ADDRESS=help@example.invalid`, then run
+`caddy run --config ops/Caddyfile.rust-staging --adapter caddyfile` from the
+repository root. Run `sh scripts/smoke-rust-staging.sh` to validate actual
+proxied HTML and all three hashed resources. The listener is loopback-only;
+no production host, reverse proxy, timer or deployment mechanism is changed.
+Other routes intentionally return 404 rather than falling back to Next, and
+profile traffic must not be added without its admission guard.
