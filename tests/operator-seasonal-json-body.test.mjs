@@ -322,3 +322,98 @@ test("native manual Seasonal run preserves claims, lease recovery and the five-e
     }finally{await jsonFeed.stop();await backend.stop();}
   }finally{db.close();players.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test("native manual Seasonal capture fences both raw and linked PvP jobs",async(t)=>{
+  if(!process.env.RUST_BACKEND_BIN||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend and controlled HTTP fixture required");
+  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createServer}=await import("node:http");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const root=await mkdtemp(join(tmpdir(),"native-manual-seasonal-capture-")),path=join(root,"progression.db"),playersPath=join(root,"players.db");
+  const db=new DatabaseSync(path),players=new DatabaseSync(playersPath);
+  const fixture=JSON.parse(await readFile(new URL("fixtures/seasonal-direct-profile.json",import.meta.url),"utf8"));
+  const now=Date.now(), aid=fixture.aid,cycleId="manual-capture-fixture", owner="native-test-owner";
+  const cycle={mode:"seasonal",cycleId,startsAt:fixture.updated-86_400_000,endsAt:now+86_400_000,
+    enabled:true,upstreamContract:"direct_profile"};
+  const regular={aid,updated:now-2000,info:{nickname:"regular source",side:"Usec",experience:12000},
+    pmcStats:{eft:{totalInGameTime:432_000,overAllCounters:{Items:[{Key:["Sessions","Pmc"],Value:10}]}}},
+    skills:{Common:[]},achievements:{joined:now-10}};
+  const requests=[];
+  let routeState="missing";
+  const source=createServer((req,res)=>{
+    requests.push([new URL(req.url,"http://127.0.0.1").pathname,req.headers.authorization??null]);
+    if(routeState==="missing"){res.writeHead(404).end();return;}
+    if(routeState==="wrong"){res.end(JSON.stringify({...regular,aid:aid+8}));return;}
+    if(routeState==="steal"){
+      db.exec("UPDATE scan_tasks SET lease_owner='other' WHERE id=2");
+      res.end(JSON.stringify({...regular,updated:regular.updated+1_000}));
+      return;
+    }
+    res.end(JSON.stringify(regular));
+  });
+  try{
+    createSqliteSeasonalStore(db);
+    upsertSqliteSeasonCycle(db,cycle);
+    const schema=(await readFile(new URL("../lib/db.ts",import.meta.url),"utf8")).match(/CREATE TABLE IF NOT EXISTS players [(][\s\S]*?\n[)];/)?.[0];
+    assert.ok(schema,"current production players schema must exist");
+    players.exec(schema+" CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE regular_risk_achievement_owners(aid INTEGER,ach_id TEXT,hours REAL,PRIMARY KEY(aid,ach_id));");
+    db.prepare("INSERT INTO scan_runs(id,mode,cycle_id,owner,state,started_at,updated_at) VALUES(1,'seasonal',?,?,'running',?,?)").run(cycleId,owner,now,now);
+    const task=db.prepare("INSERT INTO scan_tasks(id,mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,available_at,created_at,updated_at) VALUES(?,'seasonal',?,?,?,1,'leased',?,?,?,?,?)");
+    task.run(1,cycleId,aid,"profile",owner,now+50_000,now,now,now);
+    task.run(2,cycleId,aid,"linked_pvp",owner,now+50_000,now,now,now);
+    await new Promise(resolve=>source.listen(0,"127.0.0.1",resolve));
+    const token="synthetic manual capture token longer than 32";
+    const env={PATH:"",NODE_ENV:"test",PROFILE_REFRESH_SECRET:token,PROGRESSION_SQLITE_PATH:path,SQLITE_PATH:playersPath,
+      RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+source.address().port,
+      SEASONAL_CYCLE_ID:cycleId,SEASONAL_ENABLED:"true",SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+      SEASONAL_STARTS_AT:String(cycle.startsAt),SEASONAL_ENDS_AT:String(cycle.endsAt),
+      SEASONAL_COLLECTION_SOURCE:"operator",SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json"};
+    const backend=await startRustBackend(env);
+    const jsonCollector=await startRustBackend({...env,SEASONAL_COLLECTION_SOURCE:"json_feed",SEASONAL_UPSTREAM_FIXTURE_CONFIRMED:"true",
+      SEASONAL_PROFILE_UPDATED_URL:"https://players.tarkov.dev/pvp-season/updated.json",SEASONAL_PROFILE_INDEX_URL:"https://players.tarkov.dev/pvp-season/index.json"});
+    try{
+      const query={aid,cycleId,owner,runId:1,taskId:1,profile:fixture};
+      const linked={...query,taskId:2};
+      const send=async(body,secret=token,server=backend)=>{
+        const res=await fetch(server.base+"/api/operator/seasonal/profile",{
+          method:"POST",body:JSON.stringify(body),headers:{Authorization:"Bearer "+secret,"Content-Type":"application/json"},
+          signal:AbortSignal.timeout(5000),
+        });
+        assert.equal(res.headers.get("cache-control"),"no-store");
+        assert.equal(res.headers.get("referrer-policy"),"no-referrer");
+        return [res.status,await res.json()];
+      };
+      assert.deepEqual(await send(query,"invalid"),[401,{error:"Unauthorized"}]);
+      assert.deepEqual(await send(query,token,jsonCollector),[404,{error:"Seasonal JSON feed owns collection"}]);
+      assert.deepEqual(await send({...query,cycleId:"other"}),[400,{error:"Invalid Seasonal capture"}]);
+      assert.deepEqual(await send({...query,owner:"other"}),[409,{error:"Active Seasonal lease not found"}]);
+      assert.deepEqual(await send({...query,profile:{...fixture,aid:aid+1}}),[409,{error:"Invalid Seasonal profile"}]);
+      assert.deepEqual(await send(query),[200,{state:"baseline"}]);
+      assert.deepEqual(await send(query),[200,{state:"duplicate"}]);
+      assert.deepEqual(requests,[]);
+      assert.deepEqual(await send(linked),[409,{error:"PvP profile is not cached yet"}]);
+      routeState="wrong";
+      assert.deepEqual(await send(linked),[409,{error:"PvP profile account mismatch"}]);
+      routeState="good";
+      assert.deepEqual(await send(linked),[200,{state:"linked_pvp"}]);
+      assert.equal(players.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(aid).profile_updated_at,regular.updated);
+      const row=db.prepare("SELECT lifetime_pvp_hours,linked_pvp_achievements,linked_pvp_profile_updated_at FROM player_profiles WHERE aid=?").get(aid);
+      assert.equal(row.lifetime_pvp_hours,120);
+      assert.deepEqual(JSON.parse(row.linked_pvp_achievements),["joined"]);
+      assert.equal(row.linked_pvp_profile_updated_at,regular.updated);
+      const count=db.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='seasonal'").get().n;
+      assert.equal(count,1);
+      routeState="steal";
+      assert.deepEqual(await send(linked),[409,{error:"Active Seasonal lease not found"}]);
+      assert.equal(players.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(aid).profile_updated_at,regular.updated);
+      assert.equal(db.prepare("SELECT linked_pvp_profile_updated_at FROM player_profiles WHERE aid=?").get(aid).linked_pvp_profile_updated_at,regular.updated);
+      assert.ok(requests.every(([path,header])=>path==="/profile/"+aid+".json"&&header===null));
+    }finally{await jsonCollector.stop();await backend.stop();}
+  }finally{
+    source.closeAllConnections();source.close();db.close();players.close();
+    await rm(root,{recursive:true,force:true});
+  }
+});

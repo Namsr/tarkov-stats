@@ -17,6 +17,18 @@ pub(crate) fn record(
     input: Linked,
     at: i64,
 ) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied = record_locked(&tx, cycle, aid, input, at)?;
+    tx.commit()?;
+    Ok(applied)
+}
+pub(crate) fn record_locked(
+    tx: &Connection,
+    cycle: &str,
+    aid: i64,
+    input: Linked,
+    at: i64,
+) -> Result<bool> {
     if !input.hours.is_finite() || input.hours < 0.0 {
         return Err("invalid trusted Regular PvP hours".into());
     }
@@ -30,7 +42,6 @@ pub(crate) fn record(
     if ach.len() > MAX_JSON {
         return Err("linked achievement data exceeds size limit".into());
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let start: i64 = tx.query_row(
         "SELECT starts_at FROM season_cycles WHERE mode='seasonal' AND cycle_id=?1",
         [cycle],
@@ -47,8 +58,7 @@ pub(crate) fn record(
        AND ((?6 IS NULL AND linked_pvp_profile_updated_at IS NULL AND lifetime_pvp_hours IS NULL)
         OR (?6 IS NOT NULL AND (linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at<=?6)))",
        params![cycle,aid,input.hours,ach,ids.len() as i64,input.version])?!=0;
-    seasonal_lifecycle::panel(&tx, cycle, start, at)?;
-    tx.commit()?;
+    seasonal_lifecycle::panel(tx, cycle, start, at)?;
     Ok(applied)
 }
 fn read(path: &Path, aid: i64) -> Result<Option<Linked>> {

@@ -30,6 +30,7 @@ mod seasonal_collector;
 mod seasonal_feed;
 mod seasonal_lifecycle;
 mod seasonal_linked;
+mod seasonal_manual_capture;
 mod seasonal_operator;
 mod seasonal_population;
 mod seasonal_queue;
@@ -355,7 +356,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .merge(operator_profile_sync::router())
             .merge(seasonal_operator::router())
             .merge(seasonal_ban::router())
-            .merge(seasonal_scanner_run::router()),
+            .merge(seasonal_scanner_run::router())
+            .merge(seasonal_manual_capture::router()),
     );
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;

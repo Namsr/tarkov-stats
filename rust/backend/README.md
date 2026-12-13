@@ -405,3 +405,11 @@ applies an already stored public Regular PvP snapshot's playtime and
 achievement IDs to the Seasonal enrichment fields. The Regular database is
 read-only; the version-monotonic link, candidate and panel update are one
 transaction. Seasonal combat history and other cycles stay unchanged.
+
+Standalone Axum handles **POST /api/operator/seasonal/profile** for the
+optional manual scanner, independently of the JSON collector route. Both a
+submitted Seasonal payload and a linked Regular PvP lookup require a
+matching live task lease, checked again in SQLite before writing. The linked
+public projection may commit before the Seasonal transaction because they
+live in separate database files; a versioned retry is safe. No production
+route selection or scanner configuration changes.
