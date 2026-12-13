@@ -92,15 +92,7 @@ fn source(row: &Row<'_>) -> rusqlite::Result<Source> {
         prestige: count(row, "prestige")?,
     })
 }
-pub(super) fn each<E>(
-    db: &Connection,
-    mode: Mode,
-    aid: Option<i64>,
-    mut row: impl FnMut(Source) -> Result<(), E>,
-) -> Result<(), E>
-where
-    E: From<rusqlite::Error>,
-{
+fn prepare(db: &Connection, mode: Mode, by_aid: bool) -> rusqlite::Result<rusqlite::Statement<'_>> {
     let table = mode.table();
     let mut column_sql = db.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = column_sql
@@ -147,15 +139,49 @@ where
     } else {
         ""
     };
-    let only_aid = if aid.is_some() { "AND p.aid=?1" } else { "" };
+    let only_aid = if by_aid { "AND p.aid=?1" } else { "" };
     let sql=format!("SELECT p.aid,p.nickname,p.profile_updated_at,{exact} AS exact_kills,p.pmc_deaths,p.pmc_raids,p.hours,
         {played} AS activity_at,p.pvp_stats_known,{version} AS pvp_stats_version,COALESCE({revision},0) AS source_revision,
         {prestige} AS prestige FROM {table} AS p WHERE {only_mode}
         NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=p.aid) {only_aid} ORDER BY p.aid");
-    let mut statement = db.prepare(&sql)?;
+    db.prepare(&sql)
+}
+pub(super) fn each<E>(
+    db: &Connection,
+    mode: Mode,
+    aid: Option<i64>,
+    mut row: impl FnMut(Source) -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<rusqlite::Error>,
+{
+    let mut statement = prepare(db, mode, aid.is_some())?;
     let mut rows = statement.query(rusqlite::params_from_iter(aid))?;
     while let Some(record) = rows.next()? {
         row(source(record)?)?;
+    }
+    Ok(())
+}
+pub(super) fn each_change<E>(
+    db: &Connection,
+    mode: Mode,
+    after: i64,
+    until: i64,
+    mut emit: impl FnMut(i64, Option<Source>) -> Result<(), E>,
+) -> Result<(), E>
+where
+    E: From<rusqlite::Error>,
+{
+    use rusqlite::OptionalExtension;
+    let mut changes = db.prepare(
+        "SELECT aid FROM leaderboard_profile_changes
+        WHERE mode=?1 AND change_id>?2 AND change_id<=?3 ORDER BY change_id",
+    )?;
+    let mut ids = changes.query(rusqlite::params![mode.name(), after, until])?;
+    let mut lookup = prepare(db, mode, true)?;
+    while let Some(record) = ids.next()? {
+        let aid = record.get::<_, i64>(0)?;
+        emit(aid, lookup.query_row([aid], source).optional()?)?;
     }
     Ok(())
 }

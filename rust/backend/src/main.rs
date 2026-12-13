@@ -126,7 +126,12 @@ fn main() {
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("publish-leaderboard-standard"))
     {
-        std::process::exit(leaderboard::standard_publish::run());
+        std::process::exit(leaderboard::standard_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-standard"))
+    {
+        std::process::exit(leaderboard::standard_publish::run(true));
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("install-leaderboard-profile-journal"))

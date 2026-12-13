@@ -64,6 +64,31 @@ pub(super) fn write(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
 ) -> Result<Value, Failure> {
+    publish(db, header, false, |emit| {
+        for _ in 0..MAX_ITEMS {
+            match line(reader, buf)? {
+                Some(Delta::End { end: true }) if line::<_, Value>(reader, buf)?.is_none() => {
+                    return Ok(());
+                }
+                Some(Delta::Change {
+                    aid,
+                    member,
+                    orders,
+                }) => emit(aid, *member, orders)?,
+                _ => break,
+            }
+        }
+        Err(bad("leaderboard delta missing a final end record"))
+    })
+}
+pub(in super::super) fn publish(
+    db: &mut Connection,
+    header: Header,
+    track_start: bool,
+    rows: impl FnOnce(
+        &mut dyn FnMut(i64, Option<Member>, Vec<Order>) -> Result<(), Failure>,
+    ) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     if !header_ok(&header) {
         return Err(bad("invalid leaderboard delta header"));
     }
@@ -73,20 +98,15 @@ pub(super) fn write(
     let scope = &header.scope;
     let generation = token.generation;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = tx
-        .query_row(
-            "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?1",
-            [scope],
-            |r| {
-                Ok(Token {
-                    generation: r.get(0)?,
-                    generated_at: r.get(1)?,
-                })
-            },
-        )
-        .optional()?;
-    if current != Some(token) {
+    if super::token(&tx, scope)? != Some(token) {
         return Err(bad("leaderboard publication changed"));
+    }
+    if track_start {
+        tx.execute(
+            "INSERT INTO leaderboard_state(scope,last_started_at) VALUES (?,?) ON CONFLICT(scope)
+            DO UPDATE SET last_started_at=excluded.last_started_at",
+            params![scope, header.started_at],
+        )?;
     }
     let (version, mut ranked, mut groups) = tx.query_row(
         "SELECT formula_version,ranked_count,group_count
@@ -129,23 +149,10 @@ pub(super) fn write(
         let mut put_order=tx.prepare_cached("INSERT INTO leaderboard_order(scope,generation,sort,aid,ordinal,k1,k2,k3,k4,k5,stable_key)
             VALUES (?,?,?,?,NULL,?,?,?,?,?,?)")?;
         let mut revision=tx.prepare_cached("UPDATE leaderboard_members SET source_revision=?4 WHERE scope=?1 AND generation=?2 AND aid=?3")?;
-        let mut ended = false;
-        for _ in 0..MAX_ITEMS {
-            let Some(frame) = line(reader, buf)? else {
-                break;
-            };
-            let (aid, next, next_orders) = match frame {
-                Delta::End { end: true } => {
-                    ended = true;
-                    break;
-                }
-                Delta::End { end: false } => break,
-                Delta::Change {
-                    aid,
-                    member,
-                    orders,
-                } => (aid, *member, orders),
-            };
+        rows(&mut |aid, next, next_orders| {
+            if seen.len() >= MAX_ITEMS - 1 {
+                return Err(bad("leaderboard delta row limit reached"));
+            }
             if !positive(aid)
                 || !seen.insert(aid)
                 || next.as_ref().is_some_and(|m| m.aid != aid || !member_ok(m))
@@ -172,7 +179,7 @@ pub(super) fn write(
                 })
                 .optional()?;
             if previous.is_none() && next.is_none() {
-                continue;
+                return Ok(());
             }
             let stored = orders
                 .query_map(params![scope, generation, aid], read_order)?
@@ -195,7 +202,7 @@ pub(super) fn write(
                 && changed_sorts.is_empty()
             {
                 revision.execute(params![scope, generation, aid, new.source_revision])?;
-                continue;
+                return Ok(());
             }
             if let Some(old) = previous {
                 group_counts(&old.status, &mut ranked, &mut groups, -1);
@@ -226,10 +233,8 @@ pub(super) fn write(
                 touched.insert(sort.clone());
             }
             changed += 1;
-        }
-        if !ended || line::<_, Value>(reader, buf)?.is_some() {
-            return Err(bad("leaderboard delta missing a final end record"));
-        }
+            Ok(())
+        })?;
     }
     let started = std::time::Instant::now();
     if !touched.is_empty() {
