@@ -292,3 +292,86 @@ pub(crate) fn run(args: &[String]) -> Result<Value, Box<dyn std::error::Error>> 
         .take();
     recheck(review, &payload["participants"])
 }
+
+pub(crate) fn upload_evidence(
+    result: &Value,
+    participants: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let players = Vec::<Player>::deserialize(participants)?;
+    let raw = result.get("rows").ok_or("missing OCR rows")?;
+    let rows = rows(raw)?;
+    let mapped = assignments(&rows, &players);
+    let known = mapped.iter().flatten().collect::<HashSet<_>>();
+    let visible = rows
+        .iter()
+        .zip(&mapped)
+        .filter(|(_, id)| id.is_none())
+        .map(|(row, _)| trim(row.nickname))
+        .collect::<Vec<_>>();
+    if known.len() < 8 || visible.len() > 2 {
+        return Err("screenshot names do not match AXIS roster".into());
+    }
+    let left = left_team(&rows, &mapped, &players).ok_or("screenshot team sides are ambiguous")?;
+    let mut groups = Vec::<Value>::new();
+    let mut recognized = Vec::new();
+    let mut valid = HashSet::new();
+    let mut outline = Vec::new();
+    let raw = raw.as_array().ok_or("missing OCR rows")?;
+    let numeric = |value: &Value| {
+        if let Some(number) = value.as_f64() {
+            return (number.fract() == 0. && (0.0..=9999.).contains(&number))
+                .then_some(number as i64);
+        }
+        let text = trim(value.as_str()?);
+        if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok().filter(|n| *n <= 9999)
+    };
+    for ((input, row), id) in raw.iter().zip(&rows).zip(&mapped) {
+        let side = if row.side == Side::Left {
+            "left"
+        } else {
+            "right"
+        };
+        if !trim(row.nickname).is_empty() {
+            recognized.push(row.nickname);
+        }
+        outline
+            .push(json!({"id":row.id,"side":side,"nickname":row.nickname,"matchedDiscordId":id}));
+        if let Some(id) = id
+            && let (Some(kills), Some(deaths), Some(assists)) = (
+                numeric(&input["kills"]),
+                numeric(&input["deaths"]),
+                numeric(&input["assists"]),
+            )
+        {
+            valid.insert(*id);
+            groups.push(json!({"discordId":id,"kda":{"kills":kills,"deaths":deaths,"assists":assists},"expected":null}));
+        }
+    }
+    let missing = players
+        .iter()
+        .filter(|entry| !valid.contains(entry.discord_id.as_str()))
+        .map(|entry| entry.discord_id.as_str())
+        .collect::<Vec<_>>();
+    let rounds=numeric(&result["score"]["left"]).zip(numeric(&result["score"]["right"]))
+        .map(|(a,b)|json!({"score":if left==0{json!({"a":a,"b":b})}else{json!({"a":b,"b":a})},"expected":null}));
+    Ok(
+        json!({"players":groups,"rounds":rounds,"evidence":{"recognizedNames":recognized,
+        "unmatchedNames":visible,"missingDiscordIds":missing,"nameRows":outline}}),
+    )
+}
+pub(crate) fn check_upload(args: &[String]) -> Result<Value, Box<dyn std::error::Error>> {
+    if !args.is_empty() {
+        return Err("usage: validate-axis-upload < input.json".into());
+    }
+    const MAX: u64 = 512 * 1024;
+    let mut bytes = Vec::new();
+    std::io::stdin().take(MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX {
+        return Err("AXIS upload validation input exceeds limit".into());
+    }
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    upload_evidence(&payload["result"], &payload["participants"])
+}
