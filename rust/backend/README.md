@@ -663,3 +663,9 @@ databases. The explicit cycle or optional AID never selects data from another
 cycle. Global and Seasonal exclusions and confirmed bans all apply; the latest
 qualifying prestige snapshot is selected within the requested cycle. This
 command neither recalculates nor publishes a leaderboard.
+
+`install-leaderboard-seasonal-journal EXISTING_PROGRESSION_SQLITE` explicitly
+installs or repairs the Seasonal profile and prestige triggers. It preserves
+all saved rows, profile/season change IDs and the independent non-Seasonal
+journal. A missing or changed trigger sets a distinct Seasonal revision in
+the same SQLite commit so publishers know to rebuild before trusting deltas.

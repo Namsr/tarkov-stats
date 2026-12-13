@@ -147,7 +147,7 @@ fn publish(
     let tx = source.transaction()?;
     let fingerprint = exclusions(&tx)?;
     let journal_revision = refresh
-        .then(|| profile_journal::checked_revision(&tx))
+        .then(|| profile_journal::checked_revision(&tx, profile_journal::Journal::Standard))
         .transpose()?;
     let source_cursor = if exists(&tx, "leaderboard_profile_changes")? {
         let change_id = tx.query_row(

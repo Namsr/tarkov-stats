@@ -136,12 +136,17 @@ fn main() {
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("install-leaderboard-profile-journal"))
     {
-        std::process::exit(leaderboard::profile_journal::run());
+        std::process::exit(leaderboard::profile_journal::run(false));
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("read-leaderboard-seasonal-source"))
     {
         std::process::exit(leaderboard::seasonal_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("install-leaderboard-seasonal-journal"))
+    {
+        std::process::exit(leaderboard::profile_journal::run(true));
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
