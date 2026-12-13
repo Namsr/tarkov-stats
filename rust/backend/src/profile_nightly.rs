@@ -13,21 +13,22 @@ const GRACE: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 512 * 1024;
 type Failure = Box<dyn std::error::Error>;
 
-struct Phase {
-    code: Option<i32>,
-    report: Value,
-    stopped: bool,
-    timed_out: bool,
+pub(crate) struct Phase {
+    pub(crate) code: Option<i32>,
+    pub(crate) report: Value,
+    pub(crate) stopped: bool,
+    pub(crate) timed_out: bool,
 }
 impl Phase {
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.code == Some(0) && !self.stopped && !self.timed_out && self.report.is_object()
     }
 }
-async fn phase(
+pub(crate) async fn phase(
     bin: &Path,
     args: &[&OsStr],
     deadline: i64,
+    vars: &[(&OsStr, &OsStr)],
     mut stop: watch::Receiver<bool>,
 ) -> Result<Phase, Failure> {
     let remaining = deadline.saturating_sub(crate::now_ms()).max(0);
@@ -41,7 +42,7 @@ async fn phase(
     }
     let mut child = Command::new(bin)
         .args(args)
-        .env("PROFILE_QUEUE_DEADLINE_MS", deadline.to_string())
+        .envs(vars.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -90,10 +91,16 @@ async fn run_night(
     deadline: i64,
     stop: watch::Receiver<bool>,
 ) -> Result<(Value, i32), Failure> {
+    let deadline_text = deadline.to_string();
+    let vars = [(
+        OsStr::new("PROFILE_QUEUE_DEADLINE_MS"),
+        OsStr::new(&deadline_text),
+    )];
     let collectors = phase(
         bin,
         &[OsStr::new("drain-profile-queues"), paths[0], paths[1]],
         deadline,
+        &vars,
         stop.clone(),
     )
     .await?;
@@ -126,6 +133,7 @@ async fn run_night(
             paths[3],
         ],
         deadline,
+        &vars,
         stop,
     )
     .await?;
