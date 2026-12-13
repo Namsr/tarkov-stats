@@ -785,3 +785,12 @@ rows and publish a complete population generation. Unsupported stored format
 does not invoke Node or replace the last generation. The command expects
 an initialized progression schema and respects the existing six-hour cadence;
 it neither activates cycles nor installs a timer.
+
+`drain-profile-queues EXISTING_PLAYERS EXISTING_PROGRESSION` supervises the four
+native profile collectors with one maximum five-hour window, five-minute
+slices, failure backoff, and a shared shutdown budget. It uses the running
+Rust binary for child processes and emits a structured per-mode report.
+`PROFILE_QUEUE_DEADLINE_MS` can set an earlier deadline. An interrupted or
+incomplete round has a nonzero exit; the separate legacy-parser refresh is
+explicitly not run and no recovery timer is retired. This does not change, or
+yet replace, the existing overnight job.
