@@ -1,4 +1,6 @@
+mod browser;
 pub(crate) mod community;
+pub(crate) mod leaderboard_page;
 
 use crate::{
     arena::{ArenaQuery, ArenaService},
@@ -45,6 +47,7 @@ pub struct Ui {
     cycle: Option<String>,
     about_contact: Option<String>,
     community: Option<community::Community>,
+    leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -58,6 +61,7 @@ impl Ui {
         config: &Config,
         about_enabled: bool,
         community_enabled: bool,
+        leaderboard_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
             let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
@@ -145,6 +149,16 @@ impl Ui {
             about_contact,
             community: community_enabled
                 .then(|| community::Community::start(config))
+                .transpose()?,
+            leaderboard: leaderboard_enabled
+                .then(|| {
+                    browser::Module::load(
+                        "leaderboard",
+                        "Leaderboard",
+                        "RUST_LEADERBOARD_UI_ASSETS",
+                        "public/_rust/client/leaderboard",
+                    )
+                })
                 .transpose()?,
         })
     }

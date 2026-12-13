@@ -911,3 +911,14 @@ table and controls with no Next runtime. The asset reads the public dictionary
 from the future Rust document rather than bundling the full old dictionary.
 Local filter changes and back/forward navigation preserve the same API queries.
 This command does not register a Rust page or change a production build.
+
+### Staging the leaderboard document natively
+
+Build the portable leaderboard client plus the shared Rust UI package. With
+`RUST_LEADERBOARD_SSR_ENABLED=true`, Axum validates both manifests before it
+starts and emits the localized shell/loading state for `/leaderboard`. This
+option requires the native leaderboard API to be enabled. Browsers hydrate
+the shared Rust shell and then mount the unchanged table and controls, again
+reading the same-origin Rust `/api/leaderboard`. Only the checked immutable
+client hash is served. Keep the document, its assets and the API on the same
+verified native route when staging; this branch installs no Caddy rules.

@@ -47,6 +47,37 @@ pub fn community_document(
     )
 }
 
+#[island]
+pub fn LeaderboardApp(lang: Lang, return_to: String, client_path: String) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-leaderboard-client" data-after-rust-shell="true">
+                <main class="page-frame leaderboard-page" aria-busy="true">
+                    <h1 class="page-title mt-7">{move || language.get().t("leaderboard.title")}</h1>
+                    <p role="status">{move || language.get().t("common.loading")}</p>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn leaderboard_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <LeaderboardApp lang return_to client_path/> },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })

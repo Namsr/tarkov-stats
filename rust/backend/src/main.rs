@@ -710,6 +710,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
+    let leaderboard_enabled = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
+    if leaderboard_enabled && env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false") {
+        return Err(
+            std::io::Error::other("Leaderboard SSR requires the native leaderboard API").into(),
+        );
+    }
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
@@ -725,10 +731,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
     let community_reports = community_reports::router(config.clone());
-    let site_ui = if ui_enabled || about_enabled || community_enabled {
+    let site_ui = if ui_enabled || about_enabled || community_enabled || leaderboard_enabled {
         Some(
-            ui::Ui::start(arena.clone(), &config, about_enabled, community_enabled)
-                .map_err(std::io::Error::other)?,
+            ui::Ui::start(
+                arena.clone(),
+                &config,
+                about_enabled,
+                community_enabled,
+                leaderboard_enabled,
+            )
+            .map_err(std::io::Error::other)?,
         )
     } else {
         None
@@ -973,6 +985,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/community/{version}/community.js",
                     get(ui::community::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if leaderboard_enabled {
+            router = router
+                .route(
+                    "/leaderboard",
+                    get(ui::leaderboard_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/leaderboard/", any(http::trailing))
+                .route(
+                    "/_rust/client/leaderboard/{version}/leaderboard.js",
+                    get(ui::leaderboard_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );
