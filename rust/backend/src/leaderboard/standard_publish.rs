@@ -1,9 +1,10 @@
-//! One explicit full recalibration of a saved Regular or PvE scope.
+//! Native ranking publication for stored PvP, PvE and Seasonal scopes.
 use super::{
     candidate::{self, Config, Primary, Source},
     full_writer::{self, Failure, Header, Metadata, Record, SourceCursor},
     profile_journal,
     rank::score::{Formula, count},
+    seasonal_source,
     standard_source::{self, Mode},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -17,6 +18,73 @@ use std::{
 const FORMULA_VERSION: i64 = 3;
 const LIMIT: usize = 4_000_000;
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Standard(Mode),
+    Seasonal(&'a str),
+}
+impl<'a> Scope<'a> {
+    fn name(self) -> String {
+        match self {
+            Self::Standard(mode) => mode.name().into(),
+            Self::Seasonal(cycle) => format!("seasonal:{cycle}"),
+        }
+    }
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Standard(mode) => mode.name(),
+            Self::Seasonal(_) => "pvp-season",
+        }
+    }
+    fn cycle(self) -> Option<&'a str> {
+        match self {
+            Self::Standard(_) => None,
+            Self::Seasonal(cycle) => Some(cycle),
+        }
+    }
+    fn journal(self) -> profile_journal::Journal {
+        match self {
+            Self::Standard(_) => profile_journal::Journal::Standard,
+            Self::Seasonal(_) => profile_journal::Journal::Seasonal,
+        }
+    }
+    fn table(self) -> &'static str {
+        match self {
+            Self::Standard(_) => "leaderboard_profile_changes",
+            Self::Seasonal(_) => "leaderboard_seasonal_profile_changes",
+        }
+    }
+    fn any_change(self, db: &Connection, after: i64, until: i64) -> rusqlite::Result<bool> {
+        let (key, column) = match self {
+            Self::Standard(mode) => (mode.name(), "mode"),
+            Self::Seasonal(cycle) => (cycle, "cycle_id"),
+        };
+        db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM main.{} WHERE {column}=?1 AND change_id>?2 AND change_id<=?3)",self.table()),
+            rusqlite::params![key,after,until],|r|r.get(0))
+    }
+    fn each(
+        self,
+        db: &Connection,
+        emit: impl FnMut(Source) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        match self {
+            Self::Standard(mode) => standard_source::each(db, mode, None, emit),
+            Self::Seasonal(cycle) => seasonal_source::each(db, cycle, None, emit),
+        }
+    }
+    fn changes(
+        self,
+        db: &Connection,
+        after: i64,
+        until: i64,
+        emit: impl FnMut(i64, Option<Source>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        match self {
+            Self::Standard(mode) => standard_source::each_change(db, mode, after, until, emit),
+            Self::Seasonal(cycle) => seasonal_source::each_change(db, cycle, after, until, emit),
+        }
+    }
+}
 fn median(mut values: Vec<f64>) -> Option<f64> {
     let n = values.len();
     if n == 0 {
@@ -30,9 +98,9 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     let lower = values[..n / 2].iter().copied().max_by(f64::total_cmp)?;
     Some((lower + mid) / 2.0)
 }
-fn calibrate(db: &Connection, mode: Mode, cutoff: i64) -> Result<Option<[f64; 7]>, Failure> {
+fn calibrate(db: &Connection, mode: Scope<'_>, cutoff: i64) -> Result<Option<[f64; 7]>, Failure> {
     let (mut total, mut kills, mut deaths) = (Vec::new(), Vec::new(), Vec::new());
-    standard_source::each(db, mode, None, |row: Source| -> Result<(), Failure> {
+    mode.each(db, |row: Source| -> Result<(), Failure> {
         if row.activity_at.is_some_and(|at| at >= cutoff)
             && let Some(n) = row.matches.filter(|v| count(*v) && *v >= 20.0)
             && let Some(k) = row.kills.filter(|v| count(*v))
@@ -61,9 +129,16 @@ fn exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )
 }
-fn exclusions(db: &Connection) -> Result<String, Failure> {
-    let mut statement = db.prepare("SELECT aid FROM excluded_players ORDER BY aid")?;
-    let mut rows = statement.query([])?;
+fn exclusions(db: &Connection, mode: Scope<'_>) -> Result<String, Failure> {
+    let sql = match mode {
+        Scope::Standard(_) => "SELECT aid FROM main.excluded_players ORDER BY aid",
+        Scope::Seasonal(_) => "SELECT aid FROM (SELECT aid FROM main.excluded_players
+            UNION SELECT aid FROM players_db.excluded_players
+            UNION SELECT aid FROM main.player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND confirmed_banned=1)
+            ORDER BY aid",
+    };
+    let mut statement = db.prepare(sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(mode.cycle()))?;
     let mut hash = Sha256::new();
     while let Some(row) = rows.next()? {
         hash.update(format!("{}\n", row.get::<_, i64>(0)?));
@@ -108,8 +183,9 @@ fn parse_formula(value: &Value) -> Option<Formula> {
     Formula::new(&keys.map(|key| value[key].as_f64().unwrap_or(f64::NAN)))
 }
 fn publish(
-    mode: Mode,
+    mode: Scope<'_>,
     source: &Path,
+    players: Option<&Path>,
     target: &Path,
     cutoff: i64,
     min: i64,
@@ -121,12 +197,21 @@ fn publish(
         );
     }
     let common = OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut source =
-        Connection::open_with_flags(source, common | OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut source = if let Some(players) = players {
+        if same_file(players, target)? {
+            return Err(
+                "publication cannot use the Seasonal exclusion database as its destination".into(),
+            );
+        }
+        seasonal_source::connect(source, players)?
+    } else {
+        Connection::open_with_flags(source, common | OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    };
     source.busy_timeout(Duration::from_secs(5))?;
     let mut dest = Connection::open_with_flags(target, common | OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     dest.busy_timeout(Duration::from_secs(5))?;
     let scope = mode.name();
+    let scope = scope.as_str();
     let started_at = now()?;
     let expected_current = if exists(&dest, "leaderboard_current")? {
         full_writer::token(&dest, scope)?
@@ -145,13 +230,16 @@ fn publish(
     };
     // These reads and candidate projection are pinned to one source view.
     let tx = source.transaction()?;
-    let fingerprint = exclusions(&tx)?;
+    let fingerprint = exclusions(&tx, mode)?;
     let journal_revision = refresh
-        .then(|| profile_journal::checked_revision(&tx, profile_journal::Journal::Standard))
+        .then(|| profile_journal::checked_revision(&tx, mode.journal()))
         .transpose()?;
-    let source_cursor = if exists(&tx, "leaderboard_profile_changes")? {
+    let source_cursor = if exists(&tx, mode.table())? {
         let change_id = tx.query_row(
-            "SELECT COALESCE(MAX(change_id),0) FROM leaderboard_profile_changes",
+            &format!(
+                "SELECT COALESCE(MAX(change_id),0) FROM main.{}",
+                mode.table()
+            ),
             [],
             |r| r.get::<_, i64>(0),
         )?;
@@ -167,7 +255,7 @@ fn publish(
     } else {
         return Err("previously published leaderboard source journal is missing".into());
     };
-    let mut params = json!({"scope":scope,"mode":scope,"arenaMode":null,"cycleId":null,"primaryMetric":"performance",
+    let mut params = json!({"scope":scope,"mode":mode.mode(),"arenaMode":null,"cycleId":mode.cycle(),"primaryMetric":"performance",
         "minimumSample":min,"activityCutoffMs":cutoff,"arpSeasonId":null,"arpSourceConfirmed":false,
         "metricVersion":candidate::METRIC_VERSION,"exclusionFingerprint":fingerprint,
         "backend":"rust","nativeScoreVersion":1});
@@ -228,12 +316,7 @@ fn publish(
         value = formula_json(weights);
     } else if formula.is_none() {
         let (after, until) = window.ok_or("missing leaderboard source window")?;
-        let any_change = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM leaderboard_profile_changes
-            WHERE mode=?1 AND change_id>?2 AND change_id<=?3)",
-            rusqlite::params![scope, after, until],
-            |r| r.get::<_, bool>(0),
-        )?;
+        let any_change = mode.any_change(&tx, after, until)?;
         if any_change && let Some(weights) = calibrate(&tx, mode, cutoff)? {
             formula = Formula::new(&weights);
             value = formula_json(Some(weights));
@@ -262,7 +345,7 @@ fn publish(
     };
     let mut result = if full_reason.is_some() {
         full_writer::publish(&mut dest, header, true, |emit| {
-            standard_source::each(&tx, mode, None, |row| {
+            mode.each(&tx, |row| {
                 emit(
                     candidate::candidate(row, &config, formula.as_ref(), formula_present)
                         .ok_or("invalid leaderboard candidate source")?,
@@ -272,7 +355,7 @@ fn publish(
     } else {
         let (after, until) = window.ok_or("missing leaderboard source window")?;
         full_writer::incremental::publish(&mut dest, header, true, |emit| {
-            standard_source::each_change(&tx, mode, after, until, |aid, row| match row {
+            mode.changes(&tx, after, until, |aid, row| match row {
                 Some(r) => {
                     match candidate::candidate(r, &config, formula.as_ref(), formula_present) {
                         Some(Record::Candidate { member, orders }) => {
@@ -295,18 +378,18 @@ fn publish(
     }
     Ok(result)
 }
+fn number(input: Option<std::ffi::OsString>) -> Option<i64> {
+    input?
+        .to_str()?
+        .parse::<i64>()
+        .ok()
+        .filter(|v| (0..=MAX_SAFE).contains(v))
+}
 pub(crate) fn run(refresh: bool) -> i32 {
     let mut args = std::env::args_os().skip(2);
     let mode = args.next().and_then(|v| Mode::parse(v.to_str()?));
     let source = args.next();
     let target = args.next();
-    let number = |input: Option<std::ffi::OsString>| {
-        input?
-            .to_str()?
-            .parse::<i64>()
-            .ok()
-            .filter(|v| (0..=MAX_SAFE).contains(v))
-    };
     let cutoff = number(args.next());
     let min = number(args.next());
     let (Some(mode), Some(source), Some(target), Some(cutoff), Some(min), None) =
@@ -323,8 +406,9 @@ pub(crate) fn run(refresh: bool) -> i32 {
         return 2;
     };
     match publish(
-        mode,
+        Scope::Standard(mode),
         Path::new(&source),
+        None,
         Path::new(&target),
         cutoff,
         min,
@@ -336,6 +420,47 @@ pub(crate) fn run(refresh: bool) -> i32 {
         }
         Err(e) => {
             eprintln!("leaderboard standard scope not published: {e}");
+            1
+        }
+    }
+}
+
+pub(crate) fn run_seasonal() -> i32 {
+    let mut args = std::env::args_os().skip(2);
+    let cycle = args.next().and_then(|v| v.into_string().ok());
+    let source = args.next();
+    let players = args.next();
+    let target = args.next();
+    let cutoff = number(args.next());
+    let min = number(args.next());
+    let (Some(cycle), Some(source), Some(players), Some(target), Some(cutoff), Some(min), None) =
+        (cycle, source, players, target, cutoff, min, args.next())
+    else {
+        eprintln!(
+            "refresh-leaderboard-seasonal CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS MINIMUM_SAMPLE"
+        );
+        return 2;
+    };
+    let config = crate::config::Config::from_env();
+    if config.leaderboard_cycle() != Some(&cycle) {
+        eprintln!("Seasonal leaderboard refresh requires the configured active cycle");
+        return 2;
+    }
+    match publish(
+        Scope::Seasonal(&cycle),
+        Path::new(&source),
+        Some(Path::new(&players)),
+        Path::new(&target),
+        cutoff.max(config.leaderboard_starts()),
+        min,
+        true,
+    ) {
+        Ok(v) => {
+            println!("{v}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Seasonal leaderboard not published: {e}");
             1
         }
     }

@@ -148,6 +148,11 @@ fn main() {
     {
         std::process::exit(leaderboard::profile_journal::run(true));
     }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-seasonal"))
+    {
+        std::process::exit(leaderboard::standard_publish::run_seasonal());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
     }
