@@ -39,6 +39,11 @@ pub(crate) struct Options {
     #[serde(default, deserialize_with = "supplied_number")]
     lifetime_pvp_hours: Option<Option<f64>>,
 }
+impl Options {
+    pub(crate) fn bounds(&self) -> (i64, Option<i64>) {
+        (self.season_starts_at, self.season_ends_at)
+    }
+}
 fn supplied_number<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<f64>>, D::Error> {

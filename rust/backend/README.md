@@ -338,3 +338,10 @@ timing and exact counters using the confirmed profile format and exposes
 the storage-only portrait fields as ordinary JSON for native callers.
 An omitted achievement list remains different from a known-empty one.
 This decoder does not contact the network, write SQLite, or enable any route.
+
+**capture-seasonal-profile PROGRESSION** accepts the confirmed Seasonal
+profile envelope on stdin plus an account and exact expected version. It
+uses the installed Seasonal SQLite schema and existing cycle only, and
+commits the profile, nickname index, snapshot and interval together.
+The standalone command does not fetch, notify scanner/average workers, or
+enable scheduling and HTTP routes.

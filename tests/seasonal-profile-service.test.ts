@@ -319,3 +319,99 @@ test("canonical Seasonal pipeline rejects an upstream aid mismatch before persis
   assert.equal(!result.ok && result.status, 502);
   assert.equal(writes, 0);
 });
+
+test("native Seasonal profile capture matches real SQLite writes and rolls back the whole capture", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const scratch=await mkdtemp(join(tmpdir(),"native-seasonal-storage-"));
+  const file=join(scratch,"native.db");
+  const reference=new DatabaseSync(":memory:"), rust=new DatabaseSync(file);
+  const ts=createSqliteSeasonalStore(reference);
+  createSqliteSeasonalStore(rust);
+  const original=await fixture();
+  const options={
+    enabled:true,cycleId:original.cycleId,confirmedContract:"game_mode",
+    seasonStartsAt:1_783_000_000_000,seasonEndsAt:1_784_000_000_000,
+  };
+  const cycle={mode:"seasonal",cycleId:options.cycleId,startsAt:options.seasonStartsAt,
+    endsAt:options.seasonEndsAt,enabled:true,upstreamContract:"game_mode",collectionSource:"json_feed"};
+  const run=(profile,capturedAt,overrides={})=>JSON.parse(execFileSync(binary,["capture-seasonal-profile",file],{
+    input:JSON.stringify({profile,options,capturedAt,aid:profile.aid,expectedUpdatedAt:profile.profile.updated,...overrides}),
+    encoding:"utf8",timeout:8000,env:{...process.env,PATH:""},
+  }));
+  function rows(db,table){
+    const result=db.prepare("SELECT * FROM "+table).all().map(row=>({...row}));
+    for(const row of result) {
+      for(const key of ["common_skills","weapon_mastery","achievements"]) {
+        if(typeof row[key]==="string") row[key]=JSON.parse(row[key]);
+      }
+    }
+    return result;
+  }
+  const compare=()=>{
+    for(const table of ["player_profiles","seasonal_player_index","progression_snapshots","progression_intervals","progression_personal_revisions"]){
+      assert.deepEqual(rows(rust,table),rows(reference,table),table);
+    }
+  };
+  try{
+    const captured=original.profile.updated+1000;
+    assert.equal(run(original,captured).code,"cycle_unavailable");
+    for(const db of [reference,rust]){
+      upsertSqliteSeasonCycle(db,cycle);
+      db.exec("CREATE TABLE seasonal_player_index_previous AS SELECT * FROM seasonal_player_index WHERE 0");
+      db.prepare("INSERT INTO seasonal_player_index_previous VALUES(?,999,'Reserve','reserve',1)").run(cycle.cycleId);
+    }
+    assert.equal(run(original,captured,{aid:999}).code,"account_mismatch");
+    assert.equal(run(original,captured,{options:{...options,seasonEndsAt:null}}).code,"cycle_changed");
+    assert.equal(run(original,captured,{expectedUpdatedAt:original.profile.updated+1}).code,"version_mismatch");
+    assert.equal(rows(rust,"player_profiles").length,0);
+    const write=async(payload,at)=>{
+      const parsed=validateSeasonalProfile(payload,options);
+      assert.equal(parsed.ok,true);
+      await ts.upsertProfile(parsed.profile,at);
+      const expected=await ts.captureSnapshot(parsed.profile,at);
+      const native=run(payload,at);
+      assert.deepEqual(native.capture,{inserted:expected.inserted,status:expected.status});
+      compare();
+    };
+    await write(original,captured);
+    await write(original,captured+1);
+    const second=structuredClone(original);
+    second.profile.updated+=12_345;
+    second.profile.info.experience+=1000;
+    second.profile.pmcStats.eft.overAllCounters.Items.find(({Key})=>Key.includes("Sessions")).Value+=1;
+    second.profile.skills.Mastering=[{Id:"mastery-1",Progress:13.5}];
+    await write(second,captured+20_000);
+    const backfill=structuredClone(second);
+    delete backfill.profile.achievements;
+    delete backfill.profile.skills.Mastering;
+    backfill.profile.pmcStats.eft.overAllCounters.Items=backfill.profile.pmcStats.eft.overAllCounters.Items.filter(({Key})=>!Key.includes("KilledPmc"));
+    await write(backfill,captured+21_000);
+    await write(original,captured+22_000);
+    const reset=structuredClone(original);
+    reset.profile.updated=second.profile.updated+60_000;
+    reset.profile.info.experience=0;
+    reset.profile.pmcStats.eft.overAllCounters.Items=[];
+    reset.profile.scavStats.eft.overAllCounters.Items=[];
+    await write(reset,captured+100_000);
+    const banned=structuredClone(original);
+    banned.aid=1234;
+    for(const db of [reference,rust]) db.exec("INSERT INTO excluded_players VALUES(1234,'test',1)");
+    await write(banned,captured+110_000);
+    assert.equal(rust.prepare("SELECT confirmed_banned FROM player_profiles WHERE aid=1234").get().confirmed_banned,1);
+    assert.equal(rust.prepare("SELECT COUNT(*) AS n FROM seasonal_player_index WHERE aid=1234").get().n,0);
+    const broken=structuredClone(original);
+    broken.aid=4567;
+    rust.exec("CREATE TRIGGER artificial_capture_failure BEFORE INSERT ON progression_snapshots WHEN NEW.aid=4567 BEGIN SELECT RAISE(ABORT,'simulated snapshot failure'); END");
+    assert.throws(()=>run(broken,captured+120_000),/simulated snapshot failure/);
+    compare();
+  } finally{
+    rust.close();reference.close();await rm(scratch,{recursive:true,force:true});
+  }
+});
