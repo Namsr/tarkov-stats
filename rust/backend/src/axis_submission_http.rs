@@ -289,7 +289,7 @@ pub(crate) fn router() -> Router {
             .route(
                 "/api/axis-league/match-submission",
                 post(route)
-                    .options(http::options)
+                    .options(crate::axis_access::options_post)
                     .fallback(http::method_not_allowed),
             )
             .route("/api/axis-league/match-submission/", any(http::trailing))
