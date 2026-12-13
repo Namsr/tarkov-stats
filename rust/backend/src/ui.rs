@@ -4,6 +4,7 @@ pub(crate) mod compare_page;
 pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
 pub(crate) mod player_page;
+pub(crate) mod population_page;
 
 use crate::{
     arena::{ArenaQuery, ArenaService},
@@ -53,6 +54,7 @@ pub struct Ui {
     compare: Option<compare_page::Compare>,
     home: Option<browser::StyledPage>,
     player: Option<player_page::PlayerPage>,
+    population: Option<population_page::Population>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -163,6 +165,7 @@ impl Ui {
                 .transpose()?,
             home: home_enabled.then(home_page::start).transpose()?,
             player: None,
+            population: None,
             leaderboard: leaderboard_enabled
                 .then(|| {
                     browser::Module::load(
@@ -184,6 +187,17 @@ impl Ui {
     ) -> Result<Self, String> {
         self.player = enabled
             .then(|| player_page::PlayerPage::start(config, worker))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_population(
+        mut self,
+        enabled: bool,
+        arena_enabled: bool,
+        config: &Config,
+    ) -> Result<Self, String> {
+        self.population = enabled
+            .then(|| population_page::Population::start(arena_enabled, config))
             .transpose()?;
         Ok(self)
     }

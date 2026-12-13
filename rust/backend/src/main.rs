@@ -710,6 +710,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
+    let population_enabled = env::var("RUST_POPULATION_SSR_ENABLED").as_deref() == Ok("true");
     let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
     let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
     let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
@@ -741,6 +742,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || compare_enabled
         || home_enabled
         || player_enabled
+        || population_enabled
     {
         Some(
             ui::Ui::start(
@@ -753,6 +755,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 leaderboard_enabled,
             )
             .and_then(|ui| ui.with_player(player_enabled, &config, worker.clone()))
+            .and_then(|ui| ui.with_population(population_enabled, ui_enabled, &config))
             .map_err(std::io::Error::other)?,
         )
     } else {
@@ -1067,6 +1070,29 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/player/{version}/{name}",
                     get(ui::player_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if population_enabled {
+            let default_page = get(ui::population_page::default_page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            let mode_page = get(ui::population_page::mode_page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            router = router
+                .route("/population", default_page.clone())
+                .route("/population/", any(http::trailing))
+                .route("/population/{mode}", mode_page.clone())
+                .route("/population/{mode}/", any(http::trailing))
+                .route("/average", default_page)
+                .route("/average/", any(http::trailing))
+                .route("/average/{mode}", mode_page)
+                .route("/average/{mode}/", any(http::trailing))
+                .route(
+                    "/_rust/client/population/{version}/{name}",
+                    get(ui::population_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );

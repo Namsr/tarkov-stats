@@ -238,6 +238,52 @@ pub fn player_document(
     )
 }
 
+#[island]
+pub fn PopulationApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    initial: String,
+    label: String,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    let public: serde_json::Value = serde_json::from_str(&initial).unwrap_or_default();
+    let unavailable = public["mode"] == "seasonal" && public["cycleId"].is_null();
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-population-client" data-after-rust-shell="true">
+                <main class="page-frame" aria-busy=(!unavailable).then_some("true")>
+                    <h1 class="page-title">{move || language.get().t(if unavailable {"seasonal.unavailable"} else {&label})}</h1>
+                    {if unavailable {None} else {Some(view! { <p role="status">{move || language.get().t("common.loading")}</p> })}}
+                </main>
+            </div>
+            <script id="rust-population-initial" type="application/json" inner_html=initial></script>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn population_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    css: String,
+    initial: String,
+    label: String,
+) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        false,
+        Some(css),
+        view! {
+            <PopulationApp lang return_to client_path initial label/>
+        },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })
