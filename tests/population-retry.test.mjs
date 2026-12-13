@@ -258,6 +258,9 @@ test("Rust achievement calculation publishes the same result through the one-sho
         assert.equal(nativeAchievementEstimate("regular", path)?.total, 500);
         assert.equal(nativeAchievementEstimate("pve", path)?.total, 500);
       }
+      const before = backend === "missing" ? ["regular", "pve"].map(mode =>
+        materializeAchievementBaseline(db, mode, 1_000)) : null;
+      if (before) db.prepare("UPDATE players SET achievements=? WHERE aid=1").run('["different"]');
       const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
         "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-progression-population.mjs"], {
         encoding: "utf8", timeout: 60000,
@@ -267,23 +270,50 @@ test("Rust achievement calculation publishes the same result through the one-sho
           ACHIEVEMENT_PUBLICATION_BACKEND: backend === "typescript" ? backend : "rust" },
       });
       assert.ifError(result.error);
-      assert.equal(result.status, 0, result.stderr + result.stdout);
       const baseline = ["regular", "pve"].map(mode => readPublishedAchievementBaseline(db, mode));
+      if (before) {
+        assert.equal(result.status, 1, result.stderr + result.stdout);
+        assert.match(result.stdout, /Rust achievement estimate unavailable; previous publication retained/);
+        assert.deepEqual(baseline, before, "the native failure must not recompute or replace either mode");
+        return;
+      }
+      assert.equal(result.status, 0, result.stderr + result.stdout);
       const state = db.prepare("SELECT total FROM regular_risk_reference_state").get().total;
       assert.equal(state, 500);
       db.prepare("UPDATE players SET achievements=? WHERE aid=1").run('{"legacy":"object-achievement"}');
-      assert.equal(nativeAchievementEstimate("regular", path), null, "legacy JSON uses the existing SQLite path");
+      assert.equal(nativeAchievementEstimate("regular", path), null, "the native probe explicitly reports unsupported legacy JSON");
       return baseline.map(({ mode, total, achievements }) => ({ mode, total, achievements }));
     } finally { db.close(); }
   }
   try {
     const expected = run("typescript");
     assert.deepEqual(run("rust"), expected);
-    assert.deepEqual(run("missing"), expected);
+    run("missing");
     const common = expected[0].achievements.find(row => row.ach_id === "common");
     assert.equal(common.owners, 500);
     assert.equal(common.unlockHours, 4);
     assert.ok(expected[0].achievements.find(row => row.ach_id === "rare").owners < 500);
     assert.ok(expected[1].achievements.every(row => row.ach_id !== "hidden"));
   } finally { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
+});
+
+test("explicit Rust progression does not fall back to TypeScript on an unsupported worker response", async (t) => {
+  if (process.platform === "win32") return t.skip("fixture uses the VPS shell executable contract");
+  const directory = mkdtempSync(join(tmpdir(), "rust-population-no-fallback-"));
+  const file = join(directory, "fixture.sh");
+  const previous = process.env.RUST_API_BIN;
+  const { nativePopulationPublisher } = await import("../scripts/materialize-progression-population.mjs");
+  try {
+    writeFileSync(file, '#!/bin/sh\nprintf \'%s\\n\' \'{"fallback":true}\'\n', { mode: 0o700 });
+    process.env.RUST_API_BIN = file;
+    const publish = nativePopulationPublisher(join(directory, "unused.db"));
+    const forbidden = new Proxy({}, { get: () => assert.fail("Rust publication attempted a TypeScript SQLite fallback") });
+    await assert.rejects(publish(forbidden, "regular", "persistent", 30_000_000),
+      /Rust progression population declined the source; previous publication retained/);
+    assert.equal(existsSync(join(directory, "unused.db")), false);
+  } finally {
+    if (previous === undefined) delete process.env.RUST_API_BIN;
+    else process.env.RUST_API_BIN = previous;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
