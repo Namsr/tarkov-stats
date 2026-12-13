@@ -6,8 +6,8 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 export async function buildPageClient(name, location) {
-  if (!["leaderboard", "compare", "home", "player", "population", "account"].includes(name)) throw new Error("Unsupported Rust browser page");
-  const moduleOnly = name === "leaderboard" || name === "account";
+  if (!["leaderboard", "compare", "home", "player", "population", "account", "support"].includes(name)) throw new Error("Unsupported Rust browser page");
+  const moduleOnly = name === "leaderboard" || name === "account" || name === "support";
   const documentNavigation = name === "player" || name === "population";
   const output = resolve(location ?? join(root, "public/_rust/client", name));
   const bundle = await build({
@@ -33,6 +33,9 @@ export async function buildPageClient(name, location) {
   if (Object.keys(bundle.metafile.inputs).some(path =>
     /(?:^|\/)node_modules\/next\/|(?:^|\/)lib\/(?:support[.]ts|i18n\/messages[.]json)$/.test(path),
   )) throw new Error(`${name} imported Next or the full legacy dictionary`);
+  if (name === "support" && Object.keys(bundle.metafile.inputs).some(path =>
+    /(?:^|\/)support-payment-defaults[.]json$/.test(path),
+  )) throw new Error("Support browser code must load payment details from the public endpoint");
   const files = new Map(bundle.outputFiles.map(file => [file.path.split(/[\\/]/u).at(-1), file.contents]));
   const names = moduleOnly ? [`${name}.js`] : [`${name}.js`, `${name}.css`];
   if (files.size !== names.length || names.some(file => !files.has(file))
