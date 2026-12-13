@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 
 pub(crate) mod accounts;
 mod cloudflare;
+pub(crate) mod health;
 mod local;
 mod summary;
 const DAY: i64 = 86_400_000;

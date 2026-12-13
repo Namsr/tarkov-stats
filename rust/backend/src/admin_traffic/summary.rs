@@ -30,7 +30,7 @@ fn period(query: Query) -> &'static str {
         _ => "90d",
     }
 }
-fn bucket(query: Query) -> i64 {
+pub(super) fn bucket(query: Query) -> i64 {
     match period(query) {
         "15m" => 60_000,
         "24h" => 300_000,
