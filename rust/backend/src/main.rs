@@ -25,6 +25,7 @@ mod pve_queue;
 mod pve_seed;
 pub mod reference;
 mod seasonal_population;
+mod seasonal_wire;
 mod showcase;
 mod snapshot_capture;
 mod snapshot_normalization;
@@ -60,6 +61,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-seasonal-profile")) {
+        std::process::exit(seasonal_wire::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profiles")) {
         std::process::exit(arena_collector::run());
     }

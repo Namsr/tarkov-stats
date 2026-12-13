@@ -331,3 +331,10 @@ for a separate refresh; this command does not download it. It writes coverage,
 backlog and last-run metadata for the existing operator dashboards. The
 index-only option avoids a feed request, not the fresh individual profile
 requests for queued accounts. No schedule or routing is switched.
+
+**parse-seasonal-profile** reads a bounded JSON envelope containing
+`profile` and explicit cycle/contract `options`. It validates Seasonal
+timing and exact counters using the confirmed profile format and exposes
+the storage-only portrait fields as ordinary JSON for native callers.
+An omitted achievement list remains different from a known-empty one.
+This decoder does not contact the network, write SQLite, or enable any route.
