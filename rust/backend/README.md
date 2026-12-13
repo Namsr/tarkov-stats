@@ -481,3 +481,13 @@ The shared 60-second comparison cache keeps the last good response during a
 refresh and validates the identity as it restores from SQLite. The standalone
 Arena opt-in remains separate; the site proxy and production defaults are
 unchanged.
+
+### Private favorite statistics
+
+`RUST_FAVORITE_STATS_API_ENABLED=true` opts the standalone backend into
+`GET /api/favorites/stats`. It validates the current signed session, reads only
+that account's favorites, and never shares the private response through a cache.
+The Regular, PvE, Arena and Seasonal rows use the existing stored contracts.
+Only Regular and explicitly refreshed Arena rows may fetch a public profile,
+with two active fetches per response and a ten-second refresh budget. Started
+atomic writes use the existing Rust publishers. Deployment routing is unchanged.

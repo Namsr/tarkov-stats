@@ -7,6 +7,7 @@ mod arena_cohort;
 mod arena_collector;
 mod arena_feed;
 mod arena_normalized_writer;
+mod arena_profile_read;
 mod arena_queue;
 mod arena_repair;
 mod arena_wire;
