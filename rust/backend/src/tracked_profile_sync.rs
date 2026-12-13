@@ -126,7 +126,7 @@ fn publication_path() -> Option<PathBuf> {
             .unwrap_or_else(|| PathBuf::from("/data/average-publications.db")),
     )
 }
-pub(crate) fn mark_average_dirty(scope: &str, at: i64) {
+pub(crate) fn mark_average_dirty(scope: &str, at: i64) -> bool {
     if let Some(path) = publication_path()
         && let Err(error) = mark_dirty(&path, scope, at)
     {
@@ -134,7 +134,9 @@ pub(crate) fn mark_average_dirty(scope: &str, at: i64) {
             "average publication dirty marker failed: {:?}",
             error.sqlite_error_code()
         );
+        return false;
     }
+    true
 }
 pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     let mut result = sync_with_receipt(job, source)?;

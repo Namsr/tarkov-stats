@@ -18,7 +18,7 @@ const MODES: [&str; 6] = [
     "blastGang",
     "shootOutDuo",
 ];
-const COUNTERS: [(&str, &str); 16] = [
+pub(crate) const COUNTERS: [(&str, &str); 16] = [
     ("matches", "games_count"),
     ("wins", "arena_wins"),
     ("losses", "arena_losses"),
@@ -36,7 +36,7 @@ const COUNTERS: [(&str, &str); 16] = [
     ("current_loss_streak", "current_loss_streak"),
     ("max_loss_streak", "max_loss_streak"),
 ];
-const METRICS: [&str; 5] = [
+pub(crate) const METRICS: [&str; 5] = [
     "kd_ratio",
     "win_rate",
     "headshot_rate",

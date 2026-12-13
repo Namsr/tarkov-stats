@@ -5,6 +5,7 @@ mod arena_cohort;
 mod arena_feed;
 mod arena_normalized_writer;
 mod arena_queue;
+mod arena_repair;
 mod arena_wire;
 mod axis_stats;
 mod cache;
@@ -58,6 +59,10 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("repair-arena-parser-history"))
+    {
+        std::process::exit(arena_repair::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("reconcile-arena-profile-feed"))
     {

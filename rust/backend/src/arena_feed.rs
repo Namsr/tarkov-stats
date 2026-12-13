@@ -84,7 +84,7 @@ fn excluded(db: &Connection) -> rusqlite::Result<HashSet<i64>> {
     let mut q = db.prepare("SELECT aid FROM excluded_players")?;
     q.query_map([], |r| r.get(0))?.collect()
 }
-fn init(path: &Path) -> AnyResult<()> {
+pub(crate) fn init(path: &Path) -> AnyResult<()> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -109,7 +109,7 @@ fn init(path: &Path) -> AnyResult<()> {
     }
     Ok(())
 }
-fn get(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn get(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "SELECT value FROM arena_profile_sync_meta WHERE key=?1",
         [key],
@@ -117,7 +117,7 @@ fn get(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     )
     .optional()
 }
-fn set(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+pub(crate) fn set(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     db.execute("INSERT INTO arena_profile_sync_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
     Ok(())
 }

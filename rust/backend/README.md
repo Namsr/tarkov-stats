@@ -316,3 +316,10 @@ index. It keeps old-parser and already-complete rows distinct, preserves HTTP
 validators during a source outage while still admitting eligible indexed
 accounts, and commits accepted feed metadata and queue changes together.
 This does not download the index, drain the queue or enable scheduling.
+
+**repair-arena-parser-history PLAYERS** reparses legacy Arena v2/v3/v4
+rows from their saved raw counter groups without contacting the upstream.
+It keeps historical rows and capture timestamps, queues unverifiable or
+mixed versions for a separate fresh capture, and retries publication
+notification before setting the migration-complete marker. It does not
+touch cross-section profiles or enable any schedule.

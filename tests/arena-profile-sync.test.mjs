@@ -1418,3 +1418,81 @@ test("native Arena producer reconciles index and source versions, preserving the
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
   } finally {server.closeAllConnections();server.close();db.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test("native Arena offline repair retains parser history and recovers a failed publication marker", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const directory=await mkdtemp(join(tmpdir(),"native-arena-parser-repair-")),file=join(directory,"arena.db");
+  const averagePath=join(directory,"arena-averages.db");
+  const db=new DatabaseSync(file);
+  const {decodeStorageJson}=await import("../lib/storage-json.ts");
+  const sources=JSON.parse(await readFile("tests/fixtures/arena-compare-profiles.json","utf8"));
+  const fetchedAt=Date.now()-1000;
+  const seed=(aid,parser,source=sources[0])=>{
+    const converted={...source,aid};
+    const parsed=parseArenaProfileStats(converted).arenaProfile;
+    parsed.parserVersion=parser;
+    upsertArenaSqlite(db,parsed,fetchedAt);
+    return converted;
+  };
+  const result=async()=>JSON.parse((await execFileAsync(binary,["repair-arena-parser-history",file],{
+    timeout:8000,env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:"true",
+      AVERAGE_PUBLICATIONS_ENABLED:"true",AVERAGE_PUBLICATION_SQLITE_PATH:averagePath},
+  })).stdout);
+  const get=key=>db.prepare("SELECT value FROM arena_profile_sync_meta WHERE key=?").get(key)?.value;
+  const capture=(aid,mode="overall")=>db.prepare("SELECT * FROM arena_mode_stats WHERE aid=? AND arena_mode=?").get(aid,mode);
+  try {
+    db.exec("CREATE TABLE mode_players(aid INTEGER,mode TEXT,profile_updated_at INTEGER,fetched_at INTEGER,stats_json TEXT,achievements TEXT); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE arena_player_index(aid INTEGER,mode TEXT)");
+    initializeArenaSchema(db);
+    const a=seed(951,2), b=seed(952,3), c=seed(953,4,sources[1]);
+    seed(954,3); seed(955,4); seed(956,4);
+    db.exec("UPDATE arena_mode_stats SET raw_json='{bad' WHERE aid=954 AND arena_mode='overall'");
+    db.exec("UPDATE arena_mode_stats SET parser_version=3 WHERE aid=955 AND arena_mode='lastHero'");
+    db.exec("INSERT INTO excluded_players VALUES(956)");
+    const legacy=db.prepare("SELECT * FROM arena_mode_stats_history WHERE parser_version<5 ORDER BY aid,arena_mode").all();
+    const fail=await result();
+    assert.equal(fail.stopped,true);
+    assert.equal(fail.migrations.v2.status,"interrupted");
+    assert.equal(fail.migrations.v2.migrated,1);
+    assert.equal(get("offline_v2_to_v4_publication_pending"),"1");
+    assert.equal(get("offline_v2_to_v4_complete"),undefined);
+    assert.equal(capture(951).parser_version,5);
+    assert.equal(capture(952).parser_version,3);
+
+    const average=new DatabaseSync(averagePath);
+    average.exec("CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER)");
+    try {
+      const complete=await result();
+      assert.equal(complete.stopped,false);
+      assert.deepEqual(complete.migrations.v2,{status:"complete",candidates:0,migrated:0,invalid:0,mixed:0,stale:0,network:0});
+      assert.equal(complete.migrations.v3.migrated,1);
+      assert.equal(complete.migrations.v3.invalid,1);
+      assert.equal(complete.migrations.v4.migrated,1);
+      assert.equal(complete.migrations.v4.mixed,1);
+      assert.equal(get("offline_v2_to_v4_publication_pending"),undefined);
+      assert.equal(get("offline_v2_to_v4_complete"),"1");
+      assert.equal(get("offline_v3_to_v4_complete"),"1");
+      assert.equal(get("offline_v4_to_v5_complete"),"1");
+      assert.ok(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at>0);
+      for(const source of [a,b,c]){
+        const row=capture(source.aid);
+        const expected=parseArenaProfileStats(source).arenaProfile.overall;
+        assert.equal(row.parser_version,5);
+        assert.equal(row.fetched_at,fetchedAt);
+        assert.equal(row.upstream_version,source.updated);
+        assert.equal(row.games_count,expected.counters.matches);
+        assert.equal(row.win_rate,expected.metrics.win_rate);
+        assert.deepEqual(decodeStorageJson(row.raw_json).sourceCounters,source.stat.arenaOverAllCounters.UnrankedOverall);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid=? AND parser_version=5").get(source.aid).n,6);
+      }
+      assert.equal(capture(954).parser_version,3);
+      assert.equal(capture(955).parser_version,4);
+      assert.equal(capture(956).parser_version,4);
+      assert.deepEqual(db.prepare("SELECT aid,schema_version,status FROM arena_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row)),
+        [[954,5,"pending"],[955,5,"pending"]]);
+      assert.deepEqual(db.prepare("SELECT * FROM arena_mode_stats_history WHERE parser_version<5 ORDER BY aid,arena_mode").all(),legacy);
+      const repeated=await result();
+      assert.ok(Object.values(repeated.migrations).every(x=>x.status==="already_complete" && x.migrated===0));
+    }finally{average.close();}
+  } finally {db.close();await rm(directory,{recursive:true,force:true});}
+});
