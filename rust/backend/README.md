@@ -763,3 +763,11 @@ repairs legacy Regular risk columns from their exact saved profile version.
 The progression file stays read-only; invalid, excluded, superseded or
 mismatched rows are not backfilled. Each bounded batch commits separately,
 with no upstream fetch or Node/TypeScript fallback.
+
+`materialize-achievement-baselines-due PLAYERS_SQLITE PROGRESSION_SQLITE
+RUST_WORKER` performs one native pass: backfill available Regular risk
+counters, restore a missing Regular owner index if its display is still
+fresh, and rebuild due or invalid Regular/PvE display generations. It
+preserves the six-hour interval, continues independent modes after a failure,
+and reports a nonzero exit if any requested step failed. No schedule is
+installed or activated.

@@ -134,7 +134,7 @@ pub(super) fn stage(tx: &Transaction<'_>, now: i64) -> Result<Value, Failure> {
     )?;
     Ok(json!({"mode":"regular","generatedAt":now,"total":total,"owners":owners}))
 }
-fn publish(path: &Path) -> Result<Value, Failure> {
+pub(super) fn publish(path: &Path) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("Regular risk owners require an existing players SQLite database".into());
     }
