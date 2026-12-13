@@ -595,3 +595,5 @@ moderation counts; periods over 7 days omit detailed event comparisons. It
 does not initialize or write databases and cannot change reviews or bans.
 
 `tarkov-backend list-admin-accounts QUERY [GENERATED_AT]` reads a bounded page of private analytics accounts from the configured SQLite database for offline parity verification. This command never creates or updates the analytics database; its output is not public.
+
+POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.

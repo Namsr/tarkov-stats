@@ -1,6 +1,9 @@
 //! Transactional edits to public support-page metadata. This code does not
 //! charge cards, transfer money, or contact any payment processor.
-use super::{DEFAULT, config_from};
+use super::{
+    DEFAULT, config_from,
+    normalize::{Qr, WEBP},
+};
 use crate::{config, now_ms};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -121,7 +124,13 @@ fn seed(tx: &Connection, defaults: &Value, at: i64) -> Result<()> {
     }
     mark(tx, "payment_seeded", "1", at)
 }
-fn change(tx: &Connection, body: &Value, defaults: &Value, at: i64) -> Result<()> {
+fn change(
+    tx: &Connection,
+    body: &Value,
+    defaults: &Value,
+    at: i64,
+    image: Option<&Qr>,
+) -> Result<()> {
     let count = |table: &str, max: i64, error: &str| -> Result<()> {
         if tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
             r.get::<_, i64>(0)
@@ -197,7 +206,7 @@ fn change(tx: &Connection, body: &Value, defaults: &Value, at: i64) -> Result<()
             1
         }
         Some(action @ ("create_crypto" | "update_crypto")) => {
-            if body.get("qr").is_some() {
+            if body.get("qr").is_some() && image.is_none() {
                 return Err(invalid("invalid_qr"));
             }
             let asset = text(body, "asset", "asset", 16)?;
@@ -208,8 +217,9 @@ fn change(tx: &Connection, body: &Value, defaults: &Value, at: i64) -> Result<()
                     return Err(invalid(BAD));
                 };
                 count("support_crypto_methods", 16, "too many crypto methods")?;
-                tx.execute("INSERT INTO support_crypto_methods(asset,network,address,sort_order,updated_at)
-                    SELECT ?1,?2,?3,COALESCE(MAX(sort_order),0)+1,?4 FROM support_crypto_methods",params![asset,network,address,at])?
+                tx.execute("INSERT INTO support_crypto_methods(asset,network,address,sort_order,updated_at,qr_mime,qr_data,qr_revision)
+                    SELECT ?1,?2,?3,COALESCE(MAX(sort_order),0)+1,?4,?5,?6,?7 FROM support_crypto_methods",
+                    params![asset,network,address,at,image.map(|_|WEBP),image.map(|qr|qr.bytes.as_slice()),image.map(|qr|qr.revision.as_str())])?
             } else {
                 let aid = id(body)?;
                 let clear = body
@@ -217,6 +227,18 @@ fn change(tx: &Connection, body: &Value, defaults: &Value, at: i64) -> Result<()
                     .map(|v| v.as_bool().ok_or_else(|| invalid(BAD)))
                     .transpose()?
                     .unwrap_or(false);
+                if clear && image.is_some() {
+                    return Err(invalid(BAD));
+                }
+                if let Some(qr) = image {
+                    let n=tx.execute("UPDATE support_crypto_methods SET asset=COALESCE(?2,asset),network=COALESCE(?3,network),
+                        address=COALESCE(?4,address),updated_at=?5,qr_mime=?6,qr_data=?7,qr_revision=?8 WHERE id=?1",
+                      params![aid,asset,network,address,at,WEBP,qr.bytes,qr.revision])?;
+                    if n == 0 {
+                        return Err(invalid("crypto method not found"));
+                    }
+                    return Ok(());
+                }
                 let sql = if clear {
                     "UPDATE support_crypto_methods SET asset=COALESCE(?2,asset),network=COALESCE(?3,network),
                     address=COALESCE(?4,address),qr_src=NULL,qr_mime=NULL,qr_data=NULL,qr_revision=NULL,
@@ -249,7 +271,7 @@ fn change(tx: &Connection, body: &Value, defaults: &Value, at: i64) -> Result<()
     }
     Ok(())
 }
-pub(crate) fn apply(path: &Path, body: &Value) -> Result<Value> {
+pub(super) fn apply(path: &Path, body: &Value, image: Option<&Qr>) -> Result<Value> {
     let defaults = serde_json::from_str(DEFAULT).map_err(|_| Failure::Store)?;
     let mut db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_millis(250))?;
@@ -257,11 +279,12 @@ pub(crate) fn apply(path: &Path, body: &Value) -> Result<Value> {
     tx.execute_batch(SCHEMA)?;
     let at = now_ms();
     seed(&tx, &defaults, at)?;
-    change(&tx, body, &defaults, at)?;
+    change(&tx, body, &defaults, at, image)?;
     let result = config_from(&tx, &defaults, false)?.ok_or(Failure::Store)?;
     tx.commit()?;
     Ok(result)
 }
+#[cfg(debug_assertions)]
 pub(crate) fn run_fixture() -> i32 {
     use std::io::{self, Read};
     let Some(path) = std::env::args_os().nth(2) else {
@@ -282,7 +305,7 @@ pub(crate) fn run_fixture() -> i32 {
         eprintln!("{BAD}");
         return 2;
     };
-    match apply(path, &body) {
+    match apply(path, &body, None) {
         Ok(value) => {
             println!("{value}");
             0
