@@ -1,11 +1,15 @@
-//! An explicit full Arena refresh; all 10 scopes and the common cursor commit together.
+//! Arena refresh; all ten scopes and the common cursor commit together.
 use super::{
     ARENA_PVE_SCAN_CUTOFF_MS,
     candidate::{self, Config, Primary},
-    full_writer::{self, Failure, Header, Metadata, SourceCursor},
+    full_writer::{self, Failure, Header, Metadata, Record, SourceCursor},
+    profile_journal,
     rank::score::Formula,
     source::arena_source,
-    standard_publish::{calibrate_rows, formula_json, now, number, same_file},
+    standard_publish::{
+        FORMULA_VERSION, calibrate_rows, formula_json, full_reason, now, number, parse_formula,
+        same_file,
+    },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
@@ -45,6 +49,7 @@ fn publish(
     players: &Path,
     publication: &Path,
     settings: ArenaSettings<'_>,
+    refresh: bool,
 ) -> Result<Value, Failure> {
     if !players.is_file() || !publication.is_file() || same_file(players, publication)? {
         return Err(
@@ -61,6 +66,9 @@ fn publish(
     let mut source = arena_source::open(players)?;
     let tx = source.transaction()?;
     let digest = exclusions(&tx)?;
+    let revision = refresh
+        .then(|| profile_journal::checked_arena_revision(&tx))
+        .transpose()?;
     let cursor = source_cursor(&tx)?;
     let before = arena_source::tabs(&tx, "before-pve", ARENA_PVE_SCAN_CUTOFF_MS)?;
     let after = arena_source::tabs(&tx, "after-pve", ARENA_PVE_SCAN_CUTOFF_MS)?;
@@ -79,6 +87,22 @@ fn publish(
     if previous.is_some_and(|previous| cursor.is_none_or(|current| current < previous)) {
         return Err("Arena source journal is missing or precedes the published cursor".into());
     }
+    let window = previous.zip(cursor);
+    let any_change = if refresh {
+        window
+            .map(|(after, until)| {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM players_db.leaderboard_profile_changes
+            WHERE mode='arena' AND change_id>?1 AND change_id<=?2)",
+                    rusqlite::params![after, until],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .transpose()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let initialized=out.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leaderboard_current')",
         [],|row|row.get::<_,bool>(0))?;
     let mut results = Vec::new();
@@ -102,10 +126,6 @@ fn publish(
                 (None, "before-pve") => format!("arena:{mode}"),
                 (None, _) => format!("arena:{mode}:after-pve"),
             };
-            let weights = calibrate_rows(settings.activity_cutoff, |visit| {
-                arena_source::each(&tx, mode, period, ARENA_PVE_SCAN_CUTOFF_MS, None, visit)
-            })?;
-            let formula = weights.as_ref().and_then(|values| Formula::new(values));
             let config = Config {
                 primary_metric: primary,
                 minimum_sample: min as f64,
@@ -117,6 +137,44 @@ fn publish(
             } else {
                 None
             };
+            let mut params = json!({"scope":scope,"mode":"arena","arenaMode":mode,
+                "arenaPeriod":period,"arenaScanCutoffMs":ARENA_PVE_SCAN_CUTOFF_MS,"cycleId":null,"primaryMetric":metric,
+                "minimumSample":min,"activityCutoffMs":settings.activity_cutoff,"arpSeasonId":season,
+                "arpSourceConfirmed":confirmed,"metricVersion":candidate::METRIC_VERSION,"exclusionFingerprint":digest,
+                "backend":"rust","nativeScoreVersion":1});
+            if let Some(rev) = revision {
+                params["nativeJournalRevision"] = json!(rev);
+            }
+            let prior = if refresh {
+                expected_current.map(|token|
+                    out.query_row("SELECT formula_version,params_json FROM leaderboard_generations WHERE scope=?1 AND generation=?2",
+                        rusqlite::params![scope,token.generation()],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?))))
+                    .transpose()?.map(|(version,value)|(version,serde_json::from_str::<Value>(&value).unwrap_or(Value::Null)))
+            } else {
+                None
+            };
+            let mut full = full_reason(refresh, prior.as_ref(), window.is_some(), &params)?;
+            let previous_formula = prior
+                .as_ref()
+                .map_or(Value::Null, |(_, v)| v["formula"].clone());
+            let mut value = if full.is_none() {
+                previous_formula
+            } else {
+                Value::Null
+            };
+            let mut formula = parse_formula(&value);
+            if full.is_some() || formula.is_none() && any_change {
+                let weights = calibrate_rows(settings.activity_cutoff, |visit| {
+                    arena_source::each(&tx, mode, period, ARENA_PVE_SCAN_CUTOFF_MS, None, visit)
+                })?;
+                if full.is_none() && weights.is_some() {
+                    full = Some("reference_available");
+                }
+                formula = weights.as_ref().and_then(|values| Formula::new(values));
+                value = formula_json(weights);
+            }
+            let formula_present = !value.is_null();
+            params["formula"] = value;
             let source_cursor = (results.len() == 2 * arena_source::MODES.len() - 1)
                 .then_some(cursor)
                 .flatten()
@@ -131,32 +189,62 @@ fn publish(
                 started_at: at,
                 generated_at: now()?,
                 metadata: Metadata {
-                    formula_version: 3,
-                    params: json!({"scope":scope,"mode":"arena","arenaMode":mode,
-                    "arenaPeriod":period,"arenaScanCutoffMs":ARENA_PVE_SCAN_CUTOFF_MS,"cycleId":null,"primaryMetric":metric,
-                    "minimumSample":min,"activityCutoffMs":settings.activity_cutoff,"arpSeasonId":season,
-                    "arpSourceConfirmed":confirmed,"metricVersion":candidate::METRIC_VERSION,"exclusionFingerprint":digest,
-                    "backend":"rust","nativeScoreVersion":1,"formula":formula_json(weights)}),
+                    formula_version: FORMULA_VERSION,
+                    params,
                     meta: json!({"arenaTabs":tabs}),
                 },
             };
-            let mut result = full_writer::stage(&out, header, true, |emit| {
-                arena_source::each(&tx, mode, period, ARENA_PVE_SCAN_CUTOFF_MS, None, |row| {
-                    emit(
-                        candidate::candidate(row, &config, formula.as_ref(), weights.is_some())
-                            .ok_or("Arena leaderboard candidate is invalid")?,
+            let mut result = if full.is_some() {
+                full_writer::stage(&out, header, true, |emit| {
+                    arena_source::each(&tx, mode, period, ARENA_PVE_SCAN_CUTOFF_MS, None, |row| {
+                        emit(
+                            candidate::candidate(row, &config, formula.as_ref(), formula_present)
+                                .ok_or("Arena leaderboard candidate is invalid")?,
+                        )
+                    })
+                })
+            } else {
+                full_writer::incremental::stage(&out, header, true, |emit| {
+                    arena_source::changed(
+                        &tx,
+                        mode,
+                        period,
+                        ARENA_PVE_SCAN_CUTOFF_MS,
+                        window.ok_or("Arena journal window missing")?,
+                        |aid, row| match row {
+                            Some(row) => match candidate::candidate(
+                                row,
+                                &config,
+                                formula.as_ref(),
+                                formula_present,
+                            ) {
+                                Some(Record::Candidate { member, orders }) => {
+                                    emit(aid, Some(member), orders)
+                                }
+                                _ => Err("invalid Arena leaderboard delta".into()),
+                            },
+                            None => emit(aid, None, Vec::new()),
+                        },
                     )
                 })
-            })?;
+            }?;
+            if refresh {
+                result["kind"] = json!(if full.is_some() {
+                    "full"
+                } else {
+                    "incremental"
+                });
+                result["fullReason"] = json!(full);
+            }
             result["scope"] = json!(scope);
             results.push(result);
         }
     }
     let duration = (now()? - started_at).max(0);
     out.commit()?;
-    Ok(json!({"durationMs":duration,"kind":"full","scopes":results}))
+    Ok(json!({"durationMs":duration,"kind":if refresh{"refresh"}else{"full"},"scopes":results}))
 }
-pub(crate) fn run() -> i32 {
+pub(crate) fn run(refresh: bool) -> i32 {
     let mut args = std::env::args_os().skip(2);
     let source = args.next();
     let target = args.next();
@@ -204,7 +292,7 @@ pub(crate) fn run() -> i32 {
         season: &season,
         season_confirmed: season == "initial" || confirmed,
     };
-    match publish(Path::new(&source), Path::new(&target), settings) {
+    match publish(Path::new(&source), Path::new(&target), settings, refresh) {
         Ok(v) => {
             println!("{v}");
             0
