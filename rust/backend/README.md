@@ -445,3 +445,9 @@ labels/images and weapon mastery thresholds to the native portrait.
 It reads only the explicitly selected local files, preserves the 30-player
 display floor and refuses untrusted image hosts. It makes no network
 request and does not overwrite the reference cache.
+
+**sync-weapon-mastery REFERENCES [--force|--from-stdin]** validates and
+atomically replaces the versioned mastery reference from the official
+handbook, or from a supplied local JSON fixture. It keeps the last known
+good cache on upstream failure and skips the network while the cache is
+fresh. It does not enable scheduling or a production route.

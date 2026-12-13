@@ -1,16 +1,12 @@
 use crate::{
-    config, progression, reference, seasonal_portrait, seasonal_reader, tarkov_profile_parser,
+    config,
+    mastery_reference::{self, Mastery},
+    progression, reference, seasonal_portrait, seasonal_reader,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    env,
-    error::Error,
-    fs::File,
-    io::Read,
-    path::Path,
-    time::Duration,
+    collections::HashMap, env, error::Error, fs::File, io::Read, path::Path, time::Duration,
 };
 
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -26,44 +22,6 @@ fn bounded(path: &Path) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
-}
-#[derive(Debug)]
-pub(crate) struct Mastery {
-    id: String,
-    level2: f64,
-    level3: f64,
-}
-fn mastery(root: &Value) -> Option<Vec<Mastery>> {
-    if root["version"] != 1 || root["savedAt"].as_f64().is_none_or(|n| !n.is_finite()) {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let rows = root["entries"].as_array().filter(|v| !v.is_empty())?;
-    rows.iter()
-        .map(|row| {
-            let id = config::trim(row["id"].as_str()?);
-            let valid_weapon = row["weapons"]
-                .as_array()?
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| !config::trim(s).is_empty()));
-            if id.is_empty() || !valid_weapon || !seen.insert(id) {
-                return None;
-            }
-            let level2 = tarkov_profile_parser::number(row.get("level2")?)?;
-            let level3 = tarkov_profile_parser::number(row.get("level3")?)?;
-            (level2 >= 0.0 && level3 >= level2).then(|| Mastery {
-                id: id.to_owned(),
-                level2,
-                level3,
-            })
-        })
-        .collect()
-}
-pub(crate) fn mastery_file(dir: &Path) -> Vec<Mastery> {
-    bounded(&dir.join("weapon-mastery.json"))
-        .as_ref()
-        .and_then(mastery)
-        .unwrap_or_default()
 }
 fn metadata_file(dir: &Path) -> Value {
     bounded(&dir.join("achievements-seasonal.json"))
@@ -177,7 +135,7 @@ fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     let baseline = progression::read_achievement_baseline_from(&db, cycle, crate::now_ms())
         .unwrap_or(Value::Null);
     let metadata = metadata_file(references);
-    let master = mastery_file(references);
+    let master = mastery_reference::local(references);
     let mut result = seasonal_portrait::project(&profile);
     enrich(&mut result["viewModel"], &baseline, &metadata, &master);
     Ok(result)

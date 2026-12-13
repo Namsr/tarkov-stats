@@ -14,6 +14,7 @@ mod compute;
 mod config;
 mod home_coverage;
 mod http;
+mod mastery_reference;
 mod operator_profile_sync;
 mod persistent;
 mod progression;
@@ -77,6 +78,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-weapon-mastery")) {
+        std::process::exit(mastery_reference::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
         std::process::exit(seasonal_enrichment::run());
     }
