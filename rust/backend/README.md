@@ -309,3 +309,10 @@ Arena queue without the old internal HTTP backend. It retains mode/schema
 version checks, current six-row filtering, exclusive lease, bounded
 concurrency, global request pacing, retry/deadline and completion cap.
 This command does not create/poll the Arena feed or switch the schedule.
+
+**reconcile-arena-profile-feed PLAYERS [--from-stdin|--index-only]** fills
+the existing Arena queue from the public conditional feed and untouched local
+index. It keeps old-parser and already-complete rows distinct, preserves HTTP
+validators during a source outage while still admitting eligible indexed
+accounts, and commits accepted feed metadata and queue changes together.
+This does not download the index, drain the queue or enable scheduling.

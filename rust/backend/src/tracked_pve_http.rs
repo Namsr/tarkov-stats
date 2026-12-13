@@ -94,6 +94,13 @@ impl Source {
         }
         tracked_profile_sync::url(mode, aid)
     }
+    pub(crate) fn arena_feed_url(&self) -> String {
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &self.test_origin {
+            return format!("{origin}/arena/updated.json");
+        }
+        crate::arena_feed::URL.to_owned()
+    }
     pub(crate) fn arena_url(&self, aid: i64) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {

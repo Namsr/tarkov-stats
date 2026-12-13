@@ -184,21 +184,23 @@ impl Plan {
         Ok(())
     }
 }
-struct Entries<'a, 'b>(&'a Scan<'b>);
-impl<'de> Visitor<'de> for Entries<'_, '_> {
-    type Value = Plan;
+struct Entries<F>(F);
+impl<'de, F: FnMut(String, &RawValue) -> Result<(), &'static str>> Visitor<'de> for Entries<F> {
+    type Value = ();
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("a PvE profile feed object")
+        out.write_str("a public profile feed object")
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Plan, A::Error> {
-        let mut plan = Plan::default();
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some((key, raw)) = map.next_entry::<String, Box<RawValue>>()? {
-            plan.observe(self.0, key, &raw).map_err(de::Error::custom)?;
+            (self.0)(key, &raw).map_err(de::Error::custom)?;
         }
-        Ok(plan)
+        Ok(())
     }
 }
-fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
+pub(crate) fn feed_entries(
+    input: &mut dyn Read,
+    visit: impl FnMut(String, &RawValue) -> Result<(), &'static str>,
+) -> serde_json::Result<()> {
     let mut input = BufReader::new(input);
     {
         use std::io::BufRead;
@@ -212,8 +214,12 @@ fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
     }
     let mut parser = serde_json::Deserializer::from_reader(input);
     use serde::de::Deserializer;
-    let plan = parser.deserialize_map(Entries(scan))?;
-    parser.end()?;
+    parser.deserialize_map(Entries(visit))?;
+    parser.end()
+}
+fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
+    let mut plan = Plan::default();
+    feed_entries(input, |key, raw| plan.observe(scan, key, raw))?;
     Ok(plan)
 }
 pub(crate) fn connect_mode(
@@ -377,13 +383,18 @@ fn open_spool() -> AnyResult<(Spool, File)> {
     Ok((Spool(path), file))
 }
 #[derive(Default)]
-struct Validators {
-    etag: Option<String>,
-    last_modified: Option<String>,
+pub(crate) struct Validators {
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
 }
-struct Feed {
-    validators: Validators,
+pub(crate) struct Feed {
+    pub(crate) validators: Validators,
     body: Option<(File, Spool)>,
+}
+impl Feed {
+    pub(crate) fn read(&mut self) -> Option<&mut File> {
+        self.body.as_mut().map(|(file, _)| file)
+    }
 }
 fn check_limit(size: u64) -> AnyResult<()> {
     if size > LIMIT {
@@ -391,7 +402,7 @@ fn check_limit(size: u64) -> AnyResult<()> {
     }
     Ok(())
 }
-fn spool_input(input: &mut dyn Read) -> AnyResult<Feed> {
+pub(crate) fn spool_input(input: &mut dyn Read) -> AnyResult<Feed> {
     let (path, mut raw) = open_spool()?;
     let mut out = BufWriter::with_capacity(65_536, &mut raw);
     check_limit(std::io::copy(&mut input.take(LIMIT + 1), &mut out)?)?;
@@ -403,7 +414,7 @@ fn spool_input(input: &mut dyn Read) -> AnyResult<Feed> {
         body: Some((raw, path)),
     })
 }
-async fn download(
+pub(crate) async fn download(
     client: &reqwest::Client,
     endpoint: &str,
     caller: &Validators,

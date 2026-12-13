@@ -17,19 +17,19 @@ use tokio::{
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 const DAY: i64 = 86_400_000;
 
-struct Settings {
+pub(crate) struct Settings {
     path: PathBuf,
     spacing: Duration,
     concurrency: usize,
-    attempts: usize,
-    timeout: Duration,
-    budget: Duration,
+    pub(crate) attempts: usize,
+    pub(crate) timeout: Duration,
+    pub(crate) budget: Duration,
     lease_ms: i64,
     busy_timeout: Duration,
     max_completed: usize,
 }
 impl Settings {
-    fn load(path: PathBuf) -> AnyResult<Self> {
+    pub(crate) fn load(path: PathBuf) -> AnyResult<Self> {
         let run_ms = numeric(
             "ARENA_PROFILE_SYNC_MAX_RUN_MS",
             1_500_000u64,
@@ -95,13 +95,13 @@ struct Work {
     aid: i64,
     version: i64,
 }
-struct Lease {
-    db: Connection,
-    owner: String,
-    age: i64,
+pub(crate) struct Lease {
+    pub(crate) db: Connection,
+    pub(crate) owner: String,
+    pub(crate) age: i64,
 }
 impl Lease {
-    fn take(config: &Settings) -> AnyResult<Self> {
+    pub(crate) fn take(config: &Settings) -> AnyResult<Self> {
         let db = Connection::open_with_flags(
             &config.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -141,7 +141,7 @@ CREATE INDEX IF NOT EXISTS idx_arena_profile_sync_queue_fresh ON arena_profile_s
 CREATE INDEX IF NOT EXISTS idx_arena_profile_sync_queue_debt ON arena_profile_sync_queue(updated_at,aid) WHERE status IN ('pending','error');")?;
         Ok(lease)
     }
-    fn heartbeat(&self) -> AnyResult<()> {
+    pub(crate) fn heartbeat(&self) -> AnyResult<()> {
         let now = now_ms();
         if self.db.execute(
             "UPDATE arena_profile_sync_lease SET heartbeat_at=?1 WHERE id=1 AND owner=?2
