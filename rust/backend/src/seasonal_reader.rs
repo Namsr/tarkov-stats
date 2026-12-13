@@ -178,7 +178,7 @@ pub(crate) fn read(db: &Connection, cycle: &str, aid: i64) -> Result<Option<Valu
     }
     Ok(Some(profile))
 }
-fn job(path: &Path, cycle: &str, aid: i64) -> Result<Value> {
+pub(crate) fn job(path: &Path, cycle: &str, aid: i64) -> Result<Value> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

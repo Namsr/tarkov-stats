@@ -475,3 +475,55 @@ test("native stored Seasonal reader matches legacy and current portrait projecti
     assert.equal(existsSync(unavailable),false);
   }finally{db.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test("Rust renders the stored Seasonal portrait and comparison metrics exactly like the view layer",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join,resolve}=await import("node:path");
+  const {pathToFileURL}=await import("node:url");
+  const {registerHooks}=await import("node:module");
+  const handle=registerHooks({resolve(specifier,context,next){
+    if(specifier.startsWith("@/"))return {shortCircuit:true,url:pathToFileURL(resolve(specifier.slice(2)+".ts")).href};
+    return next(specifier,context);
+  }});
+  const {buildSeasonalProfileViewModel}=await import("../lib/player-profile-view.ts");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {DatabaseSync}=await import("node:sqlite");
+  const dir=await mkdtemp(join(tmpdir(),"native-render-seasonal-")),file=join(dir,"progression.db");
+  const db=new DatabaseSync(file),store=createSqliteSeasonalStore(db);
+  const payload=await fixture(), cycle=cycleDependencies.loadCycle();
+  const at=payload.profile.updated+1000;
+  const run=(aid=payload.aid)=>JSON.parse(execFileSync(binary,["render-seasonal-profile",file,cycle.cycleId,String(aid)],{
+    timeout:8000,encoding:"utf8",env:{...process.env,PATH:""},
+  }));
+  const oracle=async(aid=payload.aid)=>{
+    const profile=await store.getProfile({mode:"seasonal",cycleId:cycle.cycleId,aid});
+    if(!profile){assert.equal(run(aid),null);return;}
+    assert.deepEqual(run(aid),{comparisonStats:buildSeasonalComparisonStats(profile),viewModel:buildSeasonalProfileViewModel({profile},null)});
+  };
+  try{
+    upsertSqliteSeasonCycle(db,cycle);
+    await oracle();
+    payload.profile.skills.Mastering=[{Id:"m4",Progress:450}];
+    payload.profile.skills.Common.push({Id:"Strength",Progress:0,LastAccess:1_783_490_000,PointsEarnedDuringSession:0},
+      {id:"Alt",progress:5,lastAccess:1_783_490_010,pointsEarnedDuringSession:7},
+      {Id:"Invalid",Progress:"5",LastAccess:null});
+    const checked=cycleDependencies.validatePayload(payload,cycle);
+    assert.equal(checked.ok,true);
+    await store.upsertProfile(checked.profile,at);
+    await oracle();
+    await store.captureSnapshot(checked.profile,at);
+    await oracle();
+    db.prepare("UPDATE progression_snapshots SET deaths=NULL,total_kills=NULL,run_through=NULL,achievements='[]' WHERE aid=?").run(payload.aid);
+    db.prepare("UPDATE player_profiles SET pvp_stats_version=0,pmc_killed_pmc=NULL WHERE aid=?").run(payload.aid);
+    await oracle();
+    db.prepare("UPDATE player_profiles SET profile_updated_at=profile_updated_at+1,pmc_deaths=0,pmc_raids=0 WHERE aid=?").run(payload.aid);
+    await oracle();
+    await oracle(4050);
+  }finally{
+    handle.deregister();db.close();await rm(dir,{recursive:true,force:true});
+  }
+});

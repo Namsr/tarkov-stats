@@ -432,3 +432,9 @@ the upstream or producing data for another cycle. Current and historical
 portrait fields preserve the distinction between unknown and empty, and
 an unmatched older snapshot does not add stale skills or achievement data.
 No public profile endpoint or routing changes in this command.
+
+**render-seasonal-profile PROGRESSION CYCLE AID** assembles the existing
+Seasonal base portrait and comparison metrics from the read-only native
+profile. It preserves current UI labels, nullable versus zero counters, and
+the overview/comparison K/D distinction. No external reference lookups,
+live risk evaluation, HTTP route or frontend changes.
