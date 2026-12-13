@@ -741,3 +741,9 @@ the PvE display baseline from the existing native worker. It keeps the old
 baseline after a worker/transaction failure and refuses unsupported legacy
 input instead of running Node/TypeScript. It does not update the Regular
 risk-owner index or change any background job.
+
+`publish-regular-risk-owners EXISTING_PLAYERS_SQLITE` rebuilds the Regular
+achievement-owner comparison index in one SQLite transaction. Existing
+exclusions, reference total, revision triggers and invalidation semantics are
+preserved. This command does not change player data, the display achievement
+baseline, or the scheduler.

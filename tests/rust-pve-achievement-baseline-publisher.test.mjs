@@ -68,7 +68,7 @@ test("PvE achievement publication failure preserves the previous generation and 
     db.exec("DROP TRIGGER reject_pve;");
     if(process.platform!=="win32"){
       const fake=join(dir,"fake-worker");
-      writeFileSync(fake,"#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{\"mode\":\"regular\",\"total\":1,\"achievements\":[]}}'\n",{mode:0o700});
+      writeFileSync(fake,"#!/bin/sh\nIFS= read -r request || exit 1\nprintf '%s\\n' '{\"id\":1,\"result\":{\"mode\":\"regular\",\"total\":1,\"achievements\":[]}}'\n",{mode:0o700});
       await assert.rejects(cli(file,fake),/another mode/);
       assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),before);
     }
