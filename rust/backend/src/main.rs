@@ -3,6 +3,7 @@ pub mod achievements;
 pub mod arena;
 mod arena_batch;
 mod arena_cohort;
+mod axis_history;
 mod axis_match_photo;
 mod axis_stats;
 mod baseline;
@@ -316,6 +317,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(support_content::router()).merge(portrait);
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
+    let app = app.merge(axis_history::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
