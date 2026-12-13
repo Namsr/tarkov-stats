@@ -265,6 +265,21 @@ fn predict(tx: &Connection, matches: &[Match]) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn rebuild_after_edit(tx: &Connection, revision: i64) -> Result<()> {
+    predict(tx, &all_matches(tx)?)?;
+    let changed = tx.execute(
+        "UPDATE axis_prediction_state SET version=?1,revision=?2 WHERE id=1",
+        params![
+            i64::from(axis_probability::AXIS_PREDICTION_VERSION),
+            revision
+        ],
+    )?;
+    if changed != 1 {
+        return Err("AXIS prediction state unavailable".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(db: &mut Connection, lease: i64, now: i64, pages: &[Page]) -> Result<Value> {
     publish_outcome(db, lease, now, pages, false)
 }

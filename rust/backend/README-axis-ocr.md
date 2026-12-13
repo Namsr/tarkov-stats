@@ -1,0 +1,46 @@
+# AXIS native OCR prototype
+
+The opt-in backend feature `axis-ocr-onnx` builds the same Paddle recognition
+path with a native CPU ONNX Runtime. It does not expose a route, fetch a runtime,
+or change how screenshots are uploaded. An ordinary backend build does not
+load an ONNX shared library or look at model files.
+
+Build with `cargo build --locked --manifest-path rust/backend/Cargo.toml --features axis-ocr-onnx`.
+The explicit operator command is
+`tarkov-backend recognize-axis-ocr <absolute-shared-library-path> <trusted-assets-dir>`.
+Provide the official native CPU library for the host, not a WASM bundle.
+A same-version 1.30.0 CPU release was tested against the existing WebAssembly
+1.30.0 implementation; the installed Debian 1.21 library is not a verified
+substitute. The command consumes a JSON object with width, height and
+base64-encoded RGBA pixels on stdin; the pinned assets are kept in
+`assets/axis-ocr`. The assets and the runtime are never selected by a visitor.
+
+To exercise the parity fixture, set
+`RUST_AXIS_TEST_ONNX_LIBRARY` to an absolute path for the verified library,
+`RUST_BACKEND_BIN` to the feature-enabled binary,
+and run `node --experimental-strip-types --test tests/axis-ocr-onnx-native.test.mjs`.
+Without the explicit library setting the external-engine test is skipped.
+Results compare exact text/values and tolerate small CPU-vs-WASM confidence
+differences. Before cutover run real screenshot replay and verify cold/warm
+resource use, model receipts, encoded-image normalization and the writable
+moderation/receipt paths; the CLI only accepts decoded buffers.
+
+The separate `axis-ocr-vips` feature exposes
+`tarkov-backend normalize-axis-photo <absolute-libvips-8.18.7-path>`. It
+accepts one canonical base64-encoded PNG, JPEG or WebP on stdin and returns
+PNG bytes, dimensions and the SHA-256 revision. Use a matching libvips
+8.18.7 library with the same codecs as the current implementation; version
+equality alone does not establish parity across independently packaged
+codec builds. Tests require `RUST_AXIS_TEST_VIPS_LIBRARY` and compare
+PNG bytes before switching any mixed-ingest workflow. The feature makes
+no library downloads and leaves the default backend untouched.
+
+
+With both features, `tarkov-backend recognize-axis-upload <absolute-libvips>
+<absolute-ONNX-library> <trusted-assets-dir>` accepts the same encoded photo on
+stdin and returns the normalized photo and complete recognition result.
+It does not save the photo or change match statistics. This path was replayed
+with PNG, JPEG and WebP; photo revisions, decoded pixels and recognized text
+and counts matched, while CPU-vs-WASM confidence differences of up to
+0.000207 were seen on one counter. Real screenshot replay remains required
+before wiring writes or routing this as a replacement.
