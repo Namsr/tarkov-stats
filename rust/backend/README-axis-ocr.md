@@ -71,3 +71,10 @@ The existing `AXIS_DISCORD_SECRET`, `AXIS_DISCORD_GUILD_ID` and
 `AXIS_DISCORD_CHANNEL_IDS` settings still define the allowed intake scope.
 Never place the bearer value into repository files or example logs.
 Shared proxy and bot code are not changed by this option.
+
+The separate `RUST_AXIS_MATCH_STATS_API_ENABLED=true` flag mounts
+`POST /api/admin/axis-league/match-stats` on a build with both native OCR
+features. This handler requires a league moderator; OCR evidence is retained
+when requested and does not override the manual match statistics. Replacing
+a photo checks the current photo revision and the roster again in the same
+SQLite transaction that saves the reviewed photo, statistics and audit.

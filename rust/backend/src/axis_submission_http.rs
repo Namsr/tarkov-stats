@@ -34,6 +34,7 @@ use tokio::sync::Semaphore;
 use url::Origin;
 
 mod discord;
+mod moderation;
 
 const BODY_LIMIT: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4 + 1024;
 type Reply = (StatusCode, Value);
@@ -252,7 +253,8 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
 pub(crate) fn router() -> Router {
     let browser = env::var("RUST_AXIS_SUBMISSION_API_ENABLED").as_deref() == Ok("true");
     let discord = env::var("RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED").as_deref() == Ok("true");
-    if !browser && !discord {
+    let moderator = env::var("RUST_AXIS_MATCH_STATS_API_ENABLED").as_deref() == Ok("true");
+    if !browser && !discord && !moderator {
         return Router::new();
     }
     let path = |key, default: &str| {
@@ -295,7 +297,10 @@ pub(crate) fn router() -> Router {
         app = app.merge(browser_routes);
     }
     if discord {
-        app = app.merge(discord::router(state));
+        app = app.merge(discord::router(state.clone()));
+    }
+    if moderator {
+        app = app.merge(moderation::router(state));
     }
     app
 }

@@ -18,7 +18,7 @@ use std::{
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_INPUT: u64 = MAX_BYTES.div_ceil(3) as u64 * 4 + 512 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-type Roster = Vec<(i64, String, String)>;
+pub(crate) type Roster = Vec<(i64, String, String)>;
 type Archived = (Roster, Vec<(String, String)>);
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 struct Kda {
@@ -91,7 +91,7 @@ fn round(raw: &Value) -> Option<Round> {
         b: number(&raw["b"], 0, 9999)?,
     })
 }
-fn roster_from_people(people: &Value) -> Option<Roster> {
+pub(crate) fn roster_from_people(people: &Value) -> Option<Roster> {
     let rows = people.as_array().filter(|r| r.len() == 10)?;
     let mut ids = HashSet::with_capacity(10);
     let mut team_sizes = [0, 0];
@@ -272,6 +272,10 @@ fn archived(tx: &Connection, number: i64) -> Result<Option<Archived>> {
     fingerprint.sort_unstable();
     Ok(Some((fingerprint, ordered)))
 }
+pub(crate) fn roster_unchanged(tx: &Connection, number: i64, wanted: &Roster) -> Result<bool> {
+    Ok(archived(tx, number)?.is_some_and(|(current, _)| current == *wanted))
+}
+
 fn kda_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Kda> {
     Ok(Kda {
         kills: r.get(offset)?,

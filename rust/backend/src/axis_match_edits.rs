@@ -32,11 +32,23 @@ struct Score {
     score: Option<Rounds>,
     expected: Option<Rounds>,
 }
+struct Replacement {
+    width: i64,
+    height: i64,
+    revision: String,
+    bytes: Vec<u8>,
+    roster: crate::axis_submission_write::Roster,
+    recognized: Value,
+    unmatched: Value,
+    missing: Value,
+    names: Value,
+}
 pub(crate) struct Edit {
     number: i64,
     players: Vec<Player>,
     rounds: Option<Score>,
-    delete_photo: Option<Option<String>>,
+    expected_photo: Option<Option<String>>,
+    replacement: Option<Replacement>,
 }
 pub(crate) struct Actor {
     pub(crate) sub: String,
@@ -86,6 +98,13 @@ fn hash(raw: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 pub(crate) fn parse(input: &Value) -> Option<Edit> {
+    parse_inner(input, false)
+}
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn valid_review_request(input: &Value) -> bool {
+    parse_inner(input, true).is_some()
+}
+fn parse_inner(input: &Value, upload: bool) -> Option<Edit> {
     let number = counted(input.get("matchNumber")?, 9_007_199_254_740_991, 1)?;
     let raw = input.get("players")?.as_array()?;
     if raw.len() > 1600 {
@@ -115,22 +134,28 @@ pub(crate) fn parse(input: &Value) -> Option<Edit> {
     } else {
         None
     };
-    let delete_photo = if let Some(row) = input.get("photo") {
-        if !row.get("data")?.is_null() {
+    let expected_photo = if let Some(row) = input.get("photo") {
+        let data = row.get("data")?;
+        if if upload {
+            !data.as_str().is_some_and(|s| !s.is_empty())
+        } else {
+            !data.is_null()
+        } {
             return None;
         }
         Some(nullable(row.get("expected")?, hash)?)
     } else {
         None
     };
-    if players.is_empty() && rounds.is_none() && delete_photo.is_none() {
+    if players.is_empty() && rounds.is_none() && expected_photo.is_none() {
         return None;
     }
     Some(Edit {
         number,
         players,
         rounds,
-        delete_photo,
+        expected_photo,
+        replacement: None,
     })
 }
 fn match_payload(
@@ -221,7 +246,12 @@ fn apply(
         return Ok(Edited::Invalid);
     }
     let number = edit.number;
-    if let Some(expected) = &edit.delete_photo {
+    if let Some(photo) = &edit.replacement
+        && !crate::axis_submission_write::roster_unchanged(&tx, number, &photo.roster)?
+    {
+        return Ok(Edited::Conflict);
+    }
+    if let Some(expected) = &edit.expected_photo {
         let actual: Option<String> = tx
             .query_row(
                 "SELECT revision FROM axis_match_photos WHERE match_number=?1",
@@ -259,7 +289,13 @@ fn apply(
     }
     let stats_changed = edit.players.iter().any(|p| p.kda != p.expected)
         || edit.rounds.as_ref().is_some_and(|r| r.score != r.expected);
-    let photo_changed = edit.delete_photo.as_ref().is_some_and(Option::is_some);
+    let photo_changed = match (&edit.expected_photo, &edit.replacement) {
+        (Some(expected), Some(replacement)) => {
+            expected.as_deref() != Some(replacement.revision.as_str())
+        }
+        (Some(expected), None) => expected.is_some(),
+        (None, _) => false,
+    };
     let old_revision = if stats_changed {
         Some(revision(&tx)?)
     } else {
@@ -292,18 +328,23 @@ fn apply(
             )?;
         }
     }
-    if edit.delete_photo.is_some() {
+    let replacement_meta = if let Some(replacement) = &edit.replacement {
+        Some(save_photo(&tx, number, replacement, who, now)?)
+    } else if edit.expected_photo.is_some() {
         tx.execute(
             "DELETE FROM axis_match_photos WHERE match_number=?1",
             [number],
         )?;
-    }
+        Some(Value::Null)
+    } else {
+        None
+    };
     let mut result = json!({"ok":true,"matchNumber":number,"players":edit.players});
     if let Some(round) = edit.rounds {
         result["rounds"] = json!(round.score);
     }
-    if edit.delete_photo.is_some() {
-        result["photo"] = Value::Null;
+    if let Some(photo) = replacement_meta {
+        result["photo"] = photo;
     }
     if stats_changed || photo_changed {
         let name = who.name.as_deref().map(trim);
@@ -377,4 +418,71 @@ pub(crate) fn run(args: &[String]) -> Result<Value, Box<dyn std::error::Error>> 
             Edited::Unavailable => json!({"error":"stats_unavailable"}),
         },
     )
+}
+
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn with_reviewed_photo(
+    raw: &Value,
+    photo: crate::axis_ocr_photo::Photo,
+    roster: &Value,
+    result: &Value,
+) -> Option<Edit> {
+    let mut edit = parse_inner(raw, true)?;
+    let checked = crate::axis_review_names::upload_evidence(result, roster).ok()?;
+    let evidence = checked.get("evidence")?;
+    edit.replacement = Some(Replacement {
+        width: i64::try_from(photo.width).ok()?,
+        height: i64::try_from(photo.height).ok()?,
+        revision: photo.revision,
+        bytes: photo.bytes,
+        roster: crate::axis_submission_write::roster_from_people(roster)?,
+        recognized: evidence.get("recognizedNames")?.clone(),
+        unmatched: evidence.get("unmatchedNames")?.clone(),
+        missing: evidence.get("missingDiscordIds")?.clone(),
+        names: evidence.get("nameRows")?.clone(),
+    });
+    Some(edit)
+}
+fn save_photo(
+    tx: &Connection,
+    number: i64,
+    replacement: &Replacement,
+    actor: &Actor,
+    now: i64,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let rev = &replacement.revision;
+    tx.execute(
+        "INSERT OR IGNORE INTO axis_match_submissions(match_number,photo_revision,width,height,data,
+         recognized_names,unmatched_names,missing_discord_ids,conflicts,round_conflict,google_sub,uploaded_at)
+         SELECT match_number,revision,width,height,data,'[]','[]','[]','[]',NULL,'legacy',0 FROM axis_match_photos
+         WHERE match_number=?1 AND revision<>?2",
+         params![number,rev],
+    )?;
+    tx.execute(
+        "INSERT INTO axis_match_photos(match_number,revision,width,height,data) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(match_number) DO UPDATE SET revision=excluded.revision,width=excluded.width,height=excluded.height,data=excluded.data",
+        params![number,rev,replacement.width,replacement.height,replacement.bytes],
+    )?;
+    let inserted=tx.execute(
+        "INSERT OR IGNORE INTO axis_match_submissions(match_number,photo_revision,width,height,data,
+         recognized_names,unmatched_names,missing_discord_ids,conflicts,round_conflict,google_sub,uploaded_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'[]',NULL,?9,?10)",
+        params![number,rev,replacement.width,replacement.height,replacement.bytes,replacement.recognized.to_string(),
+            replacement.unmatched.to_string(),replacement.missing.to_string(),actor.sub,now],
+    )?;
+    let mut names = replacement.names.clone();
+    if inserted == 0
+        && let Some(entries) = names.as_array_mut()
+    {
+        for entry in entries {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("matchedDiscordId");
+            }
+        }
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO axis_match_submission_name_rows(match_number,photo_revision,name_rows) VALUES(?1,?2,?3)",
+        params![number,rev,names.to_string()],
+    )?;
+    Ok(json!({"revision":rev,"width":replacement.width,"height":replacement.height}))
 }
