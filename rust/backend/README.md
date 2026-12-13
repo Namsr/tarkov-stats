@@ -530,3 +530,10 @@ capped at 2,000; a matched baseline can also be supplied. The model preserves
 invalid/unknown evidence, independent cohort windows, the Kappa family, and
 existing statistical weights. It has no production routing, moderation
 write, ban action, or database dependency.
+
+Use `tarkov-backend refresh-regular-risk AID [EVALUATED_AT]` for a dry run from
+an already captured Regular profile, bounded matched neighbors, and indexed
+achievement owners. Add `--publish` to update only the existing Regular risk
+evaluation when no newer profile or evaluation has won. The command never
+creates the database, initializes schemas, changes reviews/bans, or enables
+automatic refreshes. Missing schemas and invalid snapshots fail explicitly.

@@ -71,6 +71,7 @@ pub enum Kind {
     PersistentAverage,
     PersistentCohort,
     PersistentMetrics,
+    StoredRegularProfile,
     AchievementBaseline,
     AchievementMetadata,
 }
@@ -87,6 +88,7 @@ impl Kind {
             "persistent_average" => Some(Self::PersistentAverage),
             "persistent" => Some(Self::PersistentCohort),
             "persistent_metrics" => Some(Self::PersistentMetrics),
+            "stored_pvp_snapshot_v2" => Some(Self::StoredRegularProfile),
             "achievement_baseline" => Some(Self::AchievementBaseline),
             "achievement_metadata" => Some(Self::AchievementMetadata),
             _ => None,
@@ -104,6 +106,7 @@ impl Kind {
             Self::PersistentAverage => "persistent_average",
             Self::PersistentCohort => "persistent",
             Self::PersistentMetrics => "persistent_metrics",
+            Self::StoredRegularProfile => "stored_pvp_snapshot_v2",
             Self::AchievementBaseline => "achievement_baseline",
             Self::AchievementMetadata => "achievement_metadata",
         }
@@ -111,6 +114,7 @@ impl Kind {
     pub fn ttl_ms(self) -> f64 {
         match self {
             Self::Baseline => 60_000.0,
+            Self::StoredRegularProfile => 0.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
             Self::ArenaRisk => 18000000.0,
@@ -134,6 +138,19 @@ impl Kind {
             return false;
         };
         match self {
+            Self::StoredRegularProfile => input.as_i64().is_some_and(|aid| {
+                (1..=9_007_199_254_740_991).contains(&aid)
+                    && (value.is_null()
+                        || (value["aid"].as_i64() == Some(aid)
+                            && value["mode"] == "regular"
+                            && value["stats"].is_object()
+                            && value["achievementIds"]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().all(Value::is_string))
+                            && ["id", "capturedAt", "upstreamUpdatedAt", "seriesId"]
+                                .iter()
+                                .all(|key| value[*key].as_i64().is_some())))
+            }),
             Self::Baseline => crate::baseline::valid(value),
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
@@ -176,6 +193,7 @@ impl Kind {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
             }
+            Self::StoredRegularProfile => false,
             Self::Baseline
             | Self::ArenaCohort
             | Self::ArenaPopulation

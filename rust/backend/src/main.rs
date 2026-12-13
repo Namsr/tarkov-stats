@@ -43,6 +43,7 @@ mod pve_queue;
 mod pve_seed;
 pub mod reference;
 mod regular_risk;
+mod regular_risk_sql;
 mod search;
 mod seasonal_ban;
 mod seasonal_capture;
@@ -106,6 +107,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-regular-risk")) {
+        std::process::exit(regular_risk_sql::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-regular-risk")) {
         std::process::exit(regular_risk::run());
     }
