@@ -145,7 +145,7 @@ fn timeline_metrics(db: &Connection, scope: Scope<'_>) -> WriterResult<Map<Strin
     Ok(result)
 }
 
-fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Option<String>> {
+fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<String> {
     let cycle = if scope.mode == "seasonal" {
         db.query_row(
             "SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?",
@@ -157,9 +157,7 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Op
         None
     };
     let starts_at = cycle.as_ref().and_then(|row| number(row, "starts_at"));
-    let Some(achievements) = baseline::achievements(db, scope, starts_at)? else {
-        return Ok(None);
-    };
+    let achievements = baseline::achievements(db, scope, starts_at)?;
     let payload = json!({
         "metrics": timeline_metrics(db, scope)?,
         "riskBaselines": baseline::risk(db, scope)?,
@@ -167,7 +165,7 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Op
         "progressionPercentiles": baseline::percentiles(db, scope)?,
         "average": average::build(db, scope, now, cycle.is_some())?,
     });
-    Ok(Some(serde_json::to_string(&payload)?))
+    Ok(serde_json::to_string(&payload)?)
 }
 
 const JS_INTEGERS: std::ops::RangeInclusive<i64> = -9_007_199_254_740_991..=9_007_199_254_740_991;
@@ -189,9 +187,6 @@ fn materialize(db: &mut Connection, scope: Scope<'_>, now: i64) -> WriterResult<
         .optional()?;
     let payload = build_payload(&read, scope, now)?;
     read.commit()?;
-    let Some(payload) = payload else {
-        return Ok(json!({"fallback": true}));
-    };
     promote(db, scope, now, observed, &payload)
 }
 

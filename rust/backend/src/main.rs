@@ -116,7 +116,19 @@ mod average_cycle;
 mod average_refresh;
 mod average_writer;
 
+mod progression_pending;
+mod progression_publication_cycle;
+
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-pending-progression"))
+    {
+        std::process::exit(progression_pending::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-progression-due"))
+    {
+        std::process::exit(progression_publication_cycle::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
         std::process::exit(average_writer::run());
     }

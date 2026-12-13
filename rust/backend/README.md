@@ -692,3 +692,18 @@ existing debounce/forced-refresh intervals, and defers with exit code 75
 while the Arena profile-sync lease is active. Failed scopes leave the last
 publication available and cause a nonzero exit; other due scopes are still
 attempted. This does not install or activate a timer.
+
+`normalize-pending-progression EXISTING_SQLITE MODE [LIMIT]` walks stale or
+missing normalization revisions for Regular/PvE persistent history.
+It normalizes each due identity in its own transaction and reports
+whether more remain. Other modes/cycles and already-current histories
+are not rewritten.
+
+`materialize-progression-due EXISTING_PROGRESSION_SQLITE` performs one native
+pass over due Regular/PvE persistent and saved enabled Seasonal cycles. Regular
+first finishes pending history normalization; all due scopes refresh aggregate
+rows and publish a complete population generation. Legacy achievement IDs and
+coercible timestamps use native ICU/numeric handling; malformed rows stay
+unknown rather than counting as empty collections. The command expects
+an initialized progression schema and respects the existing six-hour cadence;
+it neither activates cycles nor installs a timer.
