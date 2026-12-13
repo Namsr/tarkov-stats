@@ -16,6 +16,8 @@ mod arena_risk_native;
 mod arena_wire;
 mod axis_match_photo;
 mod axis_stats;
+#[cfg(unix)]
+mod backup_archive;
 mod backup_snapshot;
 mod baseline;
 mod browser_beacon;
@@ -168,6 +170,15 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("verify-sqlite-backup")) {
         std::process::exit(backup_snapshot::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup")) {
+        #[cfg(unix)]
+        std::process::exit(backup_archive::run());
+        #[cfg(not(unix))]
+        {
+            eprintln!("archive-sqlite-backup requires Unix file and filesystem semantics");
+            std::process::exit(2);
+        }
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));

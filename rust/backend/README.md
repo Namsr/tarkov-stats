@@ -704,3 +704,11 @@ SQLite `quick_check` and verifies every Arena history entry's referenced gzip
 chunk and storage envelope. Ordinary legacy text is treated as opaque, as
 before. A damaged reference, envelope, or SQLite file fails without printing
 row contents. This does not create, retain or publish a backup.
+
+`archive-sqlite-backup SOURCE_SQLITE NEW_ARCHIVE_GZIP [RESERVE_BYTES]` creates a
+verified backup of one database on Unix. It snapshots committed WAL data,
+quick-checks SQLite and Arena history, then compresses and verifies gzip
+before exposing a new archive. Private staging and atomic no-clobber
+publication protect earlier archives. It defaults to a 1 GiB free-space
+reserve and rechecks during compression. It neither manages backup sets,
+removes prior backups, nor changes the existing backup service or timer.
