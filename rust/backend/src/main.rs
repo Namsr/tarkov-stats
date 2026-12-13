@@ -711,6 +711,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
     let population_enabled = env::var("RUST_POPULATION_SSR_ENABLED").as_deref() == Ok("true");
+    let account_enabled = env::var("RUST_ACCOUNT_SSR_ENABLED").as_deref() == Ok("true");
     let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
     let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
     let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
@@ -743,6 +744,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || home_enabled
         || player_enabled
         || population_enabled
+        || account_enabled
     {
         Some(
             ui::Ui::start(
@@ -756,6 +758,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             )
             .and_then(|ui| ui.with_player(player_enabled, &config, worker.clone()))
             .and_then(|ui| ui.with_population(population_enabled, ui_enabled, &config))
+            .and_then(|ui| ui.with_account(account_enabled))
             .map_err(std::io::Error::other)?,
         )
     } else {
@@ -1093,6 +1096,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/population/{version}/{name}",
                     get(ui::population_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if account_enabled {
+            router = router
+                .route(
+                    "/profile",
+                    get(ui::account_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/profile/", any(http::trailing))
+                .route(
+                    "/_rust/client/account/{version}/account.js",
+                    get(ui::account_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );
