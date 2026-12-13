@@ -1,5 +1,7 @@
-//! Admin review annotations only. Reading ban provenance never reconciles or
-//! mutates the canonical ban stores or their public exclusion mirrors.
+//! Admin annotations and explicitly enabled manual ban moderation.
+
+mod bans;
+
 use crate::{
     admin_access::AdminAuth,
     arena, config, http, now_ms,
@@ -11,7 +13,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{any, patch},
+    routing::{any, patch, post},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -41,6 +43,7 @@ struct App {
     origin: Option<Origin>,
     db: PathBuf,
     bans: PathBuf,
+    players: PathBuf,
     progression: PathBuf,
     reports: PathBuf,
     gate: Arc<Semaphore>,
@@ -228,16 +231,16 @@ fn error(status: StatusCode, text: &'static str) -> Response {
 fn unavailable() -> Response {
     error(StatusCode::SERVICE_UNAVAILABLE, "Review failed")
 }
-async fn respond(State(app): State<Arc<App>>, req: Request) -> Response {
+async fn authorized_json(app: &App, req: Request) -> Result<Option<Value>, Box<Response>> {
     if let Err(status) = app.auth.require(req.headers(), now_ms()) {
-        return error(
+        return Err(Box::new(error(
             status,
             if status == StatusCode::UNAUTHORIZED {
                 "Unauthorized"
             } else {
                 "Forbidden"
             },
-        );
+        )));
     }
     let json_type = req
         .headers()
@@ -246,24 +249,32 @@ async fn respond(State(app): State<Arc<App>>, req: Request) -> Response {
         .and_then(|s| s.split(';').next())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
     if !json_type {
-        return error(
+        return Err(Box::new(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type must be application/json",
-        );
+        )));
     }
     if !allowed_origin(req.headers(), app.origin.as_ref()) {
-        return error(StatusCode::FORBIDDEN, "Invalid origin");
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "Invalid origin")));
     }
-    let body = tokio::time::timeout(Duration::from_secs(2), to_bytes(req.into_body(), 32 * 1024))
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .and_then(|bytes| {
-            serde_json::from_slice::<Value>(
-                bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
-            )
+    Ok(
+        tokio::time::timeout(Duration::from_secs(2), to_bytes(req.into_body(), 32 * 1024))
+            .await
             .ok()
-        });
+            .and_then(std::result::Result::ok)
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(
+                    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
+                )
+                .ok()
+            }),
+    )
+}
+async fn respond(State(app): State<Arc<App>>, req: Request) -> Response {
+    let body = match authorized_json(&app, req).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
     let edit = match body.as_ref().ok_or("Invalid review").and_then(parse) {
         Ok(edit) => edit,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -288,26 +299,63 @@ async fn options() -> Response {
     res
 }
 pub(crate) fn router() -> Router {
-    Router::new()
+    let state = Arc::new(App {
+        auth: AdminAuth::new(),
+        origin: configured_origin(),
+        db: configured_path(&["ADMIN_ANALYTICS_SQLITE_PATH"], "/data/admin-analytics.db"),
+        bans: configured_path(&["BANS_SQLITE_PATH", "BANS_DB_PATH"], "/data/bans.db"),
+        players: configured_path(&["SQLITE_PATH"], "/data/players.db"),
+        progression: configured_path(
+            &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
+            "/data/progression.db",
+        ),
+        reports: configured_path(&["REPORTS_SQLITE_PATH"], "/data/community-reports.db"),
+        gate: Arc::new(Semaphore::new(4)),
+    });
+    let mut routes = Router::new()
         .route(
             PATH,
             patch(respond)
                 .options(options)
                 .fallback(http::method_not_allowed),
         )
-        .route("/api/admin/reviews/", any(http::trailing))
-        .with_state(Arc::new(App {
-            auth: AdminAuth::new(),
-            origin: configured_origin(),
-            db: configured_path(&["ADMIN_ANALYTICS_SQLITE_PATH"], "/data/admin-analytics.db"),
-            bans: configured_path(&["BANS_SQLITE_PATH", "BANS_DB_PATH"], "/data/bans.db"),
-            progression: configured_path(
-                &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
-                "/data/progression.db",
-            ),
-            reports: configured_path(&["REPORTS_SQLITE_PATH"], "/data/community-reports.db"),
-            gate: Arc::new(Semaphore::new(4)),
-        }))
+        .route("/api/admin/reviews/", any(http::trailing));
+    if env::var("RUST_ADMIN_BANS_API_ENABLED").as_deref() == Ok("true") {
+        bans::schedule_repair(&state);
+        routes = routes
+            .route(
+                "/api/admin/bans",
+                post(bans::confirm)
+                    .options(bans::options)
+                    .fallback(http::method_not_allowed),
+            )
+            .route("/api/admin/bans/", any(http::trailing))
+            .route(
+                "/api/admin/bans/restore",
+                post(bans::restore)
+                    .options(bans::options)
+                    .fallback(http::method_not_allowed),
+            )
+            .route("/api/admin/bans/restore/", any(http::trailing));
+    }
+    routes.with_state(state)
+}
+
+fn moderation(app: &App, db: &Connection, aid: i64) -> rusqlite::Result<Value> {
+    let risk = risk(db, aid)?;
+    let automatic = risk
+        .as_ref()
+        .and_then(|r| r["score"].as_i64())
+        .is_some_and(|score| score >= 20);
+    let reports = reports(app, aid)?;
+    let (ban_source, banned, can_restore) = ban_provenance(app, aid)?;
+    let review=db.query_row("SELECT status,note,updated_at FROM admin_reviews WHERE aid=?1",[aid],|r|{
+        Ok(json!({"status":r.get::<_,String>(0)?,"note":r.get::<_,Option<String>>(1)?,"updatedAt":r.get::<_,i64>(2)?}))
+    }).optional()?.unwrap_or_else(||json!({"status":"new","note":null,"updatedAt":null}));
+    Ok(
+        json!({"aid":aid,"risk":risk,"review":review,"sources":{"automaticRisk":automatic,
+        "communityReports":reports,"confirmedBan":banned},"banSource":ban_source,"canRestoreManualBan":can_restore}),
+    )
 }
 
 fn configured_path(names: &[&str], default: &str) -> PathBuf {
