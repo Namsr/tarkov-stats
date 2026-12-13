@@ -1098,16 +1098,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/population/", any(http::trailing))
                 .route("/population/{mode}", mode_page.clone())
                 .route("/population/{mode}/", any(http::trailing))
-                .route("/average", default_page)
-                .route("/average/", any(http::trailing))
-                .route("/average/{mode}", mode_page)
-                .route("/average/{mode}/", any(http::trailing))
                 .route(
                     "/_rust/client/population/{version}/{name}",
                     get(ui::population_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );
+            if !site_entry_enabled {
+                router = router
+                    .route("/average", default_page)
+                    .route("/average/", any(http::trailing))
+                    .route("/average/{mode}", mode_page)
+                    .route("/average/{mode}/", any(http::trailing));
+            }
         }
         if account_enabled {
             router = router
@@ -1160,7 +1163,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             router = router
                 .route("/favicon.ico", get(ui::site_entry::brand_asset))
                 .route("/icon.svg", get(ui::site_entry::brand_asset))
-                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset));
+                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset))
+                .route("/average", any(ui::site_entry::average_alias))
+                .route("/average/", any(http::trailing))
+                .route("/average/{mode}", any(ui::site_entry::average_alias))
+                .route("/average/{mode}/", any(http::trailing))
+                .route("/admin/", any(http::trailing));
         }
         app.merge(router.with_state(state))
     } else {

@@ -1,7 +1,7 @@
 use super::{Ui, language};
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
@@ -28,6 +28,35 @@ pub(crate) async fn brand_asset(request: Request<Body>) -> Response {
         bytes,
     )
         .into_response()
+}
+
+// Preserve the production Next redirect (including legacy bookmarks and
+// query order), using only the already matched local path.
+pub(crate) async fn average_alias(method: Method, uri: Uri) -> Response {
+    let Some(suffix) = uri.path().strip_prefix("/average") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut location = format!("/population{suffix}");
+    if let Some(query) = uri.query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    let Ok(value) = HeaderValue::from_str(&location) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(refresh) = HeaderValue::from_str(&format!("0;url={location}")) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(location)
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+    response.headers_mut().insert("location", value);
+    response.headers_mut().insert("refresh", refresh);
+    response
 }
 
 fn wants_html(headers: &HeaderMap) -> bool {
