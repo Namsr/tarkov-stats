@@ -23,6 +23,10 @@ mod player_risk;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
+mod pve_collector;
+mod pve_feed;
+mod pve_queue;
+mod pve_seed;
 pub mod reference;
 mod search;
 mod seasonal_helper;
@@ -31,9 +35,18 @@ mod security_contact;
 mod showcase;
 mod showcase_admin;
 mod site_support_admin;
+mod snapshot_capture;
+mod snapshot_normalization;
+mod snapshot_upstream;
 mod storage;
+mod stored_profile_publication;
 mod support_content;
+mod tarkov_profile_parser;
+mod tarkov_xp_reference;
+mod tracked_profile_sync;
+mod tracked_pve_http;
 mod ui;
+mod upstream_index;
 
 mod portrait;
 
@@ -77,6 +90,33 @@ fn main() {
             }
         }
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-regular-profiles")) {
+        std::process::exit(pve_collector::run_regular());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("reconcile-regular-profile-feed"))
+    {
+        std::process::exit(pve_feed::run_regular());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-regular-profile-queue"))
+    {
+        std::process::exit(pve_queue::run_regular());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-pve-profiles")) {
+        std::process::exit(pve_collector::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("seed-pve-progression-baselines"))
+    {
+        std::process::exit(pve_seed::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-pve-profile-queue")) {
+        std::process::exit(pve_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("reconcile-pve-profile-feed"))
+    {
+        std::process::exit(pve_feed::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
@@ -91,6 +131,30 @@ fn main() {
             }
         }
         return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-persistent-profile")) {
+        std::process::exit(tracked_profile_sync::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-public-profile")) {
+        std::process::exit(stored_profile_publication::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-public-profile")) {
+        std::process::exit(snapshot_upstream::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-persistent-snapshot"))
+    {
+        std::process::exit(snapshot_capture::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-persistent-progression"))
+    {
+        std::process::exit(snapshot_normalization::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("profile-levels")) {
+        std::process::exit(tarkov_xp_reference::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-persistent-profile")) {
+        std::process::exit(tarkov_profile_parser::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-progression-population"))
@@ -111,6 +175,16 @@ fn main() {
                 std::process::exit(code);
             }
         }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-nickname-index")) {
+        match upstream_index::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("nickname index sync failed: {e}");
+                std::process::exit(1)
+            }
+        };
         return;
     }
     if let Err(error) = serve() {
@@ -316,6 +390,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(support_content::router()).merge(portrait);
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
+    let app = app.merge(tracked_pve_http::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
