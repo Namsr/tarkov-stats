@@ -380,3 +380,9 @@ using the already loaded Seasonal index. It records the same coverage,
 freshness, backlog and materialization keys as the old collector. It reports
 whether the optional cohort covering index exists rather than building the
 index during collection. It does not schedule itself or switch production.
+
+Standalone Axum also handles **POST /api/operator/seasonal/ban**. Existing
+operator authorization, evidence, active lease, account, mode and cycle checks
+apply. A confirmed Seasonal record and panel membership change atomically; the
+route does not globally ban an account or remove its history. Production route
+selection is unchanged.

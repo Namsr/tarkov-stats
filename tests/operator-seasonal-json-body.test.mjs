@@ -156,3 +156,85 @@ test("native Seasonal operator performs a version-checked capture without Node",
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test("native Seasonal ban confirmation preserves the existing lease and cycle boundaries", async(t)=>{
+  if(!process.env.RUST_BACKEND_BIN)return t.skip("full Rust backend required");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {createSqliteSeasonalOperatorStore}=await import("../lib/seasonal/operator.ts");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const root=await mkdtemp(join(tmpdir(),"native-seasonal-ban-")),path=join(root,"history.db");
+  const db=new DatabaseSync(path),reference=new DatabaseSync(":memory:");
+  const now=Date.now();
+  const token="synthetic active lease fixture token only";
+  const cycleId="ban-fixture-cycle", owner="operator-fixture";
+  const payload={aid:9711,runId:1,taskId:1,owner,cycleId,evidence:"tarkov_dev_name_search_absence"};
+  const cycle={mode:"seasonal",cycleId,startsAt:now-86_400_000,endsAt:now+86_400_000,enabled:true,upstreamContract:"direct_profile"};
+  const refOp=()=>{
+    const op=createSqliteSeasonalOperatorStore(reference);
+    return op.confirmBanned({...payload,now});
+  };
+  const setup=async(sqlite)=>{
+    const store=createSqliteSeasonalStore(sqlite);
+    upsertSqliteSeasonCycle(sqlite,cycle);
+    upsertSqliteSeasonCycle(sqlite,{...cycle,cycleId:"old-cycle"});
+    for(const id of [cycleId,"old-cycle"]){
+      await store.upsertProfile({mode:"seasonal",cycleId:id,aid:payload.aid,nickname:"fixture",profileUpdatedAt:now,
+        lastAccessAt:now,lifetimePvpHours:30,counters:{experience:0,pmcRaids:0,scavRaids:0,pmcSurvived:0,
+          pmcDeaths:0,pmcKills:0,killedPmc:0}},now);
+      sqlite.prepare("INSERT INTO scan_members(mode,cycle_id,aid,joined_at) VALUES('seasonal',?,?,?)").run(id,payload.aid,now);
+    }
+    sqlite.prepare("INSERT INTO scan_runs(id,mode,cycle_id,owner,state,started_at,updated_at) VALUES(1,'seasonal',?,?,'running',?,?)").run(cycleId,owner,now,now);
+    sqlite.prepare("INSERT INTO scan_tasks(id,mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,available_at,created_at,updated_at) VALUES (1,'seasonal',?,?,'ban_check',1,'leased',?,?,?,?,?)").run(cycleId,payload.aid,owner,now+60_000,now,now,now);
+  };
+  try{
+    await setup(db);await setup(reference);
+    const env={PATH:"",NODE_ENV:"test",PROFILE_REFRESH_SECRET:token,PROGRESSION_SQLITE_PATH:path,
+      SEASONAL_CYCLE_ID:cycleId,SEASONAL_ENABLED:"true",SEASONAL_COLLECTION_SOURCE:"operator",
+      SEASONAL_STARTS_AT:String(cycle.startsAt),SEASONAL_ENDS_AT:String(cycle.endsAt),
+      SEASONAL_UPSTREAM_CONTRACT:"direct_profile",SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json"};
+    const backend=await startRustBackend(env);
+    const gated=await startRustBackend({...env,SEASONAL_ENABLED:"false"});
+    try{
+      const send=async(body=payload,secret=token,app=backend)=>{
+        const response=await fetch(app.base+"/api/operator/seasonal/ban",{
+          method:"POST",headers:{Authorization:"Bearer "+secret,"Content-Type":"application/json"},
+          body:JSON.stringify(body),signal:AbortSignal.timeout(5000),
+        });
+        assert.equal(response.headers.get("cache-control"),"no-store");
+        assert.equal(response.headers.get("referrer-policy"),"no-referrer");
+        return [response.status,await response.json()];
+      };
+      assert.deepEqual(await send(payload,"bad"),[401,{error:"Unauthorized"}]);
+      assert.deepEqual(await send(payload,token,gated),[404,{error:"Seasonal scanner unavailable"}]);
+      for(const body of [null,{...payload,evidence:"unknown"},{...payload,aid:String(payload.aid)},{...payload,owner:" "}])
+        assert.deepEqual(await send(body),[400,{error:"Invalid ban confirmation"}]);
+      for(const mismatch of [{owner:"other"},{cycleId:"old-cycle"},{aid:9712},{runId:2},{taskId:2}])
+        assert.deepEqual(await send({...payload,...mismatch}),[409,{error:"Ban confirmation failed"}]);
+      db.exec("UPDATE scan_tasks SET kind='profile'");
+      assert.deepEqual(await send(),[409,{error:"Ban confirmation failed"}]);
+      db.prepare("UPDATE scan_tasks SET kind='ban_check',leased_until=?").run(now-1);
+      assert.deepEqual(await send(),[409,{error:"Ban confirmation failed"}]);
+      db.prepare("UPDATE scan_tasks SET leased_until=?").run(now+60_000);
+      db.exec("CREATE TRIGGER simulated_ban_failure BEFORE UPDATE ON scan_members WHEN NEW.active=0 BEGIN SELECT RAISE(ABORT,'simulated ban rollback'); END");
+      assert.deepEqual(await send(),[503,{error:"Ban confirmation failed"}]);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM upstream_ban_confirmations").get().n,0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM player_profiles WHERE confirmed_banned=1").get().n,0);
+      db.exec("DROP TRIGGER simulated_ban_failure");
+      assert.deepEqual(await send(),[200,{ok:true}]);
+      refOp();
+      for(const sql of ["SELECT cycle_id,aid,confirmed_banned FROM player_profiles ORDER BY cycle_id",
+        "SELECT cycle_id,aid,active FROM scan_members ORDER BY cycle_id",
+        "SELECT cycle_id,aid,mode,source FROM upstream_ban_confirmations",
+        "SELECT * FROM excluded_players"]){
+        assert.deepEqual(db.prepare(sql).all(),reference.prepare(sql).all(),sql);
+      }
+      assert.deepEqual(await send(),[200,{ok:true}]);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM upstream_ban_confirmations").get().n,1);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM player_profiles").get().n,2);
+    } finally{await gated.stop();await backend.stop();}
+  }finally{db.close();reference.close();await rm(root,{recursive:true,force:true});}
+});
