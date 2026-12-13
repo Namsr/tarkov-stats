@@ -2,6 +2,7 @@ use super::Axis;
 use crate::{
     auth_callback::signing_key,
     auth_me::session_subject,
+    axis_access::can_moderate,
     config, http,
     showcase_admin::{allowed_origin, configured_origin, private},
 };
@@ -46,16 +47,6 @@ fn error(status: StatusCode, text: &str) -> Response {
 }
 fn unavailable() -> Response {
     error(StatusCode::SERVICE_UNAVAILABLE, "axis_league_unavailable")
-}
-fn allowed(db: &Connection, id: &str) -> bool {
-    let editor = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM axis_kda_editors WHERE google_sub=?1)",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    editor || db.query_row("SELECT EXISTS(SELECT 1 FROM axis_match_roles WHERE google_sub=?1 AND role='moderator')",[id],|r|r.get(0)).unwrap_or(false)
 }
 fn parse_link(raw: &str) -> Option<Profile> {
     let s = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -136,7 +127,7 @@ fn update(
     db.busy_timeout(Duration::from_millis(250))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Recheck the local role under the same lock that protects the change.
-    if !admin && !allowed(&tx, sub) {
+    if !admin && !can_moderate(&tx, sub) {
         return Ok(Updated::Forbidden);
     }
     let present=tx.query_row("SELECT EXISTS(SELECT 1 FROM axis_league_snapshot s, json_each(s.payload) p WHERE s.id=1 AND json_extract(p.value,'$.id')=?1)",[&change.discord],|r|r.get::<_,bool>(0))?;
@@ -184,7 +175,7 @@ async fn route(State(state): State<Arc<Links>>, request: Request) -> Response {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .ok()
-            .is_some_and(|db| allowed(&db, &id))
+            .is_some_and(|db| can_moderate(&db, &id))
         })
         .await
         .unwrap_or(false);
