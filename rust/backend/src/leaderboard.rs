@@ -1,3 +1,4 @@
+pub(crate) mod candidate;
 pub(crate) mod full_writer;
 pub(crate) mod preview;
 pub(crate) use preview::router as preview_router;

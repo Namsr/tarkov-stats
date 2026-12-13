@@ -613,3 +613,9 @@ member or null (remove), and that member's orders without ordinal values.
 Only changed sort keys are reranked; a revision-only change preserves rows.
 The current generation remains the same while its revision timestamp, updated
 rows, state and cursor advance atomically. Formula changes require a full run.
+
+materialize-leaderboard-candidates is a pure native candidate exporter from
+NDJSON source rows: supply config/formula on the first line and a normalized
+source row per following line. It produces the same player statuses, metadata,
+scores, and comparator keys used by the full writer. It neither selects
+SQLite source rows nor advances a generation or schedule.
