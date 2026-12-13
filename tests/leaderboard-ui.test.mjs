@@ -186,7 +186,8 @@ test("leaderboard switches sorts smoothly without a skeleton flash", async () =>
   assert.match(page, /const aid = positiveAid\(searchParams\.get/);
   assert.match(page, /push\(url\)/);
   assert.match(await read("app/leaderboard/next-client.tsx"), /history\.pushState/);
-  assert.match(await read("browser-client/leaderboard.tsx"), /history\.pushState/);
+  assert.match(await read("browser-client/leaderboard.tsx"), /useBrowserQuery\("push"\)/);
+  assert.match(await read("browser-client/location-query.ts"), /history\.pushState/);
   assert.match(page, /loading && periodMatches \? previous : null/);
   assert.match(page, /leaderboard-switching/);
   // No remount key on the lists: rows keep DOM nodes, updates swap instantly.

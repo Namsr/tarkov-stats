@@ -922,3 +922,11 @@ the shared Rust shell and then mount the unchanged table and controls, again
 reading the same-origin Rust `/api/leaderboard`. Only the checked immutable
 client hash is served. Keep the document, its assets and the API on the same
 verified native route when staging; this branch installs no Caddy rules.
+### Portable comparison browser assets
+
+`node scripts/build-rust-compare-client.mjs` emits the existing comparison
+widget and its comparison/profile/arena CSS as one hashed asset set. Both files
+must be served together. The old Next route retains its original navigation
+adapter and the standalone build preserves selections, query replacement,
+local history restoration, the configured Seasonal cycle and the same-origin
+favorites/profile/cohort APIs. No Rust renderer or route is activated here.
