@@ -1,4 +1,5 @@
 //! Narrow read-only hover card: public stored Arena snapshots and native averages.
+mod persistent;
 mod rating;
 mod seasonal;
 use super::{Scope, open, parse};
@@ -51,6 +52,7 @@ struct Service {
     pending: Arc<Semaphore>,
     arena_enabled: bool,
     seasonal_enabled: bool,
+    persistent_enabled: bool,
 }
 pub(crate) fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -69,6 +71,9 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             arena_enabled: env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
                 == Ok("true"),
             seasonal_enabled: env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
+                == Ok("true"),
+            persistent_enabled: env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED")
+                .as_deref()
                 == Ok("true"),
         }))
 }
@@ -255,16 +260,17 @@ async fn preview(
     let cycle = value("cycle").filter(|_| mode == "pvp-season");
     if (mode == "arena" && !state.arena_enabled)
         || (mode == "pvp-season" && !state.seasonal_enabled)
-        || matches!(mode, "regular" | "pve")
+        || (matches!(mode, "regular" | "pve") && !state.persistent_enabled)
     {
         // These modes remain on the existing site route until their full card
         // is native. Never dispatch to Node in the standalone server.
         return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
     }
-    let scope_query = cycle.map_or_else(
-        || format!("mode=arena&arenaMode={arena_mode}"),
-        |cycle| format!("mode=pvp-season&cycle={cycle}"),
-    );
+    let scope_query = match (mode, cycle) {
+        ("arena", _) => format!("mode=arena&arenaMode={arena_mode}"),
+        ("pvp-season", Some(cycle)) => format!("mode=pvp-season&cycle={cycle}"),
+        _ => format!("mode={mode}"),
+    };
     let Ok((scope, _, _, _)) = parse(&scope_query, &state.app.config) else {
         return invalid();
     };
@@ -306,6 +312,26 @@ async fn preview(
         return respond(
             StatusCode::OK,
             seasonal::render(aid, cycle, &profile, &averages),
+            Some("private, max-age=60"),
+        );
+    }
+    if mode != "arena" {
+        let mode_to_read = mode.to_owned();
+        let work = tokio::task::spawn_blocking(move || {
+            let _hold = permit;
+            persistent::profile(&scope, &mode_to_read, aid)
+        });
+        let profile = match tokio::time::timeout(Duration::from_secs(3), work).await {
+            Ok(Ok(Ok(Some(profile)))) => profile,
+            Ok(Ok(Ok(None))) => return denied(StatusCode::NOT_FOUND, "preview_unavailable"),
+            _ => return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable"),
+        };
+        let Ok(averages) = persistent::metrics(&state.app, mode, aid, &profile).await else {
+            return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
+        };
+        return respond(
+            StatusCode::OK,
+            persistent::render(aid, mode, None, &profile, &averages),
             Some("private, max-age=60"),
         );
     }

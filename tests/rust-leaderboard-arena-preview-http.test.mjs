@@ -21,6 +21,7 @@ const { NextRequest } = await import("next/server");
 const { GET } = await import("../app/api/leaderboard/preview/route.ts");
 const { ARENA_MODE_KEYS } = await import("../types/arena.ts");
 const { arenaTsReference } = await import("../lib/arena/ts-rating-reference.ts");
+const { encodeStorageJson } = await import("../lib/storage-json.ts");
 const { initializeLeaderboardSchema } = await import("../lib/leaderboard/publication.ts");
 
 const endpoint="/api/leaderboard/preview";
@@ -64,7 +65,7 @@ async function fixture(t) {
   const previous = {...process.env};
   Object.assign(process.env,{
     LEADERBOARD_SQLITE_PATH:join(directory,"leaderboards.db"),LEADERBOARD_ENABLED:"true",
-    ARENA_COHORT_BACKEND:"typescript",RUST_COHORT_BIN:rustCohortBinary(),NODE_ENV:"production",OBSERVABILITY_SAMPLE_RATE:"0",
+    ARENA_COHORT_BACKEND:"typescript",REGULAR_COHORT_BACKEND:"typescript",PVE_COHORT_BACKEND:"typescript",RUST_COHORT_BIN:rustCohortBinary(),NODE_ENV:"production",OBSERVABILITY_SAMPLE_RATE:"0",
     SEASONAL_CYCLE_ID:"fixture",SEASONAL_ENABLED:"true",SEASONAL_STARTS_AT:"1",SEASONAL_COLLECTION_SOURCE:"operator",
     SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
   });
@@ -74,7 +75,7 @@ async function fixture(t) {
   t.after(async()=>{
     for (const s of servers.reverse()) await s.stop();
     pub.close(); source.close();
-    for (const key of ["LEADERBOARD_SQLITE_PATH","LEADERBOARD_ENABLED","ARENA_COHORT_BACKEND","RUST_COHORT_BIN","NODE_ENV",
+    for (const key of ["LEADERBOARD_SQLITE_PATH","LEADERBOARD_ENABLED","ARENA_COHORT_BACKEND","REGULAR_COHORT_BACKEND","PVE_COHORT_BACKEND","RUST_COHORT_BIN","NODE_ENV",
       "OBSERVABILITY_SAMPLE_RATE","SEASONAL_CYCLE_ID","SEASONAL_ENABLED","SEASONAL_STARTS_AT","SEASONAL_COLLECTION_SOURCE",
       "SEASONAL_UPSTREAM_CONTRACT"]) {
       if (previous[key]===undefined) delete process.env[key]; else process.env[key]=previous[key];
@@ -98,7 +99,7 @@ async function fixture(t) {
   const start=async (extra={})=>{
     const app=await startRustBackend({PATH:workerPath,RUST_COHORT_BIN:rustCohortBinary(),
       AVERAGE_PUBLICATION_SQLITE_PATH:join(directory,"preview-native.db"),
-      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"true",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"true",...extra});
+      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"true",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"true",RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED:"true",...extra});
     servers.push(app);
     return app;
   };
@@ -118,7 +119,7 @@ async function fixture(t) {
   return { app,old,get,compare,start,source,directory };
 }
 
-test("Axum Arena cards match the published hover contract for five modes, zero cases and population fallback", async t => {
+test("Axum cards match the published hover contract across every game mode", async t => {
   const f=await fixture(t);
   for (const mode of ARENA_MODE_KEYS) {
     for (const aid of [500,501,502,503,504]) {
@@ -135,7 +136,7 @@ test("Axum Arena cards match the published hover contract for five modes, zero c
   f.source.playersDb.exec("INSERT INTO excluded_players(aid, reason, created_at) VALUES(500, 'fixture', 1)");
   await f.compare("mode=arena&aid=500",404); // must not use a previous profile result
   await f.compare("mode=arena&aid=500&cycle=fixture",400);
-  const disabled=await f.start({RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"false",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+  const disabled=await f.start({RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"false",RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:"false",RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
   assert.equal((await f.get(disabled,"mode=arena&aid=501")).status,404);
 
 
@@ -182,11 +183,60 @@ test("Axum Arena cards match the published hover contract for five modes, zero c
     assert.equal((await f.get(seasonalDisabled,query+"&aid=701",headers)).status,503);
   });
 
+
+  await t.test("Regular and PvE use preserved snapshots, with PvE's stored profile as its only alternate source", async () => {
+    const headers={"x-real-ip":"192.0.2.32"};
+    const compare=(query,status=200)=>f.compare(query,status,headers);
+    const stamp=Date.parse("2026-07-14T12:00:00Z");
+    const insert=f.source.seasonalDb.prepare(`INSERT INTO progression_snapshots
+      (mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,stats_json,achievements)
+      VALUES(?,'persistent',?,?,?,?,'2026-07-14',?,'[]')`);
+    const data={side:"Usec",level:35,prestige:2,profileUpdatedAt:stamp,hoursPlayed:100,pmcRaids:40,
+      pmcKilledPmc:33,pmcDeaths:14,pmcSurvived:26,totalKills:100,kdRatio:3.26,pmcKdRatio:2.35,
+      pmcSurvivalRate:65,killsPerRaid:2.5,longestWinStreak:6,pvpStatsVersion:1,pvpStatsKnown:true,pad:"synthetic".repeat(900)};
+    const row=(mode,aid,nickname,stats)=>{
+      const raw=encodeStorageJson({...data,...stats,nickname});
+      assert.ok(raw.includes("__tarkovstats_storage"));
+      insert.run(mode,aid,stamp,stamp,stamp,raw);
+    };
+    row("regular",800,"Regular latest good",{pmcKilledPmc:0,pmcKdRatio:0});
+    row("pve",800,"PvE has a snapshot",{pmcKilledPmc:16,pmcKdRatio:1.142});
+    insert.run("regular",800,stamp+1,stamp+1,stamp+1,"{bad");
+    const peers=Array.from({length:100},(_,i)=>({aid:8200+i,nickname:"Persistent peer",
+      hours:95+(i%11),pmc_raids:35+(i%12),total_raids:45+(i%15),pmc_killed_pmc:16+(i%12)}));
+    for (const mode of ["regular","pve"]) f.source.seedPlayers(peers,Date.now(),mode);
+    f.source.seedPlayers([{aid:801,nickname:"Only cross-section"}],stamp,"regular");
+    f.source.seedPlayers([
+      {aid:800,nickname:"Old PvE fallback",stats_json:encodeStorageJson({...data,nickname:"Old PvE fallback",pmcKilledPmc:99})},
+      {aid:801,nickname:"PvE stored only",stats_json:encodeStorageJson({...data,nickname:"PvE stored only",pvpStatsVersion:0,pvpStatsKnown:false})},
+      {aid:802,nickname:"Malformed fallback",stats_json:"{bad"},
+    ],stamp,"pve");
+    const regular=await compare("mode=regular&aid=800");
+    assert.equal(regular.nickname,"Regular latest good");
+    assert.equal(regular.totals[1].value,0);
+    assert.ok(regular.metrics.some(metric=>metric.average!==null));
+    await compare("mode=regular&aid=801",404);
+    const pve=await compare("mode=pve&aid=800");
+    assert.equal(pve.nickname,"PvE has a snapshot");
+    assert.equal(pve.totals[1].value,16);
+    const legacy=await compare("mode=pve&aid=801");
+    assert.equal(legacy.nickname,"PvE stored only");
+    assert.equal(legacy.metrics[0].value,null);
+    assert.equal(legacy.metrics[4].value,null);
+    assert.equal(legacy.totals[1].value,null);
+    await compare("mode=pve&aid=802",404);
+    f.source.playersDb.exec("INSERT INTO excluded_players (aid,reason,created_at) VALUES(800,'fixture',1)");
+    await compare("mode=regular&aid=800",404);
+    await compare("mode=pve&aid=800",404);
+    const disabled=await f.start({RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+    assert.equal((await f.get(disabled,"mode=pve&aid=801",headers)).status,503);
+  });
+
   await t.test("rate limits and explicit unavailable without Node", async () => {
     const missing=await f.start({AVERAGE_PUBLICATION_SQLITE_PATH:join(f.directory,"cold-no-worker.db"),
       RUST_COHORT_BIN:join(f.directory,"missing-worker")});
     assert.equal((await f.get(missing,"mode=arena&aid=501")).status,503);
-    assert.equal((await f.get(f.app,"mode=regular&aid=500")).status,503);
+    assert.equal((await f.get(f.app,"mode=regular&aid=500")).status,404);
     assert.equal((await f.get(f.app,"mode=pvp-season&cycle=wrong&aid=500")).status,400);
     const headers={"x-real-ip":"192.0.2.30"};
     for(let i=0;i<30;i++) assert.equal((await f.get(f.app,"mode=arena&aid=505",headers)).status,404);
