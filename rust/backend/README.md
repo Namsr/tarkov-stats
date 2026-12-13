@@ -573,3 +573,10 @@ snapshots in the requested cycle. It excludes both the target and excluded
 players, retains known zero-hours/missing unlock dates, preserves the owner
 percentile thresholds, and never creates database files. It does not publish
 a score or activate a cycle.
+
+`tarkov-backend refresh-seasonal-risk CYCLE AID [EVALUATED_AT] [--publish]`
+calculates the Seasonal risk from a trusted saved profile, its own current
+cycle's neighbors and prepared achievement owner samples. It is dry-run by
+default. Persistence requires the configured active cycle, an unchanged
+source profile, and a version-fenced existing risk table. Archives, reviews,
+bans, proxy configuration and scheduling are untouched.

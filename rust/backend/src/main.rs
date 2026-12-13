@@ -64,6 +64,7 @@ mod seasonal_reader;
 mod seasonal_refresh_http;
 mod seasonal_refresh_state;
 mod seasonal_risk_owners;
+mod seasonal_risk_sql;
 mod seasonal_scanner_prep;
 mod seasonal_scanner_run;
 mod seasonal_wire;
@@ -111,6 +112,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-seasonal-risk")) {
+        std::process::exit(seasonal_risk_sql::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("seasonal-risk-owners")) {
         std::process::exit(seasonal_risk_owners::run());
     }
