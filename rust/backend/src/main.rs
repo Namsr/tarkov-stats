@@ -14,6 +14,7 @@ mod arena_queue;
 mod arena_repair;
 mod arena_risk_native;
 mod arena_wire;
+mod average_writer;
 mod axis_match_photo;
 mod axis_stats;
 #[cfg(unix)]
@@ -179,6 +180,9 @@ fn main() {
             eprintln!("archive-sqlite-backup requires Unix file and filesystem semantics");
             std::process::exit(2);
         }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
+        std::process::exit(average_writer::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));

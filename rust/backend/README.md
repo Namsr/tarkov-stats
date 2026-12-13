@@ -712,3 +712,11 @@ before exposing a new archive. Private staging and atomic no-clobber
 publication protect earlier archives. It defaults to a 1 GiB free-space
 reserve and rechecks during compression. It neither manages backup sets,
 removes prior backups, nor changes the existing backup service or timer.
+
+`write-average-publication EXISTING_SQLITE BATCH_JSON` verifies and commits one
+complete calculated average generation for PvP, PvE, Arena, or one Seasonal
+cycle. Input carries `scope`, `startedAt`, `generatedAt`, indexed `payloads`
+and a required `expectedCurrent` (either the observed generation/time pair
+or null for an uninitialized scope). Stale or incomplete batches do not
+replace a serving generation. Profile changes during calculation keep the
+scope dirty. This does not yet invoke the worker or switch scheduled jobs.
