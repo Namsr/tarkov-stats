@@ -1,9 +1,11 @@
-//! Native scheduled publisher. The admin report remains a read-only consumer.
+//! Shared computation for the native publisher and read-only admin report.
+mod report;
 use crate::{
     config::{self, Config},
     progression_timeline::stats_json,
 };
 use chrono::DateTime;
+pub(crate) use report::router as admin_router;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +18,9 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const TTL_MS: i64 = 86_400_000;
+const MIN_SAMPLE: usize = 100;
+const P1_SAMPLE: usize = 500;
 const IDS: [&str; 10] = [
     "6512f1e3be73cc7f07358ed5",
     "65140ab8ec10ff011f17cc10",
@@ -40,7 +45,7 @@ const KEYS: [&str; 9] = [
     "prestige6",
 ];
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Scope {
     mode: String,
@@ -54,11 +59,16 @@ struct Unlocks {
     invalid: Vec<String>,
     malformed: bool,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Cohort {
-    key: &'static str,
+    key: String,
     values: Vec<(f64, i64)>,
-    omitted: BTreeMap<&'static str, usize>,
+    omitted: BTreeMap<String, usize>,
+}
+struct Measurement {
+    from_at: Option<f64>,
+    to_at: Option<f64>,
+    elapsed: std::result::Result<f64, &'static str>,
 }
 fn epoch(s: &str) -> f64 {
     DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis() as f64
@@ -164,26 +174,27 @@ impl Default for Model {
     }
 }
 impl Model {
-    fn measure(&self, unlock: &Unlocks, scope: &Scope, cohorts: &mut [Cohort], aid: i64) {
+    fn measurements(&self, unlock: &Unlocks, scope: &Scope) -> [Measurement; KEYS.len()] {
         let time = |i: usize| unlock.times.get(IDS[i]).copied();
         let broken = |lo, hi| {
             (lo..hi).any(|i| (i + 1..hi).any(|j| time(i).zip(time(j)).is_some_and(|(a, b)| a >= b)))
         };
         let (broken_killa, broken_prestige) = (broken(0, 3), broken(4, 10));
-        for (i, c) in cohorts.iter_mut().enumerate() {
+        std::array::from_fn(|i| {
             let (a, b) = match i {
                 0 => (0, 1),
                 1 => (1, 2),
                 2 => (0, 2),
                 _ => (i, i + 1),
             };
-            let reason = if unlock.malformed {
+            let (from_at, to_at) = (time(a), time(b));
+            let elapsed = if unlock.malformed {
                 "invalid_profile"
             } else if scope.mode == "seasonal" && a >= 3 {
                 "seasonal_prestige_unverified"
             } else if unlock.invalid.iter().any(|id| id == IDS[a] || id == IDS[b]) {
                 "invalid_dates"
-            } else if let Some((from, to)) = time(a).zip(time(b)) {
+            } else if let Some((from, to)) = from_at.zip(to_at) {
                 let start = if scope.mode == "regular" {
                     if (3..7).contains(&a) {
                         self.prestige
@@ -209,14 +220,21 @@ impl Model {
                 {
                     "event_overlap"
                 } else {
-                    c.values.push(((to - from) / 86400000.0, aid));
-                    continue;
+                    return Measurement {
+                        from_at,
+                        to_at,
+                        elapsed: Ok((to - from) / TTL_MS as f64),
+                    };
                 }
             } else {
                 "missing_dates"
             };
-            *c.omitted.entry(reason).or_default() += 1;
-        }
+            Measurement {
+                from_at,
+                to_at,
+                elapsed: Err(elapsed),
+            }
+        })
     }
 }
 fn summary(c: &Cohort) -> Value {
@@ -226,8 +244,8 @@ fn summary(c: &Cohort) -> Value {
             .get(((n as f64 * p).ceil() as usize).saturating_sub(1))
             .map(|r| r.0)
     };
-    json!({"key":c.key,"n":n,"median":q(0.5),"p5":q(0.05),"p1":if n>=500{q(0.01)}else{None},
-  "examples":if n>=100{c.values.iter().take(5).map(|r|r.1).collect::<Vec<_>>()}else{vec![]},"omitted":c.omitted})
+    json!({"key":c.key,"n":n,"median":q(0.5),"p5":q(0.05),"p1":if n>=P1_SAMPLE{q(0.01)}else{None},
+  "examples":if n>=MIN_SAMPLE{c.values.iter().take(5).map(|r|r.1).collect::<Vec<_>>()}else{vec![]},"omitted":c.omitted})
 }
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS achievement_tempo_profiles (
   mode TEXT NOT NULL, cycle_id TEXT NOT NULL, aid INTEGER NOT NULL,
@@ -333,7 +351,7 @@ fn materialize(
     let mut profiles = 0;
     let mut decoded = 0;
     let mut cohorts = KEYS.map(|key| Cohort {
-        key,
+        key: key.to_owned(),
         values: vec![],
         omitted: BTreeMap::new(),
     });
@@ -395,7 +413,19 @@ fn materialize(
                 continue;
             }
             profiles += 1;
-            model.measure(&unlock, scope, &mut cohorts, aid);
+            for (cohort, measurement) in cohorts.iter_mut().zip(model.measurements(&unlock, scope))
+            {
+                match measurement.elapsed {
+                    Ok(days) => cohort.values.push((days, aid)),
+                    Err(reason) => {
+                        if let Some(count) = cohort.omitted.get_mut(reason) {
+                            *count += 1;
+                        } else {
+                            cohort.omitted.insert(reason.to_owned(), 1);
+                        }
+                    }
+                }
+            }
         }
     }
     for c in &mut cohorts {
@@ -428,8 +458,7 @@ fn materialize(
         json!({"mode":scope.mode,"skipped":false,"decoded":decoded,"profiles":profiles,"cohorts":cohorts.iter().map(summary).collect::<Vec<_>>()}),
     )
 }
-pub fn run() -> Result<bool> {
-    let start = Instant::now();
+fn paths() -> (PathBuf, PathBuf) {
     let sp = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
         .iter()
         .find_map(|k| env::var_os(k).filter(|s| !s.is_empty()))
@@ -439,6 +468,30 @@ pub fn run() -> Result<bool> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| sp.with_file_name("achievement-tempo.db"));
+    (sp, op)
+}
+fn regular_scope() -> Scope {
+    Scope {
+        mode: "regular".into(),
+        cycle_id: "persistent".into(),
+        starts_at: 0,
+        ends_at: None,
+    }
+}
+fn seasonal_scope(cfg: &Config) -> Option<Scope> {
+    let id = cfg.leaderboard_cycle()?;
+    Some(Scope {
+        mode: "seasonal".into(),
+        cycle_id: id.into(),
+        starts_at: cfg.leaderboard_starts(),
+        ends_at: env::var("SEASONAL_ENDS_AT")
+            .ok()
+            .and_then(|s| config::timestamp(&s)),
+    })
+}
+pub fn run() -> Result<bool> {
+    let start = Instant::now();
+    let (sp, op) = paths();
     if sp == op || (op.exists() && std::fs::canonicalize(&sp)? == std::fs::canonicalize(&op)?) {
         return Err("tempo_output_must_be_separate".into());
     }
@@ -458,26 +511,7 @@ pub fn run() -> Result<bool> {
     output.busy_timeout(Duration::from_millis(250))?;
     output.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     output.execute_batch(SCHEMA)?;
-    let mut scopes = vec![Scope {
-        mode: "regular".into(),
-        cycle_id: "persistent".into(),
-        starts_at: 0,
-        ends_at: None,
-    }];
-    let cfg = Config::from_env();
-    if env::var("SEASONAL_ENABLED").as_deref() == Ok("true")
-        && let Some(id) = cfg.available_cycle.as_deref()
-        && let Some(starts_at) = cfg.cycle_starts_at(id)
-    {
-        scopes.push(Scope {
-            mode: "seasonal".into(),
-            cycle_id: id.into(),
-            starts_at,
-            ends_at: env::var("SEASONAL_ENDS_AT")
-                .ok()
-                .and_then(|s| config::timestamp(&s)),
-        });
-    }
+    let scopes = std::iter::once(regular_scope()).chain(seasonal_scope(&Config::from_env()));
     let (mut results, mut errors) = (vec![], vec![]);
     for scope in scopes {
         match materialize(
