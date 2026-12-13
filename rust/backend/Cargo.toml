@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 ryu-js = "1.0.2"
 icu_collator = "2.3.1"
+icu_normalizer = "2.3.0"
 icu_locale_core = "2.4.0"
 
 [profile.release]
