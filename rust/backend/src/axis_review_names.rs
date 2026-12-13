@@ -85,6 +85,10 @@ fn rows(raw: &Value) -> Result<Vec<NameRow<'_>>, &'static str> {
     }
     Ok(rows)
 }
+pub(crate) fn validate_rows(raw: &Value) -> Result<(), &'static str> {
+    rows(raw).map(drop)
+}
+
 fn assignments<'a>(rows: &[NameRow<'_>], players: &'a [Player]) -> Vec<Option<&'a str>> {
     let mut ids_by_alias: HashMap<String, HashSet<&str>> = HashMap::new();
     for player in players.iter().filter(|p| !p.discord_id.is_empty()) {

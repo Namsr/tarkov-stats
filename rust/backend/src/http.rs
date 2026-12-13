@@ -344,6 +344,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/axis-league/profiles/"
             | "/api/admin/axis-league/editors/"
             | "/api/admin/axis-league/ocr-context/"
+            | "/api/admin/axis-league/match-review/"
             | "/api/home/coverage/"
             | "/api/language/"
             | "/api/average/"

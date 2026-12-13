@@ -22,6 +22,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod review;
+
 const MAX_MATCH: i64 = 1024 * 1024;
 struct ContextState {
     archive: PathBuf,
@@ -39,7 +41,7 @@ struct Participant {
     arena_nickname: Option<String>,
 }
 type Roster = Vec<Participant>;
-fn roster(payload: Value, n: i64) -> Option<Roster> {
+fn roster(payload: &Value, n: i64) -> Option<Roster> {
     if payload["number"].as_i64() != Some(n) {
         return None;
     }
@@ -148,22 +150,13 @@ fn prepare(
     if payload["number"].as_i64() != Some(number) {
         return Ok(error(StatusCode::NOT_FOUND, "match_not_found"));
     }
-    let Some(mut roster) = roster(payload, number) else {
+    let Some(mut roster) = roster(&payload, number) else {
         return Ok(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported_roster",
         ));
     };
-    let mut stmt = tx.prepare(
-        "SELECT discord_id,aid FROM axis_league_profiles WHERE discord_id IN (?,?,?,?,?,?,?,?,?,?)",
-    )?;
-    let aids = stmt
-        .query_map(
-            params_from_iter(roster.iter().map(|p| &p.discord_id)),
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?
-        .collect::<rusqlite::Result<HashMap<String, i64>>>()?;
-    drop(stmt);
+    let aids = linked_aids(&tx, &roster)?;
     tx.commit()?;
     // The old profile projection treats a missing/unavailable Arena snapshot as no alias per player.
     if !aids.is_empty()
@@ -175,6 +168,16 @@ fn prepare(
         StatusCode::OK,
         json!({"matchNumber":number,"participants":roster}),
     ))
+}
+fn linked_aids(db: &Connection, roster: &[Participant]) -> rusqlite::Result<HashMap<String, i64>> {
+    let mut stmt = db.prepare(
+        "SELECT discord_id,aid FROM axis_league_profiles WHERE discord_id IN (?,?,?,?,?,?,?,?,?,?)",
+    )?;
+    stmt.query_map(
+        params_from_iter(roster.iter().map(|p| &p.discord_id)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .collect()
 }
 fn requested(raw: &str) -> Option<i64> {
     let mut matches = url::form_urlencoded::parse(raw.as_bytes()).filter(|(k, _)| k == "match");
@@ -234,6 +237,13 @@ pub(crate) fn router() -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/axis-league/ocr-context/", any(http::trailing))
+        .route(
+            "/api/admin/axis-league/match-review",
+            get(review::route)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/admin/axis-league/match-review/", any(http::trailing))
         .with_state(Arc::new(ContextState {
             archive: path("ADMIN_ANALYTICS_SQLITE_PATH", "/data/admin-analytics.db"),
             players: path("SQLITE_PATH", "/data/players.db"),
