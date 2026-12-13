@@ -1444,12 +1444,24 @@ test("native Arena offline repair retains parser history and recovers a failed p
   try {
     db.exec("CREATE TABLE mode_players(aid INTEGER,mode TEXT,profile_updated_at INTEGER,fetched_at INTEGER,stats_json TEXT,achievements TEXT); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE arena_player_index(aid INTEGER,mode TEXT)");
     initializeArenaSchema(db);
+    db.exec("CREATE TABLE leaderboard_profile_changes(change_id INTEGER PRIMARY KEY AUTOINCREMENT,mode TEXT,aid INTEGER,"+
+      "revision INTEGER,changed_at INTEGER,UNIQUE(mode,aid));"+
+      "INSERT INTO leaderboard_profile_changes(mode,aid,revision,changed_at) VALUES('arena',951,8,7),('pve',951,30,7);");
+    const journal=()=>db.prepare("SELECT change_id,mode,aid,revision FROM leaderboard_profile_changes ORDER BY change_id").all().map(row=>Object.values(row));
     const a=seed(951,2), b=seed(952,3), c=seed(953,4,sources[1]);
     seed(954,3); seed(955,4); seed(956,4);
     db.exec("UPDATE arena_mode_stats SET raw_json='{bad' WHERE aid=954 AND arena_mode='overall'");
     db.exec("UPDATE arena_mode_stats SET parser_version=3 WHERE aid=955 AND arena_mode='lastHero'");
     db.exec("INSERT INTO excluded_players VALUES(956)");
     const legacy=db.prepare("SELECT * FROM arena_mode_stats_history WHERE parser_version<5 ORDER BY aid,arena_mode").all();
+    db.exec("CREATE TRIGGER stop_arena_journal BEFORE UPDATE ON leaderboard_profile_changes "+
+      "WHEN NEW.mode='arena' BEGIN SELECT RAISE(ABORT,'journal rejected repair'); END;");
+    const before=journal();
+    await assert.rejects(result(), /journal rejected repair/);
+    assert.deepEqual(journal(),before);
+    assert.equal(capture(951).parser_version,2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE parser_version=5").get().n,0);
+    db.exec("DROP TRIGGER stop_arena_journal;");
     const fail=await result();
     assert.equal(fail.stopped,true);
     assert.equal(fail.migrations.v2.status,"interrupted");
@@ -1458,6 +1470,7 @@ test("native Arena offline repair retains parser history and recovers a failed p
     assert.equal(get("offline_v2_to_v4_complete"),undefined);
     assert.equal(capture(951).parser_version,5);
     assert.equal(capture(952).parser_version,3);
+    assert.deepEqual(journal(),[[2,"pve",951,30],[3,"arena",951,9]]);
 
     const average=new DatabaseSync(averagePath);
     average.exec("CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER)");
@@ -1491,8 +1504,11 @@ test("native Arena offline repair retains parser history and recovers a failed p
       assert.deepEqual(db.prepare("SELECT aid,schema_version,status FROM arena_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row)),
         [[954,5,"pending"],[955,5,"pending"]]);
       assert.deepEqual(db.prepare("SELECT * FROM arena_mode_stats_history WHERE parser_version<5 ORDER BY aid,arena_mode").all(),legacy);
+      const finished=journal();
+      assert.deepEqual(finished,[[2,"pve",951,30],[3,"arena",951,9],[4,"arena",952,1],[5,"arena",953,1]]);
       const repeated=await result();
       assert.ok(Object.values(repeated.migrations).every(x=>x.status==="already_complete" && x.migrated===0));
+      assert.deepEqual(journal(),finished);
     }finally{average.close();}
   } finally {db.close();await rm(directory,{recursive:true,force:true});}
 });
