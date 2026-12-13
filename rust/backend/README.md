@@ -470,3 +470,14 @@ atomically replaces the versioned mastery reference from the official
 handbook, or from a supplied local JSON fixture. It keeps the last known
 good cache on upstream failure and skips the network while the cache is
 fresh. It does not enable scheduling or a production route.
+
+### Persistent player comparison HTTP
+
+`RUST_PERSISTENT_COHORT_API_ENABLED=true` opts the standalone backend into
+the Regular and PvE modes of `GET /api/average/cohort`. It reads the saved
+progression snapshot first, and only if absent uses a non-forced read from the
+public Tarkov.dev profile CDN. It never writes profiles or starts a Node worker.
+The shared 60-second comparison cache keeps the last good response during a
+refresh and validates the identity as it restores from SQLite. The standalone
+Arena opt-in remains separate; the site proxy and production defaults are
+unchanged.
