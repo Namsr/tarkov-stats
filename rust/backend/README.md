@@ -794,3 +794,13 @@ Rust binary for child processes and emits a structured per-mode report.
 incomplete round has a nonzero exit; the separate legacy-parser refresh is
 explicitly not run and no recovery timer is retired. This does not change, or
 yet replace, the existing overnight job.
+
+`scan-profile-parser-debt PLAYERS PROGRESSION MODE CYCLE_OR_DASH OPTIONS_OR_DASH LIMIT SCAN_LIMIT`
+reads the records still needing the newest parser in Regular, PvE, Arena or an
+explicit Seasonal cycle. The optional JSON input carries the legacy
+`checkpoint`, known `pveVersions`, and the previous `nextCursor` as `cursor`.
+Batches are bounded in scanned identities and selected profiles; an unfinished
+scan provides a continuation that does not repeat candidate identities. Unknown
+PvE feed versions are reported, not fabricated. Commit a continuation only
+after its selected work is handled. This only plans work; it neither updates
+profiles from the network nor changes a checkpoint, timer or serving database.
