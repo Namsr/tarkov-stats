@@ -326,3 +326,120 @@ test("native helper claim discovers through the Rust scanner and rolls back an i
   assert.ok(bundle.tasks.every(task=>task.attempts===1));
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM scan_daily_requeues").get().n,1);
 });
+
+test("Seasonal helper verify uses the stored lease's two native providers and fences the atomic writes", async(t)=>{
+  if (process.env.PVE_SYNC_HTTP_FIXTURE !== "1") return t.skip("debug native backend and controlled HTTP fixture required");
+  const { readFile } = await import("node:fs/promises");
+  const { createServer } = await import("node:http");
+  const { upsertSqliteSeasonCycle } = await import("../lib/seasonal/storage.ts");
+  const season = JSON.parse(await readFile(new URL("fixtures/seasonal-direct-profile.json",import.meta.url),"utf8"));
+  const at=Date.now(), begins=season.updated-86400000, ends=at+86400000, aid=season.aid;
+  const dir=mkdtempSync(join(tmpdir(),"native-helper-verify-players-"));
+  const playersPath=join(dir,"players.db");
+  const players=new DatabaseSync(playersPath);
+  const oldSchema=(await readFile(new URL("../lib/db.ts",import.meta.url),"utf8"))
+    .match(/CREATE TABLE IF NOT EXISTS players [(][\s\S]*?\n[)];/)?.[0];
+  assert.ok(oldSchema);
+  players.exec(oldSchema+" CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);"+
+    "CREATE TABLE regular_risk_achievement_owners(aid INTEGER,ach_id TEXT,hours REAL,PRIMARY KEY(aid,ach_id));");
+  const regular={aid,updated:at-2000,info:{nickname:"linked profile",side:"Usec",experience:30400},
+    pmcStats:{eft:{totalInGameTime:432000,overAllCounters:{Items:[{Key:["Sessions","Pmc"],Value:10}]}}},
+    skills:{Common:[]},achievements:{joined:at-10}};
+  const calls=[];
+  let scenario="good";
+  let db;
+  const upstream=createServer((req,res)=>{
+    const target=new URL(req.url,"http://127.0.0.1");
+    calls.push({path:target.pathname,version:target.searchParams.getAll("v"),
+      authorization:req.headers.authorization,cookie:req.headers.cookie});
+    if (target.pathname==="/regular/items") {
+      res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:2000}]}}));return;
+    }
+    if(scenario==="missing") {res.writeHead(404).end();return;}
+    if(scenario==="redirect") {res.writeHead(302,{Location:"/unapproved"}).end();return;}
+    if(scenario==="broken") {res.end("{");return;}
+    const source=target.pathname.startsWith("/pvp-season/")?season:regular;
+    if(scenario==="wrong") {res.end(JSON.stringify({...source,aid:source.aid+1}));return;}
+    if(scenario==="replacement") {
+      // Same account, owner and live deadline. Only the attempt changed.
+      db.exec("UPDATE scan_tasks SET attempts=attempts+1 WHERE id=2");
+    }
+    res.end(JSON.stringify(source));
+  });
+  await new Promise((ok,reject)=>{upstream.once("error",reject);upstream.listen(0,"127.0.0.1",ok);});
+  const env={SQLITE_PATH:playersPath,NODE_ENV:"test",RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+upstream.address().port,
+    SEASONAL_STARTS_AT:String(begins),SEASONAL_ENDS_AT:String(ends)};
+  const live=await fixture(t,env);
+  db=new DatabaseSync(live.path);
+  t.after(()=>{upstream.closeAllConnections();upstream.close();db.close();players.close();rmSync(dir,{recursive:true,force:true});});
+  createSqliteHelperStore(db);
+  upsertSqliteSeasonCycle(db,{cycleId:"fixture",mode:"seasonal",startsAt:begins,endsAt:ends,enabled:true,upstreamContract:"direct_profile"});
+  const add=db.prepare("INSERT INTO scan_tasks (id,mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,"+
+    "previous_profile_updated_at,attempts,available_at,created_at,updated_at) VALUES(?,'seasonal',?,?,?,2,'leased',?,?,?,?,?,?,?)");
+  const lease=(id,kind,opts={})=>add.run(id,opts.cycle??"fixture",opts.aid??aid,kind,opts.owner??owner,
+    opts.until??at+180000,opts.previous??null,1,at,at,at);
+  lease(1,"profile");
+  lease(2,"linked_pvp");
+  lease(3,"ban_check");
+  lease(4,"profile",{cycle:"archive"});
+  lease(5,"profile",{aid:aid+5,owner:nextOwner});
+  lease(6,"profile",{aid:aid+6,until:at-1});
+  const token=await signHelperSession(owner,valid);
+  const verify=async(body,raw=token,app=live)=>{
+    const reply=await app.call("verify",{method:"POST",headers:{...headersFor(raw),"Content-Type":"application/json"},
+      body:typeof body==="string"?body:JSON.stringify(body)});
+    assert.equal(reply.headers.get("cache-control"),"no-store");
+    return [reply.status,await reply.json()];
+  };
+  assert.deepEqual(await verify({taskId:1},"tampered"),[401,{error:"Invalid helper session"}]);
+  for(const payload of ["{",null, {taskId:1,aid}, {taskId:"1"}, {taskId:1.5}]) {
+    assert.deepEqual(await verify(payload),[400,{error:"Invalid request"}]);
+  }
+  for(const taskId of [3,4,5,6,999]) assert.deepEqual(await verify({taskId}),[409,{error:"Invalid lease"}]);
+  assert.deepEqual(calls,[]);
+  scenario="missing";
+  assert.deepEqual(await verify({taskId:1}),[502,{error:"Profile unavailable"}]);
+  assert.deepEqual(await verify({taskId:2}),[409,{error:"PvP profile is not cached yet"}]);
+  scenario="redirect";
+  assert.deepEqual(await verify({taskId:1}),[502,{error:"Profile unavailable"}]);
+  scenario="broken";
+  assert.deepEqual(await verify({taskId:1}),[502,{error:"Profile unavailable"}]);
+  scenario="wrong";
+  assert.deepEqual(await verify({taskId:1}),[409,{error:"identity_mismatch"}]);
+  assert.deepEqual(await verify({taskId:2}),[409,{error:"PvP profile account mismatch"}]);
+  scenario="good";
+  db.prepare("UPDATE scan_tasks SET previous_profile_updated_at=? WHERE id=1").run(season.updated);
+  assert.deepEqual(await verify({taskId:1}),[409,{error:"stale_profile"}]);
+  db.prepare("UPDATE scan_tasks SET previous_profile_updated_at=NULL WHERE id=1").run();
+  const snapshots=()=>db.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='seasonal'").get().n;
+  assert.equal(snapshots(),0);
+  db.exec("CREATE TRIGGER blocked_finish BEFORE UPDATE OF state ON scan_tasks WHEN new.state='completed' AND new.id=1 "+
+    "BEGIN SELECT RAISE(ABORT,'fixture interrupted completion'); END");
+  assert.deepEqual(await verify({taskId:1}),[503,{error:"Helper unavailable"}]);
+  assert.equal(snapshots(),0);
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id=1").get().state,"leased");
+  db.exec("DROP TRIGGER blocked_finish");
+  assert.deepEqual(await verify({taskId:1}),[200,{completed:true,capture:"baseline"}]);
+  assert.equal(snapshots(),1);
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id=1").get().state,"queued","first observation queues the next interval");
+  assert.deepEqual(await verify({taskId:1}),[409,{error:"Invalid lease"}]);
+  scenario="replacement";
+  assert.deepEqual(await verify({taskId:2}),[409,{error:"Invalid lease"}]);
+  assert.equal(players.prepare("SELECT COUNT(*) AS n FROM players WHERE aid=?").get(aid).n,0);
+  scenario="good";
+  assert.deepEqual(await verify({taskId:2}),[200,{completed:true,kind:"linked_pvp"}]);
+  const projection=players.prepare("SELECT level, hours, profile_updated_at FROM players WHERE aid=?").get(aid);
+  assert.deepEqual({...projection},{level:2,hours:120,profile_updated_at:regular.updated});
+  const linked=db.prepare("SELECT lifetime_pvp_hours,linked_pvp_achievements,linked_pvp_profile_updated_at FROM player_profiles WHERE aid=?").get(aid);
+  assert.deepEqual({...linked},{lifetime_pvp_hours:120,linked_pvp_achievements:'["joined"]',linked_pvp_profile_updated_at:regular.updated});
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id=2").get().state,"completed");
+  assert.equal(snapshots(),1);
+  assert.equal(calls.filter(item=>item.path==="/regular/items").length,1);
+  for(const item of calls) {
+    assert.equal(item.authorization,undefined); assert.equal(item.cookie,undefined);
+    if(item.path==="/regular/items") continue;
+    assert.equal(item.version.length,1);
+    if(item.path==="/pvp-season/"+aid+".json") assert.ok(Math.abs(Number(item.version[0])-Math.floor(at/900000))<=1);
+    else { assert.equal(item.path,"/profile/"+aid+".json"); assert.ok(Number(item.version[0])>=at); }
+  }
+});

@@ -1,4 +1,5 @@
 mod claim;
+mod verify;
 
 use crate::{
     arena::Limiter,
@@ -41,6 +42,11 @@ struct Helper {
     session: Mutex<Limiter>,
     status: Mutex<Limiter>,
     claim: Mutex<Limiter>,
+    verify: Mutex<Limiter>,
+    verify_source: Option<crate::tracked_pve_http::Source>,
+    verify_network: Arc<Semaphore>,
+    verify_levels: verify::LevelCache,
+    template: Option<String>,
     skip: Mutex<Limiter>,
     operations: Arc<Semaphore>,
 }
@@ -349,6 +355,13 @@ pub(crate) fn router(config: &Config) -> Router {
         session: Mutex::default(),
         status: Mutex::default(),
         claim: Mutex::default(),
+        verify: Mutex::default(),
+        verify_source: enabled
+            .then(crate::tracked_pve_http::Source::connect)
+            .flatten(),
+        verify_network: Arc::new(Semaphore::new(4)),
+        verify_levels: verify::LevelCache::default(),
+        template: env::var("SEASONAL_PROFILE_URL_TEMPLATE").ok(),
         skip: Mutex::default(),
         operations: Arc::new(Semaphore::new(8)),
     });
@@ -374,6 +387,13 @@ pub(crate) fn router(config: &Config) -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/claim/", any(http::trailing))
+        .route(
+            "/api/seasonal/helper/verify",
+            post(verify::respond)
+                .options(session_options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/seasonal/helper/verify/", any(http::trailing))
         .route(
             "/api/seasonal/helper/skip",
             post(skip)
