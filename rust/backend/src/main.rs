@@ -41,6 +41,7 @@ mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
 mod player_risk;
+mod profile_drain_rounds;
 mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
@@ -125,6 +126,10 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-profile-queues")) {
+        std::process::exit(profile_drain_rounds::run());
+    }
+
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
     {
