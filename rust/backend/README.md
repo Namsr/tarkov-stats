@@ -677,3 +677,10 @@ archived cycle cannot be selected in place of the configured one; other scopes
 are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
 current baseline; profile and prestige deltas otherwise reuse it. The
 progression and global exclusion databases are both read-only.
+
+`read-leaderboard-arena-source MODE_OR_TABS PERIOD PLAYERS_SQLITE SCAN_CUTOFF_MS
+[AID]` reads saved Arena candidates or tab counts from the existing authors'
+players database. The requested before/after era applies both to the selected
+mode and to the player's overall snapshot. An archived mode is ordered by
+upstream version, then parser version. This is read-only and preserves the
+existing handling of compressed historical ARP.
