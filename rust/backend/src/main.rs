@@ -3,8 +3,14 @@ pub mod achievements;
 pub mod arena;
 mod arena_batch;
 mod arena_cohort;
+mod axis_archive_publish;
+mod axis_archive_sync;
+mod axis_archive_wire;
+mod axis_history;
 mod axis_match_photo;
+mod axis_player_summary;
 mod axis_stats;
+mod axis_worker;
 mod baseline;
 mod browser_beacon;
 mod cache;
@@ -62,6 +68,56 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("summarize-axis-player")) {
+        match axis_player_summary::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS player summary failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
+        match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("AXIS worker configuration failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-archive")) {
+        match axis_archive_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS archive sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-axis-archive")) {
+        match axis_archive_publish::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS archive publication failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-axis-history")) {
+        match axis_archive_wire::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(page) => println!("{}", json!(page)),
+            Err(error) => {
+                eprintln!("AXIS archive validation failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
         std::process::exit(home_coverage_sampler::run());
     }
@@ -316,6 +372,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(support_content::router()).merge(portrait);
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
+    let app = app.merge(axis_history::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
