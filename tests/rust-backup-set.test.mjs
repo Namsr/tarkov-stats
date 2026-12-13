@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
 const names = ["players", "bans", "progression", "community-reports", "admin-analytics"];
@@ -74,4 +74,57 @@ test("Rust atomically publishes five verified WAL backups without Node or clobbe
     for (const db of files) db.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("native restore verifies the full set before any scratch directory is visible", {
+  skip: process.platform !== "linux", timeout: 30_000,
+}, async () => {
+  const binary = rustBackendBinary();
+  const root = mkdtempSync(join(tmpdir(), "rust-backup-restore-"));
+  const source = join(root, "backup-fixture"), output = join(root, "scratch"), bad = join(root, "broken");
+  const restore = (target, reserve="0") => exec(binary, ["restore-sqlite-backup-set", source, target, reserve],
+    { env: { PATH: "" }, encoding: "utf8", timeout: 15_000 }).then(({ stdout }) => JSON.parse(stdout));
+  mkdirSync(source);
+  try {
+    const marker = join(source, ".complete");
+    for (const [i, name] of names.entries()) {
+      const file = join(root, name + ".fixture");
+      const db = new DatabaseSync(file);
+      db.exec("CREATE TABLE fixture (value INTEGER NOT NULL)");
+      db.prepare("INSERT INTO fixture VALUES (?)").run(i + 1);
+      db.close();
+      writeFileSync(join(source, name + ".db.gz"), gzipSync(readFileSync(file)));
+      rmSync(file);
+    }
+    await assert.rejects(restore(output), /No such file/);
+    writeFileSync(marker, "");
+    const result = await restore(output);
+    assert.deepEqual(Object.keys(result.databases).sort(), [...names].sort());
+    assert.equal(result.verified, true);
+    for (const [i, name] of names.entries()) {
+      const db = new DatabaseSync(join(output, name + ".db"), { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT value FROM fixture").get().value, i + 1);
+        assert.equal(result.databases[name].verification.quickCheck, "ok");
+      } finally { db.close(); }
+    }
+    assert.equal(lstatSync(output).mode & 0o777, 0o700);
+    await assert.rejects(restore(output), /destination already exists/);
+    await assert.rejects(restore(bad, "18446744073709551615"), /insufficient free space/);
+    const late = join(source, "admin-analytics.db.gz"), original = readFileSync(late);
+    writeFileSync(late, original.subarray(0, original.length - 6));
+    await assert.rejects(restore(bad), /unexpected end of file|corrupt gzip stream/);
+    writeFileSync(late, gzipSync(Buffer.alloc(0)));
+    await assert.rejects(restore(bad), /no complete SQLite header/);
+    writeFileSync(late, gzipSync(Buffer.alloc(4096, 9)));
+    await assert.rejects(restore(bad), /file is not a database/);
+    writeFileSync(late, original);
+    assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch"],
+      "the source archives and verified scratch remain; no failed output or staging directory survives");
+    assert.deepEqual(readFileSync(late), original);
+    const concurrent = join(root, "scratch-race");
+    const attempts = await Promise.allSettled([restore(concurrent), restore(concurrent)]);
+    assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+    assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch", "scratch-race"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

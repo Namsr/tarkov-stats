@@ -38,7 +38,7 @@ impl Write for GuardedWriter<'_> {
     fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
         if free_bytes(self.directory)? < u128::from(self.reserve) + chunk.len() as u128 {
             return Err(io::Error::other(
-                "insufficient free space during backup compression",
+                "insufficient free space while writing backup data",
             ));
         }
         self.file.write(chunk)
@@ -276,7 +276,92 @@ fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
 }
 
 #[cfg(target_os = "linux")]
+fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Failure> {
+    if !source.symlink_metadata()?.is_dir()
+        || !source.join(".complete").symlink_metadata()?.is_file()
+    {
+        return Err("restore requires a completed regular backup directory".into());
+    }
+    no_existing_output(output)?;
+    let parent = output
+        .parent()
+        .filter(|v| !v.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err("restore destination parent does not exist".into());
+    }
+    for name in BACKUP_DATABASES {
+        let metadata = source.join(format!("{name}.db.gz")).symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(format!("restore source {name} must be a nonempty regular archive").into());
+        }
+    }
+
+    let work = Stage::new(parent)?;
+    let staged = work.0.join("restore");
+    DirBuilder::new().mode(0o700).create(&staged)?;
+    let mut results = serde_json::Map::new();
+    for &name in BACKUP_DATABASES {
+        let archived = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(source.join(format!("{name}.db.gz")))?;
+        let database = staged.join(format!("{name}.db"));
+        let file = OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(&database)?;
+        let mut output = GuardedWriter {
+            file,
+            directory: &staged,
+            reserve,
+        };
+        let mut input = MultiGzDecoder::new(BufReader::new(archived));
+        let bytes = io::copy(&mut input, &mut output)?;
+        if bytes < 100 {
+            return Err(format!("restore source {name} has no complete SQLite header").into());
+        }
+        output.flush()?;
+        output.file.sync_all()?;
+        drop(output);
+        let facts = backup_snapshot::verify(&database)?;
+        results.insert(
+            name.into(),
+            json!({"snapshotBytes":bytes,"verification":facts}),
+        );
+    }
+    File::open(&staged)?.sync_all()?;
+    File::open(&work.0)?.sync_all()?;
+    publish_directory(&staged, output)?;
+    File::open(parent)?.sync_all()?;
+    Ok(json!({"databases": results, "verified": true}))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn run_set() -> i32 {
+    run_set_operation(
+        "archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]",
+        "SQLite backup set",
+        archive_set,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_restore() -> i32 {
+    run_set_operation(
+        "restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]",
+        "SQLite backup restore",
+        restore_set,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_set_operation(
+    usage: &str,
+    name: &str,
+    run: impl FnOnce(&Path, &Path, u64) -> Result<Value, Failure>,
+) -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
     let (source, output, reserve) = match &args[..] {
         [source, output] => (source, output, DEFAULT_RESERVE),
@@ -288,19 +373,17 @@ pub(crate) fn run_set() -> i32 {
             }
         },
         _ => {
-            eprintln!(
-                "archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]"
-            );
+            eprintln!("{usage}");
             return 2;
         }
     };
-    match archive_set(Path::new(source), Path::new(output), reserve) {
+    match run(Path::new(source), Path::new(output), reserve) {
         Ok(result) => {
             println!("{result}");
             0
         }
         Err(error) => {
-            eprintln!("SQLite backup set failed: {error}");
+            eprintln!("{name} failed: {error}");
             1
         }
     }

@@ -794,3 +794,9 @@ must hold the existing data-sync and leaderboard locks for the complete run; do
 not independently run both old and new schedulers or point at a live directory
 without those locks. The command keeps one temporary raw snapshot at a time
 and reserves 1 GiB by default.
+
+`restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]`
+validates gzip and SQLite for all five files, including Arena references, and
+publishes a new scratch directory only after every database passes. The old
+backup is read-only and an existing destination cannot be replaced. The command
+does not switch traffic, copy into a live data directory, or install a job.
