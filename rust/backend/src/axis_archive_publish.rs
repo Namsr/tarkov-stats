@@ -35,14 +35,28 @@ struct Season {
     matches: u64,
 }
 #[derive(Clone, Copy)]
-struct Progress {
-    complete: bool,
-    next: i64,
-    attempted: i64,
+pub(crate) struct Progress {
+    pub(crate) complete: bool,
+    pub(crate) next: i64,
+    pub(crate) attempted: i64,
     updated: Option<i64>,
 }
 impl Progress {
-    fn advance(&mut self, page: &Page, count: u64) {
+    pub(crate) fn read(db: &Connection) -> rusqlite::Result<Self> {
+        db.query_row(
+            "SELECT complete,next_page,attempted_at,updated_at FROM axis_archive_state WHERE id=1",
+            [],
+            |r| {
+                Ok(Progress {
+                    complete: r.get(0)?,
+                    next: r.get(1)?,
+                    attempted: r.get(2)?,
+                    updated: r.get(3)?,
+                })
+            },
+        )
+    }
+    pub(crate) fn advance(&mut self, page: &Page, count: u64) {
         let next = if self.complete && count < page.total {
             2
         } else if page.page == 1 {
@@ -252,22 +266,20 @@ fn predict(tx: &Connection, matches: &[Match]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn publish(db: &mut Connection, lease: i64, now: i64, pages: &[Page]) -> Result<Value> {
+    publish_outcome(db, lease, now, pages, false)
+}
+pub(crate) fn publish_outcome(
+    db: &mut Connection,
+    lease: i64,
+    now: i64,
+    pages: &[Page],
+    partial: bool,
+) -> Result<Value> {
     if pages.is_empty() || pages.len() > MAX_BATCH || lease <= 0 || now < lease {
         return Err("invalid archive batch".into());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut progress = tx.query_row(
-        "SELECT complete,next_page,attempted_at,updated_at FROM axis_archive_state WHERE id=1",
-        [],
-        |r| {
-            Ok(Progress {
-                complete: r.get(0)?,
-                next: r.get(1)?,
-                attempted: r.get(2)?,
-                updated: r.get(3)?,
-            })
-        },
-    )?;
+    let mut progress = Progress::read(&tx)?;
     if progress.attempted != lease || progress.updated.is_some_and(|at| at > now) {
         return Err("archive refresh lease lost".into());
     }
@@ -381,9 +393,9 @@ pub(crate) fn publish(db: &mut Connection, lease: i64, now: i64, pages: &[Page])
         )?;
     }
     let done = tx.execute(
-        "UPDATE axis_archive_state SET updated_at=?1,last_error=0,complete=?2,next_page=?3
+        "UPDATE axis_archive_state SET updated_at=?1,last_error=?5,complete=?2,next_page=?3
         WHERE id=1 AND attempted_at=?4",
-        params![now, progress.complete, progress.next, lease],
+        params![now, progress.complete, progress.next, lease, partial],
     )?;
     if done != 1 {
         return Err("archive refresh lease lost".into());

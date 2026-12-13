@@ -4,6 +4,7 @@ pub mod arena;
 mod arena_batch;
 mod arena_cohort;
 mod axis_archive_publish;
+mod axis_archive_sync;
 mod axis_archive_wire;
 mod axis_history;
 mod axis_match_photo;
@@ -65,6 +66,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-archive")) {
+        match axis_archive_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS archive sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-axis-archive")) {
         match axis_archive_publish::run(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(result) => println!("{result}"),
