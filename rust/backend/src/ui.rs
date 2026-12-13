@@ -3,6 +3,7 @@ pub(crate) mod community;
 pub(crate) mod compare_page;
 pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
+pub(crate) mod player_page;
 
 use crate::{
     arena::{ArenaQuery, ArenaService},
@@ -51,6 +52,7 @@ pub struct Ui {
     community: Option<community::Community>,
     compare: Option<compare_page::Compare>,
     home: Option<browser::StyledPage>,
+    player: Option<player_page::PlayerPage>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -160,6 +162,7 @@ impl Ui {
                 .then(|| compare_page::Compare::start(config))
                 .transpose()?,
             home: home_enabled.then(home_page::start).transpose()?,
+            player: None,
             leaderboard: leaderboard_enabled
                 .then(|| {
                     browser::Module::load(
@@ -171,6 +174,18 @@ impl Ui {
                 })
                 .transpose()?,
         })
+    }
+
+    pub(crate) fn with_player(
+        mut self,
+        enabled: bool,
+        config: &Config,
+        worker: crate::compute::Worker,
+    ) -> Result<Self, String> {
+        self.player = enabled
+            .then(|| player_page::PlayerPage::start(config, worker))
+            .transpose()?;
+        Ok(self)
     }
 }
 fn valid_about_contact(value: &str) -> bool {

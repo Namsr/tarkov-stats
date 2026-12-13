@@ -710,6 +710,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
+    let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
     let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
     let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
     let leaderboard_enabled = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
@@ -739,6 +740,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || leaderboard_enabled
         || compare_enabled
         || home_enabled
+        || player_enabled
     {
         Some(
             ui::Ui::start(
@@ -750,6 +752,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 home_enabled,
                 leaderboard_enabled,
             )
+            .and_then(|ui| ui.with_player(player_enabled, &config, worker.clone()))
             .map_err(std::io::Error::other)?,
         )
     } else {
@@ -1048,6 +1051,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/home/{version}/{name}",
                     get(ui::home_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if player_enabled {
+            let handler = get(ui::player_page::page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            router = router
+                .route("/player/{aid}", handler.clone())
+                .route("/player/{aid}/", any(http::trailing))
+                .route("/player/{mode}/{aid}", handler)
+                .route("/player/{mode}/{aid}/", any(http::trailing))
+                .route(
+                    "/_rust/client/player/{version}/{name}",
+                    get(ui::player_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );

@@ -171,6 +171,73 @@ pub fn home_document(
     )
 }
 
+#[island]
+pub fn PlayerApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    initial: String,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    let public: serde_json::Value = serde_json::from_str(&initial).unwrap_or_default();
+    let aid = public["aid"].as_str().unwrap_or("");
+    let unavailable = public["mode"] == "seasonal" && public["cycleId"].is_null();
+    let nickname = public["initialOverview"]["nickname"]
+        .as_str()
+        .filter(|name| !name.is_empty());
+    let title = nickname
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("#{aid}"));
+    let metric_data = public["initialOverview"].as_object().cloned();
+    let labels = [
+        ("player.pmcKd", "pmcKdRatio", ""),
+        ("player.survivalRate", "pmcSurvivalRate", "%"),
+        ("player.pmcRaids", "pmcRaids", ""),
+        ("metric.hours", "hoursPlayed", ""),
+    ];
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-player-client" data-after-rust-shell="true">
+                <main class="page-frame profile-page" aria-busy=(!unavailable).then_some("true")>
+                    <h1 class="page-title">{move || if unavailable {language.get().t("seasonal.unavailable")} else {title.clone()}}</h1>
+                    {metric_data.map(|metrics| view! {
+                        <dl class="profile-metrics">
+                            {labels.into_iter().map(|(key, field, suffix)| {
+                                let value = metrics.get(field).filter(|v| v.is_number()).map(|v| format!("{v}{suffix}"));
+                                view! { <div class="profile-metric"><dt>{move || language.get().t(key)}</dt>
+                                    <dd>{move || value.clone().unwrap_or_else(|| language.get().t("common.notAvailable"))}</dd></div> }
+                            }).collect_view()}
+                        </dl>
+                    })}
+                    {if unavailable {None} else {Some(view! { <p role="status">{move || language.get().t("common.loading")}</p> })}}
+                </main>
+            </div>
+            <script id="rust-player-initial" type="application/json" inner_html=initial></script>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn player_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    css: String,
+    initial: String,
+) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        false,
+        Some(css),
+        view! {
+            <PlayerApp lang return_to client_path initial/>
+        },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })
