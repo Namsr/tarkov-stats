@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Failure = Box<dyn std::error::Error>;
-const DEFAULT_BUDGET_MS: u64 = 120_000;
+pub(super) const DEFAULT_BUDGET_MS: u64 = 120_000;
 const HISTOGRAM_BINS: u64 = 36;
 type Payloads = BTreeMap<String, Value>;
 
@@ -112,7 +112,7 @@ fn scope_ok(scope: &str) -> bool {
         .strip_prefix("seasonal:")
         .is_some_and(|cycle| config.leaderboard_cycle() == Some(cycle))
 }
-fn run_job(
+pub(super) fn run_job(
     scope: String,
     source: &Path,
     dest: &Path,

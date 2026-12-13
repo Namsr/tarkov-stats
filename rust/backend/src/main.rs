@@ -14,6 +14,7 @@ mod arena_queue;
 mod arena_repair;
 mod arena_risk_native;
 mod arena_wire;
+mod average_cycle;
 mod average_refresh;
 mod average_writer;
 mod axis_match_photo;
@@ -188,6 +189,9 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-average-publication"))
     {
         std::process::exit(average_refresh::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-average-due")) {
+        std::process::exit(average_cycle::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
