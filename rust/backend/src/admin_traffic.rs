@@ -14,6 +14,7 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 pub(crate) mod accounts;
+mod accounts_http;
 mod cloudflare;
 mod local;
 mod summary;
@@ -124,6 +125,13 @@ pub(crate) fn router() -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/summary/", any(http::trailing))
+        .route(
+            "/api/admin/accounts",
+            get(accounts_http::route)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/admin/accounts/", any(http::trailing))
         .with_state(Arc::new(Traffic {
             auth: AdminAuth::new(),
             cloud: cloudflare::Client::new(),
