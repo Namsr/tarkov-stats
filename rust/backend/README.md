@@ -890,3 +890,16 @@ the query. The server verifies the UI manifest before announcing readiness.
 No live Caddy rule, environment default, or automatic rollout is changed.
 The shell still expects same-origin auth, telemetry and static assets; this
 is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Portable Community browser widget
+
+`npm run build:rust-community-client` builds the existing interactive React
+widget as one immutable browser module. This is build-time Node only, with
+no Next code or legacy contact/payment configuration in the asset. The
+manifest in `public/_rust/client/community` records its digest and byte size.
+A future Rust Community document mounts it from the element
+`id="rust-community-client"`. Set `lang` on the document and opt in to each
+widget using `data-seasonal-helper="true"` or `data-community-review="true"`.
+The same-origin Rust API and access controls must be ready before wiring that
+document or forwarding public traffic. This module does not publish or
+activate the `/community` route by itself.
