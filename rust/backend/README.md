@@ -777,3 +777,11 @@ missing normalization revisions for Regular/PvE persistent history.
 It normalizes each due identity in its own transaction and reports
 whether more remain. Other modes/cycles and already-current histories
 are not rewritten.
+
+`materialize-progression-due EXISTING_PROGRESSION_SQLITE` performs one native
+pass over due Regular/PvE persistent and saved enabled Seasonal cycles. Regular
+first finishes pending history normalization; all due scopes refresh aggregate
+rows and publish a complete population generation. Unsupported stored format
+does not invoke Node or replace the last generation. The command expects
+an initialized progression schema and respects the existing six-hour cadence;
+it neither activates cycles nor installs a timer.

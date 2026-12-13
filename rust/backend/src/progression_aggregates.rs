@@ -506,6 +506,17 @@ fn refresh(path: &Path, scope: Scope<'_>) -> Result<Refresh> {
     Ok(staged)
 }
 
+pub(crate) fn refresh_scope(path: &Path, mode: &str, cycle: &str) -> Result<()> {
+    refresh(
+        path,
+        Scope {
+            mode,
+            cycle,
+            bucket: None,
+        },
+    )
+    .map(|_| ())
+}
 pub fn run_cli() -> i32 {
     let result = (|| -> std::result::Result<Refresh, Box<dyn std::error::Error>> {
         let mut args = env::args_os().skip(2);
