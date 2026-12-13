@@ -1,6 +1,6 @@
 //! Narrow read-only hover card: public stored Arena snapshots and native averages.
 pub(crate) mod persistent;
-mod rating;
+pub(crate) mod rating;
 mod seasonal;
 use super::{Scope, open, parse};
 use crate::{
