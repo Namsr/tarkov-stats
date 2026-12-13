@@ -913,3 +913,92 @@ test("native Seasonal feed commits accepted validators, version admissions and i
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test("native Seasonal combined collector shares one lease and publishes operator coverage", async (t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend/HTTP fixture required");
+  const {execFile}=await import("node:child_process");
+  const {promisify}=await import("node:util");
+  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {createServer}=await import("node:http");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-collector-")),path=join(dir,"progression.db"),publicPath=join(dir,"players.db");
+  const db=new DatabaseSync(path),players=new DatabaseSync(publicPath);
+  createSqliteSeasonalStore(db);
+  const sample=JSON.parse(await readFile(new URL("fixtures/seasonal-direct-profile.json",import.meta.url),"utf8"));
+  const now=Math.floor(Date.now()/1000)*1000,recent=now-60_000;
+  const cycle={mode:"seasonal",cycleId:"seasonal-collector-fixture",upstreamContract:"direct_profile",startsAt:now-86_400_000*2,endsAt:now+86_400_000,enabled:true};
+  let mode="fresh";
+  const calls=[];
+  const server=createServer((req,res)=>{
+    const url=new URL(req.url,"http://127.0.0.1");
+    const lease=db.prepare("SELECT owner FROM seasonal_profile_sync_lease WHERE cycle_id=?").get(cycle.cycleId)?.owner;
+    calls.push([url.pathname,lease,req.headers["if-none-match"]??null]);
+    if(url.pathname==="/pvp-season/updated.json"){
+      if(mode==="bad"){res.writeHead(503).end();return;}
+      if(mode==="same"){res.writeHead(304).end();return;}
+      res.setHeader("etag",'"combined-season"');
+      res.end(JSON.stringify({691:recent}));
+    }else{
+      const aid=Number(/\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+      res.end(JSON.stringify({...sample,aid,updated:recent,skills:{Common:[]},achievements:{}}));
+    }
+  });
+  try{
+    upsertSqliteSeasonCycle(db,cycle);
+    db.prepare("INSERT INTO progression_materializations(mode,cycle_id,generation,materialized_at) VALUES('seasonal',?,3,?)").run(cycle.cycleId,recent);
+    db.prepare("INSERT INTO seasonal_player_index VALUES(?,692,'old','old',1)").run(cycle.cycleId);
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO players VALUES(691,120)");
+    await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+    const env={...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+      RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+server.address().port,
+      SEASONAL_CYCLE_ID:cycle.cycleId,SEASONAL_STARTS_AT:String(cycle.startsAt),SEASONAL_ENDS_AT:String(cycle.endsAt),
+      SEASONAL_UPSTREAM_CONTRACT:"direct_profile",SEASONAL_COLLECTION_SOURCE:"json_feed",SEASONAL_UPSTREAM_FIXTURE_CONFIRMED:"true",
+      SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/{mode}/{aid}.json",
+      SEASONAL_PROFILE_UPDATED_URL:"https://players.tarkov.dev/{mode}/updated.json",
+      SEASONAL_PROFILE_INDEX_URL:"https://players.tarkov.dev/{mode}/index.json",SEASONAL_FEED_MAX_RETRIES:"0",SEASONAL_FEED_RPS:"20"};
+    const run=async(overrides={})=>JSON.parse((await promisify(execFile)(binary,["sync-seasonal-profiles",path,publicPath],{
+      timeout:8000,env:{...env,...overrides},
+    })).stdout);
+    const meta=key=>db.prepare("SELECT value FROM seasonal_profile_sync_meta WHERE cycle_id=? AND key=?").get(cycle.cycleId,key)?.value;
+    const first=await run();
+    assert.equal(first.completed,1);
+    assert.equal(first.superseded,1);
+    assert.equal(first.newSnapshots,2);
+    assert.equal(first.indexedMissingQueued,1);
+    assert.equal(first.coveragePercent,100);
+    assert.equal(first.current,2);
+    assert.equal(first.freshnessAt,recent);
+    assert.equal(first.materializationGeneration,3);
+    assert.equal(first.materializedAt,recent);
+    assert.equal(first.backlog,0);
+    assert.equal(first.stopped,false);
+    assert.equal(first.stopReason,null);
+    assert.ok(typeof first.cohortIndexReady==="boolean");
+    assert.deepEqual(calls.map(row=>row[0]),["/pvp-season/updated.json","/pvp-season/691.json","/pvp-season/692.json"]);
+    assert.ok(calls[0][1]&&calls.every(row=>row[1]===calls[0][1]));
+    assert.equal(meta("last_new_snapshots"),"2");
+    assert.equal(meta("coverage_current"),"2");
+    assert.equal(JSON.parse(meta("last_summary")).newSnapshots,2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM seasonal_profile_sync_lease").get().n,0);
+    mode="same";
+    const second=await run();
+    assert.equal(second.feedNotModified,true);
+    assert.equal(second.attempted,0);
+    assert.equal(second.materializationGeneration,3);
+    assert.equal(calls.at(-1)[2],'"combined-season"');
+    const prior=meta("last_summary"),count=calls.length;
+    assert.equal((await run({PROFILE_QUEUE_DEADLINE_MS:"1"})).stopReason,"max_run_ms");
+    assert.equal(calls.length,count);
+    assert.equal(meta("last_summary"),prior);
+    mode="bad";
+    await assert.rejects(run(),/public feed rejected HTTP 503/);
+    assert.equal(meta("last_summary"),prior);
+  }finally{
+    server.closeAllConnections();server.close();db.close();players.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});

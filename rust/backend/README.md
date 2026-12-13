@@ -373,3 +373,10 @@ accepts delayed updates for tracked players and older-index backfill
 without admitting stale unknown accounts from the feed. Network failure,
 truncation or transaction failure cannot replace prior poll validators.
 It only populates the queue; there is no timer or routing activation.
+
+**sync-seasonal-profiles PROGRESSION [PLAYERS]** reconciles the confirmed
+feed and drains the versioned queue with one deadline and one cycle lease,
+using the already loaded Seasonal index. It records the same coverage,
+freshness, backlog and materialization keys as the old collector. It reports
+whether the optional cohort covering index exists rather than building the
+index during collection. It does not schedule itself or switch production.
