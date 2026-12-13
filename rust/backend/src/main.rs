@@ -112,7 +112,21 @@ pub fn log_json(value: &serde_json::Value) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
+mod average_cycle;
+mod average_refresh;
+mod average_writer;
+
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
+        std::process::exit(average_writer::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-average-publication"))
+    {
+        std::process::exit(average_refresh::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-average-due")) {
+        std::process::exit(average_cycle::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
     {

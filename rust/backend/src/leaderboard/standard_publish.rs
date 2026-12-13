@@ -150,7 +150,7 @@ fn now() -> Result<i64, Failure> {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
     )?)
 }
-fn same_file(source: &Path, target: &Path) -> Result<bool, Failure> {
+pub(crate) fn same_file(source: &Path, target: &Path) -> Result<bool, Failure> {
     if source.canonicalize()? == target.canonicalize()? {
         return Ok(true);
     }

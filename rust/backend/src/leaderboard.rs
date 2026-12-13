@@ -711,4 +711,5 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
 pub(crate) mod profile_journal;
 pub(crate) mod seasonal_source;
 pub(crate) mod standard_publish;
+pub(crate) use standard_publish::same_file as publication_same_file;
 pub(crate) mod standard_source;
