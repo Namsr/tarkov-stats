@@ -771,3 +771,9 @@ fresh, and rebuild due or invalid Regular/PvE display generations. It
 preserves the six-hour interval, continues independent modes after a failure,
 and reports a nonzero exit if any requested step failed. No schedule is
 installed or activated.
+
+`normalize-pending-progression EXISTING_SQLITE MODE [LIMIT]` walks stale or
+missing normalization revisions for Regular/PvE persistent history.
+It normalizes each due identity in its own transaction and reports
+whether more remain. Other modes/cycles and already-current histories
+are not rewritten.
