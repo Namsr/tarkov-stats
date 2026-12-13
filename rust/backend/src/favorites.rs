@@ -1,3 +1,5 @@
+mod stats;
+
 use crate::{
     arena::Limiter,
     auth_callback::{cookie, signing_key},
@@ -41,8 +43,9 @@ struct Favorites {
     trusted: String,
     rate: Mutex<Limiter>,
     pending: Arc<Semaphore>,
+    stats: Option<stats::Enrichment>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Favorite {
     mode: String,
@@ -218,7 +221,7 @@ fn open(path: &Path, write: bool) -> rusqlite::Result<Connection> {
     }
 }
 
-fn list(db: &Connection, sub: &str, scope: Scope) -> rusqlite::Result<Response> {
+fn read_rows(db: &Connection, sub: &str, scope: Scope) -> rusqlite::Result<Vec<Favorite>> {
     let order = " ORDER BY (is_main=1) DESC, created_at DESC, aid ASC";
     let all = format!("{COLUMNS} WHERE user_sub=?1{order}");
     let selected = format!("{COLUMNS} WHERE user_sub=?1 AND mode=?2 AND cycle_id=?3{order}");
@@ -242,7 +245,7 @@ fn list(db: &Connection, sub: &str, scope: Scope) -> rusqlite::Result<Response> 
             .prepare(&selected)?
             .query_map(params![sub, identity.mode, identity.cycle], row)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
-        Scope::Invalid => return Ok(error(StatusCode::BAD_REQUEST, "Invalid favorite identity")),
+        Scope::Invalid => return Err(rusqlite::Error::InvalidQuery),
     };
     let mut has_main = false;
     for entry in &mut rows {
@@ -251,6 +254,13 @@ fn list(db: &Connection, sub: &str, scope: Scope) -> rusqlite::Result<Response> 
             has_main = true;
         }
     }
+    Ok(rows)
+}
+fn list(db: &Connection, sub: &str, scope: Scope) -> rusqlite::Result<Response> {
+    if matches!(scope, Scope::Invalid) {
+        return Ok(error(StatusCode::BAD_REQUEST, "Invalid favorite identity"));
+    }
+    let rows = read_rows(db, sub, scope)?;
     Ok(response(
         StatusCode::OK,
         json!({"favorites":rows,"authenticated":true}),
@@ -396,8 +406,10 @@ pub(crate) fn router() -> Router {
         trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
         rate: Mutex::default(),
         pending: Arc::new(Semaphore::new(8)),
+        stats: (env::var("RUST_FAVORITE_STATS_API_ENABLED").as_deref() == Ok("true"))
+            .then(stats::Enrichment::new),
     };
-    Router::new()
+    let mut routes = Router::new()
         .route(
             "/api/favorites",
             get(route)
@@ -407,6 +419,16 @@ pub(crate) fn router() -> Router {
                 .options(options)
                 .fallback(http::method_not_allowed),
         )
-        .route("/api/favorites/", any(http::trailing))
-        .with_state(Arc::new(state))
+        .route("/api/favorites/", any(http::trailing));
+    if state.stats.is_some() {
+        routes = routes
+            .route(
+                "/api/favorites/stats",
+                get(stats::respond)
+                    .options(http::options)
+                    .fallback(http::method_not_allowed),
+            )
+            .route("/api/favorites/stats/", any(http::trailing));
+    }
+    routes.with_state(Arc::new(state))
 }
