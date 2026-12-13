@@ -425,3 +425,10 @@ progression refreshes. It honors candidate ownership and validates the
 confirmed upstream profile. New history and queue completion share a
 transaction; an already saved eligible Seasonal profile can satisfy the
 same job when the source fails. No Node or production routing change.
+
+**read-seasonal-profile PROGRESSION CYCLE AID** reads one durable Seasonal
+profile and its exact matching snapshot from SQLite, without contacting
+the upstream or producing data for another cycle. Current and historical
+portrait fields preserve the distinction between unknown and empty, and
+an unmatched older snapshot does not add stale skills or achievement data.
+No public profile endpoint or routing changes in this command.

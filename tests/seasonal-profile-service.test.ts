@@ -415,3 +415,63 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     rust.close();reference.close();await rm(scratch,{recursive:true,force:true});
   }
 });
+
+test("native stored Seasonal reader matches legacy and current portrait projections",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {existsSync}=await import("node:fs");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-stored-profile-")),path=join(dir,"progression.db");
+  const db=new DatabaseSync(path),store=createSqliteSeasonalStore(db);
+  const payload=await fixture(), active="season-2026-01", archive="archive-cycle";
+  const at=payload.profile.updated+1234,options={enabled:true,confirmedContract:"game_mode",cycleId:active,
+    seasonStartsAt:1_783_000_000_000,seasonEndsAt:1_784_000_000_000};
+  const run=(cycle,aid=payload.aid,file=path)=>JSON.parse(execFileSync(binary,["read-seasonal-profile",file,cycle,String(aid)],{
+     timeout:8000,encoding:"utf8",env:{...process.env,PATH:""},
+  }));
+  const safeVersion=()=>db.prepare("PRAGMA data_version").get().data_version;
+  const compare=async(cycle,aid=payload.aid)=>{
+    const before=safeVersion();
+    const expected=await store.getProfile({mode:"seasonal",cycleId:cycle,aid});
+    assert.deepEqual(run(cycle,aid),expected);
+    assert.equal(safeVersion(),before);
+  };
+  try{
+    for(const cycleId of [active,archive]) upsertSqliteSeasonCycle(db,{
+      mode:"seasonal",cycleId,startsAt:options.seasonStartsAt,endsAt:options.seasonEndsAt,enabled:true,upstreamContract:"game_mode",
+    });
+    assert.equal(run(active),null);
+    const raw=structuredClone(payload);
+    raw.profile.info.side="Usec";
+    raw.profile.skills.Mastering=[{Id:"mk",Progress:25}];
+    const v=validateSeasonalProfile(raw,options);
+    assert.equal(v.ok,true);
+    await store.upsertProfile(v.profile,at);
+    await compare(active); // current fields only before the first matching snapshot
+    await store.captureSnapshot(v.profile,at);
+    await compare(active); // native writer-compatible "unlockedAt" and skills/mastery
+    const archiveProfile={...v.profile,cycleId:archive,nickname:"archive only"};
+    await store.upsertProfile(archiveProfile,at);
+    await store.captureSnapshot(archiveProfile,at);
+    await compare(archive);
+    const rewrite=db.prepare("UPDATE progression_snapshots SET achievements=?,common_skills=?,weapon_mastery=?,total_raids=12,survived=7,deaths=5,run_through=NULL,achv_count=NULL,prestige=0 WHERE mode='seasonal' AND cycle_id=?");
+    rewrite.run(JSON.stringify(["6842c27a38482d35ac0bd847","old","old",{id:"old",unlockedAt:"1783500000000"}]),
+      JSON.stringify([{Id:"Skill",Progress:0,More:{v:1}}]),JSON.stringify([{id:"one",progress:"10.5"},{invalid:true}]),active);
+    db.prepare("UPDATE player_profiles SET linked_pvp_achievements=?,linked_pvp_profile_updated_at=?,linked_pvp_achievement_count=NULL,confirmed_banned=1 WHERE cycle_id=?").run('["a",1,"b"]',at,active);
+    await compare(active);
+    await compare(archive);
+    rewrite.run("{broken","[3]","not-json",active);
+    await compare(active);
+    db.prepare("UPDATE player_profiles SET profile_updated_at=profile_updated_at+1000 WHERE cycle_id=?").run(active);
+    await compare(active);
+    await compare(active,9090);
+    const unavailable=join(dir,"missing.db");
+    assert.throws(()=>run(active,payload.aid,unavailable),/Seasonal stored profile read failed/);
+    assert.equal(existsSync(unavailable),false);
+  }finally{db.close();await rm(dir,{recursive:true,force:true});}
+});

@@ -8,7 +8,7 @@ use std::{io::Read, sync::LazyLock};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-const PRESTIGE: [&str; 6] = [
+pub(crate) const PRESTIGE: [&str; 6] = [
     "676091c0f457869a94017a23",
     "676094451fec2f7426093be6",
     "6842c25bd02bc07d70054019",
