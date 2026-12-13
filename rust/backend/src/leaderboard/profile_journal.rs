@@ -61,6 +61,59 @@ fn check_source(db: &Connection) -> Result<(), Failure> {
     }
     Ok(())
 }
+pub(super) fn checked_revision(db: &Connection) -> Result<i64, Failure> {
+    let Some(table) = stored(db, "table", JOURNAL)? else {
+        return Err(
+            "prepare the source with install-leaderboard-profile-journal before refreshing".into(),
+        );
+    };
+    let mut blocks = DDL.split("-- trigger:\n");
+    let definition = blocks
+        .next()
+        .and_then(|block| block.split_once('\n'))
+        .and_then(|(_, sql)| sql.split_once(';'))
+        .ok_or("missing native leaderboard journal definitions")?
+        .0;
+    if normalized(&table) != normalized(definition) {
+        return Err("refresh requires the current leaderboard profile journal schema".into());
+    }
+    for ddl in blocks {
+        let name = trigger_name(ddl)?;
+        if stored(db, "trigger", name)?
+            .as_deref()
+            .is_none_or(|sql| normalized(sql) != normalized(ddl))
+        {
+            return Err(
+                "repair stale triggers with install-leaderboard-profile-journal before refreshing"
+                    .into(),
+            );
+        }
+    }
+    epoch(db)
+}
+fn trigger_name(ddl: &str) -> Result<&str, Failure> {
+    ddl.strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
+        .and_then(|part| part.split_ascii_whitespace().next())
+        .filter(|name| {
+            name.starts_with("trg_") && name.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+        })
+        .ok_or_else(|| "invalid native leaderboard journal trigger definition".into())
+}
+fn epoch(db: &Connection) -> Result<i64, Failure> {
+    if stored(db, "table", EPOCH)?.is_some() {
+        let revision = db.query_row(
+            "SELECT revision FROM leaderboard_native_journal_state WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        if revision < 1 {
+            return Err("invalid leaderboard journal revision".into());
+        }
+        Ok(revision)
+    } else {
+        Ok(0)
+    }
+}
 fn install(path: &Path) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("leaderboard journal requires an existing players SQLite database".into());
@@ -102,14 +155,7 @@ fn install(path: &Path) -> Result<Value, Failure> {
     }
     let mut updated = Vec::new();
     for ddl in blocks {
-        let name = ddl
-            .strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
-            .and_then(|part| part.split_ascii_whitespace().next())
-            .filter(|name| {
-                name.starts_with("trg_")
-                    && name.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-            })
-            .ok_or("invalid native leaderboard journal trigger definition")?;
+        let name = trigger_name(ddl)?;
         let old = stored(&tx, "trigger", name)?;
         if old
             .as_deref()
@@ -133,15 +179,7 @@ fn install(path: &Path) -> Result<Value, Failure> {
         ); INSERT INTO leaderboard_native_journal_state VALUES (1,1)
         ON CONFLICT(singleton) DO UPDATE SET revision=revision+1;")?;
     }
-    let revision = if stored(&tx, "table", EPOCH)?.is_some() {
-        tx.query_row(
-            "SELECT revision FROM leaderboard_native_journal_state WHERE singleton=1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?
-    } else {
-        0
-    };
+    let revision = epoch(&tx)?;
     tx.commit()?;
     Ok(
         json!({"journalCreated":created,"indexChanged":old_index.is_none()||repair_index,

@@ -647,3 +647,12 @@ journal revision and reports `fullRebuildRequired`: a profile may have changed
 while the old trigger was inactive, so rebuild the affected scopes before
 consuming more deltas. This does not run on startup, start a publisher, modify
 the Seasonal journal, or change any schedules.
+
+`refresh-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` selects full or incremental publication for Regular/PvE without
+Node. Run the separate journal installer first. A changed exclusion list or
+configuration, a repaired journal, or a newly available reference forces a
+full recalibration. Otherwise it reuses the saved reference and refreshes only
+the affected player records, keeping atomic global rank ordering and the
+source cursor. An incompatible/stale source journal fails explicitly and
+does not publish. No current process or schedule calls this command.

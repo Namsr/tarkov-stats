@@ -1,6 +1,6 @@
 //! Native, streamed full-generation commit. The input is already-calculated
 //! candidate data; source selection and incremental orchestration are separate.
-mod incremental;
+pub(super) mod incremental;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,11 @@ const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(super) struct Token {
     generation: i64,
     generated_at: i64,
+}
+impl Token {
+    pub(super) fn generation(self) -> i64 {
+        self.generation
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
