@@ -350,3 +350,5 @@ for a separate refresh; this command does not download it. It writes coverage,
 backlog and last-run metadata for the existing operator dashboards. The
 index-only option avoids a feed request, not the fresh individual profile
 requests for queued accounts. No schedule or routing is switched.
+
+POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.

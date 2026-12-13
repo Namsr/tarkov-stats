@@ -83,6 +83,14 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("test-support-payment-qr")) {
+        std::process::exit(donation_payment::normalize_fixture::run());
+    }
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("test-support-payment-edit")) {
+        std::process::exit(donation_payment::edit::run_fixture());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
         std::process::exit(home_coverage_sampler::run());
     }
