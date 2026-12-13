@@ -804,3 +804,11 @@ scan provides a continuation that does not repeat candidate identities. Unknown
 PvE feed versions are reported, not fabricated. Commit a continuation only
 after its selected work is handled. This only plans work; it neither updates
 profiles from the network nor changes a checkpoint, timer or serving database.
+
+`capture-profile-parser-candidate PLAYERS PROGRESSION MODE CYCLE_OR_DASH AID EXPECTED_VERSION`
+fetches one selected profile from the public upstream directly and calls the
+existing native storage validators. This never goes through the site's HTTP
+routes or Node. A missing profile is distinguished from a stale/retryable
+source version (exit 75). Seasonal only admits the configured active capture
+cycle. This does not yet pace concurrent/rerun candidates or update a legacy
+refresh checkpoint; the nightly schedule is unchanged.

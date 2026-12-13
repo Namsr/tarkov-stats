@@ -127,6 +127,11 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("capture-profile-parser-candidate"))
+    {
+        std::process::exit(profile_parser_candidates::run_capture());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
         std::process::exit(profile_parser_candidates::run());
     }
