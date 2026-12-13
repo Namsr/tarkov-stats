@@ -1,4 +1,6 @@
 //! Public support payment metadata and revision-addressed QR bytes. No writes.
+#[cfg(debug_assertions)]
+pub(crate) mod edit;
 use crate::{arena, config, http};
 use axum::{
     Json, Router,
@@ -64,6 +66,13 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
 fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
     let mut db = open(path)?;
     let snapshot = db.transaction()?;
+    config_from(&snapshot, defaults, true)
+}
+fn config_from(
+    snapshot: &Connection,
+    defaults: &Value,
+    public: bool,
+) -> rusqlite::Result<Option<Value>> {
     if !snapshot.query_row(
         "SELECT EXISTS(SELECT 1 FROM support_settings WHERE key='payment_seeded')",
         [],
@@ -72,9 +81,11 @@ fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
         // A virgin database can display defaults without seeding or journaling.
         return Ok(None);
     }
-    let mut s = snapshot.prepare(
-        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id LIMIT 12",
-    )?;
+    let mut s = snapshot.prepare(if public {
+        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id LIMIT 12"
+    } else {
+        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id"
+    })?;
     let donations=s.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"href":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let bank = snapshot
         .query_row(
@@ -84,10 +95,9 @@ fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
         )
         .optional()?
         .unwrap_or_else(|| defaults["bank"].clone());
-    let mut s = snapshot.prepare(
-        "SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src
-       FROM support_crypto_methods ORDER BY sort_order,id LIMIT 16",
-    )?;
+    let mut s = snapshot.prepare(if public {
+        "SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src FROM support_crypto_methods ORDER BY sort_order,id LIMIT 16"
+    } else {"SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src FROM support_crypto_methods ORDER BY sort_order,id"})?;
     let crypto=s.query_map([],|r|{
        let id=r.get::<_,i64>(0)?;
        let version=r.get::<_,Option<String>>(5)?;

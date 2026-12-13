@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS support_settings(
+  key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS support_donation_links(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, href TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS support_bank_card(
+  id INTEGER PRIMARY KEY CHECK(id=1), number TEXT NOT NULL, details TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS support_crypto_methods(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, asset TEXT NOT NULL, network TEXT NOT NULL, address TEXT NOT NULL,
+  qr_src TEXT, qr_mime TEXT, qr_data BLOB, qr_revision TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+);
