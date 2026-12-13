@@ -297,6 +297,16 @@ fn main() {
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
+    if env::var("RUST_REQUIRE_COHORT_CONTRACT").as_deref() == Ok("true")
+        && let Err(failure) = worker.require_native_contract().await
+    {
+        worker.stop().await;
+        return Err(std::io::Error::other(format!(
+            "Rust cohort worker does not satisfy the required native contract ({})",
+            failure.reason
+        ))
+        .into());
+    }
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
     let portrait = portrait::router(config.clone())?;

@@ -502,3 +502,17 @@ return the saved profile while a bounded re-fetch runs in the background.
 Other modes intentionally return unavailable on this opt-in service.
 Do not globally switch the site's player profile route while these modes
 still need a separate native handler. Existing production routing is unchanged.
+
+### Optional readiness check for the paired cohort worker
+
+Set `RUST_REQUIRE_COHORT_CONTRACT=true` when rehearsing the assembled native
+release. Before binding HTTP, Axum sends a bounded, database-free contract
+request to the configured native worker over the ordinary worker protocol.
+Missing, old, mismatched and unresponsive worker processes prevent readiness.
+Build both binaries from the same reviewed tree and verify their release
+asset hashes as well: the probe is protocol compatibility, not a signature
+or a substitute for checking the intended Caddy upstream and saved data.
+
+The check is off by default for legacy configurations. This change does
+not alter a scheduled job, live proxy, readiness URL or worker result
+fallback. There is no separate public contract endpoint.
