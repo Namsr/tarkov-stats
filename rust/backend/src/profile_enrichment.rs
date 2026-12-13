@@ -136,16 +136,31 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
     view["mastering"]["items"] = json!(list);
 }
 pub(crate) async fn local_persistent(storage: &Storage, mode: &str, view: &mut Value) {
+    persistent(storage, None, mode, view).await;
+}
+pub(crate) async fn persistent(
+    storage: &Storage,
+    source: Option<&reference::Reference>,
+    mode: &str,
+    view: &mut Value,
+) {
+    let get_reference = async {
+        if let Some(source) = source {
+            return source.get(reference::Mode::Regular).await;
+        }
+        storage
+            .read_reference(reference::Mode::Regular)
+            .await
+            .as_ref()
+            .and_then(|value| reference::parse_persisted(value, reference::Mode::Regular))
+            .map(|(entries, _)| entries)
+            .unwrap_or_default()
+    };
     let (baseline, metadata) = tokio::join!(
         storage.achievement_baseline(mode.into(), crate::now_ms()),
-        storage.read_reference(reference::Mode::Regular)
+        get_reference
     );
     let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
-    let metadata = metadata
-        .as_ref()
-        .and_then(|value| reference::parse_persisted(value, reference::Mode::Regular))
-        .map(|(entries, _)| entries)
-        .unwrap_or_default();
     let master = if view["mastering"]["items"]
         .as_array()
         .is_some_and(|items| !items.is_empty())

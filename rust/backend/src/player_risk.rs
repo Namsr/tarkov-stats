@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub(crate) use storage::read_regular_profile;
 use tokio::sync::Semaphore;
 
 struct Service {

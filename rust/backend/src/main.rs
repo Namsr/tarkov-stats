@@ -42,6 +42,7 @@ mod pve_feed;
 mod pve_queue;
 mod pve_seed;
 pub mod reference;
+mod regular_profile_http;
 mod regular_risk;
 mod regular_risk_sql;
 mod search;
@@ -318,7 +319,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let cache = cache::Cache::new(storage.clone(), worker.clone());
     let reference = reference::Reference::new(storage.clone()).map_err(std::io::Error::other)?;
     let achievements =
-        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference);
+        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference.clone());
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
@@ -465,8 +466,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true") {
-        app.merge(arena_profile_http::router(state.clone()))
+    let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile {
+        let regular = regular_profile
+            .then(|| regular_profile_http::Service::new(state.clone(), worker.clone(), reference));
+        app.merge(arena_profile_http::router(
+            state.clone(),
+            arena_profile,
+            regular,
+        ))
     } else {
         app
     };

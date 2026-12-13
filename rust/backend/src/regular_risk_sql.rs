@@ -192,33 +192,51 @@ fn publish(
     tx.commit()?;
     Ok(changed > 0)
 }
-async fn refresh(aid: i64, at: i64, write: bool) -> Result<Value, String> {
-    let worker = Worker::start()?;
+pub(crate) async fn refresh_with_worker(
+    worker: &Worker,
+    aid: i64,
+    at: i64,
+    write: bool,
+) -> Result<Value, String> {
     let get = || worker.compute(json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}));
-    let result=async {
-        let snapshot=get().await.map_err(|_|"stored Regular profile unavailable".to_owned())?.value;
-        if snapshot.is_null(){
-            return Ok(json!({"state":"missing","published":false,"risk":null}));
-        }
-        if snapshot["aid"].as_i64()!=Some(aid) || snapshot["mode"]!="regular" || !snapshot["stats"].is_object(){
-            return Err("invalid stored Regular profile".to_owned());
-        }
-        let players=configured_path(&["SQLITE_PATH"],"/data/players.db");
-        let s=snapshot.clone();
-        let score=tokio::task::spawn_blocking(move||evaluate(&players,aid,&s)).await
-            .map_err(|_|"Regular risk calculation stopped".to_owned())?
-            .map_err(|_|"Regular risk reference unavailable".to_owned())?;
-        if !write { return Ok(json!({"state":"evaluated","published":false,"risk":score})); }
-        let latest=get().await.map_err(|_|"stored Regular profile unavailable".to_owned())?.value;
-        if latest!=snapshot {
-            return Ok(json!({"state":"changed","published":false,"risk":null}));
-        }
-        let admin=configured_path(&["ADMIN_ANALYTICS_SQLITE_PATH"],"/data/admin-analytics.db");
-        tokio::task::spawn_blocking(move||publish(&admin,aid,at,&snapshot,&score)
+    let snapshot = get()
+        .await
+        .map_err(|_| "stored Regular profile unavailable".to_owned())?
+        .value;
+    if snapshot.is_null() {
+        return Ok(json!({"state":"missing","published":false,"risk":null}));
+    }
+    if snapshot["aid"].as_i64() != Some(aid)
+        || snapshot["mode"] != "regular"
+        || !snapshot["stats"].is_object()
+    {
+        return Err("invalid stored Regular profile".to_owned());
+    }
+    let players = configured_path(&["SQLITE_PATH"], "/data/players.db");
+    let s = snapshot.clone();
+    let score = tokio::task::spawn_blocking(move || evaluate(&players, aid, &s))
+        .await
+        .map_err(|_| "Regular risk calculation stopped".to_owned())?
+        .map_err(|_| "Regular risk reference unavailable".to_owned())?;
+    if !write {
+        return Ok(json!({"state":"evaluated","published":false,"risk":score}));
+    }
+    let latest = get()
+        .await
+        .map_err(|_| "stored Regular profile unavailable".to_owned())?
+        .value;
+    if latest != snapshot {
+        return Ok(json!({"state":"changed","published":false,"risk":null}));
+    }
+    let admin = configured_path(&["ADMIN_ANALYTICS_SQLITE_PATH"], "/data/admin-analytics.db");
+    tokio::task::spawn_blocking(move||publish(&admin,aid,at,&snapshot,&score)
             .map(|wrote|json!({"state":if wrote{"published"}else{"retained"},"published":wrote,"risk":score})))
             .await.map_err(|_|"Regular risk publication stopped".to_owned())?
             .map_err(|_|"Regular risk publication unavailable".to_owned())
-    }.await;
+}
+async fn refresh(aid: i64, at: i64, write: bool) -> Result<Value, String> {
+    let worker = Worker::start()?;
+    let result = refresh_with_worker(&worker, aid, at, write).await;
     worker.stop().await;
     result
 }
