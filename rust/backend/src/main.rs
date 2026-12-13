@@ -536,6 +536,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(donation_payment::router());
     let app = app.merge(auth_entry::router()?);
     let app = app.merge(showcase_admin::router());
+    let app = app.merge(progression_timeline::legacy::router(
+        config.clone(),
+        cache.clone(),
+    ));
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {

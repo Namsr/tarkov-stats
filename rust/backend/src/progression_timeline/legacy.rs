@@ -1,6 +1,7 @@
 //! Compatibility series for what the old Seasonal three-kind endpoint actually
 //! reports. Unlike the new timeline, nearby means an expanding lifetime-hours
 //! tolerance, and tempo/form use stored interval scores, not new chart ratios.
+mod service;
 use super::{
     population::metric::{self, Member, Metric},
     series::number,
@@ -8,6 +9,7 @@ use super::{
 };
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
+pub(crate) use service::router;
 use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
@@ -226,7 +228,10 @@ pub(super) fn series(
     while let Some(row) = cursor.next()? {
         seen += 1;
         if seen > MAX_ROWS {
-            return Err(rusqlite::Error::InvalidQuery);
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            ));
         }
         let row = storage::row(row)?;
         let Some(sample) = Sample::read(&row) else {
