@@ -198,6 +198,8 @@ fn parse_subject(
             .ok()
             .filter(|n| *n <= 500)
             .ok_or("invalid limit")?
+    } else if aid.is_some() {
+        100
     } else {
         500
     };
@@ -641,6 +643,10 @@ fn read_db(
     ))
 }
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
+    let query = raw.as_deref().unwrap_or("");
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "aid") {
+        return rank::get_page(&app, query).await;
+    }
     let (scope, sort, ascending, limit) = match parse(raw.as_deref().unwrap_or(""), &app.config) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_leaderboard_request", &e),
