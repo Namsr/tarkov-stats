@@ -2,6 +2,7 @@
 //! Risk evaluation is a background operation: keep it in grouped views and
 //! slow samples, but not in the primary site signal or total latency.
 mod operations;
+mod sources;
 use super::{Query, summary};
 use crate::{now_ms, tracked_pve_http::configured_path};
 use rusqlite::{Connection, Row, params};
@@ -171,7 +172,9 @@ pub(crate) fn run() -> i32 {
     let result = (|| {
         let mut db = summary::connect(&path)?;
         let tx = db.transaction()?;
-        let data = read(&tx, Window { query: q, now })?;
+        let window = Window { query: q, now };
+        let mut data = read(&tx, window)?;
+        data["sources"] = sources::read(Some(&tx), window)?;
         tx.commit()?;
         Ok::<_, rusqlite::Error>(data)
     })();

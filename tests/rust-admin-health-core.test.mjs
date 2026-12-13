@@ -53,6 +53,7 @@ test("native detailed diagnostics preserve successful percentiles, grouped risk,
         const {health}=store.summary(period,domain,now);
         const expected=health;
         const actual=await read({period,domain});
+        delete actual.sources;
         assert.deepEqual(actual,Object.fromEntries(Object.keys(actual).map(key=>[key,expected[key]])),period+":"+domain);
       }
     }

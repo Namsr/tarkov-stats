@@ -1,5 +1,6 @@
 #[path = "system_metrics.rs"]
 mod system_metrics;
+pub(crate) use system_metrics::report_system_metrics;
 
 use crate::{
     admin_access::{self, AdminAuth},
