@@ -145,6 +145,14 @@ fn main() {
     {
         std::process::exit(admin_traffic::health::run());
     }
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("test-support-payment-qr")) {
+        std::process::exit(donation_payment::normalize_fixture::run());
+    }
+    #[cfg(debug_assertions)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("test-support-payment-edit")) {
+        std::process::exit(donation_payment::edit::run_fixture());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("list-admin-accounts")) {
         std::process::exit(admin_traffic::accounts::run());
     }

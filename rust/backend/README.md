@@ -616,3 +616,5 @@ and no profile history is deleted. This opt-in does not switch site routing.
 tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares private diagnostic series, status and slow requests with the legacy report. This read-only CLI does not mount a route. Do not expose its output publicly.
 
 GET /api/admin/health-report uses the existing signed admin-subject gate. It keeps two background workers, at most three filter selections, and preserves the previous report during refresh/failure. Linux samples process RSS/CPU and host pressure/swap, not Node event-loop utilization; those fields are intentionally null. Polling is read-only and never creates missing databases.
+
+POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.
