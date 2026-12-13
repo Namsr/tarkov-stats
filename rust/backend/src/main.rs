@@ -7,6 +7,7 @@ mod arena_cohort;
 mod arena_collector;
 mod arena_feed;
 mod arena_normalized_writer;
+mod arena_profile_http;
 mod arena_profile_read;
 mod arena_queue;
 mod arena_repair;
@@ -449,6 +450,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
     {
         app.merge(leaderboard::preview_router(state.clone()))
+    } else {
+        app
+    };
+    let app = if env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true") {
+        app.merge(arena_profile_http::router(state.clone()))
     } else {
         app
     };
