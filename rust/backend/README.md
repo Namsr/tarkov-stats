@@ -903,3 +903,11 @@ widget using `data-seasonal-helper="true"` or `data-community-review="true"`.
 The same-origin Rust API and access controls must be ready before wiring that
 document or forwarding public traffic. This module does not publish or
 activate the `/community` route by itself.
+
+### Portable leaderboard browser asset
+
+`node scripts/build-rust-leaderboard-client.mjs` builds the existing React
+table and controls with no Next runtime. The asset reads the public dictionary
+from the future Rust document rather than bundling the full old dictionary.
+Local filter changes and back/forward navigation preserve the same API queries.
+This command does not register a Rust page or change a production build.
