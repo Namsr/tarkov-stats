@@ -719,3 +719,23 @@ validates gzip and SQLite for all five files, including Arena references, and
 publishes a new scratch directory only after every database passes. The old
 backup is read-only and an existing destination cannot be replaced. The command
 does not switch traffic, copy into a live data directory, or install a job.
+
+Pass `--with-publications` before the source directory to stage a v2
+`archive-sqlite-backup-set` that also requires `leaderboards.db`,
+`average-publications.db` and `achievement-tempo.db`. These can preserve
+the exact last serving results alongside the original five databases. Point
+the command at a verified inventory of the real filenames; a missing
+publication file fails rather than creating an empty replacement.
+
+The v2 set has a separate `.complete-v2` marker. The updated restore command
+recognizes both formats and verifies every archive in the declared format
+before the new scratch directory becomes visible. Older tooling must not
+treat v2 as a complete five-file set and cannot restore it. Existing v1 sets,
+the legacy backup timer and retention rules remain unchanged.
+
+This is opt-in, not scheduled. Run under the existing exclusive worker/backup
+locks when later authorized: the individual SQLite snapshots are consistent,
+but the operator locks are still needed to freeze a common publication point.
+Budget disk for all compressed archives and the largest temporary database
+during backup, and the complete uncompressed set plus the reserve on the
+verified restore target. Prefer a separate storage target for a near-full host.
