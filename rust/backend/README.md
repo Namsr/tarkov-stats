@@ -162,3 +162,21 @@ proxied HTML and all three hashed resources. The listener is loopback-only;
 no production host, reverse proxy, timer or deployment mechanism is changed.
 Other routes intentionally return 404 rather than falling back to Next, and
 profile traffic must not be added without its admission guard.
+
+### Whole-site isolated rehearsal
+
+`ops/Caddyfile.rust-site-staging` is separate from the About pilot and from the
+production proxy. It is loopback-only, with explicit ports for the assembled
+native site and native profile-admission processes, no Next upstream and no
+direct access to the private admission endpoint. Use temporary Caddy state,
+scratch databases and a fresh staging-only proxy credential/tag from the
+native admission setup. Never reuse a production key or pass real browser
+cookies through the probe.
+
+Once the independently reviewed SSR, API and admission changes are assembled,
+run `sh scripts/smoke-rust-site-staging.sh PORT FIXTURE_PLAYER_ID`. This checks
+the actual ingress for both locales, a seeded saved-profile API, canonical
+redirects, hidden AXIS/admin pages, the challenge document and fixed assets.
+It is intentionally not green on the About-only pilot. The probe does not run
+OCR, publish data, test production restores or alter an installed Caddy file.
+Adding this file does not configure or switch any production traffic.
