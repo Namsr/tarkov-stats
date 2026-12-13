@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tarkov-ui = { path = "../ui", features = ["ssr"] }
 leptos = { version = "=0.8.22", default-features = false, features = ["ssr", "islands"] }
@@ -18,6 +19,10 @@ flate2 = "1"
 percent-encoding = "2.3"
 any_spawner = { version = "0.3.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "io-util"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 url = "2.5.8"

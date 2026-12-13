@@ -139,3 +139,34 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+## Standalone profile admission (staging only)
+
+Run `tarkov-backend serve-profile-admission`; it starts no web application,
+SQLite store, Next server or profile worker. The default listener is
+`127.0.0.1:3119`; `PROFILE_ADMISSION_BIND` selects a private service address
+in an isolated proxy network. Do not publish it to the Internet. This mode
+does not change any Compose or Caddy configuration.
+
+Set `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, and the existing 32-byte
+hexadecimal `PROFILE_CHALLENGE_SIGNING_KEY` through the private service
+environment. Configure `PROFILE_CHALLENGE_HOSTS` only for widget-authorized
+site hosts. Also set a distinct 32-byte hexadecimal
+`PROFILE_ADMISSION_PROXY_KEY`. The trusted reverse proxy must overwrite
+`X-Profile-Proxy-Auth` on both internal Auth and public challenge
+upstream requests with the unpadded base64url HMAC-SHA256 of the UTF-8 string
+`tarkovstats-profile-admission-proxy-v1` under that proxy key. Keep the tag
+private like a bearer token. Do not pass client-supplied values of this
+header, the client IP header, or the effective request URI. Deploy proxy
+and native service together only after configuration and rollback checks.
+This deliberately rejects direct requests that would previously depend
+solely on network isolation.
+
+`GET /__health` checks the listener before proxy routing, not widget
+availability. The private service preserves the old per-IP and global
+admission budgets, distinct HTML and API responses, provider host/action
+checks and existing host/IP-bound signed cookie format. Failed verification
+does not issue cookies; DNS exceptions, saturation and timeouts treat
+crawlers as unverified. Provider redirects are never followed. Deployment
+tests use the production-shaped listener with a local synthetic verifier;
+they do not call the external website or require a real widget key.

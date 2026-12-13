@@ -1,0 +1,35 @@
+<!doctype html><html lang="{{LANG}}">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{TITLE}}</title>
+<style>
+  :root { color-scheme:dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#111; color:#f5f5f5; }
+  main { box-sizing:border-box; width:min(100%,32rem); padding:1.25rem; }
+  h1 { margin:0 0 .5rem; font-size:1.5rem; }
+  a { color:#cdd8ff; } a:focus-visible { outline:2px solid currentColor; outline-offset:3px; }
+  nav { display:flex; flex-wrap:wrap; gap:1rem; margin-top:1rem; }
+</style>
+<main><h1>{{TITLE}}</h1><p id="status" role="status">{{MESSAGE}}</p>
+<form method="post" action="{{CHALLENGE}}">
+  <input type="hidden" name="return" value="{{TARGET}}">
+  <input type="hidden" name="token">
+  <div class="cf-turnstile" data-sitekey="{{SITE_KEY}}" data-action="{{ACTION}}"
+    data-appearance="interaction-only" data-size="flexible" data-response-field="false"
+    data-callback="profileVerified" data-error-callback="profileVerificationError"></div>
+</form>
+<noscript><p>{{NOSCRIPT}}</p></noscript>
+<nav><a href="{{CHALLENGE}}?return={{RETURN}}">{{RETRY}}</a><a href="/">{{HOME}}</a></nav>
+</main>
+<script nonce="{{NONCE}}">
+  window.profileVerified = function (token) {
+    const form = document.querySelector('form');
+    form.elements.token.value = token;
+    form.requestSubmit();
+  };
+  window.profileVerificationError = function () {
+    document.getElementById('status').textContent = {{UNAVAILABLE}};
+  };
+  const script = document.createElement('script');
+  script.src = '{{PROVIDER}}/turnstile/v0/api.js';
+  script.addEventListener('error', window.profileVerificationError);
+  document.head.append(script);
+</script></html>

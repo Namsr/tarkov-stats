@@ -15,6 +15,7 @@ mod language;
 mod leaderboard;
 mod persistent;
 mod player_risk;
+mod profile_admission;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
@@ -48,6 +49,13 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("serve-profile-admission")) {
+        if profile_admission::run().is_err() {
+            eprintln!("Profile admission configuration or listener unavailable");
+            std::process::exit(1);
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
     {
