@@ -49,10 +49,16 @@ test("actual Rust PvE display achievement publication preserves TS eligibility a
     assert.equal(db.prepare("SELECT total FROM regular_risk_reference_state WHERE id=1").get().total,66);
     assert.equal(readPublishedAchievementBaseline(db,"regular").generation,1);
     db.exec("UPDATE mode_players SET achievements='{\"legacy\":\"old-id\"}' WHERE mode='pve' AND aid=535;");
-    await assert.rejects(cli(file,worker),/native worker reply did not contain a result/);
-    assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),result);
+    const tsLegacy=materializeAchievementBaseline(db,"pve",1201);
+    const compatible=await cli(file,worker);
+    assert.equal(compatible.calculation,"native-sqlite-legacy");
+    const served=readPublishedAchievementBaseline(db,"pve");
+    compare(served,tsLegacy);
     await assert.rejects(cli(file,join(dir,"missing-worker")),/existing worker and source/);
-    assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),result);
+    assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),served);
+    db.exec("UPDATE mode_players SET achievements='not-json' WHERE aid=535 AND mode='pve'");
+    await assert.rejects(cli(file,worker),/malformed JSON/);
+    assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),served);
   }finally{db.close();rmSync(dir,{recursive:true,force:true});}
 });
 

@@ -63,6 +63,13 @@ test("Regular display baseline and indexed owners commit in one native transacti
     assert.equal(fresh.achievements,4);
     assert.ok(saved(db).owners.some(row=>row.aid===3&&row.ach_id==="new"));
     assert.deepEqual(saved(db).pve,before.pve);
+    db.exec("UPDATE players SET achievements='{\"legacy\":\"legacy-object-value\"}',hours=NULL WHERE aid=3;");
+    const tsLegacy=materializeAchievementBaseline(db,"regular",1201);
+    const compatible=await cli(file,worker);
+    assert.equal(compatible.calculation,"native-sqlite-legacy");
+    check(saved(db).baseline,tsLegacy);
+    assert.deepEqual(saved(db).pve,before.pve);
+
   }finally{db.close();rmSync(dir,{recursive:true,force:true});}
 });
 

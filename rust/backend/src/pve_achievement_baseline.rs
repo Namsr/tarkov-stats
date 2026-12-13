@@ -81,6 +81,57 @@ fn check(value: Value, mode: Mode) -> Result<(i64, String, usize), Failure> {
     }
     Ok((parsed.total, text, parsed.achievements.len()))
 }
+// The worker explicitly declines legacy object/numeric payloads. Keep that
+// well-defined SQLite JSON1 behavior in Rust instead of reviving Node.
+fn legacy_value(db: &Connection, mode: Mode) -> Result<Value, Failure> {
+    use rusqlite::types::ValueRef;
+    let (source, filter) = if mode == Mode::Regular {
+        ("players", "1=1")
+    } else {
+        ("mode_players", "p.mode='pve'")
+    };
+    let eligible =
+        format!("{filter} AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=p.aid)");
+    let total = db.query_row(
+        &format!("SELECT COUNT(*) FROM {source} p WHERE {eligible}"),
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
+    let sql=format!("WITH expanded AS (SELECT DISTINCT p.aid,j.value AS ach_id,p.hours FROM {source} p,json_each(p.achievements) j
+          WHERE {eligible} AND p.achievements IS NOT NULL AND p.achievements!=''),
+        ranked AS (SELECT ach_id,hours,COUNT(*) OVER(PARTITION BY ach_id) owners,
+          AVG(hours) OVER(PARTITION BY ach_id) mean_hours,AVG(hours*hours) OVER(PARTITION BY ach_id) mean_sq,
+          ROW_NUMBER() OVER(PARTITION BY ach_id ORDER BY hours) rn FROM expanded)
+        SELECT ach_id,MAX(owners),MAX(mean_hours),MAX(mean_sq),
+          MIN(CASE WHEN rn=CAST((owners+4)/5 AS INTEGER) THEN hours END),
+          MIN(CASE WHEN rn=CASE WHEN owners>=500 THEN CAST((owners+99)/100 AS INTEGER)
+               ELSE CAST((owners+19)/20 AS INTEGER) END THEN hours END)
+        FROM ranked GROUP BY ach_id ORDER BY ach_id");
+    let mut statement = db.prepare(&sql)?;
+    let mut rows = statement.query([])?;
+    let mut achievements = Vec::new();
+    while let Some(row) = rows.next()? {
+        if achievements.len() >= 4096 {
+            return Err("legacy achievement estimate exceeds its row limit".into());
+        }
+        let id = match row.get_ref(0)? {
+            ValueRef::Null => "null".into(),
+            ValueRef::Integer(n) => n.to_string(),
+            ValueRef::Real(n) if n.is_finite() => ryu_js::Buffer::new().format_finite(n).into(),
+            ValueRef::Text(s) => std::str::from_utf8(s)?.to_owned(),
+            _ => return Err("unsupported legacy achievement ID".into()),
+        };
+        let mean = row.get::<_, Option<f64>>(2)?.unwrap_or(0.0);
+        let square = row.get::<_, Option<f64>>(3)?.unwrap_or(0.0);
+        let hours = |at| {
+            row.get::<_, Option<f64>>(at)
+                .map(|v| v.filter(|n| n.is_finite()).unwrap_or(mean))
+        };
+        achievements.push(json!({"ach_id":id,"owners":row.get::<_,i64>(1)?,"meanHours":mean,
+            "stdHours":(square-mean*mean).max(0.0).sqrt(),"earlyHours":hours(4)?,"unlockHours":hours(5)?}));
+    }
+    Ok(json!({"mode":mode.name(),"total":total,"achievements":achievements}))
+}
 fn token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, i64)>> {
     db.query_row(
         "SELECT generation,generated_at FROM achievement_baseline_publications WHERE mode=?1",
@@ -117,6 +168,15 @@ fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, Failure> {
         120_000,
         MAX_JSON,
     ))?;
+    let legacy = value.is_null();
+    let value = if legacy {
+        let read = db.transaction()?;
+        let estimate = legacy_value(&read, mode)?;
+        read.commit()?;
+        estimate
+    } else {
+        value
+    };
     let (total, achievements, count) = check(value, mode)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(version) = source_version
@@ -148,7 +208,7 @@ fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, Failure> {
         params![mode.name(),generation,at,total,achievements])?;
     tx.commit()?;
     Ok(
-        json!({"mode":mode.name(),"generation":generation,"generatedAt":at,"total":total,"achievements":count}),
+        json!({"mode":mode.name(),"generation":generation,"generatedAt":at,"total":total,"achievements":count,"calculation":if legacy{"native-sqlite-legacy"}else{"native-worker"}}),
     )
 }
 pub(crate) fn run(regular: bool) -> i32 {

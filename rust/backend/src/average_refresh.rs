@@ -17,8 +17,12 @@ type Payloads = BTreeMap<String, Value>;
 #[serde(deny_unknown_fields)]
 struct Reply {
     id: u64,
+    #[serde(default, deserialize_with = "present_result")]
     result: Option<Value>,
     error: Option<String>,
+}
+fn present_result<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 async fn calculate(
     executable: &Path,

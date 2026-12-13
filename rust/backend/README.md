@@ -738,8 +738,7 @@ attempted. This does not install or activate a timer.
 
 `publish-pve-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER` publishes
 the PvE display baseline from the existing native worker. It keeps the old
-baseline after a worker/transaction failure and refuses unsupported legacy
-input instead of running Node/TypeScript. It does not update the Regular
+baseline after a worker/transaction failure and handles the legacy JSON1 shapes natively instead of running Node/TypeScript. It does not update the Regular
 risk-owner index or change any background job.
 
 `publish-regular-risk-owners EXISTING_PLAYERS_SQLITE` rebuilds the Regular
@@ -753,3 +752,8 @@ calculates the Regular display baseline in the native read-only worker, then
 publishes it together with the Regular risk-owner index. It refuses to mix
 source versions if another connection changed the database during calculation
 and retains both current publications if either write fails.
+
+Both baseline commands report whether the native vector calculation or native
+SQLite compatibility path was used. Compatibility runs only when the Rust
+worker explicitly identifies an unsupported old payload; a missing worker,
+protocol failure, or invalid stored JSON does not replace existing data.
