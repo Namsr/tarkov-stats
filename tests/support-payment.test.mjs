@@ -234,3 +234,61 @@ test("the support page gates the inline editor on the exact admin subject", asyn
   assert.match(styles, /\.support-editor-section-head/);
   assert.match(styles, /\.support-editor-qr__preview/);
 });
+
+test("Axum serves public payment settings and exact QR revisions without Node", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "rust-support-payment-"));
+  const file = join(dir, "pending.db");
+  const rust = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
+  t.after(async () => { await rust.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows */ } });
+  const doc = await fetch(rust.base + "/api/support/payment");
+  assert.equal(doc.status, 200);
+  assert.deepEqual(await doc.json(), DEFAULT_SUPPORT_PAYMENT);
+  assert.equal(doc.headers.get("cache-control"), "public, max-age=15, s-maxage=30");
+  assert.equal(existsSync(file), false, "Rust should not seed or create a missing support database");
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  const store = createSupportStore(db);
+  globalThis.supportPaymentStore = store;
+  t.after(() => { globalThis.supportPaymentStore = null; });
+  const first = store.getPaymentConfig().donations[0];
+  store.deleteDonation(first.id);
+  store.createDonation({ name: "Synthetic support", href: "https://example.invalid/support" });
+  store.updateBankCard({ number: "0000 0000 0000 0000", details: "Synthetic details" });
+  store.setSectionVisible("crypto", false);
+  const image = await normalizeSupportQr(await pngBase64());
+  const row = store.createCrypto({ asset: "TEST", network: "Fixture", address: "FakeDestination", qr: image });
+  const current = store.getPaymentConfig().crypto.at(-1);
+  assert.ok(current.qrSrc.startsWith("/api/support/qr?"));
+  assert.ok(row);
+  const version = db.prepare("PRAGMA data_version").get().data_version;
+  const actual = await fetch(rust.base + "/api/support/payment");
+  const expected = await publicPaymentGet();
+  assert.equal(actual.headers.get("cache-control"), expected.headers.get("cache-control"));
+  assert.deepEqual(await actual.json(), await expected.json());
+  assert.equal(db.prepare("PRAGMA data_version").get().data_version, version);
+  const oldUrl = new URL(current.qrSrc, rust.base);
+  const get = await fetch(oldUrl);
+  const reference = await publicQrGet(new Request(oldUrl));
+  assert.equal(get.status, 200);
+  for (const header of ["content-type", "content-length", "content-disposition", "cache-control", "x-content-type-options"]) {
+    assert.equal(get.headers.get(header), reference.headers.get(header));
+  }
+  assert.deepEqual(new Uint8Array(await get.arrayBuffer()), new Uint8Array(await reference.arrayBuffer()));
+  const head = await fetch(oldUrl, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  const invalid = await fetch(rust.base + "/api/support/qr?id=1e20&v=" + "a".repeat(64));
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "invalid_qr" });
+  db.prepare("UPDATE support_crypto_methods SET qr_mime='text/html' WHERE id=?").run(current.id);
+  assert.equal((await fetch(oldUrl)).status, 404);
+  db.prepare("UPDATE support_crypto_methods SET qr_mime='image/webp', qr_revision=? WHERE id=?").run("a".repeat(64), current.id);
+  assert.equal((await fetch(oldUrl)).status, 404, "Old revisions cannot cache newly uploaded bytes");
+  for (const [path, status] of [["/api/support/payment/",308], ["/api/support/qr/",308]]) {
+    assert.equal((await fetch(rust.base + path, { redirect: "manual" })).status, status);
+  }
+});
