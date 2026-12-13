@@ -618,3 +618,5 @@ tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares priva
 GET /api/admin/health-report uses the existing signed admin-subject gate. It keeps two background workers, at most three filter selections, and preserves the previous report during refresh/failure. Linux samples process RSS/CPU and host pressure/swap, not Node event-loop utilization; those fields are intentionally null. Polling is read-only and never creates missing databases.
 
 POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.
+
+GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.
