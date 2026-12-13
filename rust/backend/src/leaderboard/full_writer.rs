@@ -3,7 +3,7 @@
 mod incremental;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -20,65 +20,65 @@ const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct Token {
+pub(super) struct Token {
     generation: i64,
     generated_at: i64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Metadata {
-    formula_version: i64,
-    params: Value,
-    meta: Value,
+pub(super) struct Metadata {
+    pub(super) formula_version: i64,
+    pub(super) params: Value,
+    pub(super) meta: Value,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SourceCursor {
-    mode: String,
-    change_id: i64,
+pub(super) struct SourceCursor {
+    pub(super) mode: String,
+    pub(super) change_id: i64,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Header {
-    scope: String,
-    metadata: Metadata,
-    started_at: i64,
-    generated_at: i64,
+pub(super) struct Header {
+    pub(super) scope: String,
+    pub(super) metadata: Metadata,
+    pub(super) started_at: i64,
+    pub(super) generated_at: i64,
     // Required matching-generation handoff. A null token requests a first
     // publication; absence is not an implicit permission to overwrite.
     #[serde(deserialize_with = "nullable_token")]
-    expected_current: Option<Token>,
-    source_cursor: Option<SourceCursor>,
+    pub(super) expected_current: Option<Token>,
+    pub(super) source_cursor: Option<SourceCursor>,
 }
 fn nullable_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Token>, D::Error> {
     Option::<Token>::deserialize(d)
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Member {
-    aid: i64,
-    nickname: String,
-    source_updated_at: i64,
-    source_revision: i64,
-    parser_version: i64,
-    metric_version: i64,
-    source_fingerprint: String,
-    status: String,
-    score: Option<f64>,
-    stats: Value,
+pub(super) struct Member {
+    pub(super) aid: i64,
+    pub(super) nickname: String,
+    pub(super) source_updated_at: i64,
+    pub(super) source_revision: i64,
+    pub(super) parser_version: i64,
+    pub(super) metric_version: i64,
+    pub(super) source_fingerprint: String,
+    pub(super) status: String,
+    pub(super) score: Option<f64>,
+    pub(super) stats: Value,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Order {
-    sort: String,
-    aid: i64,
-    key: (f64, f64, f64, f64, f64, i64),
-    #[serde(default)]
-    ordinal: Option<i64>,
+pub(super) struct Order {
+    pub(super) sort: String,
+    pub(super) aid: i64,
+    pub(super) key: (f64, f64, f64, f64, f64, i64),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinal: Option<i64>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Record {
+pub(super) enum Record {
     Candidate {
         member: Member,
         #[serde(default)]
@@ -92,7 +92,7 @@ enum Record {
     },
 }
 
-type Failure = Box<dyn std::error::Error>;
+pub(super) type Failure = Box<dyn std::error::Error>;
 fn bad(message: &'static str) -> Failure {
     message.into()
 }
@@ -175,6 +175,38 @@ fn write(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
 ) -> Result<Value, Failure> {
+    publish(db, header, false, |push| {
+        for _ in 0..MAX_ITEMS {
+            match line(reader, buf)? {
+                Some(Record::End { end: true }) if line::<_, Value>(reader, buf)?.is_none() => {
+                    return Ok(());
+                }
+                Some(r @ (Record::Candidate { .. } | Record::Order { .. })) => push(r)?,
+                _ => break,
+            }
+        }
+        Err(bad("leaderboard snapshot missing a final end record"))
+    })
+}
+pub(super) fn token(db: &Connection, scope: &str) -> rusqlite::Result<Option<Token>> {
+    db.query_row(
+        "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?1",
+        [scope],
+        |r| {
+            Ok(Token {
+                generation: r.get(0)?,
+                generated_at: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+pub(super) fn publish(
+    db: &mut Connection,
+    header: Header,
+    track_start: bool,
+    records: impl FnOnce(&mut dyn FnMut(Record) -> Result<(), Failure>) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     if !header_ok(&header) {
         return Err(bad("invalid leaderboard snapshot header"));
     }
@@ -188,20 +220,15 @@ fn write(
         )?;
     }
     let scope = header.scope.as_str();
-    let old = tx
-        .query_row(
-            "SELECT generation,generated_at FROM leaderboard_current WHERE scope=?1",
-            [scope],
-            |r| {
-                Ok(Token {
-                    generation: r.get(0)?,
-                    generated_at: r.get(1)?,
-                })
-            },
-        )
-        .optional()?;
-    if old != header.expected_current {
+    if token(&tx, scope)? != header.expected_current {
         return Err(bad("leaderboard publication changed"));
+    }
+    if track_start {
+        tx.execute(
+            "INSERT INTO leaderboard_state(scope,last_started_at) VALUES (?,?) ON CONFLICT(scope)
+            DO UPDATE SET last_started_at=excluded.last_started_at",
+            params![scope, header.started_at],
+        )?;
     }
     let latest = tx.query_row(
         "SELECT MAX(generation) FROM leaderboard_generations WHERE scope=?1",
@@ -235,10 +262,14 @@ fn write(
             }
             Ok::<_, Failure>(())
         };
-        let mut ended = false;
-        for _ in 0..MAX_ITEMS {
-            match line(reader, buf)? {
-                Some(Record::Candidate { member, orders }) => {
+        let mut frames = 0;
+        records(&mut |record| {
+            frames += 1;
+            if frames >= MAX_ITEMS {
+                return Err(bad("leaderboard snapshot row limit reached"));
+            }
+            match record {
+                Record::Candidate { member, orders } => {
                     if !member_ok(&member)
                         || orders.len() > 6
                         || orders.iter().any(|o| o.aid != member.aid)
@@ -270,20 +301,14 @@ fn write(
                         insert_order(order)?;
                     }
                 }
-                Some(Record::Order { mut order }) => {
+                Record::Order { mut order } => {
                     order.ordinal = None;
                     insert_order(order)?;
                 }
-                Some(Record::End { end: true }) => {
-                    ended = true;
-                    break;
-                }
-                _ => break,
+                Record::End { .. } => return Err(bad("unexpected leaderboard end record")),
             }
-        }
-        if !ended || line::<_, Value>(reader, buf)?.is_some() {
-            return Err(bad("leaderboard snapshot missing a final end record"));
-        }
+            Ok(())
+        })?;
     }
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM leaderboard_order o WHERE o.scope=?1 AND o.generation=?2 AND NOT EXISTS(
         SELECT 1 FROM leaderboard_members m WHERE m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid))",

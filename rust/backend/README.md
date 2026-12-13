@@ -625,3 +625,15 @@ or PvE leaderboard source in source order using a read-only connection. It
 preserves the known-parser mask, exact PMC counts, activity, exclusions, source
 revisions and older PvE JSON fields. It neither contacts upstream nor creates a
 database.
+
+`publish-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` performs an explicit full recalibration for one Regular (`regular`)
+or PvE (`pve`) scope. It requires two distinct existing files and uses one
+read-only source transaction for exclusions, journal cutoff, medians and
+candidate projection. It publishes only to the separate output database, where
+the existing generation remains available if writing fails. Exclusion changes
+and null calibration values follow the production formula; persisted formula
+and order are readable by the existing consumers. It never invokes Node,
+modifies source SQLite, or changes the scheduler. This is not yet a replacement
+for the existing automatic selection of full versus incremental publication, or
+for Arena/Seasonal generation.

@@ -708,4 +708,5 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
     })
 }
 
+pub(crate) mod standard_publish;
 pub(crate) mod standard_source;
