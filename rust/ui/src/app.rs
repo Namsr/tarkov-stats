@@ -416,6 +416,27 @@ pub fn about_document(
     )
 }
 
+#[island]
+pub fn NotFoundApp(lang: Lang) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    let return_to = "/".to_owned();
+    view! {
+        <SiteShell lang=language return_to>
+            <main class="page-frame">
+                <p class="page-kicker">"404"</p>
+                <h1 class="page-title">{move || language.get().t("notFound.title")}</h1>
+                <p class="mt-5 max-w-2xl text-[var(--muted)]">{move || language.get().t("notFound.description")}</p>
+                <a href="/" class="mt-6 inline-block text-[var(--accent)] hover:underline">{move || language.get().t("common.back")}</a>
+            </main>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn not_found_document(lang: Lang, package: String) -> impl IntoView {
+    page_document(lang, package, false, view! {<NotFoundApp lang/>})
+}
+
 #[cfg(feature = "ssr")]
 fn page_document(
     lang: Lang,

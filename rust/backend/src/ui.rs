@@ -1,3 +1,4 @@
+pub(crate) mod site_entry;
 pub(crate) mod account_page;
 pub(crate) mod admin_page;
 mod browser;
