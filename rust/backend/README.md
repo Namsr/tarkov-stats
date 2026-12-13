@@ -595,3 +595,5 @@ moderation counts; periods over 7 days omit detailed event comparisons. It
 does not initialize or write databases and cannot change reviews or bans.
 
 `tarkov-backend list-admin-accounts QUERY [GENERATED_AT]` reads a bounded page of private analytics accounts from the configured SQLite database for offline parity verification. This command never creates or updates the analytics database; its output is not public.
+
+GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.
