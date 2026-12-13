@@ -385,3 +385,61 @@ test("native scanner prep matches daily priorities, deterministic discovery and 
     traces();
   }finally{native.close();reference.close();players.close();await rm(root,{recursive:true,force:true});}
 });
+
+test("native linked PvP enrichment matches Seasonal versioning and never changes combat history",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const root=await mkdtemp(join(tmpdir(),"native-linked-pvp-")),path=join(root,"progression.db"),publicPath=join(root,"players.db");
+  const native=new DatabaseSync(path),reference=new DatabaseSync(":memory:"),players=new DatabaseSync(publicPath);
+  const nativeStore=createSqliteSeasonalStore(native),refStore=createSqliteSeasonalStore(reference);
+  const at=1_783_500_000_000, cycle={mode:"seasonal",cycleId:"linked-fixture",startsAt:at-86_400_000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const ref=createSqliteScannerLifecycle(reference), aid=5100;
+  const run=(account,now)=>JSON.parse(execFileSync(binary,["associate-seasonal-pvp",path,publicPath,cycle.cycleId,String(account),String(now)],{
+    timeout:8000,encoding:"utf8",env:{...process.env,PATH:""},
+  }));
+  function compare(){
+    for(const table of ["player_profiles","scan_candidates","scan_cohorts","scan_members","progression_snapshots","progression_personal_revisions"]){
+      assert.deepEqual(native.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),reference.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),table);
+    }
+  }
+  try{
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT,profile_updated_at INTEGER); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);");
+    const set=players.prepare("INSERT OR REPLACE INTO players VALUES(?,?,?,?)");
+    for(const [db,store] of [[native,nativeStore],[reference,refStore]]){
+      for(const key of [cycle.cycleId,"other-cycle"]){
+        upsertSqliteSeasonCycle(db,{...cycle,cycleId:key});
+        const p={mode:"seasonal",cycleId:key,aid,nickname:"participant",profileUpdatedAt:at,lastAccessAt:at,lifetimePvpHours:null,
+          counters:{experience:1234,pmcRaids:11,scavRaids:2,pmcSurvived:3,pmcDeaths:8,pmcKills:4,killedPmc:1}};
+        await store.upsertProfile(p,at);
+        await store.captureSnapshot(p,at);
+      }
+    }
+    const update=(account,hours,ids,version,now,expected)=>{
+      set.run(account,hours,JSON.stringify(ids),version);
+      const got=run(account,now);
+      assert.deepEqual(got,{found:true,linked:expected,profileUpdatedAt:version});
+      ref.recordLinkedPvp(cycle,account,{hours,achievementIds:ids.filter(x=>typeof x==="string"),profileUpdatedAt:version},now);
+      compare();
+    };
+    update(aid,20,["a","a","b",34],null,at,true);
+    update(aid,44,["too-old"],null,at+1,false);
+    update(aid,200,["new"],at+1000,at+2,true);
+    update(aid,300,["stale"],at+999,at+3,false);
+    update(aid,201,["new","edited"],at+1000,at+4,true);
+    update(5101,88,[],at+2000,at+5,false);
+    assert.deepEqual(run(5000,at+6),{found:false,linked:false});
+    players.exec("INSERT INTO excluded_players VALUES(5100)");
+    assert.deepEqual(run(aid,at+7),{found:false,linked:false});
+    players.exec("DELETE FROM excluded_players");
+    set.run(aid,333,"{broken",at+3000);
+    assert.throws(()=>run(aid,at+8),/Seasonal linked PvP write failed/);
+    compare();
+    assert.equal(native.prepare("SELECT experience FROM player_profiles WHERE cycle_id=?").get(cycle.cycleId).experience,1234);
+    assert.equal(native.prepare("SELECT lifetime_pvp_hours FROM player_profiles WHERE cycle_id='other-cycle'").get().lifetime_pvp_hours,null);
+  }finally{native.close();reference.close();players.close();await rm(root,{recursive:true,force:true});}
+});

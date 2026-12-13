@@ -29,6 +29,7 @@ mod seasonal_capture;
 mod seasonal_collector;
 mod seasonal_feed;
 mod seasonal_lifecycle;
+mod seasonal_linked;
 mod seasonal_operator;
 mod seasonal_population;
 mod seasonal_queue;
@@ -70,6 +71,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("associate-seasonal-pvp")) {
+        std::process::exit(seasonal_linked::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("prepare-seasonal-scanner")) {
         std::process::exit(seasonal_scanner_prep::run());
     }

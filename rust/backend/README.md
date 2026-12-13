@@ -399,3 +399,9 @@ manual scanner claims and outcomes. It leaves the confirmed JSON feed in
 sole control when that mode is enabled. Atomic lease checks protect active
 runs, stop a run after five systemic errors and preserve the existing
 linked-PvP/profile follow-up queue. No route selection or timer changes.
+
+**associate-seasonal-pvp PROGRESSION PLAYERS CYCLE AID [OBSERVED_AT]**
+applies an already stored public Regular PvP snapshot's playtime and
+achievement IDs to the Seasonal enrichment fields. The Regular database is
+read-only; the version-monotonic link, candidate and panel update are one
+transaction. Seasonal combat history and other cycles stay unchanged.
