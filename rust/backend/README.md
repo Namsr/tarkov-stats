@@ -619,3 +619,9 @@ NDJSON source rows: supply config/formula on the first line and a normalized
 source row per following line. It produces the same player statuses, metadata,
 scores, and comparator keys used by the full writer. It neither selects
 SQLite source rows nor advances a generation or schedule.
+
+read-leaderboard-standard-source MODE SQLITE_PATH [AID] reads the saved Regular
+or PvE leaderboard source in source order using a read-only connection. It
+preserves the known-parser mask, exact PMC counts, activity, exclusions, source
+revisions and older PvE JSON fields. It neither contacts upstream nor creates a
+database.

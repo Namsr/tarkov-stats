@@ -114,6 +114,11 @@ pub fn log_json(value: &serde_json::Value) {
 }
 fn main() {
     if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
+    {
+        std::process::exit(leaderboard::standard_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-leaderboard-candidates"))
     {
         std::process::exit(leaderboard::candidate::run());
