@@ -7,6 +7,7 @@ mod arena_cohort;
 mod arena_collector;
 mod arena_feed;
 mod arena_normalized_writer;
+mod arena_profile_read;
 mod arena_queue;
 mod arena_repair;
 mod arena_wire;
@@ -447,8 +448,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
-        app.merge(arena_cohort::router(state))
+    let arena_cohort_enabled = ui_selector("ARENA_COHORT_API_UPSTREAM")?;
+    let persistent_cohort_enabled =
+        env::var("RUST_PERSISTENT_COHORT_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_cohort_enabled || persistent_cohort_enabled {
+        app.merge(arena_cohort::router(
+            state,
+            arena_cohort_enabled,
+            persistent_cohort_enabled,
+        )?)
     } else {
         app
     };

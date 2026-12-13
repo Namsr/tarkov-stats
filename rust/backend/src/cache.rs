@@ -149,6 +149,9 @@ impl Cache {
         state.retry_at = 0.0;
         true
     }
+    pub(crate) async fn compute_uncached(&self, args: Value) -> Result<Computed, Failure> {
+        self.worker.compute(args).await
+    }
     pub async fn load(
         &self,
         key: String,

@@ -62,16 +62,34 @@ fn fresh_nonce() -> i64 {
     next(before)
 }
 pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
+    fetch_inner(client, source, true).await
+}
+pub(crate) async fn fetch_cached(
+    client: &reqwest::Client,
+    source: &str,
+) -> Result<Profile, &'static str> {
+    fetch_inner(client, source, false).await
+}
+async fn fetch_inner(
+    client: &reqwest::Client,
+    source: &str,
+    force: bool,
+) -> Result<Profile, &'static str> {
     let mut url = url::Url::parse(source).map_err(|_| "invalid public profile source")?;
-    url.query_pairs_mut()
-        .append_pair("v", &fresh_nonce().to_string());
-    let mut response = client
+    if force {
+        url.query_pairs_mut()
+            .append_pair("v", &fresh_nonce().to_string());
+    }
+    let mut request = client
         .get(url)
-        .header(
+        .header(reqwest::header::ACCEPT, "application/json");
+    if force {
+        request = request.header(
             reqwest::header::CACHE_CONTROL,
             "no-cache, no-store, max-age=0",
-        )
-        .header(reqwest::header::ACCEPT, "application/json")
+        );
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|_| "public profile request failed")?;
