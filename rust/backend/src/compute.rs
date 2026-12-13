@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+#[path = "../../shared/native_worker_contract.rs"]
+mod worker_contract;
 use std::{env, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -61,26 +63,36 @@ pub fn valid_lookup(value: &Value, input: &Value) -> bool {
 }
 #[derive(Clone, Copy)]
 pub enum Kind {
+    Contract,
+    Baseline,
     Seasonal,
     SeasonalAverage,
     SeasonalMetrics,
     ArenaCohort,
+    ArenaRisk,
     ArenaPopulation,
     PersistentAverage,
+    PersistentCohort,
     PersistentMetrics,
+    StoredRegularProfile,
     AchievementBaseline,
     AchievementMetadata,
 }
 impl Kind {
     pub fn from_job(job: &Value) -> Option<Self> {
         match job.get("kind")?.as_str()? {
+            "native_worker_contract" => Some(Self::Contract),
+            "baseline" => Some(Self::Baseline),
             "seasonal" => Some(Self::Seasonal),
             "seasonal_average" => Some(Self::SeasonalAverage),
             "seasonal_metrics" => Some(Self::SeasonalMetrics),
             "arena" => Some(Self::ArenaCohort),
+            "arena_risk" => Some(Self::ArenaRisk),
             "arena_population" => Some(Self::ArenaPopulation),
             "persistent_average" => Some(Self::PersistentAverage),
+            "persistent" => Some(Self::PersistentCohort),
             "persistent_metrics" => Some(Self::PersistentMetrics),
+            "stored_pvp_snapshot_v2" => Some(Self::StoredRegularProfile),
             "achievement_baseline" => Some(Self::AchievementBaseline),
             "achievement_metadata" => Some(Self::AchievementMetadata),
             _ => None,
@@ -88,24 +100,34 @@ impl Kind {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Contract => "native_worker_contract",
+            Self::Baseline => "baseline",
             Self::Seasonal => "seasonal",
             Self::SeasonalAverage => "seasonal_average",
             Self::SeasonalMetrics => "seasonal_metrics",
             Self::ArenaCohort => "arena",
+            Self::ArenaRisk => "arena_risk",
             Self::ArenaPopulation => "arena_population",
             Self::PersistentAverage => "persistent_average",
+            Self::PersistentCohort => "persistent",
             Self::PersistentMetrics => "persistent_metrics",
+            Self::StoredRegularProfile => "stored_pvp_snapshot_v2",
             Self::AchievementBaseline => "achievement_baseline",
             Self::AchievementMetadata => "achievement_metadata",
         }
     }
     pub fn ttl_ms(self) -> f64 {
         match self {
+            Self::Contract => 0.0,
+            Self::Baseline => 60_000.0,
+            Self::StoredRegularProfile => 0.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
+            Self::ArenaRisk => 18000000.0,
             Self::ArenaCohort
             | Self::ArenaPopulation
             | Self::PersistentAverage
+            | Self::PersistentCohort
             | Self::PersistentMetrics
             | Self::SeasonalAverage
             | Self::SeasonalMetrics => 900000.0,
@@ -113,6 +135,7 @@ impl Kind {
     }
     fn deadline_ms(self) -> u64 {
         match self {
+            Self::Contract => 2_000,
             Self::PersistentAverage => 30_000,
             _ => 15_000,
         }
@@ -122,12 +145,47 @@ impl Kind {
             return false;
         };
         match self {
+            Self::StoredRegularProfile => input.as_i64().is_some_and(|aid| {
+                (1..=9_007_199_254_740_991).contains(&aid)
+                    && (value.is_null()
+                        || (value["aid"].as_i64() == Some(aid)
+                            && value["mode"] == "regular"
+                            && value["stats"].is_object()
+                            && value["achievementIds"]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().all(Value::is_string))
+                            && ["id", "capturedAt", "upstreamUpdatedAt", "seriesId"]
+                                .iter()
+                                .all(|key| value[*key].as_i64().is_some())))
+            }),
+            Self::Contract => {
+                input.as_u64() == Some(1)
+                    && value.as_str() == Some(worker_contract::NATIVE_WORKER_CONTRACT)
+            }
+            Self::Baseline => crate::baseline::valid(value),
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
             Self::SeasonalMetrics => crate::seasonal_population::valid_cached(value, job, true),
             Self::ArenaCohort => crate::arena_cohort::valid_result(value, &job["args"]),
+            Self::ArenaRisk => crate::arena_risk_native::valid(value, &job["args"]),
             Self::ArenaPopulation => value.is_null() || crate::arena::valid_result(value, input),
             Self::PersistentAverage => crate::persistent::valid_average(value, job),
+            Self::PersistentCohort => {
+                let mode = job["mode"]
+                    .as_str()
+                    .filter(|m| matches!(*m, "regular" | "pve"));
+                let aid = job["args"][2].as_i64().filter(|id| *id > 0);
+                mode.is_some()
+                    && aid.is_some()
+                    && value["mode"].as_str() == mode
+                    && value["aid"].as_i64() == aid
+                    && value["cycleId"] == "persistent"
+                    && value["identity"]["aid"].as_i64() == aid
+                    && value["identity"]["mode"].as_str() == mode
+                    && value["identity"]["cycleId"] == "persistent"
+                    && value["dimension"] == job["args"][3]
+                    && value["averages"].is_object()
+            }
             Self::PersistentMetrics => crate::persistent::valid_metrics(value, job),
             Self::AchievementBaseline => crate::achievements::valid_baseline(value, job),
             Self::AchievementMetadata => crate::reference::valid_metadata(value, job),
@@ -142,13 +200,18 @@ impl Kind {
     }
     pub fn accepted(self, value: &Value) -> bool {
         match self {
+            Self::Contract => value.as_str() == Some(worker_contract::NATIVE_WORKER_CONTRACT),
             Self::Seasonal => {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
             }
-            Self::ArenaCohort
+            Self::StoredRegularProfile => false,
+            Self::Baseline
+            | Self::ArenaCohort
             | Self::ArenaPopulation
+            | Self::ArenaRisk
             | Self::PersistentMetrics
+            | Self::PersistentCohort
             | Self::SeasonalMetrics => !value.is_null(),
             Self::SeasonalAverage => value.get("status").and_then(Value::as_str) == Some("ready"),
             Self::AchievementBaseline => {
@@ -401,6 +464,12 @@ impl Worker {
             .map_err(|_| Failure::new("deadline", "Cohort request timed out"))?
             .map_err(|_| Failure::new("worker_exit", "Cohort worker unavailable"))?
     }
+    pub async fn require_native_contract(&self) -> Result<(), Failure> {
+        self.compute(json!({"kind":"native_worker_contract", "args":[1]}))
+            .await?;
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(true);
     }

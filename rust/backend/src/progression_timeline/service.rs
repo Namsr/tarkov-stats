@@ -1,4 +1,4 @@
-use super::{TimelineRequest, encoding, full, home, parse, storage};
+use super::{TimelineRequest, encoding, full, parse, series, storage};
 use crate::{
     cache::{Cache, Loaded},
     compute::{Computed, Failure},
@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -22,6 +22,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+const HOME_CACHE_VERSION: &str = "progression-timeline-home-v1";
 const CACHE_VERSION: &str = "progression-timeline-v2";
 const CACHE_TTL_MS: f64 = 18_000_000.0;
 const PATH: &str = "/api/progression/timeline";
@@ -32,9 +33,14 @@ struct App {
     cache: Cache,
     database_path: Arc<str>,
     revision_db: Arc<Mutex<Option<Connection>>>,
+    home_db: Arc<Mutex<Option<Connection>>>,
     timeline_db: Arc<Mutex<Option<Connection>>>,
     pending: Arc<Semaphore>,
+    full_pending: Arc<Semaphore>,
+    home_assembly: Arc<Semaphore>,
+    full_assembly: Arc<Semaphore>,
     brotli: Arc<Semaphore>,
+    compressed: Arc<encoding::CompressedBodies>,
 }
 
 pub fn router(config: Config, cache: Cache) -> Router {
@@ -55,9 +61,16 @@ pub fn router(config: Config, cache: Cache) -> Router {
             cache,
             database_path: path.into(),
             revision_db: Arc::new(Mutex::new(None)),
+            home_db: Arc::new(Mutex::new(None)),
             timeline_db: Arc::new(Mutex::new(None)),
+            // Compact requests can borrow the whole original queue; a full
+            // burst cannot use the last eight places or the compact assembly slots.
             pending: Arc::new(Semaphore::new(32)),
+            full_pending: Arc::new(Semaphore::new(24)),
+            home_assembly: Arc::new(Semaphore::new(2)),
+            full_assembly: Arc::new(Semaphore::new(2)),
             brotli: Arc::new(Semaphore::new(2)),
+            compressed: Arc::default(),
         })
 }
 
@@ -108,13 +121,22 @@ async fn read<T: Send + 'static>(
     .map_err(unavailable)?
 }
 
+enum Input {
+    Full(Box<storage::Source>),
+    Home(Vec<storage::Row>),
+}
+
 async fn compute(
     app: App,
     request: TimelineRequest,
     expected: storage::Revisions,
 ) -> Result<Computed, Failure> {
     let queued = Instant::now();
-    let _permit = app
+    let full_pending = (!request.home)
+        .then(|| app.full_pending.clone().try_acquire_owned())
+        .transpose()
+        .map_err(unavailable)?;
+    let pending = app
         .pending
         .clone()
         .try_acquire_owned()
@@ -124,37 +146,67 @@ async fn compute(
     } else {
         None
     };
-    read(app.timeline_db, app.database_path, move |db| {
-        let started = Instant::now();
+    let assembly = if request.home {
+        &app.home_assembly
+    } else {
+        &app.full_assembly
+    }
+    .clone()
+    .acquire_owned()
+    .await
+    .map_err(unavailable)?;
+    let started = Instant::now();
+    let identity = request.clone();
+    // Home and full reads use separate, lazily opened read-only connections.
+    // A long full query cannot hold the SQLite slot reserved for compact views.
+    let connection = if request.home {
+        app.home_db
+    } else {
+        app.timeline_db
+    };
+    let result = read(connection, app.database_path, move |db| {
         let tx = db.transaction()?;
-        if storage::revisions(&tx, &request)? != expected {
+        if storage::revisions(&tx, &identity)? != expected {
             return Ok(Err(Failure {
                 reason: "timeline_revision",
                 message: "Timeline revision changed".into(),
             }));
         }
-        let source = storage::read(&tx, &request)?;
-        tx.commit()?;
-        let Some(source) = source else {
-            return Ok(Err(Failure {
-                reason: "timeline_not_found",
-                message: "Progression profile not found".into(),
-            }));
+        let source = if identity.home {
+            storage::home(&tx, &identity)?.map(Input::Home)
+        } else {
+            storage::read(&tx, &identity)?.map(|source| Input::Full(Box::new(source)))
         };
-        // Next synchronizes this value to SQLite on read. Rust stays read-only.
-        let Some(timeline) = full(&request, &source, starts_at) else {
-            return Ok(Err(Failure {
+        tx.commit()?;
+        Ok(source.ok_or_else(|| Failure {
+            reason: "timeline_not_found",
+            message: "Progression profile not found".into(),
+        }))
+    })
+    .await??;
+
+    // Release the database connection before gzip decode, JSON assembly and risk calculations.
+    // The blocking task owns both permits, even if the request times out while it runs.
+    tokio::task::spawn_blocking(move || {
+        let _permits = (assembly, pending, full_pending);
+        let timeline = match result {
+            Input::Home(snapshots) => json!({
+                "identity": {"aid": request.aid, "mode": request.mode, "cycleId": request.cycle},
+                "metrics": series::home(&snapshots)
+            }),
+            Input::Full(source) => full(&request, &source, starts_at).ok_or_else(|| Failure {
                 reason: "timeline_query",
                 message: "Invalid timeline details".into(),
-            }));
+            })?,
         };
-        Ok(Ok(Computed {
+        Ok(Computed {
             value: json!({"status":"ready","timeline":timeline}),
             queue_ms: started.duration_since(queued).as_millis() as u64,
             worker_ms: started.elapsed().as_millis() as u64,
-        }))
+        })
     })
-    .await?
+    .await
+    .map_err(unavailable)?
 }
 
 fn valid(value: &Value, request: &TimelineRequest) -> bool {
@@ -165,9 +217,18 @@ fn valid(value: &Value, request: &TimelineRequest) -> bool {
         && identity["cycleId"].as_str() == Some(request.cycle.as_str())
         && identity["aid"].as_u64() == Some(request.aid)
         && timeline["metrics"].is_object()
-        && timeline["history"].is_object()
-        && timeline["risk"].is_object()
-        && timeline["longTerm"].is_object()
+        && if request.home {
+            timeline["metrics"].as_object().is_some_and(|metrics| {
+                metrics.iter().all(|(name, series)| {
+                    matches!(name.as_str(), "xp" | "pvp_kd" | "survival")
+                        && series["player"].is_array()
+                })
+            })
+        } else {
+            timeline["history"].is_object()
+                && timeline["risk"].is_object()
+                && timeline["longTerm"].is_object()
+        }
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -180,38 +241,47 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 async fn response(
-    mut loaded: Loaded,
-    compact: bool,
+    loaded: Loaded<Arc<Value>>,
     headers: &HeaderMap,
-    brotli: Arc<Semaphore>,
+    app: &App,
+    full: bool,
 ) -> Response {
-    let timeline = loaded
-        .value
-        .get_mut("timeline")
-        .expect("validated timeline");
-    let body = if compact {
-        home(timeline)
+    let offered = encoding::prefers_brotli(headers);
+    let memo = (full && offered).then_some(&app.compressed);
+    let (bytes, compressed) = if let Some(bytes) = memo.and_then(|cache| cache.get(&loaded.value)) {
+        (bytes, true)
     } else {
-        timeline.take()
-    };
-    let bytes = encoding::json_bytes(&body);
-    let (bytes, compressed) =
-        if bytes.len() >= encoding::MIN_BYTES && encoding::prefers_brotli(headers) {
-            let permit = brotli.acquire_owned().await.expect("open Brotli queue");
-            let bytes = Arc::new(bytes);
-            let input = bytes.clone();
-            let output = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                encoding::compress(&input)
-            })
-            .await;
-            match output {
-                Ok(Ok(output)) => (output, true),
-                _ => (Arc::unwrap_or_clone(bytes), false),
-            }
-        } else {
+        let bytes = Bytes::from(encoding::json_bytes(&loaded.value["timeline"]));
+        if bytes.len() < encoding::MIN_BYTES || !offered {
             (bytes, false)
-        };
+        } else {
+            let permit = app
+                .brotli
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("open Brotli queue");
+            if let Some(encoded) = memo.and_then(|cache| cache.get(&loaded.value)) {
+                (encoded, true)
+            } else {
+                let input = bytes.clone();
+                let owner = memo.map(|cache| (cache.clone(), loaded.value.clone()));
+                match tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let _permit = permit;
+                    let encoded = Bytes::from(encoding::compress(&input)?.into_boxed_slice());
+                    if let Some((cache, payload)) = owner {
+                        cache.put(&payload, encoded.clone());
+                    }
+                    Ok(encoded)
+                })
+                .await
+                {
+                    Ok(Ok(encoded)) => (encoded, true),
+                    _ => (bytes, false),
+                }
+            }
+        }
+    };
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
@@ -248,9 +318,13 @@ async fn get_timeline(
     if request.mode == "seasonal" && !app.config.ready(&request.cycle, crate::now_ms()) {
         return error(StatusCode::NOT_FOUND, "Seasonal progression unavailable");
     }
-    let fallback =
-        serde_json::to_string(&(CACHE_VERSION, &request.mode, &request.cycle, request.aid))
-            .expect("cache identity JSON");
+    let version = if request.home {
+        HOME_CACHE_VERSION
+    } else {
+        CACHE_VERSION
+    };
+    let fallback = serde_json::to_string(&(version, &request.mode, &request.cycle, request.aid))
+        .expect("cache identity JSON");
     for _ in 0..3 {
         let identity = request.clone();
         let revisions = read(
@@ -261,7 +335,7 @@ async fn get_timeline(
         .await
         .unwrap_or_default();
         let key = serde_json::to_string(&(
-            CACHE_VERSION,
+            version,
             &request.mode,
             &request.cycle,
             request.aid,
@@ -272,7 +346,7 @@ async fn get_timeline(
         let accepted = request.clone();
         let loaded = app
             .cache
-            .load_custom(
+            .load_shared_custom(
                 key,
                 fallback.clone(),
                 crate::now_ms(),
@@ -286,7 +360,7 @@ async fn get_timeline(
             )
             .await;
         match loaded {
-            Ok(loaded) => return response(loaded, request.home, &headers, app.brotli).await,
+            Ok(loaded) => return response(loaded, &headers, &app, !request.home).await,
             Err(failure) => match failure.reason {
                 "timeline_revision" => continue,
                 "timeline_not_found" => {

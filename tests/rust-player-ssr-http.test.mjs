@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
+import { seedComparePageFixture } from "./fixtures/rust-compare-page-snapshot.mjs";
+import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
+
+test("opt-in Rust serves public profile documents, respects Seasonal scope and only loads stored overview data", { timeout: 35000 }, async t=>{
+  const fixture = await seedComparePageFixture();
+  const assets = resolve(process.env.RUST_PLAYER_UI_ASSETS || "public/_rust/client/player");
+  const browser = JSON.parse(readFileSync(join(assets, "manifest.json"), "utf8"));
+  const settings = { ...fixture.env, RUST_COMPARE_SSR_ENABLED:"false", RUST_PLAYER_SSR_ENABLED:"true", RUST_PLAYER_UI_ASSETS: assets };
+  const servers = [];
+  t.after(async()=>{
+    for (const server of servers) await server.stop();
+    await fixture.close();
+  });
+  const adversarialNickname = "<Fixture & Label>";
+  const db = new DatabaseSync(fixture.env.PROGRESSION_SQLITE_PATH);
+  try {
+    db.prepare(`UPDATE progression_snapshots SET stats_json=json_set(stats_json,'$.nickname',?,'$.pvpStatsKnown',json('false'),'$.regularRiskInputs.survived',null)
+      WHERE mode='regular' AND cycle_id='persistent' AND aid=2101`).run(adversarialNickname);
+  } finally { db.close(); }
+  const start = async extra=>{
+    const server = await startRustBackend({ ...settings, ...extra });
+    servers.push(server);
+    return server;
+  };
+  const disabled = await start({RUST_PLAYER_SSR_ENABLED:"false"});
+  assert.equal((await raw(disabled.base,"/player/regular/2100")).status,404);
+  const native = await start({});
+  const stem = `/_rust/client/player/${browser.hash}/`;
+  const parse = html => JSON.parse(/<script[^>]*id="rust-player-initial"[^>]*>([^]*?)<\/script>/.exec(html)[1]);
+  const page = async (server, path, lang = "ru")=>{
+    const result = await raw(server.base,path,{headers:{cookie:"lang="+lang}});
+    assert.equal(result.status,200,path);
+    assert.equal(result.headers["cache-control"],"no-store");
+    assert.equal(result.headers.vary,"Cookie, Accept-Language");
+    const html = result.body.toString("utf8");
+    assert.ok(html.includes('lang="'+lang+'"') && html.includes('id="rust-player-client"'));
+    assert.ok(html.includes(stem+"player.js"));
+    assert.ok(html.split("</head>")[0].includes(stem+"player.css"));
+    assert.ok(!html.includes("/_next/"));
+    return [parse(html), html];
+  };
+  for (const url of ["/player/2100","/player/regular/2100?statistic=median"]) {
+    const [regular, html] = await page(native,url);
+    assert.equal(regular.mode,"regular");
+    assert.equal(regular.aid,"2100");
+    assert.equal(regular.initialOverview.nickname,"Fixture regular 2100");
+    assert.match(html,/class="page-title"[^>]*>Fixture regular 2100<\/h1>/);
+  }
+  const [untrusted, body] = await page(native,"/player/regular/2101","en");
+  assert.equal(untrusted.initialOverview.nickname, adversarialNickname);
+  assert.equal(untrusted.initialOverview.pmcKdRatio, null);
+  assert.equal(untrusted.initialOverview.pmcSurvivalRate, null);
+  assert.ok(!body.includes(adversarialNickname));
+  const [pve] = await page(native,"/player/pve/2100");
+  assert.deepEqual(pve,{mode:"pve",aid:"2100"});
+  const [arena] = await page(native,"/player/arena/2100");
+  assert.deepEqual(arena,{mode:"arena",aid:"2100"});
+  const [ended] = await page(native,"/player/pvp-season/2100");
+  assert.deepEqual(ended,{mode:"seasonal",aid:"2100",cycleId:null});
+  const ready = await start({
+    SEASONAL_ENABLED:"true",SEASONAL_CYCLE_ID:"pvp-fixture",SEASONAL_STARTS_AT:"2020-01-01",
+    SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+    SEASONAL_COLLECTION_SOURCE:"operator",
+    SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json",
+  });
+  for (const [query, cycle] of [["","pvp-fixture"],["?cycle=pvp-fixture","pvp-fixture"],["?cycle=other",null],
+    ["?cycle=other&cycle=second","pvp-fixture"],["?cycle=","pvp-fixture"]]) {
+    const [s] = await page(ready,"/player/pvp-season/2100"+query);
+    assert.equal(s.cycleId,cycle,query);
+  }
+  for (const bad of ["/player","/player/seasonal/2100","/player/regular/0","/player/pve/x","/player/regular/1234567890123456", "/player/regular/2100/child"]) {
+    assert.equal((await raw(native.base,bad)).status,404,bad);
+  }
+  assert.equal((await raw(native.base,"/player/2100/?statistic=median")).headers.location,"/player/2100?statistic=median");
+  const head = await raw(native.base,"/player/regular/2100",{method:"HEAD"});
+  assert.equal(head.status,200);
+  assert.equal(head.body.length,0);
+  assert.equal((await raw(native.base,stem+"other.js")).status,404);
+  for (const file of Object.keys(browser.files)) {
+    const result = await raw(native.base,stem+file);
+    assert.equal(result.status,200);
+    assert.equal(result.headers["cache-control"],"public, max-age=31536000, immutable");
+    assert.deepEqual(result.body,readFileSync(join(assets,browser.hash,file)));
+    assert.equal((await raw(native.base,stem+file,{headers:{"if-none-match":result.headers.etag}})).status,304);
+  }
+  assert.match(await startRejectedUi({...settings,RUST_PVE_PROFILE_API_ENABLED:"false"}),
+    /Player SSR requires native profile, cohort, risk and progression APIs/);
+});

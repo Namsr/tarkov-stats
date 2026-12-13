@@ -5,26 +5,43 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+[features]
+axis-ocr-onnx = ["dep:ort"]
+axis-ocr-vips = ["dep:libloading"]
+
 [dependencies]
+libloading = { version = "=0.9.1", optional = true }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-21"], optional = true }
+axis-probability = { path = "../axis-probability" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tarkov-ui = { path = "../ui", features = ["ssr"] }
 leptos = { version = "=0.8.22", default-features = false, features = ["ssr", "islands"] }
 leptos_axum = { version = "=0.8.10", default-features = false }
 sha2 = "0.10.9"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+http-body-util = "0.1.3"
 base64 = "0.22.1"
 brotli = "8.0.4"
 flate2 = "1"
 percent-encoding = "2.3"
 any_spawner = { version = "0.3.0", features = ["tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "io-util"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 url = "2.5.8"
-rusqlite = { version = "0.41", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+libc = "0.2"
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 ryu-js = "1.0.2"
+libm = { version = "=0.2.16", default-features = false }
+icu_collator = "2.3.1"
+icu_normalizer = "2.3.0"
+icu_locale_core = "2.4.0"
 
 [profile.release]
 lto = "thin"

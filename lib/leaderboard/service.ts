@@ -11,8 +11,8 @@ import type {
 } from "@/types/leaderboard";
 import { leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
 import { LEADERBOARD_STALE_MS } from "./publication.ts";
-import type { MaterializedCandidate } from "./materialize";
-import { compareOrderKeys, type OrderKey } from "./ranking.ts";
+import { sourceFingerprint, type LeaderboardSourceRow, type MaterializedCandidate } from "./materialize.ts";
+import { compareOrderKeys, LEADERBOARD_METRIC_VERSION, type OrderKey } from "./ranking.ts";
 
 interface Snapshot {
   scope: string;
@@ -187,6 +187,13 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
   function previousMember(config: LeaderboardScopeConfig, snap: Snapshot, aid: number): any {
     return db.prepare("SELECT * FROM leaderboard_members WHERE scope=? AND generation=? AND aid=?")
       .get(config.scope, snap.generation, aid);
+  }
+
+  function publishedSourceMatches(config: LeaderboardScopeConfig, snap: Snapshot, source: LeaderboardSourceRow): boolean {
+    const row = db.prepare(`SELECT source_fingerprint, parser_version, metric_version FROM leaderboard_members
+      WHERE scope=? AND generation=? AND aid=?`).get(config.scope, snap.generation, source.aid);
+    return row?.source_fingerprint === sourceFingerprint(source) &&
+      Number(row.parser_version) === source.parserVersion && Number(row.metric_version) === LEADERBOARD_METRIC_VERSION;
   }
 
   function rowFrom(order: OrderRow, selectedAid: number | null, selectedBans: number[], primaryBans: number[],
@@ -372,5 +379,5 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
     return finish(snap, { meta: metadata(config, snap, sort, counts), top, around, subject });
   }
 
-  return { snapshot, readRank, readPage, excluded };
+  return { snapshot, readRank, readPage, excluded, publishedSourceMatches };
 }

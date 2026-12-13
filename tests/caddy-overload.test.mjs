@@ -111,7 +111,7 @@ test('Caddy rejects excess HTTP/2 requests across sites and releases timed-out s
   await writeFile(file, config);
   child = spawn(caddy, ['run', '--config', file, '--adapter', 'caddyfile'], {
     cwd: dir, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, PROFILE_BOT_SHADOW: String(shadowEnabled), PROFILE_CHALLENGE_UPSTREAM: `127.0.0.1:${admissionsServer.address().port}`, ARENA_UI_UPSTREAM: `127.0.0.1:${upstreamPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, SEASONAL_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, GOMEMLIMIT: '192MiB', APPDATA: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir },
+    env: { ...process.env, PROFILE_BOT_SHADOW: String(shadowEnabled), PROFILE_CHALLENGE_UPSTREAM: `127.0.0.1:${admissionsServer.address().port}`, ARENA_UI_UPSTREAM: `127.0.0.1:${upstreamPort}`, HOME_SHOWCASE_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, LEADERBOARD_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, SEASONAL_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, GOMEMLIMIT: '192MiB', APPDATA: dir, XDG_DATA_HOME: dir, XDG_CONFIG_HOME: dir },
   });
   let logs = '';
   const profileLogs = [];
@@ -365,6 +365,7 @@ test('Caddy rejects excess HTTP/2 requests across sites and releases timed-out s
   const beforePrefetchOverflow = received;
   assert.equal((await request('/hold', 'tarkovstats.ru', 'GET', undefined, prefetchHeaders)).status, 503);
   assert.equal((await request('/player/regular/hold', 'tarkovstats.online', 'GET', undefined, prefetchHeaders)).status, 503, 'profile prefetch must retain the stricter threshold of 8');
+  assert.equal((await request('/api/leaderboard', 'tarkovstats.online', 'GET', undefined, prefetchHeaders)).status, 503, 'default leaderboard routing must retain the prefetch threshold');
   assert.equal(received, beforePrefetchOverflow, 'excess prefetch must not reach Next');
   assert.equal((await request('/healthz')).status, 200);
   assert.equal((await request('/leaderboard', 'tarkovstats.online')).status, 200);

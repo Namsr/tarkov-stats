@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -34,6 +35,54 @@ test("Seasonal population matches real TS SQLite latest-snapshot math and metric
     fixture.clear(); fixture.seed(seasonalPopulationRows(61, NOW), NOW);
     for (const statistic of ["median", "trimmed_mean"]) for (const period of ["all", "90d"]) { for (const dimension of ["hours", "pmc_raids"]) for (const metric of metricNames) await average({ statistic, period, dimension, metric }); await metrics({ statistic, period }); }
     assert.equal((await average({ metric: "unknown" })).result.metric, "players");
+  });
+  await t.test("one-shot Seasonal publication keeps all four variants together, including on failure", () => {
+    fixture.clear();
+    const now = Date.now();
+    fixture.seed(seasonalPopulationRows(61, now), now);
+    const path = join(fixture.directory, "batch-publications.db");
+    const scope = "seasonal:" + SEASONAL_TEST_CYCLE;
+    function run(backend) {
+      const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+        "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-average-publications.mjs"], {
+        encoding: "utf8", timeout: 60000,
+        env: { ...process.env, RUST_COHORT_BIN: binary, AVERAGE_MATERIALIZE_ONCE: "true",
+          AVERAGE_PUBLICATIONS_ENABLED: "true", AVERAGE_PUBLICATION_SQLITE_PATH: path,
+          SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: SEASONAL_TEST_CYCLE, SEASONAL_PUBLICATION_BACKEND: backend },
+      });
+      assert.ifError(result.error);
+      return result;
+    }
+    const original = run("typescript");
+    assert.equal(original.status, 0, original.stdout + original.stderr);
+    const db = new DatabaseSync(path);
+    try {
+      const read = () => db.prepare(`SELECT variant, payload_json, generation FROM average_publication_payloads
+        JOIN average_publication_current USING (scope,generation) WHERE scope=? ORDER BY variant`).all(scope);
+      const expire = () => db.prepare("UPDATE average_publication_current SET generated_at=1 WHERE scope=?").run(scope);
+      const expected = read();
+      assert.equal(expected.length, 4);
+      expire();
+      const updated = run("rust");
+      assert.equal(updated.status, 0, updated.stdout + updated.stderr);
+      assert.match(updated.stdout, /backend: 'rust'/);
+      const actual = read();
+      assert.equal(actual.length, 4);
+      assert.ok(actual[0].generation > expected[0].generation);
+      for (const [index, row] of actual.entries()) {
+        assert.equal(row.variant, expected[index].variant);
+        assert.equal(row.generation, actual[0].generation);
+        assertSeasonalPopulationParity(JSON.parse(row.payload_json), JSON.parse(expected[index].payload_json), row.variant);
+      }
+      expire();
+      db.exec(`CREATE TRIGGER reject_one_variant BEFORE INSERT ON average_publication_payloads
+        WHEN NEW.scope LIKE 'seasonal:%' AND NEW.variant='standard:median:90d'
+        BEGIN SELECT RAISE(ABORT,'synthetic publication failure'); END`);
+      const failed = run("rust");
+      assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+      assert.match(failed.stderr, /synthetic publication failure/);
+      assert.deepEqual(read(), actual);
+    } finally { db.close(); }
   });
   await t.test("cycle/mode/banned/tombstone/live activity eligibility are isolated from snapshot counters", async () => {
     fixture.clear(); fixture.seed([{ aid: 1, lifetime_pvp_hours: 100, pmc_raids: 0, scav_raids: 1, snapshot: { total_raids: 10, pmc_raids: 0, scav_raids: 10 } }, { aid: 2, pmc_raids: 0, scav_raids: 0 }, { aid: 3, confirmed_banned: 1 }, { aid: 4 }, { aid: 5, cycle_id: "other-cycle" }], NOW);

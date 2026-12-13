@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+libm = { version = "=0.2.16", default-features = false }
 base64 = "0.22.1"
 flate2 = "1"
 sha2 = "0.10.9"

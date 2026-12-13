@@ -339,12 +339,18 @@ export function materializeAchievementBaseline(
   },
   mode: PublishedAchievementMode,
   now = Date.now(),
+  // Native reports only a read-side estimate. Node still owns the write transaction.
+  estimate?: { total: number; achievements: PublishedAchievementStat[] } | null,
 ): PublishedAchievementBaseline {
   db.exec(ACHIEVEMENT_BASELINE_PUBLICATION_SCHEMA);
-  const count = totalSql(mode);
-  const selection = baselineSql(mode);
-  const total = Number(db.prepare(count.sql).get(...count.params)?.n ?? 0);
-  const achievements = toAchievementStats(db.prepare(selection.sql).all(...selection.params));
+  const { total, achievements } = estimate ?? (() => {
+    const count = totalSql(mode);
+    const selection = baselineSql(mode);
+    return {
+      total: Number(db.prepare(count.sql).get(...count.params)?.n ?? 0),
+      achievements: toAchievementStats(db.prepare(selection.sql).all(...selection.params)),
+    };
+  })();
   const publication = { mode, generation: now, generatedAt: now, total, achievements };
   db.exec("SAVEPOINT publish_achievement_baseline");
   try {

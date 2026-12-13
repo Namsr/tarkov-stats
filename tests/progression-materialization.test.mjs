@@ -544,19 +544,35 @@ test('scheduled population generation matches the native writer across all scope
       native.exec("ROLLBACK");
     }
     native.exec("DROP TRIGGER reject_native_promotion");
-    const legacy = `UPDATE progression_snapshots SET achievements='["_fixture","a"]'
-      WHERE mode='regular' AND profile_updated_at=3 AND aid=3`;
-    native.exec(legacy);
-    reference.exec(legacy);
-    // The main-branch native writer deliberately declines legacy identifiers
-    // outside its exact collation contract. Never satisfy parity via a silent
-    // TypeScript publication once Rust has been explicitly selected.
-    const beforeLegacy = generations(native);
-    await assert.rejects(publish(native, 'regular', 'persistent', now + 1),
-      /Rust progression population declined the source; previous publication retained/);
-    assert.deepEqual(payload(native), beforeFailure);
-    assert.deepEqual(generations(native), beforeLegacy);
-    assert.equal(materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1).generatedAt, now + 1);
+    const legacy = {
+      3: ["é", "e\u0301", "_fixture", "a", "А", "Ё", "Я", "Z", "-a", " a ",
+        { id: "hex", unlockedAt: " 0x5265c01 " }, { id: "binary", unlockedAt: "0b1" },
+        { id: "octal", unlockedAt: "0o1" }, { id: "array", unlockedAt: [["86400001"]] },
+        { id: "bool", unlockedAt: true },
+        { id: "_fixture", unlockedAt: null }, { id: "_fixture", unlockedAt: "86400001.9" },
+        { id: "_fixture", unlockedAt: 172800001 }],
+      4: [{ id: "invalid-bool-array", unlockedAt: [true] }],
+      5: [{ id: "invalid-blank", unlockedAt: "\uFEFF " }],
+      6: [{ id: "invalid-array", unlockedAt: [1, 2] }],
+    };
+    for (const db of [native, reference]) {
+      const put = db.prepare(`UPDATE progression_snapshots SET achievements=?
+        WHERE mode='seasonal' AND cycle_id='s1' AND profile_updated_at=3 AND aid=?`);
+      for (const [aid, value] of Object.entries(legacy)) put.run(JSON.stringify(value), Number(aid));
+    }
+    const nativeRun = JSON.parse(execFileSync(rustAggregateBinary, [
+      "materialize-progression-population", nativePath, "seasonal", "s1", String(now + 1),
+    ], { env: { ...process.env, PATH: "" }, encoding: "utf8", timeout: 40_000 }));
+    assert.deepEqual(nativeRun, materializeSqlitePopulationSnapshot(reference, 'seasonal', 's1', now + 1));
+    const withLegacy = payload(native, 'seasonal', 's1');
+    assert.deepEqual(withLegacy, payload(reference, 'seasonal', 's1'));
+    const names = withLegacy.achievementBaseline.achievements.map(row => row.id);
+    assert.ok(names.indexOf("é") < names.indexOf("e\u0301"), "equivalent strings preserve first insertion order");
+    assert.ok(!names.some(name => name.startsWith("invalid-")));
+    const fixture = withLegacy.achievementBaseline.achievements.find(row => row.id === "_fixture");
+    assert.equal(fixture.timestampOwners, 1);
+    assert.equal(fixture.unlockDayP20, 1);
+
   } finally {
     if (previousBackend === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previousBackend;

@@ -1,0 +1,90 @@
+name: Isolated native site image preview
+on:
+  push:
+    branches: [dot/rust-site-image-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-site-image-preview
+  cancel-in-progress: true
+
+jobs:
+  source-image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dot/rust-site-image-preview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - name: Build browser assets from the pinned source
+        run: |
+          set -euo pipefail
+          npm ci
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup target add --toolchain 1.98.1 wasm32-unknown-unknown
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust-ui-target"
+          cargo +1.98.1 build --release --locked --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml --features hydrate
+          package=wasm-bindgen-0.2.129-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.129/$package.tar.gz" -o "$RUNNER_TEMP/wasm-bindgen.tar.gz"
+          echo "82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e  $RUNNER_TEMP/wasm-bindgen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/wasm-bindgen.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$package/wasm-bindgen" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/tarkov_ui.wasm" \
+            --target web --no-typescript --out-name tarkov_ui --out-dir "$RUNNER_TEMP/site-wasm"
+          node scripts/build-rust-ui.mjs --prebuilt "$RUNNER_TEMP/site-wasm"
+          for name in account admin community compare home leaderboard player population support; do
+            node "scripts/build-rust-$name-client.mjs"
+          done
+      - name: Build the private-to-runner image (no push)
+        run: |
+          docker build --platform linux/amd64 --build-arg "SOURCE_REVISION=$GITHUB_SHA" \
+            -f ops/Dockerfile.rust-site-staging -t tarkovstats-native-site-preview:ci .
+      - name: Serve native HTML, immutable WASM, and health without Node or networking
+        run: |
+          set -euo pipefail
+          image=tarkovstats-native-site-preview:ci
+          sandbox=$(docker run --network none --read-only --memory=768m --cpus=1 \
+            --pids-limit=128 --cap-drop=ALL --security-opt=no-new-privileges \
+            --tmpfs /data:rw,mode=0750,uid=1001,gid=1001 --tmpfs /tmp:rw,mode=1777 -d \
+            -e RUST_SITE_ENTRY_ENABLED=true -e RUST_ABOUT_SSR_ENABLED=true \
+            -e RUST_ABOUT_CONTACT_ADDRESS=preview@example.invalid \
+            -e SECURITY_TXT_CONTACT=preview@example.invalid "$image")
+          trap 'docker logs "$sandbox"; docker rm -f "$sandbox"' EXIT
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$sandbox")" = none
+          test "$(docker inspect --format '{{.Config.User}}' "$sandbox")" = 1001:1001
+          request() {
+            docker exec "$sandbox" /bin/bash -c '
+              exec 3<>/dev/tcp/127.0.0.1/3001
+              printf "GET %s HTTP/1.1\r\nHost: tarkovstats.online\r\nAccept-Language: en\r\nConnection: close\r\n\r\n" "$1" >&3
+              cat <&3
+            ' request "$1"
+          }
+          mkdir -p "$RUNNER_TEMP/isolated-site"
+          out="$RUNNER_TEMP/isolated-site"
+          for _ in {1..100}; do
+            if request /healthz > "$out/health" 2>/dev/null && grep -q '^HTTP/1.1 200' "$out/health"; then break; fi
+            sleep .1
+          done
+          grep -q '^HTTP/1.1 200' "$out/health"
+          docker exec "$sandbox" /bin/bash -c '! command -v node && test "$(id -u)" = 1001'
+          docker logs "$sandbox" > "$out/boot" 2>&1
+          grep -q 'native_worker_contract' "$out/boot"
+          request /about > "$out/about"
+          grep -q '^HTTP/1.1 200' "$out/about"
+          grep -q '<html lang="en"' "$out/about"
+          grep -Fq 'timeout: options?.timeout ?? 500' "$out/about"
+          if grep -q '/_next/' "$out/about"; then exit 1; fi
+          request /native-preview-missing > "$out/missing"
+          grep -q '^HTTP/1.1 404' "$out/missing"
+          grep -q '<html lang="en"' "$out/missing"
+          hash=$(docker exec "$sandbox" cat /app/public/_rust/arena/manifest.json | node -e 'let s=""; process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>{const {hash}=JSON.parse(s); if(!/^[a-f0-9]{64}$/.test(hash)) process.exit(1); console.log(hash)});')
+          request "/_rust/arena/$hash/tarkov_ui_bg.wasm" > "$out/wasm"
+          grep -aq '^HTTP/1.1 200' "$out/wasm"
+          grep -aiq '^content-type: application/wasm' "$out/wasm"
+      - name: Run real AXIS OCR on synthetic data without provider access
+        run: node --experimental-sqlite scripts/smoke-native-ocr-image.mjs tarkovstats-native-site-preview:ci

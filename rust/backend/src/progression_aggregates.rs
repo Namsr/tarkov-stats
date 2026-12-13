@@ -473,6 +473,19 @@ fn publish(db: &Connection, scope: Scope<'_>, observed: i64, now: i64) -> Result
     Ok(generation)
 }
 
+/// The PvE first-run bootstrap publishes the new baselines, their normalization
+/// and the refreshed aggregates together in the caller's write transaction.
+pub(crate) fn refresh_pve_bootstrap(db: &Connection, now: i64) -> Result<()> {
+    let scope = Scope {
+        mode: "pve",
+        cycle: "persistent",
+        bucket: None,
+    };
+    let staged = stage(db, scope)?;
+    publish(db, scope, staged.generation, now)?;
+    Ok(())
+}
+
 fn refresh(path: &Path, scope: Scope<'_>) -> Result<Refresh> {
     // The scheduled Node job has already initialized the schema. Do not create
     // a database or run migrations on this connection.
@@ -493,6 +506,17 @@ fn refresh(path: &Path, scope: Scope<'_>) -> Result<Refresh> {
     Ok(staged)
 }
 
+pub(crate) fn refresh_scope(path: &Path, mode: &str, cycle: &str) -> Result<()> {
+    refresh(
+        path,
+        Scope {
+            mode,
+            cycle,
+            bucket: None,
+        },
+    )
+    .map(|_| ())
+}
 pub fn run_cli() -> i32 {
     let result = (|| -> std::result::Result<Refresh, Box<dyn std::error::Error>> {
         let mut args = env::args_os().skip(2);
