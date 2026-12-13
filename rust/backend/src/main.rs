@@ -509,6 +509,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(support_content::router()).merge(portrait);
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
+    let app = app.merge(achievement_tempo::admin_router());
     let app = app.merge(axis_history::router());
     let app = app.merge(axis_player_route::router());
     let app = app.merge(axis_editors::router());
