@@ -514,3 +514,9 @@ no fetches or writes. It preserves unknown vs. zero counters, the existing
 Regular/PvE survival visibility differences and achievement/skill order.
 Publication enrichment and routing remain separate; this does not enable PvP
 or PvE on the optional native player-profile endpoint.
+
+Pass `--enrich-local` to join the existing mode-specific SQLite achievement
+publication and the shared regular reference files. The command keeps owner
+counts separate by mode, omits sample percentages below 30 eligible players,
+uses the regular-language metadata and never downloads reference files. It
+keeps the existing Seasonal projection/enrichment CLI behavior.

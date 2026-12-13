@@ -33,6 +33,7 @@ mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
 mod player_risk;
+mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
@@ -45,7 +46,6 @@ mod search;
 mod seasonal_ban;
 mod seasonal_capture;
 mod seasonal_collector;
-mod seasonal_enrichment;
 mod seasonal_feed;
 mod seasonal_helper;
 mod seasonal_lifecycle;
@@ -127,7 +127,7 @@ fn main() {
         std::process::exit(mastery_reference::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
-        std::process::exit(seasonal_enrichment::run());
+        std::process::exit(profile_enrichment::run_seasonal());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-profile")) {
         std::process::exit(seasonal_portrait::run());

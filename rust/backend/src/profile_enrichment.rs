@@ -2,6 +2,7 @@ use crate::{
     config,
     mastery_reference::{self, Mastery},
     progression, reference, seasonal_portrait, seasonal_reader,
+    storage::Storage,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -51,19 +52,23 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
         .filter_map(|r| Some((r["id"].as_str()?, r)))
         .collect();
     let eligible = baseline["total"].as_f64();
-    let mut list = view["seasonalAchievements"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let seasonal = view["mode"] == "seasonal";
+    let source = if seasonal {
+        &view["seasonalAchievements"]
+    } else {
+        &view["achievements"]["items"]
+    };
+    let mut list = source.as_array().cloned().unwrap_or_default();
     for achievement in &mut list {
         let Some(id) = achievement["id"].as_str().map(str::to_owned) else {
             continue;
         };
         let metadata = reference.get(id.as_str()).copied().unwrap_or(&Value::Null);
         let row = counts.get(id.as_str()).copied().unwrap_or(&Value::Null);
-        achievement["name"] = from(metadata, &["nameEn", "name"])
-            .as_str()
-            .map_or_else(|| achievement["name"].clone(), |s| json!(s));
+        achievement["name"] = from(metadata, &["nameEn", "name"]).as_str().map_or_else(
+            || json!(achievement["name"].as_str().unwrap_or(&id)),
+            |s| json!(s),
+        );
         for (key, field) in [
             ("nameRu", "nameRu"),
             ("rarity", "rarity"),
@@ -73,6 +78,9 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
             if !metadata[field].is_null() {
                 achievement[key] = metadata[field].clone();
             }
+        }
+        if achievement["rarity"].is_null() {
+            achievement["rarity"] = json!("common");
         }
         achievement["imageUrl"] = reference::image(
             metadata
@@ -94,7 +102,9 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
     }
     view["achievements"]["items"] = json!(list);
     view["skills"]["achievements"] = json!(list);
-    view["seasonalAchievements"] = json!(list);
+    if seasonal {
+        view["seasonalAchievements"] = json!(list);
+    }
     let exact = master
         .iter()
         .map(|r| (r.id.as_str(), r))
@@ -109,7 +119,9 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
         .flatten()
         .filter_map(|item| {
             let id = item["id"].as_str()?;
-            let progress = item["progress"].as_f64()?;
+            let progress = item["progress"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)?;
             let master = exact.get(id).or_else(|| folded.get(&id.to_lowercase()))?;
             let level = if progress >= master.level3 {
                 3
@@ -123,6 +135,31 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
         .collect::<Vec<_>>();
     view["mastering"]["items"] = json!(list);
 }
+pub(crate) async fn local_persistent(storage: &Storage, mode: &str, view: &mut Value) {
+    let (baseline, metadata) = tokio::join!(
+        storage.achievement_baseline(mode.into(), crate::now_ms()),
+        storage.read_reference(reference::Mode::Regular)
+    );
+    let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
+    let metadata = metadata
+        .as_ref()
+        .and_then(|value| reference::parse_persisted(value, reference::Mode::Regular))
+        .map(|(entries, _)| entries)
+        .unwrap_or_default();
+    let master = if view["mastering"]["items"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        let path = crate::tracked_pve_http::configured_path(&["ACHIEVEMENTS_CACHE_DIR"], "/data");
+        tokio::task::spawn_blocking(move || mastery_reference::local(&path))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    enrich(view, &baseline, &metadata, &master);
+}
+
 fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     let db = Connection::open_with_flags(
         path,
@@ -140,7 +177,7 @@ fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     enrich(&mut result["viewModel"], &baseline, &metadata, &master);
     Ok(result)
 }
-pub(crate) fn run() -> i32 {
+pub(crate) fn run_seasonal() -> i32 {
     let args = env::args_os().skip(2).collect::<Vec<_>>();
     let [path, reference, cycle, aid] = args.as_slice() else {
         eprintln!(

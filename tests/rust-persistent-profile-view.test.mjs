@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { registerHooks } from "node:module";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -25,9 +28,9 @@ registerHooks({
 const { buildPersistentProfileViewModel } = await import("../lib/player-profile-view.ts");
 const { buildPersistentComparisonStats } = await import("../lib/profile-comparison.ts");
 
-function render(input) {
-  const process = promisify(execFile)(rustBackendBinary(), ["render-persistent-profile"], {
-    timeout: 8000, encoding: "utf8", env: { PATH: "", NODE_ENV: "test" },
+function render(input, args = [], env = {}) {
+  const process = promisify(execFile)(rustBackendBinary(), ["render-persistent-profile", ...args], {
+    timeout: 8000, encoding: "utf8", env: { PATH: "", NODE_ENV: "test", ...env },
   });
   process.child.stdin.on("error", () => {});
   process.child.stdin.end(typeof input === "string" ? input : JSON.stringify(input));
@@ -102,4 +105,81 @@ test("persistent portrait CLI rejects invalid input and supports null profile an
     viewModel: buildPersistentProfileViewModel(input),
   };
   assert.deepEqual(await render(input), JSON.parse(JSON.stringify(expected)));
+});
+
+test("persistent enrichment reads mode-specific publications with shared references, without writes or Node", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "persistent-enrichment-"));
+  const file = join(directory, "players.db");
+  const environment = { SQLITE_PATH: file, ACHIEVEMENTS_CACHE_DIR: directory };
+  try {
+    const input = {
+      aid: 12345, cycleId: "persistent",
+      stats: { ...stored, weaponMastery: [...stored.weaponMastery, { id: "rm", progress: 10 }, { id: "rp", progress: 27 }] },
+      achievementIds: ["zed", "alpha", "local-only", "absent"],
+    };
+    const regular = { ...input, mode: "regular" };
+    const pve = { ...input, mode: "pve" };
+    const local = ["--enrich-local"];
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("CREATE TABLE achievement_baseline_publications(mode TEXT PRIMARY KEY,generation INTEGER,generated_at INTEGER,total INTEGER,achievements_json TEXT)");
+      const insert = db.prepare("INSERT INTO achievement_baseline_publications VALUES(?,1,1,?,?)");
+      const award = (id, owners) => ({ ach_id: id, owners, meanHours: 20, stdHours: 4, earlyHours: 5 });
+      insert.run("regular", 40, JSON.stringify([award("zed", 0), award("alpha", 8)]));
+      insert.run("pve", 29, JSON.stringify([award("zed", 22)]));
+      const revision = db.prepare("PRAGMA data_version").get().data_version;
+      const ownerCache = {
+        version: 2, mode: "regular", savedAt: 1710000333000,
+        entries: [
+          { id: "zed", name: "Original", nameEn: "Display EN", nameRu: "Описание", rarity: "rare", side: "pmc",
+            descriptionEn: "Desc", descriptionRu: "Опис", playersCompletedPercent: 9, adjustedPlayersCompletedPercent: 0,
+            imageUrl: "https://assets.tarkov.dev/zed.webp" },
+          { id: "alpha", name: "Also original", nameEn: "Alpha EN", nameRu: null, rarity: "common", side: "pmc",
+            playersCompletedPercent: 23, adjustedPlayersCompletedPercent: 23, imageUrl: "https://invalid.example/alpha.webp" },
+        ],
+      };
+      await writeFile(join(directory, "achievements-regular.json"), JSON.stringify(ownerCache));
+      await writeFile(join(directory, "weapon-mastery.json"), JSON.stringify({
+        version: 1, savedAt: 1710000200,
+        entries: [
+          { id: "ak", weapons: ["AK"], level2: 15, level3: 25 },
+          { id: "RP", weapons: ["RP"], level2: 6, level3: 27 },
+        ],
+      }));
+      const rendered = await render(regular, local, environment);
+      const cooperative = await render(pve, local, environment);
+      const rows = rendered.viewModel.achievements.items;
+      const pveRows = cooperative.viewModel.achievements.items;
+      assert.deepEqual(rows.map(row => [row.id, row.name, row.owners, row.eligibleN, row.percentage]), [
+        ["zed", "Display EN", 0, 40, 0],
+        ["alpha", "Alpha EN", 8, 40, 20],
+        ["local-only", "local-only", null, 40, null],
+        ["absent", "absent", null, 40, null],
+      ]);
+      assert.deepEqual(pveRows.map(row => [row.id, row.name, row.owners, row.eligibleN, row.percentage]), [
+        ["zed", "Display EN", 22, 29, null],
+        ["alpha", "Alpha EN", null, 29, null],
+        ["local-only", "local-only", null, 29, null],
+        ["absent", "absent", null, 29, null],
+      ]);
+      assert.equal(rows[0].officialPercentage, 0);
+      assert.equal(rows[0].imageUrl, "https://assets.tarkov.dev/zed.webp");
+      assert.equal(rows[1].imageUrl, null);
+      assert.deepEqual(rendered.viewModel.skills.achievements, rows);
+      assert.equal(Object.hasOwn(rendered.viewModel, "seasonalAchievements"), false);
+      assert.deepEqual(rendered.viewModel.mastering.items, [
+        { id: "AK", progress: 0, weapon: "ak", level: 1 },
+        { id: "RP", progress: 6.5, weapon: "RP", level: 2 },
+        { id: "rp", progress: 27, weapon: "RP", level: 3 },
+      ]);
+      assert.equal(db.prepare("PRAGMA data_version").get().data_version, revision);
+      await writeFile(join(directory, "achievements-regular.json"), "{");
+      const missing = await render(regular, local, { ...environment, SQLITE_PATH: join(directory, "missing.db") });
+      assert.deepEqual(missing.viewModel.achievements.items.map(row => [row.id, row.name, row.eligibleN, row.rarity]), [
+        ["zed", "zed", null, "common"], ["alpha", "alpha", null, "common"],
+        ["local-only", "local-only", null, "common"], ["absent", "absent", null, "common"],
+      ]);
+      assert.ok(!(await readdir(directory)).includes("missing.db"));
+    } finally { db.close(); }
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
