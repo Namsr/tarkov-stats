@@ -757,3 +757,9 @@ Both baseline commands report whether the native vector calculation or native
 SQLite compatibility path was used. Compatibility runs only when the Rust
 worker explicitly identifies an unsupported old payload; a missing worker,
 protocol failure, or invalid stored JSON does not replace existing data.
+
+`backfill-regular-risk-references EXISTING_PLAYERS_SQLITE EXISTING_PROGRESSION_SQLITE`
+repairs legacy Regular risk columns from their exact saved profile version.
+The progression file stays read-only; invalid, excluded, superseded or
+mismatched rows are not backfilled. Each bounded batch commits separately,
+with no upstream fetch or Node/TypeScript fallback.

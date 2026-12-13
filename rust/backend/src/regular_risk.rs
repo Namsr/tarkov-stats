@@ -20,7 +20,7 @@ const DEFS: [(&str, &str, f64); 7] = [
 ];
 
 #[derive(Default, Clone, Copy)]
-struct Counters {
+pub(crate) struct Counters {
     raids: Option<f64>,
     deaths: Option<f64>,
     survived: Option<f64>,
@@ -75,6 +75,18 @@ impl Counters {
         .validated()
     }
 
+    pub(crate) fn stored_columns(stats: &Value) -> [Option<f64>; 7] {
+        let raw = Self::stored(stats);
+        [
+            raw.raids,
+            raw.deaths,
+            raw.survived,
+            raw.kills,
+            raw.killed_pmc,
+            raw.streak,
+            raw.prestige,
+        ]
+    }
     fn stored(stats: &Value) -> Self {
         if let Some(raw) = stats.get("regularRiskInputs") {
             return Self::new(raw);

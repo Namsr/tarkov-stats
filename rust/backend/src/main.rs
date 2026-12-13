@@ -55,6 +55,7 @@ pub mod reference;
 mod regular_profile_http;
 mod regular_risk;
 mod regular_risk_owner_publish;
+mod regular_risk_reference_backfill;
 mod regular_risk_sql;
 mod search;
 mod seasonal_ban;
@@ -208,6 +209,11 @@ fn main() {
         == Some(std::ffi::OsStr::new("publish-regular-achievement-baseline"))
     {
         std::process::exit(pve_achievement_baseline::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("backfill-regular-risk-references"))
+    {
+        std::process::exit(regular_risk_reference_backfill::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
