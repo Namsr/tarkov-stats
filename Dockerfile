@@ -38,6 +38,9 @@ COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 COPY lib/project-links.json ./lib/project-links.json
+# The staged native site embeds only these fixed brand assets at compile time.
+COPY app/favicon.ico app/icon.svg ./app/
+COPY public/tarkovstats-logo.svg ./public/tarkovstats-logo.svg
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.
