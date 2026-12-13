@@ -698,3 +698,9 @@ chooses full or incremental refresh for each scope. It reads a single source
 change window and never commits only part of the resulting ten-scope update.
 Configuration/exclusion changes, journal repairs and a newly available
 calibration require a full refresh for the affected scopes.
+
+`verify-sqlite-backup EXISTING_SQLITE` checks a staged database read-only with
+SQLite `quick_check` and verifies every Arena history entry's referenced gzip
+chunk and storage envelope. Ordinary legacy text is treated as opaque, as
+before. A damaged reference, envelope, or SQLite file fails without printing
+row contents. This does not create, retain or publish a backup.
