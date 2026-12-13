@@ -12,6 +12,22 @@ test("opt-in Rust site entry serves original brand files and localized document-
   assert.equal((await raw(disabled.base,"/favicon.ico")).status,404);
   assert.ok(!(await raw(disabled.base,"/missing-page",{headers:htmlAccept})).body.includes("<html"));
   const native = await fixture.start({...config,RUST_SITE_ENTRY_ENABLED:"true"});
+  for (const [method, path, location] of [
+    ["GET","/average?mode=pve&x=1&x=2","/population?mode=pve&x=1&x=2"],
+    ["GET","/average/pve?x=1&x=2","/population/pve?x=1&x=2"],
+    ["GET","/average/unknown?x=1","/population/unknown?x=1"],
+    ["GET","/average/arena/?x=1","/average/arena?x=1"],
+    ["GET","/admin/?tab=support","/admin?tab=support"],
+    ["POST","/average/pve","/population/pve"],
+    ["HEAD","/average/regular?range=all","/population/regular?range=all"],
+  ]) {
+    const row=await raw(native.base,path,{method});
+    assert.equal(row.status,308,path);
+    assert.equal(row.headers.location,location,path);
+    if(method==="HEAD") assert.equal(row.body.length,0);
+  }
+  assert.equal((await raw(disabled.base,"/average")).status,404);
+  assert.equal((await raw(native.base,"/average/deeper/still",{headers:htmlAccept})).status,404);
   const dict = JSON.parse(readFileSync("lib/i18n/messages.json","utf8"));
   for (const [lang,path] of [["ru","/missing-page"],["en","/axis-league/archived"]]) {
     const page = await raw(native.base,path,{headers:{...htmlAccept,cookie:"lang="+lang}});

@@ -285,7 +285,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             router = router
                 .route("/favicon.ico", get(ui::site_entry::brand_asset))
                 .route("/icon.svg", get(ui::site_entry::brand_asset))
-                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset));
+                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset))
+                .route("/average", any(ui::site_entry::average_alias))
+                .route("/average/", any(http::trailing))
+                .route("/average/{mode}", any(ui::site_entry::average_alias))
+                .route("/average/{mode}/", any(http::trailing))
+                .route("/admin/", any(http::trailing));
             // Install the document fallback only after merging the real API
             // and page routes. It cannot catch responses from matched routes.
             app.merge(router.with_state(state.clone()))
