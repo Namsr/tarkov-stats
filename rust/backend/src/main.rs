@@ -202,6 +202,24 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("verify-sqlite-backup")) {
         std::process::exit(backup_snapshot::run());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("restore-sqlite-backup-set")) {
+        #[cfg(target_os = "linux")]
+        std::process::exit(backup_archive::run_restore());
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("restore-sqlite-backup-set requires Linux atomic no-clobber rename");
+            std::process::exit(2);
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup-set")) {
+        #[cfg(target_os = "linux")]
+        std::process::exit(backup_archive::run_set());
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("archive-sqlite-backup-set requires Linux atomic no-clobber rename");
+            std::process::exit(2);
+        }
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup")) {
         #[cfg(unix)]
         std::process::exit(backup_archive::run());

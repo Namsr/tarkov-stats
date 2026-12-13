@@ -809,3 +809,18 @@ coercible timestamps use native ICU/numeric handling; malformed rows stay
 unknown rather than counting as empty collections. The command expects
 an initialized progression schema and respects the existing six-hour cadence;
 it neither activates cycles nor installs a timer.
+
+`archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]`
+creates and verifies the five known SQLite archives and publishes the completed
+Linux directory with a durable `.complete` marker. It uses no-clobber publication,
+leaves earlier sets alone, and does not change the backup service. The caller
+must hold the existing data-sync and leaderboard locks for the complete run; do
+not independently run both old and new schedulers or point at a live directory
+without those locks. The command keeps one temporary raw snapshot at a time
+and reserves 1 GiB by default.
+
+`restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]`
+validates gzip and SQLite for all five files, including Arena references, and
+publishes a new scratch directory only after every database passes. The old
+backup is read-only and an existing destination cannot be replaced. The command
+does not switch traffic, copy into a live data directory, or install a job.
