@@ -139,3 +139,16 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.

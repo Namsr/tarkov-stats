@@ -16,6 +16,7 @@ COPY rust/ui/ ./rust/ui/
 COPY rust/leaderboard-wasm/ ./rust/leaderboard-wasm/
 COPY rust/shared/ ./rust/shared/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
 RUN cargo build --release --locked --target wasm32-unknown-unknown --manifest-path rust/leaderboard-wasm/Cargo.toml
 RUN cargo build --release --locked --manifest-path rust/ui/Cargo.toml --target wasm32-unknown-unknown --features hydrate
 # Official static musl CLI; version matches the locked wasm-bindgen dependency.
@@ -36,6 +37,7 @@ COPY rust/backend/ ./rust/backend/
 COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.

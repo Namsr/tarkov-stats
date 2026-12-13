@@ -94,6 +94,7 @@ fn main() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
+    let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
@@ -106,8 +107,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
-    let arena_ui = if ui_enabled {
-        Some(ui::Ui::start(arena.clone(), &config).map_err(std::io::Error::other)?)
+    let site_ui = if ui_enabled || about_enabled {
+        Some(ui::Ui::start(arena.clone(), &config, about_enabled).map_err(std::io::Error::other)?)
     } else {
         None
     };
@@ -250,9 +251,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if let Some(state) = arena_ui {
-        app.merge(
-            Router::new()
+    let app = if let Some(state) = site_ui {
+        let mut router = Router::new().route(
+            "/_rust/arena/{version}/{name}",
+            get(ui::asset)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        );
+        if ui_enabled {
+            router = router
                 .route(
                     "/population/arena",
                     get(ui::page)
@@ -261,15 +268,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/population/arena/", any(http::trailing))
                 .route("/average/arena", any(ui::alias))
-                .route("/average/arena/", any(http::trailing))
+                .route("/average/arena/", any(http::trailing));
+        }
+        if about_enabled {
+            router = router
                 .route(
-                    "/_rust/arena/{version}/{name}",
-                    get(ui::asset)
+                    "/about",
+                    get(ui::about)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 )
-                .with_state(state),
-        )
+                .route("/about/", any(http::trailing));
+        }
+        app.merge(router.with_state(state))
     } else {
         app
     };
