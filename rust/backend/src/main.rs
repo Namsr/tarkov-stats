@@ -8,6 +8,7 @@ mod axis_archive_sync;
 mod axis_archive_wire;
 mod axis_history;
 mod axis_match_photo;
+mod axis_player_summary;
 mod axis_stats;
 mod axis_worker;
 mod baseline;
@@ -67,6 +68,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("summarize-axis-player")) {
+        match axis_player_summary::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS player summary failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
         match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(true) => return,
