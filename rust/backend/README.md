@@ -620,3 +620,183 @@ GET /api/admin/health-report uses the existing signed admin-subject gate. It kee
 POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.
 
 GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.
+
+write-leaderboard-snapshot EXISTING_SQLITE INPUT_NDJSON is a local native
+full-generation commit for a staged, immutable candidate stream. The stream
+starts with scope, metadata, startedAt, generatedAt, expectedCurrent (a
+generation/generatedAt pair, or null for initial publish), and optional
+sourceCursor. It contains candidate member/order or standalone order frames,
+then exactly one final end:true frame. Live pointer, cursor, retention, ranks
+and state commit atomically. This does not select source rows or replace the
+currently scheduled materializer.
+
+write-leaderboard-delta EXISTING_SQLITE INPUT_NDJSON reuses the bounded staged
+format but requires an existing generation token. Every change has an aid, a
+member or null (remove), and that member's orders without ordinal values.
+Only changed sort keys are reranked; a revision-only change preserves rows.
+The current generation remains the same while its revision timestamp, updated
+rows, state and cursor advance atomically. Formula changes require a full run.
+
+materialize-leaderboard-candidates is a pure native candidate exporter from
+NDJSON source rows: supply config/formula on the first line and a normalized
+source row per following line. It produces the same player statuses, metadata,
+scores, and comparator keys used by the full writer. It neither selects
+SQLite source rows nor advances a generation or schedule.
+
+read-leaderboard-standard-source MODE SQLITE_PATH [AID] reads the saved Regular
+or PvE leaderboard source in source order using a read-only connection. It
+preserves the known-parser mask, exact PMC counts, activity, exclusions, source
+revisions and older PvE JSON fields. It neither contacts upstream nor creates a
+database.
+
+`publish-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` performs an explicit full recalibration for one Regular (`regular`)
+or PvE (`pve`) scope. It requires two distinct existing files and uses one
+read-only source transaction for exclusions, journal cutoff, medians and
+candidate projection. It publishes only to the separate output database, where
+the existing generation remains available if writing fails. Exclusion changes
+and null calibration values follow the production formula; persisted formula
+and order are readable by the existing consumers. It never invokes Node,
+modifies source SQLite, or changes the scheduler. This is not yet a replacement
+for the existing automatic selection of full versus incremental publication, or
+for Arena/Seasonal generation.
+
+`install-leaderboard-profile-journal EXISTING_PLAYERS_SQLITE` explicitly prepares
+the existing Regular/PvE/Arena source journal without running Node. It installs
+or repairs the same profile-change triggers as the old publisher in a single
+transaction. Incompatible source/schema fails without any changes; a current
+journal causes no writes. A repaired or new trigger increments the native
+journal revision and reports `fullRebuildRequired`: a profile may have changed
+while the old trigger was inactive, so rebuild the affected scopes before
+consuming more deltas. This does not run on startup, start a publisher, modify
+the Seasonal journal, or change any schedules.
+
+`refresh-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` selects full or incremental publication for Regular/PvE without
+Node. Run the separate journal installer first. A changed exclusion list or
+configuration, a repaired journal, or a newly available reference forces a
+full recalibration. Otherwise it reuses the saved reference and refreshes only
+the affected player records, keeping atomic global rank ordering and the
+source cursor. An incompatible/stale source journal fails explicitly and
+does not publish. No current process or schedule calls this command.
+
+`read-leaderboard-seasonal-source CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE [AID]`
+exports saved Seasonal ranking candidates from two existing read-only
+databases. The explicit cycle or optional AID never selects data from another
+cycle. Global and Seasonal exclusions and confirmed bans all apply; the latest
+qualifying prestige snapshot is selected within the requested cycle. This
+command neither recalculates nor publishes a leaderboard.
+
+`install-leaderboard-seasonal-journal EXISTING_PROGRESSION_SQLITE` explicitly
+installs or repairs the Seasonal profile and prestige triggers. It preserves
+all saved rows, profile/season change IDs and the independent non-Seasonal
+journal. A missing or changed trigger sets a distinct Seasonal revision in
+the same SQLite commit so publishers know to rebuild before trusting deltas.
+
+`refresh-leaderboard-seasonal CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE PUBLICATION_SQLITE
+ACTIVITY_CUTOFF_MS MINIMUM_SAMPLE` applies the configured active-cycle gate
+and its start time, then performs full or incremental native publication. An
+archived cycle cannot be selected in place of the configured one; other scopes
+are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
+current baseline; profile and prestige deltas otherwise reuse it. The
+progression and global exclusion databases are both read-only.
+
+`read-leaderboard-arena-source MODE_OR_TABS PERIOD PLAYERS_SQLITE SCAN_CUTOFF_MS
+[AID]` reads saved Arena candidates or tab counts from the existing authors'
+players database. The requested before/after era applies both to the selected
+mode and to the player's overall snapshot. An archived mode is ordered by
+upstream version, then parser version. This is read-only and preserves the
+existing handling of compressed historical ARP.
+
+`publish-leaderboard-arena PLAYERS_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE LAST_HERO_MIN ARP_SEASON_ID ARP_CONFIRMED` performs a manual full
+Arena recalibration. The five modes and two before/after eras plus the shared
+cursor publish in one transaction. Source snapshots stay read-only, and a
+failure late in any scope leaves all published scope pointers and the cursor
+unchanged. This does not yet auto-select incremental updates for Arena.
+
+`refresh-leaderboard-arena` accepts the same arguments as
+`publish-leaderboard-arena` but requires the installed profile journal and
+chooses full or incremental refresh for each scope. It reads a single source
+change window and never commits only part of the resulting ten-scope update.
+Configuration/exclusion changes, journal repairs and a newly available
+calibration require a full refresh for the affected scopes.
+
+`verify-sqlite-backup EXISTING_SQLITE` checks a staged database read-only with
+SQLite `quick_check` and verifies every Arena history entry's referenced gzip
+chunk and storage envelope. Ordinary legacy text is treated as opaque, as
+before. A damaged reference, envelope, or SQLite file fails without printing
+row contents. This does not create, retain or publish a backup.
+
+`archive-sqlite-backup SOURCE_SQLITE NEW_ARCHIVE_GZIP [RESERVE_BYTES]` creates a
+verified backup of one database on Unix. It snapshots committed WAL data,
+quick-checks SQLite and Arena history, then compresses and verifies gzip
+before exposing a new archive. Private staging and atomic no-clobber
+publication protect earlier archives. It defaults to a 1 GiB free-space
+reserve and rechecks during compression. It neither manages backup sets,
+removes prior backups, nor changes the existing backup service or timer.
+
+`write-average-publication EXISTING_SQLITE BATCH_JSON` verifies and commits one
+complete calculated average generation for PvP, PvE, Arena, or one Seasonal
+cycle. Input carries `scope`, `startedAt`, `generatedAt`, indexed `payloads`
+and a required `expectedCurrent` (either the observed generation/time pair
+or null for an uninitialized scope). Stale or incomplete batches do not
+replace a serving generation. Profile changes during calculation keep the
+scope dirty. This does not yet invoke the worker or switch scheduled jobs.
+
+`refresh-average-publication SCOPE SOURCE_SQLITE PUBLICATION_SQLITE RUST_WORKER
+[TIMEOUT_MS]` computes and publishes one scope using the existing native cohort
+worker. Standard and Arena read players SQLite; Seasonal reads progression
+SQLite and requires the configured active cycle. The offline child has a
+separate bounded response/time budget and does not share the HTTP computation
+queue. A timeout or invalid reply retains the serving generation and records
+a brief failure if that generation has not already been superseded.
+
+`materialize-average-due PLAYERS_SQLITE PROGRESSION_SQLITE PUBLICATION_SQLITE
+RUST_WORKER` performs one native due pass. It skips fresh scopes, observes the
+existing debounce/forced-refresh intervals, and defers with exit code 75
+while the Arena profile-sync lease is active. Failed scopes leave the last
+publication available and cause a nonzero exit; other due scopes are still
+attempted. This does not install or activate a timer.
+
+`publish-pve-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER` publishes
+the PvE display baseline from the existing native worker. It keeps the old
+baseline after a worker/transaction failure and handles the legacy JSON1 shapes natively instead of running Node/TypeScript. It does not update the Regular
+risk-owner index or change any background job.
+
+`publish-regular-risk-owners EXISTING_PLAYERS_SQLITE` rebuilds the Regular
+achievement-owner comparison index in one SQLite transaction. Existing
+exclusions, reference total, revision triggers and invalidation semantics are
+preserved. This command does not change player data, the display achievement
+baseline, or the scheduler.
+
+`publish-regular-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER`
+calculates the Regular display baseline in the native read-only worker, then
+publishes it together with the Regular risk-owner index. It refuses to mix
+source versions if another connection changed the database during calculation
+and retains both current publications if either write fails.
+
+Both baseline commands report whether the native vector calculation or native
+SQLite compatibility path was used. Compatibility runs only when the Rust
+worker explicitly identifies an unsupported old payload; a missing worker,
+protocol failure, or invalid stored JSON does not replace existing data.
+
+`backfill-regular-risk-references EXISTING_PLAYERS_SQLITE EXISTING_PROGRESSION_SQLITE`
+repairs legacy Regular risk columns from their exact saved profile version.
+The progression file stays read-only; invalid, excluded, superseded or
+mismatched rows are not backfilled. Each bounded batch commits separately,
+with no upstream fetch or Node/TypeScript fallback.
+
+`materialize-achievement-baselines-due PLAYERS_SQLITE PROGRESSION_SQLITE
+RUST_WORKER` performs one native pass: backfill available Regular risk
+counters, restore a missing Regular owner index if its display is still
+fresh, and rebuild due or invalid Regular/PvE display generations. It
+preserves the six-hour interval, continues independent modes after a failure,
+and reports a nonzero exit if any requested step failed. No schedule is
+installed or activated.
+
+`normalize-pending-progression EXISTING_SQLITE MODE [LIMIT]` walks stale or
+missing normalization revisions for Regular/PvE persistent history.
+It normalizes each due identity in its own transaction and reports
+whether more remain. Other modes/cycles and already-current histories
+are not rewritten.
