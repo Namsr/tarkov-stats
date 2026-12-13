@@ -1,6 +1,6 @@
 import { connection } from "next/server";
 import { Suspense } from "react";
-import ComparePage from "@/components/ComparePage";
+import ComparePage from "./next-client";
 import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
 
 export default async function CompareRoutePage() {

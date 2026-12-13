@@ -1,0 +1,56 @@
+import { build } from "esbuild";
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+export async function buildPageClient(name, location) {
+  if (name !== "leaderboard" && name !== "compare") throw new Error("Unsupported Rust browser page");
+  const output = resolve(location ?? join(root, "public/_rust/client", name));
+  const bundle = await build({
+    absWorkingDir: root,
+    entryPoints: [`browser-client/${name}.tsx`],
+    outfile: `${name}.js`,
+    platform: "browser",
+    target: "es2022",
+    jsx: "automatic",
+    format: "esm",
+    bundle: true,
+    minify: true,
+    metafile: true,
+    write: false,
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    alias: {
+      "next/link": "./browser-client/plain-link.tsx",
+      "next/image": "./browser-client/plain-image.tsx",
+      "@/lib/use-tracked-router": "./browser-client/plain-tracked-router.ts",
+    },
+  });
+  if (Object.keys(bundle.metafile.inputs).some(path =>
+    /(?:^|\/)node_modules\/next\/|(?:^|\/)lib\/(?:support[.]ts|i18n\/messages[.]json)$/.test(path),
+  )) throw new Error(`${name} imported Next or the full legacy dictionary`);
+  const files = new Map(bundle.outputFiles.map(file => [file.path.split(/[\\/]/u).at(-1), file.contents]));
+  const names = name === "compare" ? ["compare.js", "compare.css"] : ["leaderboard.js"];
+  if (files.size !== names.length || names.some(file => !files.has(file))
+      || Object.values(bundle.metafile.outputs).some(file => file.imports.length !== 0)) {
+    throw new Error(`${name} must be an independently deployable browser bundle`);
+  }
+  const combined = createHash("sha256");
+  const checked = {};
+  for (const file of names) {
+    const bytes = files.get(file);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    checked[file] = { bytes: bytes.length, sha256 };
+    combined.update(file).update("\0").update(sha256).update("\0");
+  }
+  // Preserve the deployed contract for the one-file leaderboard module.
+  const hash = name === "leaderboard" ? checked["leaderboard.js"].sha256 : combined.digest("hex");
+  const manifest = name === "leaderboard"
+    ? { version: 1, hash, bytes: checked["leaderboard.js"].bytes }
+    : { version: 2, hash, files: checked };
+  const directory = join(output, hash);
+  await mkdir(directory, { recursive: true });
+  for (const [file, bytes] of files) await writeFile(join(directory, file), bytes);
+  await writeFile(join(output, "manifest.json"), JSON.stringify(manifest) + "\n");
+  return manifest;
+}

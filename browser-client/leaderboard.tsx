@@ -1,21 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useBrowserQuery } from "./location-query";
 import { createRoot } from "react-dom/client";
 import LeaderboardPage from "@/components/LeaderboardPage";
 import { LanguageProvider } from "@/lib/i18n/context";
 import type { Dict } from "@/lib/i18n/dictionary";
 
 function Client() {
-  const [search, setSearch] = useState(window.location.search);
-  useEffect(() => {
-    const changed = () => setSearch(window.location.search);
-    window.addEventListener("popstate", changed);
-    return () => window.removeEventListener("popstate", changed);
-  }, []);
-  const searchParams = useMemo(() => new URLSearchParams(search), [search]);
-  return <LeaderboardPage searchParams={searchParams} push={href => {
-    window.history.pushState(null, "", href);
-    setSearch(window.location.search);
-  }} />;
+  const [searchParams, push] = useBrowserQuery("push");
+  return <LeaderboardPage searchParams={searchParams} push={push} />;
 }
 
 function mount(container: HTMLElement) {
