@@ -289,7 +289,9 @@ fn execute(path: &Path) -> Result<Value> {
     let at = captured_at.unwrap_or_else(now_ms);
     store(path, &profile, &options, aid, expected_updated_at, at, None)
 }
-pub(crate) struct Lifecycle {
+type Fence<'a> = &'a dyn Fn(&Connection) -> Result<()>;
+pub(crate) struct Lifecycle<'a> {
+    pub(crate) fence: Option<Fence<'a>>,
     pub(crate) hours: Option<f64>,
 }
 pub(crate) fn store(
@@ -299,7 +301,7 @@ pub(crate) fn store(
     aid: i64,
     expected_updated_at: i64,
     at: i64,
-    lifecycle: Option<Lifecycle>,
+    lifecycle: Option<Lifecycle<'_>>,
 ) -> Result<Value> {
     if [aid, expected_updated_at, at]
         .iter()
@@ -327,6 +329,9 @@ pub(crate) fn store(
     db.busy_timeout(Duration::from_millis(250))?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(fence) = lifecycle.as_ref().and_then(|lc| lc.fence) {
+        fence(&tx)?;
+    }
     let configured = tx
         .query_row(
             "SELECT starts_at,ends_at FROM season_cycles WHERE mode='seasonal' AND cycle_id=?1",

@@ -20,7 +20,7 @@ use url::Url;
 const PATH: &str = "/api/operator/seasonal/profile-sync";
 const SLUG: &str = "pvp-season";
 
-struct Cycle {
+pub(crate) struct Cycle {
     id: String,
     start: i64,
     end: Option<i64>,
@@ -28,7 +28,7 @@ struct Cycle {
     template: String,
 }
 impl Cycle {
-    fn settings(now: i64) -> Option<Self> {
+    pub(crate) fn settings(now: i64) -> Option<Self> {
         let mut vars = env::vars().collect::<HashMap<_, _>>();
         if vars.get("SEASONAL_COLLECTION_SOURCE")?.as_str() != "json_feed" {
             return None;
@@ -72,7 +72,13 @@ impl Cycle {
             template,
         })
     }
-    fn options(&self) -> Options {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn url(&self, aid: i64) -> Option<Url> {
+        endpoint(&self.template, aid)
+    }
+    pub(crate) fn options(&self) -> Options {
         Options::collector(self.id.clone(), self.start, self.end, self.contract)
     }
 }
@@ -177,7 +183,7 @@ async fn route(State(state): State<Arc<Operator>>, request: Request) -> Response
             aid,
             expected,
             at,
-            Some(seasonal_capture::Lifecycle { hours }),
+            Some(seasonal_capture::Lifecycle { hours, fence: None }),
         )
         .ok()?;
         if result["capture"]["inserted"] == true {

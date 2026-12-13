@@ -359,3 +359,10 @@ operator bearer, resolves the configured public source without forwarding
 that token, and writes SQLite capture and lifecycle results together.
 Average publication is marked after commit, only for a new snapshot.
 The Caddy default and any live route selection remain unchanged.
+
+**drain-seasonal-profile-queue PROGRESSION [PLAYERS]** drains an already
+populated active Seasonal JSON-sync queue, with versioned rows, fresh/debt
+selection, exact snapshot short-circuit and public-only fetches. The
+existing cycle lease is checked in the capture transaction. There is no
+call to an HTTP operator, no Node fallback, no feed polling and no timer
+activation.

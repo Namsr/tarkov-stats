@@ -28,6 +28,7 @@ mod seasonal_capture;
 mod seasonal_lifecycle;
 mod seasonal_operator;
 mod seasonal_population;
+mod seasonal_queue;
 mod seasonal_wire;
 mod showcase;
 mod snapshot_capture;
@@ -64,6 +65,11 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("drain-seasonal-profile-queue"))
+    {
+        std::process::exit(seasonal_queue::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("record-seasonal-capture")) {
         std::process::exit(seasonal_lifecycle::run());
     }
