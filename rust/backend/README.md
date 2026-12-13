@@ -283,3 +283,70 @@ direct profile capture, and the existing SQLite coverage/deferred summary.
 The queue feed and profile requests share a deadline. Unlike the PvE variant,
 Regular has no baseline import from its current player rows: the first history
 snapshot comes from the source profile. Deployment and schedules are unchanged.
+
+**parse-arena-profile < profile.json** parses public Arena profile objects
+without Node. The output separates the complete legacy/public stats envelope
+from its raw Arena counter groups (stored under a TypeScript symbol in the old
+parser). Includes the current named modes, sparse-overall rules and exact
+zero-versus-missing behavior. This is a bounded parser only, with no network
+requests, database writes, or routing changes.
+
+**store-arena-normalized DB [--captured-at EPOCH_MS] [--lease-owner OWNER]**
+writes all six normalized Arena mode rows and immutable history in one
+existing-DB transaction. It uses the raw Arena parser, preserves prior
+history/current-version ordering, skips excluded accounts, and checks an
+optional current lease in the write transaction. This is only the normalized
+storage writer: it does not touch the cross-section profile, search index,
+risk or average publications, run a collector or enable any schedule.
+
+**publish-arena-profile DB AID EXPECTED_UPDATED_AT [--captured-at EPOCH_MS]
+[--lease-owner OWNER] < profile.json** writes the full version-checked Arena
+profile to an existing SQLite DB. Current profile, search nickname, normalized
+mode rows and immutable history share a writer transaction. The Arena
+average dirty flag is marked best-effort only after that commit, never on a
+rejected profile. Does not fetch, change shared HTTP routing or enable schedules.
+
+Native forced profile captures use the existing public source with a unique
+request version and no-store headers. A version from updated.json is a lower
+bound for rejecting stale replies, not the CDN cache key for the fetch.
+
+**sync-arena-profile DB AID EXPECTED_UPDATED_AT [--lease-owner OWNER]**
+fetches one fresh profile from the public Arena source and invokes the
+same version-checked atomic writer. If a collector lease is supplied, it
+must still be held before the network request and at the database commit.
+No Next backend, bearer or user-facing routing is involved; there is no
+scheduler activation.
+
+The mixed operator write endpoint **POST /api/operator/profile-refresh/sync**
+is also implemented in standalone Axum for Regular, PvE and Arena. It keeps
+the existing Bearer and no-store contract, checks Arena leases both before
+fetching and during the write, and shares a bounded native XP cache for
+Regular/PvE. The normal site proxy is not changed by this implementation.
+
+**drain-arena-profile-queue PLAYERS** processes an already initialized
+Arena queue without the old internal HTTP backend. It retains mode/schema
+version checks, current six-row filtering, exclusive lease, bounded
+concurrency, global request pacing, retry/deadline and completion cap.
+This command does not create/poll the Arena feed or switch the schedule.
+
+**reconcile-arena-profile-feed PLAYERS [--from-stdin|--index-only]** fills
+the existing Arena queue from the public conditional feed and untouched local
+index. It keeps old-parser and already-complete rows distinct, preserves HTTP
+validators during a source outage while still admitting eligible indexed
+accounts, and commits accepted feed metadata and queue changes together.
+This does not download the index, drain the queue or enable scheduling.
+
+**repair-arena-parser-history PLAYERS** reparses legacy Arena v2/v3/v4
+rows from their saved raw counter groups without contacting the upstream.
+It keeps historical rows and capture timestamps, queues unverifiable or
+mixed versions for a separate fresh capture, and retries publication
+notification before setting the migration-complete marker. It does not
+touch cross-section profiles or enable any schedule.
+
+**sync-arena-profiles PLAYERS [--index-only]** runs Arena offline repair, feed
+reconciliation, and queue drain with a single fenced SQLite lease and a single
+run deadline. It uses the existing Arena index and reports when that index is due
+for a separate refresh; this command does not download it. It writes coverage,
+backlog and last-run metadata for the existing operator dashboards. The
+index-only option avoids a feed request, not the fresh individual profile
+requests for queued accounts. No schedule or routing is switched.

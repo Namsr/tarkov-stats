@@ -355,6 +355,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/pageview/"
             | "/api/admin/showcase/"
             | "/api/operator/pve/profile-sync/"
+            | "/api/operator/profile-refresh/sync/"
             | "/api/progression/timeline/"
             | "/api/admin/archive/"
             | "/api/admin/health-signal/"

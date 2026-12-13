@@ -2,7 +2,14 @@ mod achievement_tempo;
 pub mod achievements;
 pub mod arena;
 mod arena_batch;
+mod arena_capture;
 mod arena_cohort;
+mod arena_collector;
+mod arena_feed;
+mod arena_normalized_writer;
+mod arena_queue;
+mod arena_repair;
+mod arena_wire;
 mod axis_match_photo;
 mod axis_stats;
 mod baseline;
@@ -18,6 +25,7 @@ mod home_coverage_sampler;
 mod http;
 mod language;
 mod leaderboard;
+mod operator_profile_sync;
 mod persistent;
 mod player_risk;
 mod progression;
@@ -89,6 +97,33 @@ fn main() {
                 std::process::exit(1)
             }
         }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profiles")) {
+        std::process::exit(arena_collector::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("repair-arena-parser-history"))
+    {
+        std::process::exit(arena_repair::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("reconcile-arena-profile-feed"))
+    {
+        std::process::exit(arena_feed::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-arena-profile-queue")) {
+        std::process::exit(arena_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profile")) {
+        std::process::exit(arena_capture::run_live());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-arena-profile")) {
+        std::process::exit(arena_capture::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("store-arena-normalized")) {
+        std::process::exit(arena_normalized_writer::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-arena-profile")) {
+        std::process::exit(arena_wire::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-regular-profiles")) {
         std::process::exit(pve_collector::run_regular());
@@ -391,6 +426,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
     let app = app.merge(tracked_pve_http::router());
+    let app = app.merge(operator_profile_sync::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;

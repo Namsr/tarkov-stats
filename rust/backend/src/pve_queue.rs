@@ -76,7 +76,7 @@ enum Attempt {
     Deferred(Outcome),
     Superseded,
 }
-fn numeric<T>(key: &str, fallback: T, min: T, max: T) -> AnyResult<T>
+pub(crate) fn numeric<T>(key: &str, fallback: T, min: T, max: T) -> AnyResult<T>
 where
     T: std::str::FromStr + PartialOrd,
 {
