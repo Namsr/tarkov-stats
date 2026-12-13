@@ -168,3 +168,79 @@ test("operator status reports coverage and separate operational queues", async (
   assert.equal(status.community[0].aid, 2);
   assert.equal(status.banQueue[0].aid, 1);
 });
+
+test("native explicit Seasonal refresh state matches the existing operator store",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {createSqliteSeasonalOperatorStore}=await import("../lib/seasonal/operator.ts");
+  const {DatabaseSync}=await import("node:sqlite");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-explicit-refresh-")),path=join(dir,"progression.db");
+  const db=new DatabaseSync(path),reference=new DatabaseSync(":memory:");
+  const nativeStore=createSqliteSeasonalStore(db),referenceStore=createSqliteSeasonalStore(reference);
+  const oracle=createSqliteSeasonalOperatorStore(reference);
+  const now=1_783_500_000_000,cycleId="native-refresh-fixture",owner="fixture-refresh-admin";
+  const cycle={mode:"seasonal",cycleId,startsAt:now-5000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const invoke=(action,observedAt,extra={})=>JSON.parse(execFileSync(binary,["manage-seasonal-refresh",path],{
+    input:JSON.stringify({action,cycleId,owner,observedAt,...extra}),encoding:"utf8",timeout:8000,env:{...process.env,PATH:""},
+  }));
+  function same(){
+    for(const table of ["seasonal_progression_refresh_runs","seasonal_progression_refresh_candidates"]){
+      assert.deepEqual(db.prepare("SELECT * FROM "+table+" ORDER BY id").all(),reference.prepare("SELECT * FROM "+table+" ORDER BY id").all());
+    }
+  }
+  function claim(at){
+    const run=oracle.beginOrResumeProgressionRefreshRun(cycleId,owner,at);
+    const expected=oracle.claimNextProgressionRefresh(run.run.id,owner,at);
+    const actual=invoke("claim",at);
+    assert.deepEqual(actual,expected);
+    same();
+    return actual;
+  }
+  try{
+    for(const [target,store] of [[db,nativeStore],[reference,referenceStore]]){
+      upsertSqliteSeasonCycle(target,cycle);
+      upsertSqliteSeasonCycle(target,{...cycle,cycleId:"archived"});
+      for(const [aid,id,at] of [[1,cycleId,now],[2,cycleId,now-10],[3,cycleId,now-11],[4,"archived",now-12]]){
+        const profile={mode:"seasonal",cycleId:id,aid,nickname:"p"+aid,profileUpdatedAt:at,lastAccessAt:at,lifetimePvpHours:null,
+         counters:{experience:1,pmcRaids:0,scavRaids:0,pmcSurvived:0,pmcDeaths:0,pmcKills:0,killedPmc:0}};
+        await store.upsertProfile(profile,at);
+        await store.captureSnapshot(profile,at);
+      }
+      target.exec("INSERT INTO excluded_players VALUES(3,'fixture',1)");
+    }
+    let current=claim(now+1);
+    assert.equal(current.candidate.aid,2);
+    let lookup={runId:current.run.id,candidateId:current.candidate.id,aid:2};
+    assert.deepEqual(invoke("lease",now+2,lookup),{active:true});
+    assert.deepEqual(invoke("lease",now+2,{...lookup,owner:"other"}),{active:false});
+    assert.deepEqual(invoke("outcome",now+2,{...lookup,outcome:"skipped",owner:"other"}),{error:"Active Seasonal refresh lease not found"});
+    same();
+    assert.deepEqual(invoke("release",now+3,lookup),oracle.releaseProgressionRefreshLease({...lookup,cycleId,owner,now:now+3}));
+    same();
+    current=claim(now+4);
+    assert.equal(current.candidate.attempts,2);
+    const following=claim(now+5);
+    assert.equal(following.candidate.aid,1);
+    assert.ok(claim(now+6).retryAt>now+6);
+    const staleAt=now+700_000;
+    assert.deepEqual(invoke("lease",staleAt,lookup),{active:false});
+    assert.deepEqual(invoke("outcome",staleAt,{...lookup,outcome:"completed"}),{error:"Active Seasonal refresh lease not found"});
+    current=claim(staleAt);
+    assert.equal(current.candidate.aid,2);
+    assert.equal(current.candidate.attempts,3);
+    lookup={runId:current.run.id,candidateId:current.candidate.id,aid:2};
+    assert.deepEqual(invoke("outcome",staleAt+1,{...lookup,outcome:"not_found"}),
+      oracle.recordProgressionRefreshOutcome({...lookup,cycleId,owner,now:staleAt+1,outcome:"not_found"}));
+    same();
+    const feed=[{aid:3,updatedAt:55},{aid:7,updatedAt:15},{aid:7,updatedAt:20},{aid:8,updatedAt:30}];
+    assert.deepEqual(invoke("restart",staleAt+2,{candidates:feed}),oracle.restartProgressionRefreshRun(cycleId,owner,feed,staleAt+2));
+    assert.equal(claim(staleAt+3).candidate.aid,7);
+    assert.throws(()=>invoke("restart",staleAt+4,{candidates:[{aid:7,updatedAt:0}]}),/invalid Seasonal refresh candidate/);
+    same();
+  }finally{reference.close();db.close();await rm(dir,{recursive:true,force:true});}
+});

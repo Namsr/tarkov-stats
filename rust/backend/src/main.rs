@@ -25,6 +25,7 @@ mod home_coverage_sampler;
 mod http;
 mod language;
 mod leaderboard;
+mod mastery_reference;
 mod operator_profile_sync;
 mod persistent;
 mod player_risk;
@@ -37,8 +38,25 @@ mod pve_queue;
 mod pve_seed;
 pub mod reference;
 mod search;
+mod seasonal_ban;
+mod seasonal_capture;
+mod seasonal_collector;
+mod seasonal_enrichment;
+mod seasonal_feed;
 mod seasonal_helper;
+mod seasonal_lifecycle;
+mod seasonal_linked;
+mod seasonal_manual_capture;
+mod seasonal_operator;
 mod seasonal_population;
+mod seasonal_portrait;
+mod seasonal_queue;
+mod seasonal_reader;
+mod seasonal_refresh_http;
+mod seasonal_refresh_state;
+mod seasonal_scanner_prep;
+mod seasonal_scanner_run;
+mod seasonal_wire;
 mod security_contact;
 mod showcase;
 mod showcase_admin;
@@ -97,6 +115,48 @@ fn main() {
                 std::process::exit(1)
             }
         }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-weapon-mastery")) {
+        std::process::exit(mastery_reference::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
+        std::process::exit(seasonal_enrichment::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-profile")) {
+        std::process::exit(seasonal_portrait::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-seasonal-profile")) {
+        std::process::exit(seasonal_reader::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("manage-seasonal-refresh")) {
+        std::process::exit(seasonal_refresh_state::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("associate-seasonal-pvp")) {
+        std::process::exit(seasonal_linked::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("prepare-seasonal-scanner")) {
+        std::process::exit(seasonal_scanner_prep::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-seasonal-profiles")) {
+        std::process::exit(seasonal_collector::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("poll-seasonal-profile-feed"))
+    {
+        std::process::exit(seasonal_feed::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("drain-seasonal-profile-queue"))
+    {
+        std::process::exit(seasonal_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("record-seasonal-capture")) {
+        std::process::exit(seasonal_lifecycle::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-seasonal-profile")) {
+        std::process::exit(seasonal_capture::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-seasonal-profile")) {
+        std::process::exit(seasonal_wire::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profiles")) {
         std::process::exit(arena_collector::run());
@@ -427,6 +487,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(admin_traffic::router());
     let app = app.merge(tracked_pve_http::router());
     let app = app.merge(operator_profile_sync::router());
+    let app = app.merge(seasonal_operator::router());
+    let app = app.merge(seasonal_ban::router());
+    let app = app.merge(seasonal_scanner_run::router());
+    let app = app.merge(seasonal_manual_capture::router());
+    let app = app.merge(seasonal_refresh_http::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
