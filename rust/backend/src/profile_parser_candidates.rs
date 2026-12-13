@@ -1,4 +1,6 @@
-//! Read-only selection of stored profiles that still need a newer parser.
+//! Workflow for stored profiles that still need a newer parser.
+mod capture;
+pub(crate) use capture::run as run_capture;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
