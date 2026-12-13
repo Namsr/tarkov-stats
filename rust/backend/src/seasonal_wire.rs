@@ -1,3 +1,4 @@
+pub(crate) const PARSER_VERSION: i64 = 1;
 use crate::{
     config,
     tarkov_profile_parser::{self, Level},
@@ -376,7 +377,7 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
        "counters":{"experience":experience,"pmcRaids":pmc_raids,"scavRaids":scav_raids,"pmcSurvived":survived,
          "pmcDeaths":pmc_deaths.unwrap_or_default(),"pmcKills":kills,"killedPmc":killed_pmc,"pmcKilledPmc":pmc_killed},
        "staticSignals":{"prestige":prestige.unwrap_or_default(),"longestWinStreak":longest.unwrap_or_default(),"achievementIds":ids},
-       "leaderboardActivityAt":activity.leaderboard,"pvpStatsParserVersion":1,
+       "leaderboardActivityAt":activity.leaderboard,"pvpStatsParserVersion":PARSER_VERSION,
        "seasonalStats":{"totalRaids":total_raids,"survivedRaids":survived_raids,"totalKills":total_kills,
         "deaths":deaths,"runThrough":run,"survivalRate":rate(survived_raids,total_raids,100.0),
         "kdRatio":ratio(total_kills,deaths),"pmcKdRatio":ratio(pmc_killed,pmc_deaths),

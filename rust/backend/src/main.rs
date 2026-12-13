@@ -119,7 +119,34 @@ mod average_writer;
 mod progression_pending;
 mod progression_publication_cycle;
 
+mod profile_drain_rounds;
+mod profile_nightly;
+mod profile_parser_candidates;
+mod publication_nightly;
+
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
+        std::process::exit(publication_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
+        std::process::exit(profile_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("capture-profile-parser-candidate"))
+    {
+        std::process::exit(profile_parser_candidates::run_capture());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-profile-parser-debt"))
+    {
+        std::process::exit(profile_parser_candidates::run_refresh());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
+        std::process::exit(profile_parser_candidates::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-profile-queues")) {
+        std::process::exit(profile_drain_rounds::run());
+    }
+
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("normalize-pending-progression"))
     {
