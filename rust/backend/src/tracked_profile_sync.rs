@@ -65,16 +65,23 @@ pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Prof
     let mut url = url::Url::parse(source).map_err(|_| "invalid public profile source")?;
     url.query_pairs_mut()
         .append_pair("v", &fresh_nonce().to_string());
-    let mut response = client
-        .get(url)
-        .header(
-            reqwest::header::CACHE_CONTROL,
-            "no-cache, no-store, max-age=0",
-        )
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|_| "public profile request failed")?;
+    body(
+        client
+            .get(url)
+            .header(
+                reqwest::header::CACHE_CONTROL,
+                "no-cache, no-store, max-age=0",
+            )
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await,
+    )
+    .await
+}
+pub(crate) async fn body(
+    result: Result<reqwest::Response, reqwest::Error>,
+) -> Result<Profile, &'static str> {
+    let mut response = result.map_err(|_| "public profile request failed")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Profile::Missing);
     }
