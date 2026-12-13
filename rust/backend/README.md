@@ -720,3 +720,11 @@ and a required `expectedCurrent` (either the observed generation/time pair
 or null for an uninitialized scope). Stale or incomplete batches do not
 replace a serving generation. Profile changes during calculation keep the
 scope dirty. This does not yet invoke the worker or switch scheduled jobs.
+
+`refresh-average-publication SCOPE SOURCE_SQLITE PUBLICATION_SQLITE RUST_WORKER
+[TIMEOUT_MS]` computes and publishes one scope using the existing native cohort
+worker. Standard and Arena read players SQLite; Seasonal reads progression
+SQLite and requires the configured active cycle. The offline child has a
+separate bounded response/time budget and does not share the HTTP computation
+queue. A timeout or invalid reply retains the serving generation and records
+a brief failure if that generation has not already been superseded.
