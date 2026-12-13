@@ -711,6 +711,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
     let population_enabled = env::var("RUST_POPULATION_SSR_ENABLED").as_deref() == Ok("true");
+    let support_enabled = env::var("RUST_SUPPORT_SSR_ENABLED").as_deref() == Ok("true");
     let account_enabled = env::var("RUST_ACCOUNT_SSR_ENABLED").as_deref() == Ok("true");
     let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
     let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
@@ -745,6 +746,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || player_enabled
         || population_enabled
         || account_enabled
+        || support_enabled
     {
         Some(
             ui::Ui::start(
@@ -759,6 +761,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|ui| ui.with_player(player_enabled, &config, worker.clone()))
             .and_then(|ui| ui.with_population(population_enabled, ui_enabled, &config))
             .and_then(|ui| ui.with_account(account_enabled))
+            .and_then(|ui| ui.with_support(support_enabled))
             .map_err(std::io::Error::other)?,
         )
     } else {
@@ -1112,6 +1115,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/account/{version}/account.js",
                     get(ui::account_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if support_enabled {
+            router = router
+                .route(
+                    "/support",
+                    get(ui::support_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/support/", any(http::trailing))
+                .route(
+                    "/_rust/client/support/{version}/support.js",
+                    get(ui::support_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );

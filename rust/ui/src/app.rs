@@ -315,6 +315,51 @@ pub fn account_document(
     )
 }
 
+#[island]
+pub fn SupportApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    github: String,
+    discord: String,
+    editor: bool,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-support-client" data-after-rust-shell="true"
+                data-github-url=github data-discord-url=discord data-support-editor=if editor {"true"} else {"false"}>
+                <main class="page-frame project-page" aria-busy="true">
+                    <header class="project-page__hero">
+                        <p class="page-kicker">{move || language.get().t("support.kicker")}</p>
+                        <h1 class="page-title">{move || language.get().t("support.title")}</h1>
+                        <p class="project-page__lead">{move || language.get().t("support.intro")}</p>
+                    </header>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn support_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    github: String,
+    discord: String,
+    editor: bool,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! {<SupportApp lang return_to client_path github discord editor/>},
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })
