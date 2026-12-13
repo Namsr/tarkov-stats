@@ -42,7 +42,7 @@ uses the same subject and score, and joins the published top rows and up to
 100 neighboring rows for any supported sort or direction. It never writes
 the placement into SQLite. Routing and deployment remain unchanged.
 
-### Arena hover preview pilot
+### Arena and Seasonal hover preview pilots
 
 With `RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED=true` the standalone backend
 serves `GET /api/leaderboard/preview?mode=arena&aid=...`. It reads the saved
@@ -50,5 +50,9 @@ normalized Arena profile, uses the native matched-player and population
 comparison jobs, and calculates the same per-mode TSR as the current card.
 The dedicated preview lane requires the native cohort executable. It never
 fetches the upstream profile or invokes Node for a failed calculation.
-Regular, PvE and Seasonal hover cards have not switched. The site proxy and
+With the separate `RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED=true`
+flag the same endpoint also serves `mode=pvp-season` for the configured cycle.
+It reads the last saved Seasonal profile and shares the native Seasonal
+comparison cache, preserving exact PMC stats only for profiles that have
+them. Regular and PvE hover cards have not switched. The site proxy and
 production defaults are unchanged.
