@@ -375,6 +375,23 @@ pub(crate) fn store(
       "lifetimePvpHours":lifetime,"capture":{"inserted":inserted,"status":status}}),
     )
 }
+pub(crate) fn repair_initial(path: &Path, cycle: &str, aid: i64, at: i64) -> Result<Option<Value>> {
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(profile) = crate::seasonal_reader::read(&tx, cycle, aid)?
+        .filter(|profile| profile["snapshotCount"].as_i64() == Some(0))
+    else {
+        return Ok(None);
+    };
+    let (status, inserted) = snapshot(&tx, &profile, at)?;
+    tx.commit()?;
+    Ok(Some(json!({"inserted":inserted,"status":status})))
+}
 pub(crate) fn run() -> i32 {
     let args = env::args_os().skip(2).collect::<Vec<_>>();
     let [path] = args.as_slice() else {
