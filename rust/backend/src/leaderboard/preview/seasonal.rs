@@ -49,12 +49,7 @@ pub(super) async fn metrics(app: &App, cycle: &str, aid: i64) -> Result<Value, (
     }
 }
 
-fn n(value: &Value, key: &str) -> Option<f64> {
-    value[key].as_f64().filter(|n| n.is_finite() && *n >= 0.)
-}
-fn split(x: Option<f64>, y: Option<f64>) -> Option<f64> {
-    x.zip(y).and_then(|(x, y)| (y > 0.).then(|| x / y))
-}
+use super::persistent::{n, render as render_persistent, split};
 fn kd(x: Option<f64>, y: Option<f64>) -> Option<f64> {
     x.zip(y).map(|(x, y)| if y > 0. { x / y } else { x })
 }
@@ -68,60 +63,16 @@ pub(super) fn render(aid: i64, cycle: &str, row: &Value, averages: &Value) -> Va
     let deaths = n(c, "pmcDeaths");
     let survived = n(c, "pmcSurvived");
     let total = n(stats, "totalKills").or_else(|| n(c, "pmcKills"));
-    let entries = [
-        ("metric.pmc_kd_ratio", "pmc_kd_ratio", 2, kd(exact, deaths)),
-        (
-            "metric.kd_ratio",
-            "kd_ratio",
-            2,
-            n(stats, "kdRatio").or_else(|| kd(n(c, "pmcKills"), deaths)),
-        ),
-        (
-            "metric.pmc_survival_rate",
-            "pmc_survival_rate",
-            1,
-            n(stats, "pmcSurvivalRate").or_else(|| {
-                survived
-                    .zip(raids.filter(|n| *n > 0.))
-                    .map(|(s, r)| 100. * s / r)
-            }),
-        ),
-        (
-            "metric.kills_per_raid",
-            "kills_per_raid",
-            2,
-            n(stats, "killsPerRaid").or_else(|| split(n(c, "pmcKills"), raids)),
-        ),
-        (
-            "seasonal.metric.pmcKillsPerRaid",
-            "killed_pmc_per_raid",
-            2,
-            split(exact, raids),
-        ),
-        (
-            "metric.longest_win_streak",
-            "longest_win_streak",
-            0,
-            n(stats, "longestWinStreak").or_else(|| n(&row["staticSignals"], "longestWinStreak")),
-        ),
-    ];
-    let metrics=entries.map(|(label,key,digits,value)| {
-        let mut metric=json!({"label":label,"value":value,"average":n(&averages[key],"value"),"digits":digits});
-        if key=="pmc_survival_rate" {metric["percent"]=json!(true);}
-        metric
+    let normalized = json!({
+        "nickname":row["nickname"],"side":row["side"],"level":n(stats,"level"),
+        "prestige":n(stats,"prestige").or_else(||n(&row["staticSignals"],"prestige")),
+        "profileUpdatedAt":n(row,"profileUpdatedAt"),"hoursPlayed":n(row,"lifetimePvpHours"),
+        "pmcRaids":raids,"pmcKilledPmc":exact,"pmcDeaths":deaths,"pmcSurvived":survived,"totalKills":total,
+        "pvpStatsVersion":row["pvpStatsVersion"],"pvpStatsKnown":exact.is_some(),"pmcKdRatio":kd(exact,deaths),
+        "kdRatio":n(stats,"kdRatio").or_else(||kd(n(c,"pmcKills"),deaths)),
+        "pmcSurvivalRate":n(stats,"pmcSurvivalRate").or_else(||survived.zip(raids.filter(|n|*n>0.)).map(|(s,r)|100.*s/r)),
+        "killsPerRaid":n(stats,"killsPerRaid").or_else(||split(n(c,"pmcKills"),raids)),
+        "longestWinStreak":n(stats,"longestWinStreak").or_else(||n(&row["staticSignals"],"longestWinStreak")),
     });
-    let totals = [
-        ("player.totalKills", total),
-        ("player.pmcKills", exact),
-        ("leaderboard.preview.survived", survived),
-        ("player.deaths", deaths),
-    ]
-    .map(|(label, value)| json!({"label":label,"value":value}));
-    let name = row["nickname"]
-        .as_str()
-        .map_or_else(|| format!("#{aid}"), str::to_owned);
-    let prestige = n(stats, "prestige").or_else(|| n(&row["staticSignals"], "prestige"));
-    json!({"mode":"pvp-season","cycleId":cycle,"arenaMode":null,"aid":aid,"nickname":name,"side":row["side"],
-      "level":n(stats,"level"),"prestige":prestige,"updatedAt":n(row,"profileUpdatedAt"),
-      "hours":n(row,"lifetimePvpHours"),"raids":raids,"metrics":metrics,"totals":totals})
+    render_persistent(aid, "pvp-season", Some(cycle), &normalized, averages)
 }

@@ -42,7 +42,7 @@ uses the same subject and score, and joins the published top rows and up to
 100 neighboring rows for any supported sort or direction. It never writes
 the placement into SQLite. Routing and deployment remain unchanged.
 
-### Arena and Seasonal hover preview pilots
+### Native hover preview pilots
 
 With `RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED=true` the standalone backend
 serves `GET /api/leaderboard/preview?mode=arena&aid=...`. It reads the saved
@@ -54,5 +54,8 @@ With the separate `RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED=true`
 flag the same endpoint also serves `mode=pvp-season` for the configured cycle.
 It reads the last saved Seasonal profile and shares the native Seasonal
 comparison cache, preserving exact PMC stats only for profiles that have
-them. Regular and PvE hover cards have not switched. The site proxy and
-production defaults are unchanged.
+them. `RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED=true` covers Regular
+and PvE, including compressed progression snapshots and PvE's saved-profile
+alternative. It recovers up to eight recent snapshots, never refreshes from
+upstream, and computes matching groups in the native worker. The site proxy
+and production defaults remain unchanged.
