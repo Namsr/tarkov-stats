@@ -248,6 +248,6 @@ test("explicit Rust progression does not fall back to TypeScript on an unsupport
   } finally {
     if (previous === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previous;
-    rmSync(directory, { recursive: true, force: true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });
