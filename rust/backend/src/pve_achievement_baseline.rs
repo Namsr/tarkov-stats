@@ -14,12 +14,12 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS achievement_baseline_publicatio
 type Failure = Box<dyn std::error::Error>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Pve,
     Regular,
 }
 impl Mode {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Pve => "pve",
             Self::Regular => "regular",
@@ -44,7 +44,7 @@ struct Achievement {
     early_hours: f64,
     unlock_hours: f64,
 }
-fn check(value: Value, mode: Mode) -> Result<(i64, String, usize), Failure> {
+pub(super) fn check(value: Value, mode: Mode) -> Result<(i64, String, usize), Failure> {
     let parsed: Estimate =
         serde_json::from_value(value.clone()).map_err(|_| "invalid native achievement estimate")?;
     if parsed.mode != mode.name() || !(0..=MAX_SAFE).contains(&parsed.total) {
@@ -140,7 +140,7 @@ fn token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, i64)>> {
     )
     .optional()
 }
-fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, Failure> {
+pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("achievement publication requires an existing SQLite file".into());
     }

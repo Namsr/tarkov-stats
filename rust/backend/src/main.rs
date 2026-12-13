@@ -215,6 +215,13 @@ fn main() {
     {
         std::process::exit(regular_risk_reference_backfill::run());
     }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            "materialize-achievement-baselines-due",
+        ))
+    {
+        std::process::exit(achievement_baseline_cycle::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
     }
@@ -731,6 +738,7 @@ async fn shutdown_signal() {
     }
 }
 
+mod achievement_baseline_cycle;
 mod admin_access;
 mod admin_data_audit;
 mod admin_health;
