@@ -79,3 +79,97 @@ impl Module {
         }
     }
 }
+
+#[derive(Clone)]
+pub(super) struct StyledPage {
+    hash: String,
+    script: Asset,
+    css: Asset,
+}
+
+#[derive(Deserialize)]
+struct StyledManifest {
+    version: u8,
+    hash: String,
+    files: std::collections::HashMap<String, StyledMeta>,
+}
+
+#[derive(Deserialize)]
+struct StyledMeta {
+    bytes: usize,
+    sha256: String,
+}
+
+impl StyledPage {
+    pub(super) fn load(
+        name: &str,
+        label: &str,
+        env: &str,
+        default_root: &str,
+    ) -> Result<Self, String> {
+        let root = PathBuf::from(std::env::var(env).unwrap_or_else(|_| default_root.into()));
+        let mut encoded = Vec::new();
+        let missing = |_| format!("{label} browser bundle is unavailable");
+        let bad = || format!("invalid {label} browser bundle manifest");
+        std::fs::File::open(root.join("manifest.json"))
+            .map_err(missing)?
+            .take(4097)
+            .read_to_end(&mut encoded)
+            .map_err(missing)?;
+        if encoded.len() > 4096 {
+            return Err(bad());
+        }
+        let manifest: StyledManifest = serde_json::from_slice(&encoded).map_err(|_| bad())?;
+        if manifest.version != 2 || !hash(&manifest.hash) || manifest.files.len() != 2 {
+            return Err(bad());
+        }
+        let mut combined = Sha256::new();
+        let mut load = |name: String, kind: &'static str| {
+            let info = manifest.files.get(&name).ok_or_else(bad)?;
+            if !(1..=1048576).contains(&info.bytes) || !hash(&info.sha256) {
+                return Err(bad());
+            }
+            let mut body = Vec::new();
+            std::fs::File::open(root.join(&manifest.hash).join(&name))
+                .map_err(missing)?
+                .take(info.bytes as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(missing)?;
+            if body.len() != info.bytes || format!("{:x}", Sha256::digest(&body)) != info.sha256 {
+                return Err(format!("{label} browser asset checksum mismatch"));
+            }
+            combined.update(name.as_bytes());
+            combined.update([0]);
+            combined.update(info.sha256.as_bytes());
+            combined.update([0]);
+            Ok(Asset {
+                body: Bytes::from(body),
+                kind,
+                etag: HeaderValue::from_str(&format!("{:?}", info.sha256)).map_err(|_| bad())?,
+            })
+        };
+        let script = load(format!("{name}.js"), "text/javascript; charset=utf-8")?;
+        let css = load(format!("{name}.css"), "text/css; charset=utf-8")?;
+        if format!("{:x}", combined.finalize()) != manifest.hash {
+            return Err(format!("{label} browser bundle checksum mismatch"));
+        }
+        Ok(Self {
+            hash: manifest.hash,
+            script,
+            css,
+        })
+    }
+
+    pub(super) fn paths(&self, name: &str) -> (String, String) {
+        let stem = format!("/_rust/client/{name}/{}/{name}", self.hash);
+        (format!("{stem}.js"), format!("{stem}.css"))
+    }
+
+    pub(super) fn respond(&self, version: &str, headers: &HeaderMap, css: bool) -> Response {
+        if self.hash == version {
+            asset_response(if css { &self.css } else { &self.script }, headers)
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}

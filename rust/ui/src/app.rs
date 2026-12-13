@@ -78,6 +78,46 @@ pub fn leaderboard_document(
     )
 }
 
+#[island]
+pub fn CompareApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    seasonal_cycle: Option<String>,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-compare-client" data-after-rust-shell="true"
+                data-seasonal-cycle-id=seasonal_cycle.unwrap_or_default()>
+                <main class="page-frame comparison-page" aria-busy="true">
+                    <h1 class="page-title">{move || language.get().t("compare.pageTitle")}</h1>
+                    <p role="status">{move || language.get().t("common.loading")}</p>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn compare_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    style_path: String,
+    seasonal_cycle: Option<String>,
+) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        false,
+        Some(style_path),
+        view! { <CompareApp lang return_to client_path seasonal_cycle/> },
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
     page_document(lang, package, true, view! { <ArenaApp initial lang/> })
@@ -110,6 +150,17 @@ fn page_document(
     with_legacy_contact: bool,
     body: impl IntoView,
 ) -> impl IntoView {
+    page_document_plus_style(lang, package, with_legacy_contact, None, body)
+}
+
+#[cfg(feature = "ssr")]
+fn page_document_plus_style(
+    lang: Lang,
+    package: String,
+    with_legacy_contact: bool,
+    style: Option<String>,
+    body: impl IntoView,
+) -> impl IntoView {
     let options = LeptosOptions::builder()
         .output_name("tarkov_ui")
         .site_pkg_dir(package.clone())
@@ -125,6 +176,7 @@ fn page_document(
                 <link rel="icon" href="/favicon.ico"/>
                 <link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg"/>
                 <link rel="stylesheet" href=format!("/{package}/tarkov_ui.css")/>
+                {style.map(|href| view! { <link rel="stylesheet" href=href/> })}
                 <HydrationScripts options islands=true/>
             </head>
             <body class="min-h-full flex flex-col bg-[var(--background)] text-[var(--foreground)]">

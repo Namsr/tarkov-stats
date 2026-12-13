@@ -1,5 +1,6 @@
 mod browser;
 pub(crate) mod community;
+pub(crate) mod compare_page;
 pub(crate) mod leaderboard_page;
 
 use crate::{
@@ -47,6 +48,7 @@ pub struct Ui {
     cycle: Option<String>,
     about_contact: Option<String>,
     community: Option<community::Community>,
+    compare: Option<compare_page::Compare>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -61,6 +63,7 @@ impl Ui {
         config: &Config,
         about_enabled: bool,
         community_enabled: bool,
+        compare_enabled: bool,
         leaderboard_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
@@ -149,6 +152,9 @@ impl Ui {
             about_contact,
             community: community_enabled
                 .then(|| community::Community::start(config))
+                .transpose()?,
+            compare: compare_enabled
+                .then(|| compare_page::Compare::start(config))
                 .transpose()?,
             leaderboard: leaderboard_enabled
                 .then(|| {
