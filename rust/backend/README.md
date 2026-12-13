@@ -612,3 +612,7 @@ separately after the write and on backend startup. No journal mode is changed
 and no profile history is deleted. This opt-in does not switch site routing.
 
 `GET /api/admin/accounts` reuses the established admin Google subject/session gate and reads analytics, reports and saved moderation state without writing. The URL-safe account cursor and the non-paginated suspicious-source behavior match the existing console.
+
+tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares private diagnostic series, status and slow requests with the legacy report. This read-only CLI does not mount a route. Do not expose its output publicly.
+
+GET /api/admin/health-report uses the existing signed admin-subject gate. It keeps two background workers, at most three filter selections, and preserves the previous report during refresh/failure. Linux samples process RSS/CPU and host pressure/swap, not Node event-loop utilization; those fields are intentionally null. Polling is read-only and never creates missing databases.
