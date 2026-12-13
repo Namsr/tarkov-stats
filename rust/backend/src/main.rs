@@ -571,7 +571,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = app.merge(support_content::router()).merge(portrait);
     let app = app.merge(admin_data_audit::router());
-    let app = app.merge(admin_traffic::router());
+    let app = app
+        .merge(admin_traffic::router())
+        .merge(admin_traffic::health::router());
     let app = app.merge(tracked_pve_http::router());
     let app = app.merge(operator_profile_sync::router());
     let app = app.merge(seasonal_operator::router());

@@ -10,9 +10,9 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
-struct Local {
-    health: Value,
-    freshness: Value,
+pub(super) struct Local {
+    pub(super) health: Value,
+    pub(super) freshness: Value,
     account_requests: i64,
     errors: i64,
 }
@@ -21,7 +21,7 @@ fn iso(ms: i64) -> String {
         .expect("date in supported range")
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
-fn period(query: Query) -> &'static str {
+pub(super) fn period(query: Query) -> &'static str {
     match query.window {
         900_000 => "15m",
         DAY => "24h",
@@ -49,7 +49,12 @@ pub(super) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     db.busy_timeout(Duration::from_millis(250))?;
     Ok(db)
 }
-fn operations(db: &Connection, query: Query, from: i64, to: i64) -> rusqlite::Result<Local> {
+pub(super) fn operations(
+    db: &Connection,
+    query: Query,
+    from: i64,
+    to: i64,
+) -> rusqlite::Result<Local> {
     db.query_row("SELECT COUNT(*),
       COALESCE(SUM(operation='player_search' AND outcome='success' AND aid IS NOT NULL),0),
       COALESCE(SUM(outcome='success'),0),COALESCE(SUM(outcome='not_found' OR status=404),0),
