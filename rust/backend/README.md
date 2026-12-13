@@ -520,3 +520,13 @@ publication and the shared regular reference files. The command keeps owner
 counts separate by mode, omits sample percentages below 30 eligible players,
 uses the regular-language metadata and never downloads reference files. It
 keeps the existing Seasonal projection/enrichment CLI behavior.
+
+### Regular PvP statistical risk
+
+The offline `tarkov-backend score-regular-risk` command reads bounded JSON
+`{ stats, baseline?, achievements?, peers?, center?, excludeAid? }` from stdin
+and emits the exact Regular model's baseline and score. Provided peers are
+capped at 2,000; a matched baseline can also be supplied. The model preserves
+invalid/unknown evidence, independent cohort windows, the Kappa family, and
+existing statistical weights. It has no production routing, moderation
+write, ban action, or database dependency.
