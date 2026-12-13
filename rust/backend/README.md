@@ -537,3 +537,12 @@ achievement owners. Add `--publish` to update only the existing Regular risk
 evaluation when no newer profile or evaluation has won. The command never
 creates the database, initializes schemas, changes reviews/bans, or enables
 automatic refreshes. Missing schemas and invalid snapshots fail explicitly.
+
+Set `RUST_REGULAR_PROFILE_API_ENABLED=true` to opt into the complete Regular
+branch of `GET /api/player/profile`. It serves stored history or the canonical
+public source, persists new captures after the response, and refreshes the
+same Regular statistical risk from native code. Force without `wait=1`
+returns the retained snapshot; explicit waiting can use it when the source
+fails. It shares the profile ingress with the separate Arena flag; disabled
+modes are not executed or delegated to Node. No default proxy or deployment
+settings are changed.

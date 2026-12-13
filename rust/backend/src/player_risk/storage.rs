@@ -115,6 +115,24 @@ fn check_snapshot(aid: i64, updated: i64, parser: i64) -> rusqlite::Result<Optio
 }
 
 pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict {
+    read_with_fence(aid, mode, cycle, profile_ms, None)
+}
+pub(crate) fn read_regular_profile(aid: i64, updated: i64, parser: i64) -> Verdict {
+    read_with_fence(
+        aid,
+        "regular",
+        "persistent",
+        &mut 0,
+        Some((updated, parser)),
+    )
+}
+fn read_with_fence(
+    aid: i64,
+    mode: &str,
+    cycle: &str,
+    profile_ms: &mut u64,
+    fence: Option<(i64, i64)>,
+) -> Verdict {
     if mode == "arena" {
         return arena_risk(aid).ok_or("missing");
     }
@@ -175,6 +193,14 @@ pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict 
             return Err("expired");
         }
         let parser = optional("profile_parser_version").unwrap_or_default();
+        if let Some((updated_at, parser_version)) = fence {
+            if updated < updated_at {
+                return Err("profile_stale");
+            }
+            if parser < parser_version {
+                return Err("parser_stale");
+            }
+        }
         drop(rows);
         drop(statement);
         drop(db);
