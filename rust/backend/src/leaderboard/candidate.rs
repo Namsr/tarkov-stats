@@ -1,26 +1,27 @@
 //! Native candidate and comparator projection from selected source rows.
 //! The existing score kernel remains the only performance formula implementation.
+use super::full_writer::{Member, Order, Record};
 use super::rank::score::{Formula, count, metric};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_LINE: u64 = 128 * 1024;
-const METRIC_VERSION: i64 = 7;
+pub(super) const METRIC_VERSION: i64 = 7;
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-enum Primary {
+pub(super) enum Primary {
     Performance,
     Arp,
     KillsPerMatch,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Config {
-    primary_metric: Primary,
-    minimum_sample: f64,
-    activity_cutoff_ms: i64,
-    arp_source_confirmed: bool,
+pub(super) struct Config {
+    pub(super) primary_metric: Primary,
+    pub(super) minimum_sample: f64,
+    pub(super) activity_cutoff_ms: i64,
+    pub(super) arp_source_confirmed: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,16 +115,21 @@ impl Source {
             && self.source_revision.is_none_or(|v| v >= 0)
     }
 }
-fn order(sort: &str, aid: i64, fields: &[Option<f64>]) -> Value {
+fn order(sort: &str, aid: i64, fields: &[Option<f64>]) -> Order {
     let b = |i| fields.get(i).copied().flatten().unwrap_or(-1.0);
-    json!({"sort":sort,"aid":aid,"key":[b(0),b(1),b(2),b(3),b(4),-aid]})
+    Order {
+        sort: sort.into(),
+        aid,
+        key: (b(0), b(1), b(2), b(3), b(4), -aid),
+        ordinal: None,
+    }
 }
-fn candidate(
+pub(super) fn candidate(
     s: Source,
     c: &Config,
     formula: Option<&Formula>,
     formula_present: bool,
-) -> Option<Value> {
+) -> Option<Record> {
     if !s.valid() {
         return None;
     }
@@ -228,14 +234,28 @@ fn candidate(
     } else {
         s.best_arp.is_some().then_some("best")
     };
-    Some(
-        json!({"member":{"aid":s.aid,"nickname":if s.nickname.is_empty(){"Unknown"}else{&s.nickname},
-        "sourceUpdatedAt":s.source_updated_at,"sourceRevision":s.source_revision.unwrap_or_default(),
-        "parserVersion":s.parser_version,"metricVersion":METRIC_VERSION,"sourceFingerprint":s.fingerprint(),
-        "status":status,"score":score,"stats":{"raidsOrMatches":s.matches,"kills":s.kills,"deaths":s.deaths,"kd":kd,
+    let source_fingerprint = s.fingerprint();
+    Some(Record::Candidate {
+        member: Member {
+            aid: s.aid,
+            nickname: if s.nickname.is_empty() {
+                "Unknown".into()
+            } else {
+                s.nickname
+            },
+            source_updated_at: s.source_updated_at,
+            source_revision: s.source_revision.unwrap_or_default(),
+            parser_version: s.parser_version,
+            metric_version: METRIC_VERSION,
+            source_fingerprint,
+            status: status.into(),
+            score,
+            stats: json!({"raidsOrMatches":s.matches,"kills":s.kills,"deaths":s.deaths,"kd":kd,
             "performanceScore":performance,"deathless":deathless,"killsPerMatch":kills_match,"hours":s.hours,"prestige":s.prestige,
-            "arp":arp,"currentArp":s.current_arp,"bestArp":s.best_arp,"arpSource":arp_source}},"orders":orders}),
-    )
+            "arp":arp,"currentArp":s.current_arp,"bestArp":s.best_arp,"arpSource":arp_source}),
+        },
+        orders,
+    })
 }
 
 fn next<R: BufRead, V: serde::de::DeserializeOwned>(
