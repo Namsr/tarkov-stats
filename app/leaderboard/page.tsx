@@ -1,5 +1,5 @@
 import { connection } from "next/server";
-import LeaderboardPage from "@/components/LeaderboardPage";
+import LeaderboardPage from "./next-client";
 
 export default async function LeaderboardRoute() {
   await connection();
