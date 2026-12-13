@@ -139,3 +139,81 @@ test("disabled helpers do not open the DB; rate limits use only the configured a
   assert.equal(options.status, 204);
   assert.equal(options.headers.get("allow"), "OPTIONS, POST");
 });
+
+
+test("native skip settles exactly one live owned Seasonal task and never writes on rejection", async (t) => {
+  const { call, path } = await fixture(t);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  createSqliteHelperStore(db);
+  const now = Date.now();
+  const put = db.prepare(`INSERT INTO scan_tasks
+    (mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,attempts,available_at,created_at,updated_at)
+    VALUES (?,?,?,?,2,'leased',?,?,1,?,?,?)`);
+  function task(aid, {mode = "seasonal", cycle = "fixture", kind = "profile", sub = owner, until = now + 60_000} = {}) {
+    return Number(put.run(mode,cycle,aid,kind,sub,until,now,now,now).lastInsertRowid);
+  }
+  const good = task(700);
+  const linked = task(701, { kind: "linked_pvp" });
+  const other = task(702, { sub: nextOwner });
+  const oldCycle = task(703, { cycle: "old-cycle" });
+  const oldLease = task(704, { until: now - 1 });
+  const ban = task(705, { kind: "ban_check" });
+  const foreign = task(706, { mode: "arena" });
+  const token = await signHelperSession(owner, valid);
+  const request = (body, raw = token, type = "application/json") => call("skip", {
+    method: "POST", headers: { ...headersFor(raw), "content-type": type }, body,
+  });
+  const skip = (taskId) => request(JSON.stringify({ taskId }));
+  const row = db.prepare("SELECT state,lease_owner,leased_until,attempts,updated_at FROM scan_tasks WHERE id=?");
+  assert.equal((await request(JSON.stringify({ taskId: good }), "wrong")).status, 401);
+  for (const body of ["null", "[]", "{", "{}", '{"taskId":"1"}', '{"taskId":9007199254740992}',
+    '{"taskId":1.1}', '{"taskId":0}', '{"taskId":1,"aid":5}', " ".repeat(5000)]) {
+    const reply = await request(body);
+    assert.equal(reply.status, 400, body.slice(0, 50));
+    assert.equal(reply.headers.get("cache-control"), "no-store");
+  }
+  assert.equal((await request(JSON.stringify({ taskId: good }), token, "text/plain")).status, 400);
+  for (const id of [other, oldCycle, oldLease, ban, foreign]) {
+    const before = row.get(id);
+    const reply = await skip(id);
+    assert.equal(reply.status, 409);
+    assert.deepEqual(await reply.json(), { error: "Invalid lease" });
+    assert.deepEqual(row.get(id), before);
+  }
+  const simultaneous = await Promise.all([skip(good), skip(good)]);
+  assert.deepEqual(simultaneous.map((reply) => reply.status).sort(), [200, 409]);
+  assert.deepEqual(await simultaneous.find((reply) => reply.status === 200).json(), { skipped: true });
+  const result = row.get(good);
+  assert.equal(result.state, "skipped");
+  assert.equal(result.lease_owner, null);
+  assert.equal(result.leased_until, null);
+  assert.equal(result.attempts, 1);
+  assert.ok(result.updated_at >= now);
+  const linkedReply = await request(`{"taskId":${linked}.0}`);
+  assert.equal(linkedReply.status, 200);
+  assert.equal(row.get(linked).state, "skipped");
+  assert.equal((await skip(linked)).status, 429, "20 calls use the independent skip bucket");
+});
+
+test("skip rechecks the lease expiry after SQLite acquires its write lock", async (t) => {
+  const { call, path } = await fixture(t);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  createSqliteHelperStore(db);
+  const token = await signHelperSession(owner, valid);
+  const expires = Date.now() + 100;
+  db.prepare(`INSERT INTO scan_tasks
+    (mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,attempts,available_at,created_at,updated_at)
+    VALUES ('seasonal','fixture',987,'profile',2,'leased',?,?,1,1,1,1)`).run(owner, expires);
+  db.exec("BEGIN IMMEDIATE");
+  const pending = call("skip", {
+    method: "POST", headers: { ...headersFor(token), "content-type": "application/json" },
+    body: '{"taskId":1}',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  db.exec("COMMIT");
+  assert.ok(Date.now() > expires);
+  assert.equal((await pending).status, 409);
+  assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id=1").get().state, "leased");
+});
