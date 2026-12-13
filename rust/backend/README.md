@@ -747,3 +747,9 @@ achievement-owner comparison index in one SQLite transaction. Existing
 exclusions, reference total, revision triggers and invalidation semantics are
 preserved. This command does not change player data, the display achievement
 baseline, or the scheduler.
+
+`publish-regular-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER`
+calculates the Regular display baseline in the native read-only worker, then
+publishes it together with the Regular risk-owner index. It refuses to mix
+source versions if another connection changed the database during calculation
+and retains both current publications if either write fails.
