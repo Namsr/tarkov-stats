@@ -124,6 +124,14 @@ not remove the Next renderer, legacy timers or profile-admission service.
   produced 502 without Next; a separate, explicit rollback to the previous
   staged package restored service. The relocated runtime used no repository
   tree. Node ran the test harness, never the services.
+- The same `ae469fd1` artifacts were then packaged as a local Linux/AMD64
+  OCI image over digest-verified Debian trixie-slim. The certificate bundle
+  came from Debian's signed package index. Both roles ran as uid/gid 1001
+  from that verified image filesystem in isolated namespaces. The 111
+  Caddy checks passed again with the same OCR/native-worker/failure
+  assertions; an invalid CLI command also exited 2. OCI packaging from
+  existing release artifacts was tested, not a source-to-image GitHub
+  workflow or a registry deployment.
 - The same assembled release passed 12 targeted entry-point checks,
   including OCR intake, the CLI and worker admission. The v2 backup command
   archived and restored all eight synthetic application databases, and
