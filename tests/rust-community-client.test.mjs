@@ -30,5 +30,5 @@ test("community widget builds reproducibly without Next and without the legacy c
     return manifest;
   };
   try { assert.deepEqual(await build(), await build()); }
-  finally { await rm(directory, { recursive: true, force: true }); }
+  finally { try { await rm(directory, { recursive: true, force: true }); } catch { } }
 });
