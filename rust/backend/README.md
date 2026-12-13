@@ -587,3 +587,9 @@ and captures public upstream changes when requested, keeps the saved result
 on transient source failure, and schedules native Seasonal risk and scanner
 bookkeeping. Requires a configured and already initialized cycle. Does not
 publish archived cycles or turn on any proxy/deployment setting.
+
+`GET /api/admin/summary` is read-only and requires the configured signed
+administrator session. It combines independent current/previous Cloudflare
+windows, private local SQLite totals, first seen/auth aggregates and compact
+moderation counts; periods over 7 days omit detailed event comparisons. It
+does not initialize or write databases and cannot change reviews or bans.
