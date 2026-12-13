@@ -43,6 +43,7 @@ mod persistent_profile_view;
 mod player_risk;
 mod profile_drain_rounds;
 mod profile_enrichment;
+mod profile_nightly;
 mod profile_parser_candidates;
 mod progression;
 mod progression_aggregates;
@@ -127,6 +128,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
+        std::process::exit(profile_nightly::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("capture-profile-parser-candidate"))
     {

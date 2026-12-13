@@ -822,3 +822,11 @@ writers and checkpoint after each result. A previous incomplete pass can
 resume; malformed state is not overwritten. Use the existing checkpoint and
 lock paths with the existing outer operator locks. This command does not
 replace the nightly launcher, remove a stale foreign lock or change a timer.
+
+`run-native-profile-night PLAYERS PROGRESSION CHECKPOINT LOCK` composes the
+native queue collectors and old-parser refresh under the existing
+`PROFILE_QUEUE_DEADLINE_MS` five-hour cap. An incomplete collector pass never
+advances the parser checkpoint. A clean pass with less than 60 seconds of
+useful time remaining reports a short-window skip; otherwise it runs the
+native parser refresh. It does not update the systemd units or retire recovery
+timers. Run only under the existing outer operator locks when using live data.

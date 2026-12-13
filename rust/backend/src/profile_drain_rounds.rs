@@ -85,7 +85,10 @@ fn release_arena(path: &Path, owner: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-async fn stop_child(child: &mut Child, deadline: Instant) -> io::Result<std::process::ExitStatus> {
+pub(crate) async fn stop_child(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
         // This is our own child and has not been reaped. It retains its PID
