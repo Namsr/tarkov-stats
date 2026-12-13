@@ -873,3 +873,94 @@ test("Axum admin review preserves the existing moderation and audit contract wit
   assert.deepEqual(newReview.moderation.sources,{automaticRisk:false,communityReports:0,confirmedBan:false});
   assert.equal(Object.values(missing).slice(0,3).some(existsSync),false);
 });
+
+test("Rust native manual ban and restore keep the authority audit atomic and WAL projections separate", async(t)=>{
+  const { SignJWT }=await import("jose");
+  const { startRustBackend,waitForCondition }=await import("./fixtures/rust-seasonal-http.mjs");
+  const f=fixture({walExclusions:true});
+  const secret="synthetic test-only manual ban signer";
+  const env={AUTH_SECRET:secret,NODE_ENV:"production",ADMIN_GOOGLE_SUB:"ban-admin",PATH:"",
+    PUBLIC_BASE_URL:"https://tarkovstats.online",ADMIN_ANALYTICS_SQLITE_PATH:join(f.directory,"admin.db"),
+    RUST_ADMIN_BANS_API_ENABLED:"true"};
+  const apps=[];
+  t.after(async()=>{
+    for(const app of apps) await app.stop();
+    f.db.close();
+    try {rmSync(f.directory,{force:true,recursive:true});}catch{/* Keep Windows SQLite fixtures isolated. */}
+  });
+  const sign=(sub)=>new SignJWT({name:"Same",email:"same@example.test"}).setSubject(sub).setProtectedHeader({alg:"HS256"})
+    .setExpirationTime("1h").sign(new TextEncoder().encode(secret));
+  const [admin,viewer]=await Promise.all([sign("ban-admin"),sign("viewer")]);
+  async function start(extra={}){const app=await startRustBackend({...env,...extra});apps.push(app);return app;}
+  const live=await start();
+  async function post(app,mode,body,token=admin,headers={}){
+    const res=await fetch(app.base+"/api/admin/bans"+mode,{method:"POST",
+      headers:{cookie:token?"session="+token:"","content-type":"application/json",origin:"https://tarkovstats.online",...headers},
+      body:typeof body==="string"?body:JSON.stringify(body),signal:AbortSignal.timeout(4000)});
+    for(const [key,value] of [["cache-control","no-store"],["x-robots-tag","noindex"],["referrer-policy","no-referrer"]]){
+      assert.equal(res.headers.get(key),value);
+    }
+    return [res.status,await res.json()];
+  }
+  const ban={aid:42,confirmAid:42,reason:"  Fixture rule \u00a0 "};
+  assert.deepEqual(await post(live,"",ban,""),[401,{error:"Unauthorized"}]);
+  assert.deepEqual(await post(live,"",ban,viewer),[403,{error:"Forbidden"}]);
+  assert.deepEqual(await post(live,"",ban,admin,{origin:"https://wrong.invalid","x-forwarded-host":"wrong.invalid"}),[403,{error:"Invalid origin"}]);
+  for(const payload of ["{",{...ban,confirmAid:43},{...ban,aid:"42"},{...ban,reason:" "}]){
+    assert.deepEqual(await post(live,"",payload),[400,{error:"Invalid ban confirmation"}]);
+  }
+  assert.deepEqual(await post(live,"",{...ban,reason:"🙂".repeat(251)}),[400,{error:"text is too long"}]);
+  const restore={aid:42,confirmAid:42};
+  assert.deepEqual(await post(live,"/restore",restore),[404,{error:"ban not found"}]);
+  f.store.setReview({aid:42,status:"reviewed",note:"retain private note",now:10});
+  const mirrors=()=>[
+    f.db.prepare("SELECT reason FROM players_db.excluded_players WHERE aid=42").get()?.reason??null,
+    f.db.prepare("SELECT reason FROM progression_db.excluded_players WHERE aid=42").get()?.reason??null,
+    f.db.prepare("SELECT confirmed_banned FROM progression_db.player_profiles WHERE aid=42").get().confirmed_banned,
+  ];
+  const authority=()=>f.db.prepare("SELECT source,reason FROM bans_db.banned_accounts WHERE aid=42").get();
+  f.db.exec("CREATE TRIGGER broken_authority BEFORE INSERT ON admin_audit_log WHEN new.action='ban' "+
+    "BEGIN SELECT RAISE(ABORT,'fixture interrupted authority audit'); END");
+  assert.deepEqual(await post(live,"",ban),[503,{error:"Ban failed"}]);
+  assert.equal(authority(),undefined);
+  assert.deepEqual(mirrors(),[null,null,0]);
+  assert.equal(f.store.forAids([42])[0].review.note,"retain private note");
+  f.db.exec("DROP TRIGGER broken_authority");
+  // Exercise the harder failure: authority commits but a separate WAL
+  // projection cannot finish. No foreground attempt can tear the audit.
+  f.db.exec("CREATE TRIGGER progression_db.block_project BEFORE INSERT ON excluded_players "+
+    "BEGIN SELECT RAISE(ABORT,'fixture disrupted derived write'); END");
+  assert.deepEqual(await post(live,"",ban),[503,{error:"Ban failed"}]);
+  assert.deepEqual({...authority()},{source:"admin_manual",reason:"Fixture rule"});
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE action='ban'").get().n,1);
+  assert.deepEqual(mirrors(),[null,null,0]);
+  f.db.exec("DROP TRIGGER progression_db.block_project");
+  await live.stop();
+  const recovered=await start();
+  await waitForCondition(()=>mirrors()[2]===1,"startup repaired an interrupted derived projection");
+  assert.deepEqual(mirrors(),["admin_manual","admin_manual",1]);
+  assert.equal(f.store.forAids([42])[0].review.note,"retain private note");
+  f.db.exec("INSERT INTO progression_db.upstream_ban_confirmations VALUES(42,'seasonal','s1','verified elsewhere',2)");
+  assert.deepEqual(await post(recovered,"/restore",restore),[409,{error:"upstream bans cannot be restored by an administrator"}]);
+  assert.deepEqual(await post(recovered,"",ban),[409,{error:"account has an upstream ban confirmation"}]);
+  assert.deepEqual(mirrors(),["admin_manual","admin_manual",1]);
+  f.db.exec("DELETE FROM progression_db.upstream_ban_confirmations WHERE aid=42");
+  const [restored,dto]=await post(recovered,"/restore",restore);
+  assert.equal(restored,200,JSON.stringify(dto));
+  assert.deepEqual(dto,{ok:true,moderation:f.store.forAids([42])[0]});
+  assert.equal(authority(),undefined);
+  assert.deepEqual(mirrors(),[null,null,0]);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM bans_db.ban_confirmations WHERE aid=42").get().n,0);
+  assert.equal(f.db.prepare("PRAGMA players_db.journal_mode").get().journal_mode,"wal");
+  assert.equal(f.db.prepare("PRAGMA progression_db.journal_mode").get().journal_mode,"wal");
+  assert.equal(f.db.prepare("PRAGMA main.journal_mode").get().journal_mode,"delete");
+  assert.equal(f.db.prepare("PRAGMA bans_db.journal_mode").get().journal_mode,"delete");
+  assert.equal(f.db.prepare("SELECT nickname FROM players_db.players WHERE aid=42").get().nickname,"Kept");
+  const disabled=await start({RUST_ADMIN_BANS_API_ENABLED:"false"});
+  assert.equal((await fetch(disabled.base+"/api/admin/bans",{method:"POST"})).status,404);
+  assert.equal((await fetch(recovered.base+"/api/admin/bans",{method:"OPTIONS"})).headers.get("allow"),"OPTIONS, POST");
+  f.db.exec("PRAGMA bans_db.journal_mode=WAL");
+  assert.deepEqual(await post(recovered,"",ban),[503,{error:"Ban failed"}]);
+  assert.equal(f.db.prepare("PRAGMA bans_db.journal_mode").get().journal_mode,"wal");
+  assert.equal(authority(),undefined);
+});

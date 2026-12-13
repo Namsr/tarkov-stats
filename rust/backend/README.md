@@ -158,3 +158,12 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+### Manual admin bans
+
+`RUST_ADMIN_BANS_API_ENABLED=true` enables the native manual ban and restore
+routes for the existing verified administrator and allowed site origins. The
+admin and ban databases must use durable rollback journals. Their authority
+and audit commit first; the players/progression WAL mirrors are repaired
+separately after the write and on backend startup. No journal mode is changed
+and no profile history is deleted. This opt-in does not switch site routing.
