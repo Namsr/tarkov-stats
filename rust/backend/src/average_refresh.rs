@@ -47,7 +47,35 @@ async fn calculate(
             "SQLITE_PATH",
         )
     };
-    let request = json!({"id":1,"version":1,"args":[{"kind":kind,"mode":mode,"args":args}]});
+    let mut result = worker_request(
+        executable,
+        source,
+        source_env,
+        json!({"kind":kind,"mode":mode,"args":args}),
+        timeout,
+        MAX_INPUT,
+    )
+    .await?;
+    if kind == "seasonal_publication" {
+        result = result
+            .get_mut("payloads")
+            .ok_or("invalid Seasonal average batch")?
+            .take();
+    }
+    serde_json::from_value(result).map_err(|_| "invalid average variant payload collection".into())
+}
+pub(super) async fn worker_request(
+    executable: &Path,
+    source: &Path,
+    source_env: &str,
+    job: Value,
+    timeout: u64,
+    limit: u64,
+) -> Result<Value, Failure> {
+    if !executable.is_file() || !source.is_file() {
+        return Err("native calculation requires existing worker and source files".into());
+    }
+    let request = json!({"id":1,"version":1,"args":[job]});
     let mut bytes = serde_json::to_vec(&request)?;
     bytes.push(b'\n');
     let job = async {
@@ -70,38 +98,30 @@ async fn calculate(
             .stdout
             .take()
             .ok_or("native worker output unavailable")?
-            .take(MAX_INPUT + 1)
+            .take(limit + 1)
             .read_to_end(&mut raw)
             .await?;
-        if raw.len() as u64 > MAX_INPUT {
-            return Err("native average payload batch exceeded its output limit".into());
+        if raw.len() as u64 > limit {
+            return Err("native worker response exceeded its output limit".into());
         }
         if !child.wait().await?.success() {
-            return Err("native average worker exited unsuccessfully".into());
+            return Err("native worker exited unsuccessfully".into());
         }
         if raw.last() != Some(&b'\n') {
-            return Err("native average worker reply was truncated".into());
+            return Err("native worker reply was truncated".into());
         }
         let reply: Reply =
-            serde_json::from_slice(&raw).map_err(|_| "invalid native average reply")?;
+            serde_json::from_slice(&raw).map_err(|_| "invalid native worker reply")?;
         if reply.id != 1 || reply.error.is_some() {
-            return Err("native average worker did not produce the requested scope".into());
+            return Err("native worker did not produce the requested scope".into());
         }
-        let mut result = reply
+        reply
             .result
-            .ok_or("native average reply did not contain payloads")?;
-        if kind == "seasonal_publication" {
-            result = result
-                .get_mut("payloads")
-                .ok_or("invalid Seasonal average batch")?
-                .take();
-        }
-        serde_json::from_value(result)
-            .map_err(|_| "invalid average variant payload collection".into())
+            .ok_or_else(|| "native worker reply did not contain a result".into())
     };
     tokio::time::timeout(Duration::from_millis(timeout), job)
         .await
-        .map_err(|_| "native average worker timed out")?
+        .map_err(|_| "native worker timed out")?
 }
 fn scope_ok(scope: &str) -> bool {
     if matches!(scope, "regular" | "pve" | "arena") {

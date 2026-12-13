@@ -45,6 +45,7 @@ mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
+mod pve_achievement_baseline;
 mod pve_collector;
 mod pve_feed;
 mod pve_queue;
@@ -192,6 +193,11 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-average-due")) {
         std::process::exit(average_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-pve-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));

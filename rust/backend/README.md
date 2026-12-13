@@ -735,3 +735,9 @@ existing debounce/forced-refresh intervals, and defers with exit code 75
 while the Arena profile-sync lease is active. Failed scopes leave the last
 publication available and cause a nonzero exit; other due scopes are still
 attempted. This does not install or activate a timer.
+
+`publish-pve-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER` publishes
+the PvE display baseline from the existing native worker. It keeps the old
+baseline after a worker/transaction failure and refuses unsupported legacy
+input instead of running Node/TypeScript. It does not update the Regular
+risk-owner index or change any background job.
