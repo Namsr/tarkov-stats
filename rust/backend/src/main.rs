@@ -24,6 +24,7 @@ mod axis_player_route;
 mod axis_player_summary;
 mod axis_review_names;
 mod axis_stats;
+mod axis_submission_write;
 mod axis_worker;
 mod baseline;
 mod browser_beacon;
@@ -82,6 +83,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("store-axis-upload")) {
+        match axis_submission_write::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native submission failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("validate-axis-upload")) {
         match axis_review_names::check_upload(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(result) => println!("{result}"),
