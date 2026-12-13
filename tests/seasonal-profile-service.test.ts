@@ -527,3 +527,69 @@ test("Rust renders the stored Seasonal portrait and comparison metrics exactly l
     handle.deregister();db.close();await rm(dir,{recursive:true,force:true});
   }
 });
+
+test("native enriched Seasonal portrait uses only validated local references and published sample counts",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm,writeFile}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-enrich-")),file=join(dir,"progression.db");
+  const db=new DatabaseSync(file),store=createSqliteSeasonalStore(db);
+  const payload=await fixture(),cycle=cycleDependencies.loadCycle();
+  const now=payload.profile.updated+1000, path=join(dir,"achievements-seasonal.json"), mastery=join(dir,"weapon-mastery.json");
+  const run=()=>JSON.parse(execFileSync(binary,["render-seasonal-enriched",file,dir,cycle.cycleId,String(payload.aid)],{
+    timeout:8000,encoding:"utf8",env:{...process.env,PATH:""},
+  }));
+  const baseline=(eligibleN,rows)=>JSON.stringify({version:1,metrics:{},riskBaselines:[],
+    achievementBaseline:{eligibleN,achievements:rows}});
+  const entries=[
+    {id:"first_raid",name:"First",nameEn:"First EN",nameRu:"Первый",descriptionEn:"first desc",descriptionRu:"первый",
+      imageUrl:"https://assets.tarkov.dev/first.png",side:"Any",rarity:"rare",playersCompletedPercent:12,adjustedPlayersCompletedPercent:0},
+    {id:"unsafe",name:"Second",nameEn:"Second EN",nameRu:null,descriptionEn:null,descriptionRu:null,
+      imageUrl:"https://unrelated.invalid/bad.png",side:"Any",rarity:"legendary",playersCompletedPercent:40,adjustedPlayersCompletedPercent:38},
+  ];
+  try {
+    upsertSqliteSeasonCycle(db,cycle);
+    assert.equal(run(),null);
+    payload.profile.achievements={first_raid:1_783_495_000,unsafe:1_783_496_000};
+    payload.profile.skills.Mastering=[{Id:"one",Progress:33},{Id:"unknown",Progress:8}];
+    const validated=cycleDependencies.validatePayload(payload,cycle);
+    assert.equal(validated.ok,true);
+    await store.upsertProfile(validated.profile,now);
+    await store.captureSnapshot(validated.profile,now);
+    const without=run();
+    assert.equal(without.viewModel.seasonalAchievements[0].name,"first_raid");
+    assert.equal(without.viewModel.seasonalAchievements[0].percentage,null);
+    assert.deepEqual(without.viewModel.mastering.items,[]);
+    await writeFile(path,JSON.stringify({version:2,mode:"seasonal",savedAt:now,entries}));
+    await writeFile(mastery,JSON.stringify({version:1,savedAt:now,entries:[{id:"One",weapons:["m4"],level2:11,level3:33}]}));
+    db.prepare("INSERT INTO progression_population_generations VALUES('seasonal',?,1,?,?)").run(cycle.cycleId,now,
+      baseline(50,[{id:"first_raid",owners:10,samplePct:20},{id:"unsafe",owners:25,samplePct:50}]));
+    db.prepare("INSERT INTO progression_population_current VALUES('seasonal',?,1,?)").run(cycle.cycleId,now);
+    const first=run();
+    const items=first.viewModel.seasonalAchievements;
+    assert.deepEqual(first.comparisonStats,without.comparisonStats);
+    assert.deepEqual(items,first.viewModel.skills.achievements);
+    assert.deepEqual(items,first.viewModel.achievements.items);
+    assert.deepEqual(first.viewModel.mastering.items,[{id:"one",progress:33,weapon:"One",level:3}]);
+    assert.deepEqual(items.map(x=>[x.id,x.name,x.nameRu,x.description,x.imageUrl,x.owners,x.eligibleN,x.percentage,x.officialPercentage]),[
+      ["first_raid","First EN","Первый","first desc","https://assets.tarkov.dev/first.png",10,50,20,0],
+      ["unsafe","Second EN",null,null,null,25,50,50,38],
+    ]);
+    db.prepare("UPDATE progression_population_generations SET payload=?").run(baseline(20,[{id:"first_raid",owners:10,samplePct:50}]));
+    const small=run().viewModel.seasonalAchievements[0];
+    assert.equal(small.owners,10);
+    assert.equal(small.eligibleN,20);
+    assert.equal(small.percentage,null);
+    await writeFile(path,"x".repeat(2*1024*1024+1));
+    await writeFile(mastery,JSON.stringify({version:1,savedAt:now,entries:[{id:"One",weapons:["x"],level2:12,level3:5}]}));
+    const invalid=run().viewModel;
+    assert.equal(invalid.seasonalAchievements[0].name,"first_raid");
+    assert.equal(invalid.seasonalAchievements[0].officialPercentage,null);
+    assert.deepEqual(invalid.mastering.items,[]);
+  }finally{db.close();await rm(dir,{recursive:true,force:true});}
+});

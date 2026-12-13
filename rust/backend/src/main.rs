@@ -27,6 +27,7 @@ pub mod reference;
 mod seasonal_ban;
 mod seasonal_capture;
 mod seasonal_collector;
+mod seasonal_enrichment;
 mod seasonal_feed;
 mod seasonal_lifecycle;
 mod seasonal_linked;
@@ -76,6 +77,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
+        std::process::exit(seasonal_enrichment::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-profile")) {
         std::process::exit(seasonal_portrait::run());
     }

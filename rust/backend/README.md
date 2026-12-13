@@ -438,3 +438,10 @@ Seasonal base portrait and comparison metrics from the read-only native
 profile. It preserves current UI labels, nullable versus zero counters, and
 the overview/comparison K/D distinction. No external reference lookups,
 live risk evaluation, HTTP route or frontend changes.
+
+**render-seasonal-enriched PROGRESSION REFERENCES CYCLE AID** adds the
+already published Seasonal achievement sample and the cached achievement
+labels/images and weapon mastery thresholds to the native portrait.
+It reads only the explicitly selected local files, preserves the 30-player
+display floor and refuses untrusted image hosts. It makes no network
+request and does not overwrite the reference cache.
