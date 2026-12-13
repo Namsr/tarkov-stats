@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
+import { createArenaSeasonalFixture, syntheticArenaRows } from "./fixtures/rust-arena-seasonal-data.mjs";
+import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
+
+const { NextRequest } = await import("next/server");
+const { GET } = await import("../app/api/leaderboard/preview/route.ts");
+const { ARENA_MODE_KEYS } = await import("../types/arena.ts");
+const { arenaTsReference } = await import("../lib/arena/ts-rating-reference.ts");
+const { initializeLeaderboardSchema } = await import("../lib/leaderboard/publication.ts");
+
+const endpoint="/api/leaderboard/preview";
+function equal(actual,expected,query) {
+  const clean=structuredClone(actual);
+  for (const [i,metric] of expected.metrics?.entries()??[]) {
+    for (const field of ["value","average"]) {
+      if (typeof metric[field]!=="number") continue;
+      assert.equal(typeof clean.metrics[i][field],"number",query);
+      assert.ok(Math.abs(clean.metrics[i][field]-metric[field]) <= 1e-12 * Math.max(1,Math.abs(metric[field])),
+        query+" "+metric.label+" "+field);
+      clean.metrics[i][field]=metric[field];
+    }
+  }
+  assert.deepEqual(clean,expected,query);
+}
+
+test("the native Arena calibration matches every legacy reference input", () => {
+  const ref=JSON.parse(readFileSync(new URL("../rust/shared/arena_tsr_baselines.json",import.meta.url)));
+  assert.equal(ref.version,arenaTsReference.version);
+  for (const [mode,entries] of Object.entries(ref.modes)) {
+    assert.equal(Object.keys(entries).length,4);
+    for (const [key,fixture] of Object.entries(entries)) {
+      const row=arenaTsReference.modes[mode].metrics[key];
+      assert.deepEqual(fixture,[row.value,row.count]);
+    }
+  }
+  assert.deepEqual(Object.keys(ref.modes).sort(),[...ARENA_MODE_KEYS].sort());
+});
+
+async function fixture(t) {
+  const source = await createArenaSeasonalFixture("native-arena-hover-");
+  const directory=source.directory;
+  const workerPath=join(directory,"rust-only-path");
+  mkdirSync(workerPath);
+  if (process.platform !== "win32") {
+    const nice = ["/usr/bin/nice","/bin/nice"].find(existsSync);
+    assert.ok(nice,"the Rust worker starts with nice on Unix");
+    symlinkSync(nice,join(workerPath,"nice"));
+  }
+  const previous = {...process.env};
+  Object.assign(process.env,{
+    LEADERBOARD_SQLITE_PATH:join(directory,"leaderboards.db"),LEADERBOARD_ENABLED:"true",
+    ARENA_COHORT_BACKEND:"typescript",RUST_COHORT_BIN:rustCohortBinary(),NODE_ENV:"production",OBSERVABILITY_SAMPLE_RATE:"0",
+    SEASONAL_CYCLE_ID:"fixture",SEASONAL_ENABLED:"true",SEASONAL_STARTS_AT:"1",SEASONAL_COLLECTION_SOURCE:"operator",
+    SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+  });
+  const pub=new DatabaseSync(process.env.LEADERBOARD_SQLITE_PATH);
+  initializeLeaderboardSchema(pub);
+  const servers=[];
+  t.after(async()=>{
+    for (const s of servers.reverse()) await s.stop();
+    pub.close(); source.close();
+    for (const key of ["LEADERBOARD_SQLITE_PATH","LEADERBOARD_ENABLED","ARENA_COHORT_BACKEND","RUST_COHORT_BIN","NODE_ENV",
+      "OBSERVABILITY_SAMPLE_RATE","SEASONAL_CYCLE_ID","SEASONAL_ENABLED","SEASONAL_STARTS_AT","SEASONAL_COLLECTION_SOURCE",
+      "SEASONAL_UPSTREAM_CONTRACT"]) {
+      if (previous[key]===undefined) delete process.env[key]; else process.env[key]=previous[key];
+    }
+    try { rmSync(directory,{recursive:true,force:true}); } catch { /* cached SQLite handles can retain files on Windows */ }
+  });
+  for (const mode of [...ARENA_MODE_KEYS,"overall"]) source.seedArena(
+    [...syntheticArenaRows(100,{arenaMode:mode}), ...[500,501,502,503,504,505].flatMap(aid=>
+      aid===505&&mode==="teamFight"?[]:[{aid,arena_mode:mode,hours:mode==="overall"?110:100,
+        games_count:aid===500?98:aid===501?25:aid===502||aid===503?0:aid===504?10000:95,
+        kd_ratio:1.75,win_rate:65,headshot_rate:31,kills_per_match:17,damage_per_match:2400,upstream_version:555}])],
+  );
+  for (const [aid,extra] of [
+    [500,"kills=175,deaths=100,arena_wins=65,arena_losses=24,damage_dealt=270000"],
+    [501,"kills=45,deaths=28,arena_wins=15,arena_losses=10,damage_dealt=65000"],
+    [502,"kills=NULL,deaths=NULL,arena_wins=NULL,arena_losses=NULL,damage_dealt=NULL"],
+    [503,"kills=NULL,deaths=NULL,arena_wins=NULL,arena_losses=NULL,damage_dealt=NULL,assists=1"],
+    [504,"kills=12000,deaths=8000,arena_wins=6500,arena_losses=3500,damage_dealt=25800000"],
+  ]) source.playersDb.exec("UPDATE arena_mode_stats SET best_arp=2350,"+extra+" WHERE aid="+aid);
+  source.seedPlayers([500,501,502,503,504,505].map(aid=>({aid,nickname:"Fixture "+aid})),Date.now(),"arena");
+  const start=async (extra={})=>{
+    const app=await startRustBackend({PATH:workerPath,RUST_COHORT_BIN:rustCohortBinary(),
+      AVERAGE_PUBLICATION_SQLITE_PATH:join(directory,"preview-native.db"),
+      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"true",...extra});
+    servers.push(app);
+    return app;
+  };
+  const old=await startTsGetAdapter(GET,NextRequest);
+  servers.push(old);
+  const app=await start();
+  const get=(server,query,headers={})=>fetch(server.base+endpoint+"?"+query,{headers,signal:AbortSignal.timeout(15000)});
+  async function compare(query,status=200) {
+    const [rust,legacy]=await Promise.all([get(app,query),get(old,query)]);
+    assert.equal(legacy.status,status,query);
+    assert.equal(rust.status,status,query);
+    assert.equal(rust.headers.get("cache-control"),legacy.headers.get("cache-control"),query);
+    const actual=await rust.json();
+    equal(actual,await legacy.json(),query);
+    return actual;
+  }
+  return { app,old,get,compare,start,source,directory };
+}
+
+test("Axum Arena cards match the published hover contract for five modes, zero cases and population fallback", async t => {
+  const f=await fixture(t);
+  for (const mode of ARENA_MODE_KEYS) {
+    for (const aid of [500,501,502,503,504]) {
+      const card=await f.compare("mode=arena&aid="+aid+"&arenaMode="+mode);
+      assert.equal(card.nickname,"Fixture "+aid);
+      assert.equal(card.bestArp,2350);
+      assert.equal(card.metrics.at(-1).note,aid===501?"arena.tsr.provisional":aid===502?
+        "arena.tsr.reason.no_matches":aid===503?"arena.tsr.reason.inconsistent_results":"leaderboard.preview.ratingBaseline");
+      if (aid===504) assert.ok(card.metrics.slice(0,5).some(metric=>metric.average!==null),"population comparison retained");
+    }
+  }
+  await f.compare("mode=arena&aid=505",404); // requires all five published mode rows
+  await f.compare("mode=arena&aid=98765",404);
+  f.source.playersDb.exec("INSERT INTO excluded_players(aid, reason, created_at) VALUES(500, 'fixture', 1)");
+  await f.compare("mode=arena&aid=500",404); // must not use a previous profile result
+  await f.compare("mode=arena&aid=500&cycle=fixture",400);
+  const disabled=await f.start({RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+  assert.equal((await f.get(disabled,"mode=arena&aid=501")).status,404);
+
+  await t.test("rate limits and explicit unavailable without Node", async () => {
+    const missing=await f.start({AVERAGE_PUBLICATION_SQLITE_PATH:join(f.directory,"cold-no-worker.db"),
+      RUST_COHORT_BIN:join(f.directory,"missing-worker")});
+    assert.equal((await f.get(missing,"mode=arena&aid=501")).status,503);
+    assert.equal((await f.get(f.app,"mode=regular&aid=500")).status,503);
+    assert.equal((await f.get(f.app,"mode=pvp-season&cycle=wrong&aid=500")).status,400);
+    const headers={"x-real-ip":"192.0.2.30"};
+    for(let i=0;i<30;i++) assert.equal((await f.get(f.app,"mode=arena&aid=505",headers)).status,404);
+    const blocked=await f.get(f.app,"mode=arena&aid=505",headers);
+    assert.equal(blocked.status,429);
+    assert.deepEqual(await blocked.json(),{error:"preview_rate_limited"});
+  });
+});
