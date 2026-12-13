@@ -60,7 +60,7 @@ jobs:
           request() {
             docker exec "$sandbox" /bin/bash -c '
               exec 3<>/dev/tcp/127.0.0.1/3001
-              printf "GET %s HTTP/1.1\r\nHost: tarkovstats.online\r\nAccept-Language: en\r\nConnection: close\r\n\r\n" "$1" >&3
+              printf "GET %s HTTP/1.1\r\nHost: tarkovstats.online\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nAccept-Language: en\r\nConnection: close\r\n\r\n" "$1" >&3
               cat <&3
             ' request "$1"
           }
