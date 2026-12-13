@@ -669,3 +669,24 @@ archived cycle cannot be selected in place of the configured one; other scopes
 are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
 current baseline; profile and prestige deltas otherwise reuse it. The
 progression and global exclusion databases are both read-only.
+
+`read-leaderboard-arena-source MODE_OR_TABS PERIOD PLAYERS_SQLITE SCAN_CUTOFF_MS
+[AID]` reads saved Arena candidates or tab counts from the existing authors'
+players database. The requested before/after era applies both to the selected
+mode and to the player's overall snapshot. An archived mode is ordered by
+upstream version, then parser version. This is read-only and preserves the
+existing handling of compressed historical ARP.
+
+`publish-leaderboard-arena PLAYERS_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE LAST_HERO_MIN ARP_SEASON_ID ARP_CONFIRMED` performs a manual full
+Arena recalibration. The five modes and two before/after eras plus the shared
+cursor publish in one transaction. Source snapshots stay read-only, and a
+failure late in any scope leaves all published scope pointers and the cursor
+unchanged. This does not yet auto-select incremental updates for Arena.
+
+`refresh-leaderboard-arena` accepts the same arguments as
+`publish-leaderboard-arena` but requires the installed profile journal and
+chooses full or incremental refresh for each scope. It reads a single source
+change window and never commits only part of the resulting ten-scope update.
+Configuration/exclusion changes, journal repairs and a newly available
+calibration require a full refresh for the affected scopes.

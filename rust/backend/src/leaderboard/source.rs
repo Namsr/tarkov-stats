@@ -1,4 +1,4 @@
-mod arena_source;
+pub(super) mod arena_source;
 
 use super::{MAX_SAFE_INTEGER, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
