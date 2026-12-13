@@ -1,3 +1,5 @@
+pub(crate) mod candidate;
+pub(crate) mod full_writer;
 pub(crate) mod preview;
 pub(crate) use preview::router as preview_router;
 mod rank;
@@ -705,3 +707,8 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
         tx
     })
 }
+
+pub(crate) mod profile_journal;
+pub(crate) mod seasonal_source;
+pub(crate) mod standard_publish;
+pub(crate) mod standard_source;

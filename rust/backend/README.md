@@ -589,3 +589,83 @@ bookkeeping. Requires a configured and already initialized cycle. Does not
 publish archived cycles or turn on any proxy/deployment setting.
 
 GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.
+
+write-leaderboard-snapshot EXISTING_SQLITE INPUT_NDJSON is a local native
+full-generation commit for a staged, immutable candidate stream. The stream
+starts with scope, metadata, startedAt, generatedAt, expectedCurrent (a
+generation/generatedAt pair, or null for initial publish), and optional
+sourceCursor. It contains candidate member/order or standalone order frames,
+then exactly one final end:true frame. Live pointer, cursor, retention, ranks
+and state commit atomically. This does not select source rows or replace the
+currently scheduled materializer.
+
+write-leaderboard-delta EXISTING_SQLITE INPUT_NDJSON reuses the bounded staged
+format but requires an existing generation token. Every change has an aid, a
+member or null (remove), and that member's orders without ordinal values.
+Only changed sort keys are reranked; a revision-only change preserves rows.
+The current generation remains the same while its revision timestamp, updated
+rows, state and cursor advance atomically. Formula changes require a full run.
+
+materialize-leaderboard-candidates is a pure native candidate exporter from
+NDJSON source rows: supply config/formula on the first line and a normalized
+source row per following line. It produces the same player statuses, metadata,
+scores, and comparator keys used by the full writer. It neither selects
+SQLite source rows nor advances a generation or schedule.
+
+read-leaderboard-standard-source MODE SQLITE_PATH [AID] reads the saved Regular
+or PvE leaderboard source in source order using a read-only connection. It
+preserves the known-parser mask, exact PMC counts, activity, exclusions, source
+revisions and older PvE JSON fields. It neither contacts upstream nor creates a
+database.
+
+`publish-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` performs an explicit full recalibration for one Regular (`regular`)
+or PvE (`pve`) scope. It requires two distinct existing files and uses one
+read-only source transaction for exclusions, journal cutoff, medians and
+candidate projection. It publishes only to the separate output database, where
+the existing generation remains available if writing fails. Exclusion changes
+and null calibration values follow the production formula; persisted formula
+and order are readable by the existing consumers. It never invokes Node,
+modifies source SQLite, or changes the scheduler. This is not yet a replacement
+for the existing automatic selection of full versus incremental publication, or
+for Arena/Seasonal generation.
+
+`install-leaderboard-profile-journal EXISTING_PLAYERS_SQLITE` explicitly prepares
+the existing Regular/PvE/Arena source journal without running Node. It installs
+or repairs the same profile-change triggers as the old publisher in a single
+transaction. Incompatible source/schema fails without any changes; a current
+journal causes no writes. A repaired or new trigger increments the native
+journal revision and reports `fullRebuildRequired`: a profile may have changed
+while the old trigger was inactive, so rebuild the affected scopes before
+consuming more deltas. This does not run on startup, start a publisher, modify
+the Seasonal journal, or change any schedules.
+
+`refresh-leaderboard-standard MODE SOURCE_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE` selects full or incremental publication for Regular/PvE without
+Node. Run the separate journal installer first. A changed exclusion list or
+configuration, a repaired journal, or a newly available reference forces a
+full recalibration. Otherwise it reuses the saved reference and refreshes only
+the affected player records, keeping atomic global rank ordering and the
+source cursor. An incompatible/stale source journal fails explicitly and
+does not publish. No current process or schedule calls this command.
+
+`read-leaderboard-seasonal-source CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE [AID]`
+exports saved Seasonal ranking candidates from two existing read-only
+databases. The explicit cycle or optional AID never selects data from another
+cycle. Global and Seasonal exclusions and confirmed bans all apply; the latest
+qualifying prestige snapshot is selected within the requested cycle. This
+command neither recalculates nor publishes a leaderboard.
+
+`install-leaderboard-seasonal-journal EXISTING_PROGRESSION_SQLITE` explicitly
+installs or repairs the Seasonal profile and prestige triggers. It preserves
+all saved rows, profile/season change IDs and the independent non-Seasonal
+journal. A missing or changed trigger sets a distinct Seasonal revision in
+the same SQLite commit so publishers know to rebuild before trusting deltas.
+
+`refresh-leaderboard-seasonal CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE PUBLICATION_SQLITE
+ACTIVITY_CUTOFF_MS MINIMUM_SAMPLE` applies the configured active-cycle gate
+and its start time, then performs full or incremental native publication. An
+archived cycle cannot be selected in place of the configured one; other scopes
+are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
+current baseline; profile and prestige deltas otherwise reuse it. The
+progression and global exclusion databases are both read-only.

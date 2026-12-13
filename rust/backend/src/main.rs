@@ -113,6 +113,53 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
+    {
+        std::process::exit(leaderboard::standard_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-leaderboard-candidates"))
+    {
+        std::process::exit(leaderboard::candidate::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-leaderboard-standard"))
+    {
+        std::process::exit(leaderboard::standard_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-standard"))
+    {
+        std::process::exit(leaderboard::standard_publish::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("install-leaderboard-profile-journal"))
+    {
+        std::process::exit(leaderboard::profile_journal::run(false));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-seasonal-source"))
+    {
+        std::process::exit(leaderboard::seasonal_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("install-leaderboard-seasonal-journal"))
+    {
+        std::process::exit(leaderboard::profile_journal::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-seasonal"))
+    {
+        std::process::exit(leaderboard::standard_publish::run_seasonal());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
+        std::process::exit(leaderboard::full_writer::run(true));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-snapshot"))
+    {
+        std::process::exit(leaderboard::full_writer::run(false));
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-legacy-seasonal-series"))
     {
         std::process::exit(progression_timeline::legacy::run());
