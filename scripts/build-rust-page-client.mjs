@@ -1,11 +1,12 @@
 import { build } from "esbuild";
+import { HOME_HERO_WIDTHS } from "../browser-client/home-hero.mjs";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 export async function buildPageClient(name, location) {
-  if (name !== "leaderboard" && name !== "compare") throw new Error("Unsupported Rust browser page");
+  if (!["leaderboard", "compare", "home"].includes(name)) throw new Error("Unsupported Rust browser page");
   const output = resolve(location ?? join(root, "public/_rust/client", name));
   const bundle = await build({
     absWorkingDir: root,
@@ -22,7 +23,7 @@ export async function buildPageClient(name, location) {
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     alias: {
       "next/link": "./browser-client/plain-link.tsx",
-      "next/image": "./browser-client/plain-image.tsx",
+      "next/image": name === "home" ? "./browser-client/home-image.tsx" : "./browser-client/plain-image.tsx",
       "@/lib/use-tracked-router": "./browser-client/plain-tracked-router.ts",
     },
   });
@@ -30,10 +31,21 @@ export async function buildPageClient(name, location) {
     /(?:^|\/)node_modules\/next\/|(?:^|\/)lib\/(?:support[.]ts|i18n\/messages[.]json)$/.test(path),
   )) throw new Error(`${name} imported Next or the full legacy dictionary`);
   const files = new Map(bundle.outputFiles.map(file => [file.path.split(/[\\/]/u).at(-1), file.contents]));
-  const names = name === "compare" ? ["compare.js", "compare.css"] : ["leaderboard.js"];
+  const names = name === "leaderboard" ? ["leaderboard.js"] : [`${name}.js`, `${name}.css`];
   if (files.size !== names.length || names.some(file => !files.has(file))
       || Object.values(bundle.metafile.outputs).some(file => file.imports.length !== 0)) {
     throw new Error(`${name} must be an independently deployable browser bundle`);
+  }
+  if (name === "home") {
+    // Pre-size the existing hero at build time instead of requiring a Next
+    // image optimizer or downloading the original 2400px image on phones.
+    const { default: sharp } = await import("sharp");
+    const source = join(root, "public/home/tarkov-key-art.webp");
+    for (const width of HOME_HERO_WIDTHS) {
+      const file = `hero-${width}.webp`;
+      files.set(file, await sharp(source).resize({ width, withoutEnlargement: true }).webp({ quality: 80 }).toBuffer());
+      names.push(file);
+    }
   }
   const combined = createHash("sha256");
   const checked = {};
