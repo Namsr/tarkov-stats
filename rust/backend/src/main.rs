@@ -3,6 +3,7 @@ pub mod achievements;
 pub mod arena;
 mod arena_batch;
 mod arena_cohort;
+mod axis_archive_wire;
 mod axis_history;
 mod axis_match_photo;
 mod axis_stats;
@@ -63,6 +64,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-axis-history")) {
+        match axis_archive_wire::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(page) => println!("{}", json!(page)),
+            Err(error) => {
+                eprintln!("AXIS archive validation failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
         std::process::exit(home_coverage_sampler::run());
     }
