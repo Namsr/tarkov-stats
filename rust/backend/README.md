@@ -692,3 +692,39 @@ existing debounce/forced-refresh intervals, and defers with exit code 75
 while the Arena profile-sync lease is active. Failed scopes leave the last
 publication available and cause a nonzero exit; other due scopes are still
 attempted. This does not install or activate a timer.
+
+`publish-pve-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER` publishes
+the PvE display baseline from the existing native worker. It keeps the old
+baseline after a worker/transaction failure and handles the legacy JSON1 shapes natively instead of running Node/TypeScript. It does not update the Regular
+risk-owner index or change any background job.
+
+`publish-regular-risk-owners EXISTING_PLAYERS_SQLITE` rebuilds the Regular
+achievement-owner comparison index in one SQLite transaction. Existing
+exclusions, reference total, revision triggers and invalidation semantics are
+preserved. This command does not change player data, the display achievement
+baseline, or the scheduler.
+
+`publish-regular-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER`
+calculates the Regular display baseline in the native read-only worker, then
+publishes it together with the Regular risk-owner index. It refuses to mix
+source versions if another connection changed the database during calculation
+and retains both current publications if either write fails.
+
+Both baseline commands report whether the native vector calculation or native
+SQLite compatibility path was used. Compatibility runs only when the Rust
+worker explicitly identifies an unsupported old payload; a missing worker,
+protocol failure, or invalid stored JSON does not replace existing data.
+
+`backfill-regular-risk-references EXISTING_PLAYERS_SQLITE EXISTING_PROGRESSION_SQLITE`
+repairs legacy Regular risk columns from their exact saved profile version.
+The progression file stays read-only; invalid, excluded, superseded or
+mismatched rows are not backfilled. Each bounded batch commits separately,
+with no upstream fetch or Node/TypeScript fallback.
+
+`materialize-achievement-baselines-due PLAYERS_SQLITE PROGRESSION_SQLITE
+RUST_WORKER` performs one native pass: backfill available Regular risk
+counters, restore a missing Regular owner index if its display is still
+fresh, and rebuild due or invalid Regular/PvE display generations. It
+preserves the six-hour interval, continues independent modes after a failure,
+and reports a nonzero exit if any requested step failed. No schedule is
+installed or activated.

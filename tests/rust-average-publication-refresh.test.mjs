@@ -93,7 +93,7 @@ test("offline native average worker timeout or malformed response never writes p
   try{
     const slow=join(directory,"slow-worker"),wrong=join(directory,"wrong-worker");
     writeFileSync(slow,"#!/bin/sh\nexec /bin/sleep 3\n",{mode:0o700});
-    writeFileSync(wrong,"#!/bin/sh\nprintf '%s\\n' '{\"id\":2,\"result\":{}}'\n",{mode:0o700});
+    writeFileSync(wrong,"#!/bin/sh\nIFS= read -r request || exit 1\nprintf '%s\\n' '{\"id\":2,\"result\":{}}'\n",{mode:0o700});
     await assert.rejects(session("regular",source,path,slow,["100"]),/worker timed out/);
     await assert.rejects(session("regular",source,path,wrong),/did not produce the requested scope/);
     assert.equal(out.prepare("SELECT COUNT(*) AS n FROM average_publication_payloads").get().n,0);

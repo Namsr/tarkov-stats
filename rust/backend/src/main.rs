@@ -116,7 +116,38 @@ mod average_cycle;
 mod average_refresh;
 mod average_writer;
 
+mod achievement_baseline_cycle;
+mod pve_achievement_baseline;
+mod regular_risk_owner_publish;
+mod regular_risk_reference_backfill;
+
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-pve-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-regular-risk-owners"))
+    {
+        std::process::exit(regular_risk_owner_publish::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-regular-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("backfill-regular-risk-references"))
+    {
+        std::process::exit(regular_risk_reference_backfill::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            "materialize-achievement-baselines-due",
+        ))
+    {
+        std::process::exit(achievement_baseline_cycle::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
         std::process::exit(average_writer::run());
     }
