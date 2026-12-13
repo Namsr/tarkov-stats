@@ -2452,6 +2452,7 @@ dependencies = [
  "icu_locale_core",
  "leptos",
  "leptos_axum",
+ "libc",
  "libm",
  "percent-encoding",
  "reqwest",
