@@ -566,3 +566,10 @@ summary. Stale results never invoke Next. Supported newly captured snapshots
 refresh risk in Rust; profiles that do not meet the capture contract are
 shown from the public upstream without publishing a new evaluation. Proxy,
 default flags and production are unchanged.
+
+`tarkov-backend seasonal-risk-owners CYCLE [EXCLUDE_AID]` assembles an
+offline, read-only Seasonal achievement reference from the latest eligible
+snapshots in the requested cycle. It excludes both the target and excluded
+players, retains known zero-hours/missing unlock dates, preserves the owner
+percentile thresholds, and never creates database files. It does not publish
+a score or activate a cycle.
