@@ -68,7 +68,7 @@ struct Candidate {
 fn subject(value: &str) -> bool {
     value.len() == 36 && value.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
-fn cookie(headers: &HeaderMap) -> Option<Result<String, ()>> {
+pub(crate) fn cookie(headers: &HeaderMap) -> Option<Result<String, ()>> {
     headers
         .get_all("cookie")
         .iter()
@@ -91,12 +91,15 @@ fn signing_key() -> Option<hmac::Key> {
     if env::var("COMMUNITY_REVIEW_ENABLED").as_deref() != Ok("true") {
         return None;
     }
+    secret_key()
+}
+pub(crate) fn secret_key() -> Option<hmac::Key> {
     let raw = env::var("HELPER_COOKIE_SECRET").ok()?;
     let secret = config::trim(&raw);
     (secret.encode_utf16().count() >= 32)
         .then(|| hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()))
 }
-fn mint(key: &hmac::Key, now: i64) -> Option<(String, String)> {
+pub(crate) fn mint(key: &hmac::Key, now: i64) -> Option<(String, String)> {
     let mut bytes = [0u8; 16];
     SystemRandom::new().fill(&mut bytes).ok()?;
     bytes[6] = 0x40 | (bytes[6] & 15);
@@ -123,13 +126,20 @@ fn mint(key: &hmac::Key, now: i64) -> Option<(String, String)> {
         format!("{prefix}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref())),
     ))
 }
-fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<String> {
+pub(crate) fn verify(key: &hmac::Key, token: &str, now: i64) -> Option<String> {
     let claims = signed_claims(key, token, now)?;
     if claims["scope"] != "seasonal-helper" {
         return None;
     }
     let sub = claims["sub"].as_str()?;
     subject(sub).then(|| sub.to_owned())
+}
+pub(crate) fn set_cookie_header(token: &str, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Lax{secure}"
+    ))
+    .expect("generated cookie")
 }
 fn error(status: StatusCode, message: &'static str) -> Response {
     send(status, json!({"error":message}), None)
@@ -289,11 +299,7 @@ async fn handle(State(state): State<Arc<Reviews>>, request: Request, kind: Route
                 "Helper session unavailable",
             );
         };
-        let secure = if state.secure { "; Secure" } else { "" };
-        let value = HeaderValue::from_str(&format!(
-            "{COOKIE}={token}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Lax{secure}"
-        ))
-        .expect("generated cookie");
+        let value = set_cookie_header(&token, state.secure);
         (sub, Some(value))
     };
     let Ok(permit) = state.pending.clone().try_acquire_owned() else {

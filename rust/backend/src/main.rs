@@ -14,6 +14,7 @@ mod progression;
 mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
+mod seasonal_helper;
 mod seasonal_population;
 mod showcase;
 mod storage;
@@ -119,6 +120,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"status":"ok","service":"rust-api"})) }),
         )
         .with_state(state.clone())
+        .merge(seasonal_helper::router(&config))
         .merge(
             Router::new()
                 .route(
