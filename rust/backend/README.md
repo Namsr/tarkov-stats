@@ -139,3 +139,14 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
