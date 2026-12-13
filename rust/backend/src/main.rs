@@ -439,6 +439,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = if env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true") {
+        app.merge(leaderboard::preview_router(state.clone()))
+    } else {
+        app
+    };
     let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
         app.merge(arena_cohort::router(state))
     } else {
