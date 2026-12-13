@@ -113,9 +113,12 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
+        std::process::exit(leaderboard::full_writer::run(true));
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-snapshot"))
     {
-        std::process::exit(leaderboard::full_writer::run());
+        std::process::exit(leaderboard::full_writer::run(false));
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-legacy-seasonal-series"))
     {

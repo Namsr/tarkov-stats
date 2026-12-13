@@ -1,5 +1,7 @@
 //! Native, streamed full-generation commit. The input is already-calculated
 //! candidate data; source selection and incremental orchestration are separate.
+mod incremental;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -289,15 +291,7 @@ fn write(
         return Err(bad("leaderboard order without a candidate"));
     }
     if !unranked.is_empty() {
-        tx.execute_batch("CREATE TEMP TABLE leaderboard_rank_work(row_id INTEGER PRIMARY KEY, ordinal INTEGER NOT NULL)")?;
-        for sort in &unranked {
-            tx.execute("INSERT INTO leaderboard_rank_work
-                SELECT rowid,ROW_NUMBER() OVER(ORDER BY k1 DESC,k2 DESC,k3 DESC,k4 DESC,k5 DESC,stable_key DESC)
-                FROM leaderboard_order WHERE scope=?1 AND generation=?2 AND sort=?3",params![scope,generation,sort])?;
-            tx.execute_batch("UPDATE leaderboard_order AS t SET ordinal=w.ordinal FROM leaderboard_rank_work AS w
-                WHERE t.rowid=w.row_id AND t.ordinal IS NULL; DELETE FROM leaderboard_rank_work")?;
-        }
-        tx.execute_batch("DROP TABLE leaderboard_rank_work")?;
+        assign_ordinals(&tx, scope, generation, &unranked, false)?;
     }
     if unranked.contains("primary") {
         tx.execute("UPDATE leaderboard_members AS m SET primary_rank=(SELECT ordinal FROM leaderboard_order o
@@ -322,9 +316,6 @@ fn write(
         generation=excluded.generation,generated_at=excluded.generated_at",
         params![scope, generation, header.generated_at],
     )?;
-    tx.execute("INSERT INTO leaderboard_state(scope,last_completed_at,last_duration_ms,last_error) VALUES (?,?,?,NULL)
-        ON CONFLICT(scope) DO UPDATE SET last_completed_at=excluded.last_completed_at,last_duration_ms=excluded.last_duration_ms,last_error=NULL",
-        params![scope,header.generated_at,(header.generated_at-header.started_at).max(0)])?;
     for table in [
         "leaderboard_members",
         "leaderboard_order",
@@ -333,17 +324,62 @@ fn write(
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?1 AND generation NOT IN
             (SELECT generation FROM leaderboard_generations WHERE scope=?1 ORDER BY generation DESC LIMIT 2)"),[scope])?;
     }
-    if let Some(cursor) = header.source_cursor {
+    finish(
+        &tx,
+        scope,
+        header.generated_at,
+        header.started_at,
+        header.source_cursor,
+    )?;
+    tx.commit()?;
+    Ok(json!({"generation":generation,"rankedCount":ranked,"groupCount":groups}))
+}
+fn assign_ordinals(
+    tx: &Connection,
+    scope: &str,
+    generation: i64,
+    sorts: &BTreeSet<String>,
+    permuting: bool,
+) -> Result<(), Failure> {
+    tx.execute_batch("CREATE TEMP TABLE leaderboard_rank_work(row_id INTEGER PRIMARY KEY, ordinal INTEGER NOT NULL)")?;
+    for sort in sorts {
+        tx.execute("INSERT INTO leaderboard_rank_work
+                SELECT rowid,ROW_NUMBER() OVER(ORDER BY k1 DESC,k2 DESC,k3 DESC,k4 DESC,k5 DESC,stable_key DESC)
+                FROM leaderboard_order WHERE scope=?1 AND generation=?2 AND sort=?3",params![scope,generation,sort])?;
+        if permuting {
+            tx.execute_batch(
+                "UPDATE leaderboard_order AS t SET ordinal=NULL FROM leaderboard_rank_work AS w
+                    WHERE t.rowid=w.row_id AND t.ordinal IS NOT w.ordinal",
+            )?;
+        }
+        tx.execute_batch(
+            "UPDATE leaderboard_order AS t SET ordinal=w.ordinal FROM leaderboard_rank_work AS w
+                WHERE t.rowid=w.row_id AND t.ordinal IS NULL; DELETE FROM leaderboard_rank_work",
+        )?;
+    }
+    tx.execute_batch("DROP TABLE leaderboard_rank_work")?;
+    Ok(())
+}
+fn finish(
+    tx: &Connection,
+    scope: &str,
+    at: i64,
+    started_at: i64,
+    source_cursor: Option<SourceCursor>,
+) -> Result<(), Failure> {
+    tx.execute("INSERT INTO leaderboard_state(scope,last_completed_at,last_duration_ms,last_error) VALUES (?,?,?,NULL)
+        ON CONFLICT(scope) DO UPDATE SET last_completed_at=excluded.last_completed_at,last_duration_ms=excluded.last_duration_ms,last_error=NULL",
+        params![scope,at,(at-started_at).max(0)])?;
+    if let Some(cursor) = source_cursor {
         tx.execute(
             "INSERT INTO leaderboard_source_cursor(mode,change_id) VALUES (?,?)
             ON CONFLICT(mode) DO UPDATE SET change_id=MAX(change_id,excluded.change_id)",
             params![cursor.mode, cursor.change_id],
         )?;
     }
-    tx.commit()?;
-    Ok(json!({"generation":generation,"rankedCount":ranked,"groupCount":groups}))
+    Ok(())
 }
-pub(crate) fn run() -> i32 {
+pub(crate) fn run(delta: bool) -> i32 {
     let args = std::env::args_os().skip(2).collect::<Vec<_>>();
     let [raw, target]: [_; 2] = match args.try_into() {
         Ok(args) => args,
@@ -372,7 +408,11 @@ pub(crate) fn run() -> i32 {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db.busy_timeout(Duration::from_millis(250))?;
-        write(&mut db, header, &mut reader, &mut buf)
+        if delta {
+            incremental::write(&mut db, header, &mut reader, &mut buf)
+        } else {
+            write(&mut db, header, &mut reader, &mut buf)
+        }
     })();
     match result {
         Ok(value) => {
