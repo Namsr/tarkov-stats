@@ -669,3 +669,11 @@ installs or repairs the Seasonal profile and prestige triggers. It preserves
 all saved rows, profile/season change IDs and the independent non-Seasonal
 journal. A missing or changed trigger sets a distinct Seasonal revision in
 the same SQLite commit so publishers know to rebuild before trusting deltas.
+
+`refresh-leaderboard-seasonal CYCLE PROGRESSION_SQLITE PLAYERS_SQLITE PUBLICATION_SQLITE
+ACTIVITY_CUTOFF_MS MINIMUM_SAMPLE` applies the configured active-cycle gate
+and its start time, then performs full or incremental native publication. An
+archived cycle cannot be selected in place of the configured one; other scopes
+are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
+current baseline; profile and prestige deltas otherwise reuse it. The
+progression and global exclusion databases are both read-only.

@@ -72,12 +72,7 @@ fn exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )
 }
-pub(super) fn each(
-    db: &Connection,
-    cycle: &str,
-    aid: Option<i64>,
-    mut emit: impl FnMut(Source) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+fn prepare(db: &Connection, by_aid: bool) -> rusqlite::Result<rusqlite::Statement<'_>> {
     let mut stmt = db.prepare("PRAGMA main.table_info(player_profiles)")?;
     let columns = stmt
         .query_map([], |r| r.get::<_, String>(1))?
@@ -104,13 +99,21 @@ pub(super) fn each(
     } else {
         "NULL"
     };
-    let only_aid = if aid.is_some() { "AND p.aid=?2" } else { "" };
-    let mut rows_sql=db.prepare(&format!("SELECT p.aid,p.nickname,p.profile_updated_at,{kills} exact_kills,p.pmc_deaths,p.pmc_raids,
+    let only_aid = if by_aid { "AND p.aid=?2" } else { "" };
+    db.prepare(&format!("SELECT p.aid,p.nickname,p.profile_updated_at,{kills} exact_kills,p.pmc_deaths,p.pmc_raids,
         p.lifetime_pvp_hours hours,{activity} activity_at,{v} pvp_stats_version,{parsed} parser_version,
         COALESCE({revision},0) source_revision,{prestige} prestige FROM main.player_profiles p
         WHERE p.mode='seasonal' AND p.cycle_id=?1 AND p.confirmed_banned=0
         AND NOT EXISTS (SELECT 1 FROM main.excluded_players e WHERE e.aid=p.aid)
-        AND NOT EXISTS (SELECT 1 FROM players_db.excluded_players e WHERE e.aid=p.aid) {only_aid} ORDER BY p.aid"))?;
+        AND NOT EXISTS (SELECT 1 FROM players_db.excluded_players e WHERE e.aid=p.aid) {only_aid} ORDER BY p.aid"))
+}
+pub(super) fn each(
+    db: &Connection,
+    cycle: &str,
+    aid: Option<i64>,
+    mut emit: impl FnMut(Source) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut rows_sql = prepare(db, aid.is_some())?;
     let mut rows = if let Some(aid) = aid {
         rows_sql.query(rusqlite::params![cycle, aid])?
     } else {
@@ -118,6 +121,31 @@ pub(super) fn each(
     };
     while let Some(r) = rows.next()? {
         emit(candidate(r)?)?;
+    }
+    Ok(())
+}
+pub(super) fn each_change(
+    db: &Connection,
+    cycle: &str,
+    after: i64,
+    until: i64,
+    mut emit: impl FnMut(i64, Option<Source>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    use rusqlite::OptionalExtension;
+    let mut changes = db.prepare(
+        "SELECT aid FROM main.leaderboard_seasonal_profile_changes
+        WHERE cycle_id=?1 AND change_id>?2 AND change_id<=?3 ORDER BY change_id",
+    )?;
+    let mut ids = changes.query(rusqlite::params![cycle, after, until])?;
+    let mut lookup = prepare(db, true)?;
+    while let Some(record) = ids.next()? {
+        let aid = record.get::<_, i64>(0)?;
+        emit(
+            aid,
+            lookup
+                .query_row(rusqlite::params![cycle, aid], candidate)
+                .optional()?,
+        )?;
     }
     Ok(())
 }
