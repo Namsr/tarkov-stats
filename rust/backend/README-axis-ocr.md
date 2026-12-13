@@ -44,3 +44,14 @@ with PNG, JPEG and WebP; photo revisions, decoded pixels and recognized text
 and counts matched, while CPU-vs-WASM confidence differences of up to
 0.000207 were seen on one counter. Real screenshot replay remains required
 before wiring writes or routing this as a replacement.
+
+The browser submission handler `POST /api/axis-league/match-submission` is
+mounted only in a build with both native features and explicit
+`RUST_AXIS_SUBMISSION_API_ENABLED=true`. Set `AXIS_NATIVE_VIPS_LIBRARY`,
+`AXIS_NATIVE_ONNX_LIBRARY` and `AXIS_NATIVE_OCR_ASSETS` to the verified local
+library/asset locations. The public route is not switched by this feature.
+When the native handler is selected, missing libraries or model failures
+return a service-unavailable response instead of invoking Node.
+The endpoint limits concurrent input and uses one cached native OCR model.
+Before switching Caddy, replay real screenshots and verify the configured
+origin, runtime codec versions and the target memory/latency limits.

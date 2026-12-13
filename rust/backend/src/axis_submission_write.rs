@@ -47,7 +47,7 @@ struct Evidence {
     missing: Value,
     rows: Value,
 }
-struct Submission {
+pub(crate) struct Submission {
     number: i64,
     photo: Photo,
     fingerprint: Roster,
@@ -57,7 +57,7 @@ struct Submission {
     rounds: Option<Round>,
     evidence: Evidence,
 }
-enum Outcome {
+pub(crate) enum Outcome {
     Saved(Value),
     Forbidden,
     Missing,
@@ -159,9 +159,25 @@ fn parse(raw: &Value) -> Result<Submission> {
         Some(trim(valid).to_owned())
     };
     let photo = photos(&raw["photo"])?;
-    let participants = &raw["participants"];
+    prepared(
+        number,
+        actor,
+        actor_name,
+        photo,
+        &raw["participants"],
+        &raw["result"],
+    )
+}
+fn prepared(
+    number: i64,
+    actor: String,
+    actor_name: Option<String>,
+    photo: Photo,
+    participants: &Value,
+    result: &Value,
+) -> Result<Submission> {
     let fingerprint = roster_from_people(participants).ok_or("unsupported AXIS roster")?;
-    let trusted = axis_review_names::upload_evidence(&raw["result"], participants)?;
+    let trusted = axis_review_names::upload_evidence(result, participants)?;
     let mut kda = Vec::with_capacity(10);
     for item in trusted["players"]
         .as_array()
@@ -189,6 +205,26 @@ fn parse(raw: &Value) -> Result<Submission> {
         },
     })
 }
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn from_server(
+    number: i64,
+    photo: crate::axis_ocr_photo::Photo,
+    participants: &Value,
+    result: &Value,
+    actor: String,
+    name: Option<String>,
+) -> Result<Submission> {
+    let effective = Photo {
+        meta: PhotoMeta {
+            revision: photo.revision,
+            width: i64::try_from(photo.width)?,
+            height: i64::try_from(photo.height)?,
+        },
+        png: photo.bytes,
+    };
+    prepared(number, actor, name, effective, participants, result)
+}
+
 fn archived(tx: &Connection, number: i64) -> Result<Option<Archived>> {
     let raw: Option<String> = tx
         .query_row(
@@ -244,7 +280,13 @@ fn published_revision(db: &Connection) -> rusqlite::Result<i64> {
         |row| row.get(0),
     )
 }
-fn submit(path: &Path, x: Submission, now: i64, admin: bool, dry_run: bool) -> Result<Outcome> {
+pub(crate) fn submit(
+    path: &Path,
+    x: Submission,
+    now: i64,
+    admin: bool,
+    dry_run: bool,
+) -> Result<Outcome> {
     let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

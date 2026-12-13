@@ -24,6 +24,8 @@ mod axis_player_route;
 mod axis_player_summary;
 mod axis_review_names;
 mod axis_stats;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+mod axis_submission_http;
 mod axis_submission_write;
 mod axis_worker;
 mod baseline;
@@ -497,6 +499,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(axis_player_route::router());
     let app = app.merge(axis_editors::router());
     let app = app.merge(axis_ocr_context::router());
+    #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+    let app = app.merge(axis_submission_http::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
