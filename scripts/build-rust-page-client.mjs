@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 export async function buildPageClient(name, location) {
-  if (!["leaderboard", "compare", "home", "player", "population"].includes(name)) throw new Error("Unsupported Rust browser page");
+  if (!["leaderboard", "compare", "home", "player", "population", "account"].includes(name)) throw new Error("Unsupported Rust browser page");
+  const moduleOnly = name === "leaderboard" || name === "account";
   const documentNavigation = name === "player" || name === "population";
   const output = resolve(location ?? join(root, "public/_rust/client", name));
   const bundle = await build({
@@ -33,7 +34,7 @@ export async function buildPageClient(name, location) {
     /(?:^|\/)node_modules\/next\/|(?:^|\/)lib\/(?:support[.]ts|i18n\/messages[.]json)$/.test(path),
   )) throw new Error(`${name} imported Next or the full legacy dictionary`);
   const files = new Map(bundle.outputFiles.map(file => [file.path.split(/[\\/]/u).at(-1), file.contents]));
-  const names = name === "leaderboard" ? ["leaderboard.js"] : [`${name}.js`, `${name}.css`];
+  const names = moduleOnly ? [`${name}.js`] : [`${name}.js`, `${name}.css`];
   if (files.size !== names.length || names.some(file => !files.has(file))
       || Object.values(bundle.metafile.outputs).some(file => file.imports.length !== 0)) {
     throw new Error(`${name} must be an independently deployable browser bundle`);
@@ -57,10 +58,10 @@ export async function buildPageClient(name, location) {
     checked[file] = { bytes: bytes.length, sha256 };
     combined.update(file).update("\0").update(sha256).update("\0");
   }
-  // Preserve the deployed contract for the one-file leaderboard module.
-  const hash = name === "leaderboard" ? checked["leaderboard.js"].sha256 : combined.digest("hex");
-  const manifest = name === "leaderboard"
-    ? { version: 1, hash, bytes: checked["leaderboard.js"].bytes }
+  // Preserve the deployed contract for the one-file modules.
+  const hash = moduleOnly ? checked[names[0]].sha256 : combined.digest("hex");
+  const manifest = moduleOnly
+    ? { version: 1, hash, bytes: checked[names[0]].bytes }
     : { version: 2, hash, files: checked };
   const directory = join(output, hash);
   await mkdir(directory, { recursive: true });
