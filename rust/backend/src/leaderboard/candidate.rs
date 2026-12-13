@@ -51,23 +51,23 @@ struct Header {
     config: Config,
     formula: Option<StoredFormula>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Source {
-    aid: i64,
-    nickname: String,
-    source_updated_at: i64,
-    source_revision: Option<i64>,
-    parser_version: i64,
-    activity_at: Option<i64>,
-    activity_source: Option<String>,
-    matches: Option<f64>,
-    kills: Option<f64>,
-    deaths: Option<f64>,
-    hours: Option<f64>,
-    current_arp: Option<f64>,
-    best_arp: Option<f64>,
-    prestige: Option<f64>,
+pub(super) struct Source {
+    pub(super) aid: i64,
+    pub(super) nickname: String,
+    pub(super) source_updated_at: i64,
+    pub(super) source_revision: Option<i64>,
+    pub(super) parser_version: i64,
+    pub(super) activity_at: Option<i64>,
+    pub(super) activity_source: Option<String>,
+    pub(super) matches: Option<f64>,
+    pub(super) kills: Option<f64>,
+    pub(super) deaths: Option<f64>,
+    pub(super) hours: Option<f64>,
+    pub(super) current_arp: Option<f64>,
+    pub(super) best_arp: Option<f64>,
+    pub(super) prestige: Option<f64>,
 }
 impl Source {
     fn fingerprint(&self) -> String {
