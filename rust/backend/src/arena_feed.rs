@@ -48,7 +48,7 @@ const COMPLETE:&str="UPDATE arena_profile_sync_queue SET status='completed',erro
    AND MIN(p.parser_version)>=arena_profile_sync_queue.schema_version)";
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
+pub(crate) struct Summary {
     arena_players: usize,
     source_entries: usize,
     invalid_entries: usize,
@@ -193,7 +193,7 @@ fn read_feed(
     output.feed_http_status = 200;
     Ok((output, pending))
 }
-enum SourceMode {
+pub(crate) enum SourceMode {
     Public,
     Stdin,
     IndexOnly,
@@ -410,8 +410,17 @@ async fn work(path: &Path, mode: SourceMode) -> AnyResult<Option<Summary>> {
     let until = Instant::now() + config.budget;
     init(path)?;
     let mut lease = Lease::take(&config)?;
+    poll_held(&config, &mut lease, mode, started, until).await
+}
+pub(crate) async fn poll_held(
+    config: &Settings,
+    lease: &mut Lease,
+    mode: SourceMode,
+    started: i64,
+    until: Instant,
+) -> AnyResult<Option<Summary>> {
     let document = match mode {
-        SourceMode::Public => match load_public(&config, &lease, started, until).await {
+        SourceMode::Public => match load_public(config, lease, started, until).await {
             Ok(Some(doc)) => Some(doc),
             Ok(None) => return Ok(None),
             Err(error) if error.is::<LeaseLost>() => return Err(error),
@@ -420,7 +429,7 @@ async fn work(path: &Path, mode: SourceMode) -> AnyResult<Option<Summary>> {
         SourceMode::Stdin => Some(pve_feed::spool_input(&mut std::io::stdin().lock())?),
         SourceMode::IndexOnly => None,
     };
-    apply(&mut lease, mode, document, started, until)
+    apply(lease, mode, document, started, until)
 }
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();

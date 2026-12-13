@@ -80,7 +80,7 @@ impl Settings {
 }
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
+pub(crate) struct Summary {
     attempted: usize,
     completed: usize,
     not_found: usize,
@@ -350,14 +350,29 @@ impl Workers {
 }
 async fn drain(config: Settings) -> AnyResult<Summary> {
     let started = Instant::now();
-    let mut report = Summary::default();
+    let until = started + config.budget;
     if config.budget.is_zero() {
+        return Ok(Summary {
+            stop_reason: Some("max_run_ms"),
+            ..Summary::default()
+        });
+    }
+    let mut lease = Lease::take(&config)?;
+    drain_held(config, &mut lease, until).await
+}
+pub(crate) async fn drain_held(
+    config: Settings,
+    lease: &mut Lease,
+    until: Instant,
+) -> AnyResult<Summary> {
+    let started = Instant::now();
+    let mut report = Summary::default();
+    if started >= until {
         report.stop_reason = Some("max_run_ms");
         return Ok(report);
     }
-    let mut lease = Lease::take(&config)?;
+    lease.heartbeat()?;
     let source = Source::connect().ok_or("Arena public source unavailable")?;
-    let until = started + config.budget;
     let mut heartbeat = time::interval(Duration::from_millis(
         (config.lease_ms / 4).clamp(1000, 30_000) as u64,
     ));

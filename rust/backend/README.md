@@ -323,3 +323,11 @@ It keeps historical rows and capture timestamps, queues unverifiable or
 mixed versions for a separate fresh capture, and retries publication
 notification before setting the migration-complete marker. It does not
 touch cross-section profiles or enable any schedule.
+
+**sync-arena-profiles PLAYERS [--index-only]** runs Arena offline repair, feed
+reconciliation, and queue drain with a single fenced SQLite lease and a single
+run deadline. It uses the existing Arena index and reports when that index is due
+for a separate refresh; this command does not download it. It writes coverage,
+backlog and last-run metadata for the existing operator dashboards. The
+index-only option avoids a feed request, not the fresh individual profile
+requests for queued accounts. No schedule or routing is switched.

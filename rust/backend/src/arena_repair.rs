@@ -408,12 +408,15 @@ fn run_job(path: &Path) -> AnyResult<Value> {
     let until = Instant::now() + config.budget;
     arena_feed::init(path)?;
     let mut lease = Lease::take(&config)?;
+    run_held(&mut lease, until)
+}
+pub(crate) fn run_held(lease: &mut Lease, until: Instant) -> AnyResult<Value> {
     let mut results = BTreeMap::new();
     if !supported(&lease.db)? {
         return Ok(json!({"stopped":true,"stopReason":"unsupported_schema","migrations":results}));
     }
     for stage in STAGES {
-        let score = drain_stage(&mut lease, until, stage)?;
+        let score = drain_stage(lease, until, stage)?;
         let interrupted = score.status == "interrupted";
         results.insert(format!("v{}", stage.0), score);
         if interrupted {

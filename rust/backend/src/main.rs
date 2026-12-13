@@ -2,6 +2,7 @@ pub mod achievements;
 pub mod arena;
 mod arena_capture;
 mod arena_cohort;
+mod arena_collector;
 mod arena_feed;
 mod arena_normalized_writer;
 mod arena_queue;
@@ -59,6 +60,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profiles")) {
+        std::process::exit(arena_collector::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("repair-arena-parser-history"))
     {
         std::process::exit(arena_repair::run());
