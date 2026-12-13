@@ -66,6 +66,7 @@ pub enum Kind {
     SeasonalAverage,
     SeasonalMetrics,
     ArenaCohort,
+    ArenaRisk,
     ArenaPopulation,
     PersistentAverage,
     PersistentCohort,
@@ -81,6 +82,7 @@ impl Kind {
             "seasonal_average" => Some(Self::SeasonalAverage),
             "seasonal_metrics" => Some(Self::SeasonalMetrics),
             "arena" => Some(Self::ArenaCohort),
+            "arena_risk" => Some(Self::ArenaRisk),
             "arena_population" => Some(Self::ArenaPopulation),
             "persistent_average" => Some(Self::PersistentAverage),
             "persistent" => Some(Self::PersistentCohort),
@@ -97,6 +99,7 @@ impl Kind {
             Self::SeasonalAverage => "seasonal_average",
             Self::SeasonalMetrics => "seasonal_metrics",
             Self::ArenaCohort => "arena",
+            Self::ArenaRisk => "arena_risk",
             Self::ArenaPopulation => "arena_population",
             Self::PersistentAverage => "persistent_average",
             Self::PersistentCohort => "persistent",
@@ -110,6 +113,7 @@ impl Kind {
             Self::Baseline => 60_000.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
+            Self::ArenaRisk => 18000000.0,
             Self::ArenaCohort
             | Self::ArenaPopulation
             | Self::PersistentAverage
@@ -135,6 +139,7 @@ impl Kind {
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
             Self::SeasonalMetrics => crate::seasonal_population::valid_cached(value, job, true),
             Self::ArenaCohort => crate::arena_cohort::valid_result(value, &job["args"]),
+            Self::ArenaRisk => crate::arena_risk_native::valid(value, &job["args"]),
             Self::ArenaPopulation => value.is_null() || crate::arena::valid_result(value, input),
             Self::PersistentAverage => crate::persistent::valid_average(value, job),
             Self::PersistentCohort => {
@@ -174,6 +179,7 @@ impl Kind {
             Self::Baseline
             | Self::ArenaCohort
             | Self::ArenaPopulation
+            | Self::ArenaRisk
             | Self::PersistentMetrics
             | Self::PersistentCohort
             | Self::SeasonalMetrics => !value.is_null(),

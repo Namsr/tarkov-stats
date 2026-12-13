@@ -1,3 +1,5 @@
+mod risk;
+
 use super::{Bounds, MAX_VECTOR_BYTES, TARGET, VectorBudget, Window, select_window};
 use rusqlite::{Connection, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
@@ -482,6 +484,10 @@ fn averages<const N: usize>(
 }
 
 use rusqlite::OptionalExtension;
+
+pub(super) fn risk(db: &mut Connection, args: &[Value]) -> Result<Value, String> {
+    risk::run(db, args)
+}
 
 #[cfg(test)]
 mod tests {
