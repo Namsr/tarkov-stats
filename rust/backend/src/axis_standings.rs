@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+mod profiles;
+
 const PREVIEWS: &str = "WITH recorded AS (
  SELECT k.*, m.number, json_extract(m.payload,'$.time') AS played_at,
    json_extract(m.payload,'$.winner') AS winner,
@@ -168,6 +170,12 @@ impl Axis {
         )?;
         db.busy_timeout(Duration::from_millis(100))?;
         let tx = db.transaction()?;
+        let view = self.read_db(&tx, now)?;
+        tx.commit()?;
+        Ok(view)
+    }
+
+    fn read_db(&self, tx: &Connection, now: i64) -> Result<View, Box<dyn std::error::Error>> {
         let (payload, updated, attempted, error):(Option<String>,Option<i64>,i64,i64)=tx.query_row(
             "SELECT payload,updated_at,attempted_at,last_error FROM axis_league_snapshot WHERE id=1",
             [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
@@ -206,7 +214,7 @@ impl Axis {
             |row| row.get::<_, i64>(0),
         )?;
         let previews = self.previews(
-            &tx,
+            tx,
             Key {
                 starts: season.starts_at,
                 revision,
@@ -225,7 +233,6 @@ impl Axis {
                 );
             }
         }
-        tx.commit()?;
         let available = payload.is_some();
         let mut players = payload
             .as_deref()
@@ -332,7 +339,8 @@ async fn route(State(state): State<Arc<Axis>>) -> Response {
         final_view.body,
     )
 }
-pub(crate) fn router() -> Result<Router, Box<dyn std::error::Error>> {
+pub(crate) fn router(production: bool) -> Result<Router, Box<dyn std::error::Error>> {
+    let state = Arc::new(Axis::new()?);
     Ok(Router::new()
         .route(
             "/api/axis-league",
@@ -341,5 +349,6 @@ pub(crate) fn router() -> Result<Router, Box<dyn std::error::Error>> {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/axis-league/", any(http::trailing))
-        .with_state(Arc::new(Axis::new()?)))
+        .with_state(state.clone())
+        .merge(profiles::router(state, production)))
 }

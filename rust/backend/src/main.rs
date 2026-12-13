@@ -305,7 +305,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             )
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements)
-            .merge(axis_standings::router()?),
+            .merge(axis_standings::router(
+                env::var("NODE_ENV").as_deref() == Ok("production"),
+            )?),
     );
     let app = if ui_selector("ARENA_BATCH_API_UPSTREAM")? {
         app.merge(arena_batch::router(
