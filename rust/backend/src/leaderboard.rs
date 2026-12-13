@@ -709,5 +709,6 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
 }
 
 pub(crate) mod profile_journal;
+pub(crate) mod seasonal_source;
 pub(crate) mod standard_publish;
 pub(crate) mod standard_source;
