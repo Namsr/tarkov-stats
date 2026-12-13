@@ -290,6 +290,12 @@ fn main() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
+    let leaderboard_ui = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
+    if leaderboard_ui && env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false") {
+        return Err(
+            std::io::Error::other("Leaderboard SSR requires the native leaderboard API").into(),
+        );
+    }
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
@@ -305,8 +311,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
     let community_reports = community_reports::router(config.clone());
-    let arena_ui = if ui_enabled {
-        Some(ui::Ui::start(arena.clone(), &config).map_err(std::io::Error::other)?)
+    let site_ui = if ui_enabled || leaderboard_ui {
+        Some(
+            ui::Ui::start(arena.clone(), &config)
+                .and_then(|ui| ui.with_leaderboard(leaderboard_ui))
+                .map_err(std::io::Error::other)?,
+        )
     } else {
         None
     };
@@ -474,9 +484,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = app.merge(security_contact::router());
     let app = app.merge(pageview::router());
-    let app = if let Some(state) = arena_ui {
-        app.merge(
-            Router::new()
+    let app = if let Some(state) = site_ui {
+        let mut routes = Router::new().route(
+            "/_rust/arena/{version}/{name}",
+            get(ui::asset)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        );
+        if ui_enabled {
+            routes = routes
                 .route(
                     "/population/arena",
                     get(ui::page)
@@ -485,15 +501,25 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/population/arena/", any(http::trailing))
                 .route("/average/arena", any(ui::alias))
-                .route("/average/arena/", any(http::trailing))
+                .route("/average/arena/", any(http::trailing));
+        }
+        if leaderboard_ui {
+            routes = routes
                 .route(
-                    "/_rust/arena/{version}/{name}",
-                    get(ui::asset)
+                    "/leaderboard",
+                    get(ui::leaderboard_page::page)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 )
-                .with_state(state),
-        )
+                .route("/leaderboard/", any(http::trailing))
+                .route(
+                    "/_rust/client/leaderboard/{version}/leaderboard.js",
+                    get(ui::leaderboard_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        app.merge(routes.with_state(state))
     } else {
         app
     };

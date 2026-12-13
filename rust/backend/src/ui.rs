@@ -1,3 +1,5 @@
+mod browser;
+pub(crate) mod leaderboard_page;
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
@@ -41,6 +43,7 @@ pub struct Ui {
     hash: String,
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
+    leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -122,7 +125,22 @@ impl Ui {
             hash: manifest.hash,
             assets,
             cycle: config.available_cycle.clone(),
+            leaderboard: None,
         })
+    }
+
+    pub(crate) fn with_leaderboard(mut self, enabled: bool) -> Result<Self, String> {
+        self.leaderboard = enabled
+            .then(|| {
+                browser::Module::load(
+                    "leaderboard",
+                    "Leaderboard",
+                    "RUST_LEADERBOARD_UI_ASSETS",
+                    "public/_rust/client/leaderboard",
+                )
+            })
+            .transpose()?;
+        Ok(self)
     }
 }
 pub fn language(headers: &HeaderMap) -> Lang {
@@ -302,6 +320,10 @@ pub async fn asset(
     let Some(asset) = ui.assets.get(&name).filter(|_| version == ui.hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    asset_response(asset, &headers)
+}
+
+fn asset_response(asset: &Asset, headers: &HeaderMap) -> Response {
     let fresh = headers.get("if-none-match") == Some(&asset.etag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
