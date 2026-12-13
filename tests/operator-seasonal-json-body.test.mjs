@@ -238,3 +238,87 @@ test("native Seasonal ban confirmation preserves the existing lease and cycle bo
     } finally{await gated.stop();await backend.stop();}
   }finally{db.close();reference.close();await rm(root,{recursive:true,force:true});}
 });
+
+test("native manual Seasonal run preserves claims, lease recovery and the five-error stop",async(t)=>{
+  if(!process.env.RUST_BACKEND_BIN)return t.skip("full Rust backend required");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const {createSqliteSeasonalOperatorStore}=await import("../lib/seasonal/operator.ts");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-run-")),path=join(dir,"progression.db"),playerPath=join(dir,"players.db");
+  const db=new DatabaseSync(path),players=new DatabaseSync(playerPath);
+  createSqliteSeasonalStore(db);createSqliteSeasonalOperatorStore(db);
+  const now=Date.now(), cycleId="native-run-fixture", owner="fixture-worker", token="synthetic run fixture auth token valid length";
+  const cycle={mode:"seasonal",cycleId,startsAt:now-60_000,endsAt:now+86_400_000,enabled:true,upstreamContract:"direct_profile"};
+  try{
+    upsertSqliteSeasonCycle(db,cycle);
+    players.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT NOT NULL); CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+    const task=db.prepare("INSERT INTO scan_tasks(mode,cycle_id,aid,kind,priority,state,available_at,created_at,updated_at) VALUES('seasonal',?,?,?,1,'queued',?,?,?)");
+    task.run(cycleId,7000,"linked_pvp",now,now,now);
+    const env={PATH:"",NODE_ENV:"test",PROFILE_REFRESH_SECRET:token,PROGRESSION_SQLITE_PATH:path,SQLITE_PATH:playerPath,
+       SEASONAL_CYCLE_ID:cycleId,SEASONAL_ENABLED:"true",SEASONAL_COLLECTION_SOURCE:"operator",
+       SEASONAL_STARTS_AT:String(cycle.startsAt),SEASONAL_ENDS_AT:String(cycle.endsAt),SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+       SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json"};
+    const backend=await startRustBackend(env);
+    const jsonFeed=await startRustBackend({...env,SEASONAL_COLLECTION_SOURCE:"json_feed",SEASONAL_UPSTREAM_FIXTURE_CONFIRMED:"true",
+      SEASONAL_PROFILE_UPDATED_URL:"https://players.tarkov.dev/pvp-season/updated.json",SEASONAL_PROFILE_INDEX_URL:"https://players.tarkov.dev/pvp-season/index.json"});
+    try{
+      const send=async(body,secret=token,app=backend)=>{
+        const res=await fetch(app.base+"/api/operator/seasonal/run",{
+          method:"POST",headers:{Authorization:"Bearer "+secret,"Content-Type":"application/json"},
+          body:JSON.stringify(body),signal:AbortSignal.timeout(5000),
+        });
+        assert.equal(res.headers.get("cache-control"),"no-store");
+        assert.equal(res.headers.get("referrer-policy"),"no-referrer");
+        return [res.status,await res.json()];
+      };
+      const claim={action:"claim",cycleId,owner};
+      assert.deepEqual(await send(claim,"bad token"),[401,{error:"Unauthorized"}]);
+      assert.deepEqual(await send(claim,token,jsonFeed),[404,{error:"Seasonal JSON feed owns collection"}]);
+      assert.deepEqual(await send(null),[400,{error:"Invalid JSON"}]);
+      assert.deepEqual(await send({...claim,cycleId:"other"}),[409,{error:"Seasonal scanner unavailable"}]);
+      const [code,first]=await send(claim);
+      assert.equal(code,200);
+      assert.equal(first.run.owner,owner);
+      assert.equal(first.run.state,"running");
+      assert.equal(first.task.aid,7000);
+      assert.deepEqual(Object.keys(first.task).sort(),[
+        "id","mode","cycleId","aid","kind","priority","state","previousProfileUpdatedAt","leaseOwner","leasedUntil","attempts","availableAt",
+      ].sort());
+      const [waitCode,wait]=await send(claim);
+      assert.equal(waitCode,200);
+      assert.equal(wait.task,null);
+      assert.equal(wait.run.id,first.run.id);
+      assert.equal(wait.retryAt,first.task.leasedUntil);
+      db.prepare("UPDATE scan_tasks SET leased_until=? WHERE id=?").run(now-1,first.task.id);
+      const action={action:"outcome",runId:first.run.id,taskId:first.task.id,owner,outcome:"completed"};
+      assert.deepEqual(await send(action),[409,{error:"Active Seasonal lease not found"}]);
+      const [,reclaimed]=await send(claim);
+      assert.equal(reclaimed.task.id,first.task.id);
+      assert.equal(reclaimed.task.attempts,2);
+      assert.deepEqual(await send({...action,owner:"other-worker"}),[409,{error:"Active Seasonal lease not found"}]);
+      assert.deepEqual(await send({...action,detail:"x".repeat(501)}),[400,{error:"outcome detail is too long"}]);
+      assert.deepEqual(await send(action),[200,{stopped:false,exitCode:0,consecutiveErrors:0}]);
+      assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE aid=7000 AND kind='linked_pvp'").get().state,"completed");
+      assert.equal(db.prepare("SELECT priority FROM scan_tasks WHERE aid=7000 AND kind='profile'").get().priority,4);
+      for(let i=0;i<5;i++) task.run(cycleId,7010+i,"profile",now,now,now);
+      for(let i=0;i<5;i++){
+        const [,next]=await send(claim);
+        assert.equal(next.run.id,first.run.id);
+        assert.equal(next.task.aid,7010+i);
+        assert.deepEqual(await send({...action,taskId:next.task.id,outcome:"upstream_error",detail:"synthetic"}),[
+          200,{stopped:i===4,exitCode:i===4?1:0,consecutiveErrors:i+1},
+        ]);
+      }
+      assert.equal(db.prepare("SELECT state FROM scan_runs WHERE id=?").get(first.run.id).state,"stopped");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM scan_task_outcomes WHERE run_id=?").get(first.run.id).n,6);
+      assert.deepEqual(await send(action),[409,{error:"Active Seasonal lease not found"}]);
+      const [,fresh]=await send(claim);
+      assert.notEqual(fresh.run.id,first.run.id);
+      assert.equal(fresh.task.aid,7000);
+    }finally{await jsonFeed.stop();await backend.stop();}
+  }finally{db.close();players.close();await rm(dir,{recursive:true,force:true});}
+});

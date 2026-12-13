@@ -393,3 +393,9 @@ daily requeues per Moscow day and discovers a bounded deterministic page
 from the existing public player index. Candidate/task changes and cursor
 advance are atomic for each page. This does not automatically claim work,
 switch the JSON collector, or schedule the manual scanner.
+
+Standalone Axum **POST /api/operator/seasonal/run** handles authenticated
+manual scanner claims and outcomes. It leaves the confirmed JSON feed in
+sole control when that mode is enabled. Atomic lease checks protect active
+runs, stop a run after five systemic errors and preserve the existing
+linked-PvP/profile follow-up queue. No route selection or timer changes.
