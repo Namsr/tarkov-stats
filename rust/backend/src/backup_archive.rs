@@ -189,3 +189,119 @@ pub(crate) fn run() -> i32 {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+const BACKUP_DATABASES: &[&str] = &[
+    "players",
+    "bans",
+    "progression",
+    "community-reports",
+    "admin-analytics",
+];
+
+/// The visible directory is the commit boundary. A competing writer cannot
+/// overwrite even an empty directory or dangling symlink.
+#[cfg(target_os = "linux")]
+fn publish_directory(stage: &Path, output: &Path) -> io::Result<()> {
+    let source = CString::new(stage.as_os_str().as_bytes())?;
+    let destination = CString::new(output.as_os_str().as_bytes())?;
+    // The syscall only reads the two live NUL-terminated arguments. Refuse
+    // kernel/filesystem errors rather than fall back to a racy plain rename.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn archive_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Failure> {
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !name.starts_with("backup-")
+        || name.len() <= "backup-".len()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("target must be a new backup-* directory".into());
+    }
+    no_existing_output(output)?;
+    let parent = output
+        .parent()
+        .filter(|v| !v.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err("backup destination parent does not exist".into());
+    }
+    for name in BACKUP_DATABASES {
+        if !fs::symlink_metadata(source.join(format!("{name}.db")))?.is_file() {
+            return Err(format!("backup source {name} must be a regular SQLite file").into());
+        }
+    }
+
+    let work = Stage::new(parent)?;
+    let staged = work.0.join("set");
+    DirBuilder::new().mode(0o700).create(&staged)?;
+    let mut results = serde_json::Map::new();
+    for &name in BACKUP_DATABASES {
+        let verified = archive(
+            &source.join(format!("{name}.db")),
+            &staged.join(format!("{name}.db.gz")),
+            reserve,
+        )?;
+        results.insert(name.into(), verified);
+    }
+    let marker = OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(staged.join(".complete"))?;
+    marker.sync_all()?;
+    File::open(&staged)?.sync_all()?;
+    File::open(&work.0)?.sync_all()?;
+    publish_directory(&staged, output)?;
+    File::open(parent)?.sync_all()?;
+    Ok(json!({"archives": results, "complete": true}))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_set() -> i32 {
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let (source, output, reserve) = match &args[..] {
+        [source, output] => (source, output, DEFAULT_RESERVE),
+        [source, output, reserve] => match reserve.to_str().and_then(|s| s.parse().ok()) {
+            Some(reserve) => (source, output, reserve),
+            None => {
+                eprintln!("invalid backup disk reserve");
+                return 2;
+            }
+        },
+        _ => {
+            eprintln!(
+                "archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]"
+            );
+            return 2;
+        }
+    };
+    match archive_set(Path::new(source), Path::new(output), reserve) {
+        Ok(result) => {
+            println!("{result}");
+            0
+        }
+        Err(error) => {
+            eprintln!("SQLite backup set failed: {error}");
+            1
+        }
+    }
+}
