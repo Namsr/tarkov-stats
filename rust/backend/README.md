@@ -869,3 +869,11 @@ advances the parser checkpoint. A clean pass with less than 60 seconds of
 useful time remaining reports a short-window skip; otherwise it runs the
 native parser refresh. It does not update the systemd units or retire recovery
 timers. Run only under the existing outer operator locks when using live data.
+
+`run-native-publications PLAYERS PROGRESSION AVERAGES TEMPO RUST_WORKER`
+composes the native daily average, progression and achievement-tempo phases
+in their existing order. An ordinary or deferred phase leaves its previous
+serving generation intact and does not suppress independent later phases.
+The CLI distinguishes deferred work, failure and signal; it has the existing
+three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
+fallback and does not change the live launcher, package, routes or timers.

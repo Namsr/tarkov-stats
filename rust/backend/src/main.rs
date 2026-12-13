@@ -73,6 +73,7 @@ mod progression_aggregates;
 mod progression_pending;
 mod progression_publication_cycle;
 mod progression_timeline;
+mod publication_nightly;
 mod pve_achievement_baseline;
 mod pve_collector;
 mod pve_feed;
@@ -151,6 +152,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
+        std::process::exit(publication_nightly::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
         std::process::exit(profile_nightly::run());
     }
