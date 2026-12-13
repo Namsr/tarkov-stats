@@ -491,3 +491,14 @@ The Regular, PvE, Arena and Seasonal rows use the existing stored contracts.
 Only Regular and explicitly refreshed Arena rows may fetch a public profile,
 with two active fetches per response and a ten-second refresh budget. Started
 atomic writes use the existing Rust publishers. Deployment routing is unchanged.
+
+### Standalone Arena player profile
+
+`RUST_ARENA_PROFILE_API_ENABLED=true` opts the standalone backend into
+`GET /api/player/profile?mode=arena&aid=...`. This covers saved or incomplete
+legacy rows, public cold reads, both refresh policies, Arena TSR and display
+risk. Same-account source reads and risk work are coalesced; normal refreshes
+return the saved profile while a bounded re-fetch runs in the background.
+Other modes intentionally return unavailable on this opt-in service.
+Do not globally switch the site's player profile route while these modes
+still need a separate native handler. Existing production routing is unchanged.
