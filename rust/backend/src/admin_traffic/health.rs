@@ -1,7 +1,10 @@
 //! Read-only latency series and actionable failures used by the private report.
 //! Risk evaluation is a background operation: keep it in grouped views and
 //! slow samples, but not in the primary site signal or total latency.
+mod job;
 mod operations;
+mod runtime;
+pub(crate) use job::router;
 mod sources;
 use super::{Query, summary};
 use crate::{now_ms, tracked_pve_http::configured_path};
