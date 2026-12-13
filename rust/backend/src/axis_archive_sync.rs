@@ -186,6 +186,9 @@ fn update(cursor: &mut Progress, known: &mut HashSet<u64>, out: &mut Vec<Page>, 
 
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn run(args: &[String]) -> Result<Value> {
+    run_inner(args).await
+}
+pub(crate) async fn run_inner(args: &[String]) -> Result<Value> {
     let mut url = Url::parse(&format!(
         "https://api.neatqueue.com/api/v1/history/{SERVER}"
     ))?;

@@ -9,6 +9,7 @@ mod axis_archive_wire;
 mod axis_history;
 mod axis_match_photo;
 mod axis_stats;
+mod axis_worker;
 mod baseline;
 mod browser_beacon;
 mod cache;
@@ -66,6 +67,16 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
+        match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("AXIS worker configuration failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-archive")) {
         match axis_archive_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
             Ok(result) => println!("{result}"),

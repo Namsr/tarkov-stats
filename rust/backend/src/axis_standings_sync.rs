@@ -232,6 +232,9 @@ async fn fetch(client: &reqwest::Client, base: &Url) -> std::result::Result<Vec<
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
+    run_inner(args).await
+}
+pub(crate) async fn run_inner(args: &[String]) -> Result<Value> {
     let mut source = Url::parse(&format!(
         "https://api.neatqueue.com/api/v2/leaderboard/{SERVER}/{CHANNEL}"
     ))?;
