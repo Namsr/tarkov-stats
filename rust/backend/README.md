@@ -637,3 +637,13 @@ and order are readable by the existing consumers. It never invokes Node,
 modifies source SQLite, or changes the scheduler. This is not yet a replacement
 for the existing automatic selection of full versus incremental publication, or
 for Arena/Seasonal generation.
+
+`install-leaderboard-profile-journal EXISTING_PLAYERS_SQLITE` explicitly prepares
+the existing Regular/PvE/Arena source journal without running Node. It installs
+or repairs the same profile-change triggers as the old publisher in a single
+transaction. Incompatible source/schema fails without any changes; a current
+journal causes no writes. A repaired or new trigger increments the native
+journal revision and reports `fullRebuildRequired`: a profile may have changed
+while the old trigger was inactive, so rebuild the affected scopes before
+consuming more deltas. This does not run on startup, start a publisher, modify
+the Seasonal journal, or change any schedules.
