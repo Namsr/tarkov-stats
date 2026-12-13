@@ -230,3 +230,24 @@ test("scheduled Rust refresh preserves SIGTERM status and waits for its child", 
     try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });
+
+test("explicit Rust progression does not fall back to TypeScript on an unsupported worker response", async (t) => {
+  if (process.platform === "win32") return t.skip("fixture uses the VPS shell executable contract");
+  const directory = mkdtempSync(join(tmpdir(), "rust-population-no-fallback-"));
+  const file = join(directory, "fixture.sh");
+  const previous = process.env.RUST_API_BIN;
+  const { nativePopulationPublisher } = await import("../scripts/materialize-progression-population.mjs");
+  try {
+    writeFileSync(file, '#!/bin/sh\nprintf \'%s\\n\' \'{"fallback":true}\'\n', { mode: 0o700 });
+    process.env.RUST_API_BIN = file;
+    const publish = nativePopulationPublisher(join(directory, "unused.db"));
+    const forbidden = new Proxy({}, { get: () => assert.fail("Rust publication attempted a TypeScript SQLite fallback") });
+    await assert.rejects(publish(forbidden, "regular", "persistent", 30_000_000),
+      /Rust progression population declined the source; previous publication retained/);
+    assert.equal(existsSync(join(directory, "unused.db")), false);
+  } finally {
+    if (previous === undefined) delete process.env.RUST_API_BIN;
+    else process.env.RUST_API_BIN = previous;
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
+  }
+});
