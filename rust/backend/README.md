@@ -139,3 +139,16 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+### Portable Community browser widget
+
+`npm run build:rust-community-client` builds the existing interactive React
+widget as one immutable browser module. This is build-time Node only, with
+no Next code or legacy contact/payment configuration in the asset. The
+manifest in `public/_rust/client/community` records its digest and byte size.
+A future Rust Community document mounts it from the element
+`id="rust-community-client"`. Set `lang` on the document and opt in to each
+widget using `data-seasonal-helper="true"` or `data-community-review="true"`.
+The same-origin Rust API and access controls must be ready before wiring that
+document or forwarding public traffic. This module does not publish or
+activate the `/community` route by itself.
