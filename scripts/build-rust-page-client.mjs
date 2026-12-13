@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 export async function buildPageClient(name, location) {
-  if (!["leaderboard", "compare", "home", "player"].includes(name)) throw new Error("Unsupported Rust browser page");
+  if (!["leaderboard", "compare", "home", "player", "population"].includes(name)) throw new Error("Unsupported Rust browser page");
+  const documentNavigation = name === "player" || name === "population";
   const output = resolve(location ?? join(root, "public/_rust/client", name));
   const bundle = await build({
     absWorkingDir: root,
@@ -22,10 +23,10 @@ export async function buildPageClient(name, location) {
     write: false,
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     alias: {
-      "next/link": name === "player" ? "./browser-client/player-link.tsx" : "./browser-client/plain-link.tsx",
+      "next/link": documentNavigation ? "./browser-client/player-link.tsx" : "./browser-client/plain-link.tsx",
       "next/image": name === "home" ? "./browser-client/home-image.tsx" : "./browser-client/plain-image.tsx",
       "@/lib/use-tracked-router": "./browser-client/plain-tracked-router.ts",
-      ...(name === "player" ? { "next/navigation": "./browser-client/player-navigation.ts" } : {}),
+      ...(documentNavigation ? { "next/navigation": "./browser-client/player-navigation.ts" } : {}),
     },
   });
   if (Object.keys(bundle.metafile.inputs).some(path =>
