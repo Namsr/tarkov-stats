@@ -31,6 +31,7 @@ mod leaderboard;
 mod mastery_reference;
 mod operator_profile_sync;
 mod persistent;
+mod persistent_profile_view;
 mod player_risk;
 mod progression;
 mod progression_aggregates;
@@ -104,6 +105,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-persistent-profile")) {
+        std::process::exit(persistent_profile_view::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
         std::process::exit(home_coverage_sampler::run());
     }

@@ -502,3 +502,15 @@ return the saved profile while a bounded re-fetch runs in the background.
 Other modes intentionally return unavailable on this opt-in service.
 Do not globally switch the site's player profile route while these modes
 still need a separate native handler. Existing production routing is unchanged.
+
+### Persistent player profile projection
+
+`tarkov-backend render-persistent-profile` reads a bounded JSON object on stdin
+and emits the shared, public PvP/PvE `comparisonStats` and `viewModel` DTOs.
+The input carries `aid`, `mode`, `cycleId`, normalized `stats`, and optionally
+an upstream `profile`, ordered `achievementIds` for stats-only saved rows,
+`capturedAt`, and a previously sanitized public `risk` projection. It performs
+no fetches or writes. It preserves unknown vs. zero counters, the existing
+Regular/PvE survival visibility differences and achievement/skill order.
+Publication enrichment and routing remain separate; this does not enable PvP
+or PvE on the optional native player-profile endpoint.
