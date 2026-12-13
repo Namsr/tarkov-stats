@@ -684,3 +684,10 @@ players database. The requested before/after era applies both to the selected
 mode and to the player's overall snapshot. An archived mode is ordered by
 upstream version, then parser version. This is read-only and preserves the
 existing handling of compressed historical ARP.
+
+`publish-leaderboard-arena PLAYERS_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE LAST_HERO_MIN ARP_SEASON_ID ARP_CONFIRMED` performs a manual full
+Arena recalibration. The five modes and two before/after eras plus the shared
+cursor publish in one transaction. Source snapshots stay read-only, and a
+failure late in any scope leaves all published scope pointers and the cursor
+unchanged. This does not yet auto-select incremental updates for Arena.

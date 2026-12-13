@@ -212,10 +212,20 @@ pub(super) fn publish(
     track_start: bool,
     records: impl FnOnce(&mut dyn FnMut(Record) -> Result<(), Failure>) -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = stage(&tx, header, track_start, records)?;
+    tx.commit()?;
+    Ok(result)
+}
+pub(super) fn stage(
+    tx: &Connection,
+    header: Header,
+    track_start: bool,
+    records: impl FnOnce(&mut dyn FnMut(Record) -> Result<(), Failure>) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     if !header_ok(&header) {
         return Err(bad("invalid leaderboard snapshot header"));
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
     let source_revision=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('leaderboard_members') WHERE name='source_revision')",
         [],|r|r.get::<_,bool>(0))?;
@@ -225,7 +235,7 @@ pub(super) fn publish(
         )?;
     }
     let scope = header.scope.as_str();
-    if token(&tx, scope)? != header.expected_current {
+    if token(tx, scope)? != header.expected_current {
         return Err(bad("leaderboard publication changed"));
     }
     if track_start {
@@ -321,7 +331,7 @@ pub(super) fn publish(
         return Err(bad("leaderboard order without a candidate"));
     }
     if !unranked.is_empty() {
-        assign_ordinals(&tx, scope, generation, &unranked, false)?;
+        assign_ordinals(tx, scope, generation, &unranked, false)?;
     }
     if unranked.contains("primary") {
         tx.execute("UPDATE leaderboard_members AS m SET primary_rank=(SELECT ordinal FROM leaderboard_order o
@@ -355,13 +365,12 @@ pub(super) fn publish(
             (SELECT generation FROM leaderboard_generations WHERE scope=?1 ORDER BY generation DESC LIMIT 2)"),[scope])?;
     }
     finish(
-        &tx,
+        tx,
         scope,
         header.generated_at,
         header.started_at,
         header.source_cursor,
     )?;
-    tx.commit()?;
     Ok(json!({"generation":generation,"rankedCount":ranked,"groupCount":groups}))
 }
 fn assign_ordinals(
