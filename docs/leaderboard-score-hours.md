@@ -29,11 +29,13 @@ Formula version 3 and metric version 4 force a full rebuild on the next material
 ### Standalone personal-rank route
 
 The Axum `GET /api/leaderboard/rank` implementation covers Regular PvP,
-PvE, and Seasonal PvP. It reads a single publication and applies current
+PvE, Seasonal PvP, and all Arena modes in both periods. It reads a single publication and applies current
 exclusions before returning a position. If the selected player's saved
 profile has changed, it runs the same native scorer as the publication and
 inserts the player into the published order without modifying the database.
 Fresh rows from an older or differently scored publication get an explicit
 503 until the compatible Rust writer publishes again. Previously published
-matching rows remain readable. Arena's two eras and personalized list pages
-are not switched by this change; routing and deployment are unchanged.
+matching rows remain readable. The before-PvE Arena period uses the same
+historical snapshot rules and can recover Best ARP from verified archived
+payloads when not stored directly. Personalized list pages, routing and
+deployment remain unchanged.

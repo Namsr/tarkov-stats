@@ -15,7 +15,11 @@ const { openLeaderboardDatabase, publishLeaderboardScope } = await import("../li
 const { leaderboardSourceRows } = await import("../lib/leaderboard/source.ts");
 const { resetLeaderboardRuntimeForTests } = await import("../lib/leaderboard/runtime.ts");
 const { nativeLeaderboardScore } = await import("../lib/leaderboard/native-score.ts");
+const { storeArenaHistoryPayloadGroup } = await import("../lib/arena/history-payloads.ts");
 
+const ARENA_MODES = ["blastGang", "lastHero", "teamFight", "checkpoint", "shootOutDuo"];
+const ARENA_PERIODS = ["before-pve", "after-pve"];
+const CUTOFF = 1796904000000;
 const modes = ["regular", "pve", "pvp-season"];
 const area = { regular: "players", pve: "mode_players", "pvp-season": "player_profiles" };
 const formula = { killsWeight: 0.4, kdWeight: 0.3, killsPerMatchWeight: 0.3, smoothing: 20,
@@ -25,7 +29,7 @@ const canCompareFresh = existsSync(wasm);
 const small = [1, 2, 3, 5, 6, 8, 18, 19, 20, 5500];
 const endpoint = "/api/leaderboard/rank";
 
-async function setup(t) {
+async function setup(t, withArena = false) {
   const dir = mkdtempSync(join(tmpdir(), "native-leaderboard-rank-"));
   const env = {
     PATH: "", SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: join(dir, "progression.db"),
@@ -33,6 +37,7 @@ async function setup(t) {
     LEADERBOARD_RUST_WASM_PATH: wasm, LEADERBOARD_ACTIVITY_CUTOFF_MS: "100",
     SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: "cycle-1", SEASONAL_STARTS_AT: "0.1",
     SEASONAL_ENDS_AT: "", SEASONAL_COLLECTION_SOURCE: "operator", SEASONAL_UPSTREAM_CONTRACT: "direct_profile",
+    LEADERBOARD_ARP_SEASON_ID: "fixture-season", LEADERBOARD_ARP_SEASON_CONFIRMED: "true", LEADERBOARD_ARENA_ACTIVITY_CUTOFF_MS: "100",
   };
   const lookup = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -75,16 +80,22 @@ async function setup(t) {
     INSERT INTO progression_snapshots SELECT aid,'seasonal','cycle-1',aid,profile_updated_at,prestige FROM players_db.players;
     INSERT INTO progression_snapshots VALUES(1001,'seasonal','cycle-1',1,1,7),(1002,'seasonal','wrong',1,999,11);
   `);
+  if (withArena) prepareArena(players);
   board = await openLeaderboardDatabase();
-  for (const mode of modes) {
-    const config = leaderboardScope(mode,null);
+  const configs = [
+    ...modes.map(mode => leaderboardScope(mode,null)),
+    ...(withArena ? ARENA_PERIODS.flatMap(period => ARENA_MODES.map(mode => leaderboardScope("arena",mode,period))) : []),
+  ];
+  for (const config of configs) {
+    const { mode } = config;
     const candidates = [];
     for (const row of leaderboardSourceRows(mode === "pvp-season" ? progression : players,config)) {
       const nativeScore = canCompareFresh ? await nativeLeaderboardScore(row, config, formula) : undefined;
       candidates.push(materializeCandidate(row,{config,formula},nativeScore));
     }
     publishLeaderboardScope(board, config.scope, { formulaVersion:3, params:{...config,formula,
-      backend:"rust",nativeScoreVersion:1,metricVersion:7},meta:{arenaTabs:null} },
+      backend:"rust",nativeScoreVersion:1,metricVersion:7},
+      meta:{arenaTabs:mode==="arena"?ARENA_MODES.map(mode=>({mode,knownMatchProfiles:8})):null} },
       candidates.map(c=>c.member), candidates.flatMap(c=>c.orders), Date.now()-100, Date.now()-50);
   }
   native = await startRustBackend(env);
@@ -196,4 +207,90 @@ test("the native rank pool reopens a replaced source database instead of serving
   const response = await f.get(query);
   assert.equal(response.status,200);
   assert.equal((await response.json()).subject.nickname,"After restore");
+});
+
+function prepareArena(db) {
+  db.exec(`
+    CREATE TABLE arena_mode_stats(aid INTEGER NOT NULL,arena_mode TEXT NOT NULL,upstream_version INTEGER,
+      parser_version INTEGER,fetched_at INTEGER,gameplay_activity_at INTEGER,games_count INTEGER,kills INTEGER,
+      deaths INTEGER,hours REAL,best_arp REAL,current_arp REAL,raw_json TEXT,PRIMARY KEY(aid,arena_mode));
+    CREATE TABLE arena_mode_stats_history AS SELECT * FROM arena_mode_stats WHERE 0;
+  `);
+  const current = db.prepare("INSERT INTO arena_mode_stats VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+  const history = db.prepare("INSERT INTO arena_mode_stats_history VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+  const [reference] = storeArenaHistoryPayloadGroup(db,[JSON.stringify({
+    sourceCounters:{Counters:{Items:[{Key:["BestArp"],Value:1900}]}},padding:"test".repeat(900),
+  })]);
+  for (let aid=1;aid<=9;aid++) {
+    db.prepare("INSERT INTO mode_players (mode,aid,nickname) VALUES('arena',?,?)").run(aid,"Arena "+aid);
+    for (const mode of ["overall",...ARENA_MODES]) {
+      const row = [aid,mode,2,5,CUTOFF+1000,150,30,110+aid,aid===5?0:8,50,1000+aid,1000+aid,"{}"];
+      current.run(...row);
+      if (aid===9 || (aid===8 && mode==="overall")) continue;
+      const previous = [aid,mode,1,4,CUTOFF-100,150,20,90+aid,aid===5?0:6,40,
+        aid===1?null:1200+aid,aid===1?null:1200+aid,aid===1?reference:"{}"];
+      history.run(...previous);
+      // A newer fetch of an older upstream version must not replace the real historical winner.
+      if (aid===1) history.run(...previous.map((value,i)=>i===2?0:i===4?CUTOFF-2:i===7?30:value));
+    }
+  }
+}
+
+test("both Arena eras return exactly the previous route's ranks, metadata and archive-derived ARP", async t => {
+  const f = await setup(t,true);
+  for (const mode of ARENA_MODES) {
+    for (const period of ARENA_PERIODS) {
+      for (const aid of [1,2,3,5,7,8,9,10]) {
+        const asked="mode=arena&arenaMode="+mode+"&arenaPeriod="+period+"&aid="+aid;
+        const expected = aid===10 || period==="before-pve" && aid>=8 ?404:200;
+        const row = await f.compare(asked,expected);
+        if (row.subject && aid===1) {
+          assert.equal(row.subject.stats.arp,period==="before-pve"?1900:1001);
+          assert.equal(row.subject.stats.arpSource,period==="before-pve"?"best":"current");
+          assert.equal(row.subject.stats.kills,period==="before-pve"?91:111);
+        }
+      }
+    }
+  }
+  f.players.exec("INSERT INTO excluded_players(aid) VALUES (2),(5)");
+  for (const period of ARENA_PERIODS) {
+    const query="mode=arena&arenaMode=blastGang&arenaPeriod="+period;
+    const excluded=await f.compare(query+"&aid=2");
+    assert.equal(excluded.subject.status,"excluded");
+    assert.equal(excluded.subject.nickname,"");
+    const visible=await f.compare(query+"&aid=1");
+    assert.ok(visible.meta.arenaTabs.every(tab=>tab.knownMatchProfiles===6));
+  }
+});
+
+test("Arena scores and ARP tie-breakers can move independently of the frozen before-PvE snapshot", async t => {
+  const f = await setup(t,true);
+  const query = "mode=arena&arenaMode=blastGang&aid=1";
+  f.players.exec("UPDATE arena_mode_stats SET current_arp=1006 WHERE aid=1 AND arena_mode='overall'");
+  f.players.exec("UPDATE arena_mode_stats SET games_count=60 WHERE aid=1 AND arena_mode='blastGang'");
+  const after = await f.get(query+"&arenaPeriod=after-pve");
+  const before = await f.get(query+"&arenaPeriod=before-pve");
+  assert.equal(after.status,200);
+  assert.equal(before.status,200);
+  const [live,covered]=await Promise.all([after.json(),before.json()]);
+  assert.equal(live.subject.score,1006);
+  assert.equal(live.subject.position,4); // 1009, 1008, 1007, then wins the tie at 1006 by match count.
+  assert.equal(covered.subject.score,1900);
+  assert.equal(covered.subject.stats.raidsOrMatches,20);
+  if (canCompareFresh) await f.compare(query+"&arenaPeriod=after-pve");
+  await f.compare(query+"&arenaPeriod=before-pve");
+  f.players.exec("UPDATE arena_mode_stats SET deaths=NULL,kills=999 WHERE aid=1 AND arena_mode='lastHero'");
+  const last = await f.get("mode=arena&arenaMode=lastHero&aid=1");
+  assert.equal(last.status,200);
+  const hero=await last.json();
+  assert.equal(hero.subject.status,"ranked");
+  assert.equal(hero.subject.score,999/30);
+  assert.equal(hero.subject.stats.performanceScore,null);
+  if (canCompareFresh) await f.compare("mode=arena&arenaMode=lastHero&aid=1");
+  // A damaged history reference loses only its unverifiable ARP evidence.
+  f.players.exec("UPDATE arena_history_payload_chunks SET payload=x'0102'");
+  const broken=await f.get(query+"&arenaPeriod=before-pve");
+  assert.equal(broken.status,200);
+  assert.equal((await broken.json()).subject.status,"missing_metrics");
+  if (canCompareFresh) await f.compare(query+"&arenaPeriod=before-pve");
 });

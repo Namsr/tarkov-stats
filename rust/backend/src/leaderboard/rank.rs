@@ -73,6 +73,7 @@ fn formula(raw: &Value) -> Option<score::Formula> {
 struct Candidate {
     status: &'static str,
     score: Option<f64>,
+    key: Option<[f64; 5]>,
     stats: Value,
 }
 impl Candidate {
@@ -93,7 +94,7 @@ impl Candidate {
             _ => None,
         };
         let persisted = formula(&saved["formula"]);
-        let score = if active && sample.is_some() {
+        let performance = if active && sample.is_some() {
             complete.and_then(|(raids, kills, deaths, hours)| {
                 let value = persisted.as_ref()?.score(raids, kills, deaths, hours);
                 score::metric(value).then_some(value)
@@ -101,33 +102,82 @@ impl Candidate {
         } else {
             None
         };
-        let status = if !active {
-            "inactive"
-        } else if complete.is_none() {
-            "missing_metrics"
-        } else if sample.is_none() {
-            "insufficient_sample"
-        } else if saved["formula"].is_null() {
-            "reference_unavailable"
-        } else if score.is_none() {
-            "missing_metrics"
-        } else {
-            "ranked"
-        };
         let kd = input.kills.zip(input.deaths);
         let deathless = kd.is_some_and(|(_, d)| d == 0.);
+        let kd_class = kd.map_or(0, |(kills, deaths)| {
+            if deaths != 0. {
+                1
+            } else if kills > 0. {
+                2
+            } else {
+                0
+            }
+        });
         let kd = kd.map(|(k, d)| if d == 0. { k } else { k / d });
         let kills_per_match = input
             .kills
             .zip(input.matches.filter(|m| *m > 0.))
             .map(|(k, m)| k / m);
+        let arp = input.current_arp.or(input.best_arp);
+        let arp_source = input
+            .current_arp
+            .map(|_| "current")
+            .or(input.best_arp.map(|_| "best"));
+        let mut status = if !active {
+            "inactive"
+        } else if scope.primary == "arp" {
+            if !scope.confirmed {
+                "season_unverified"
+            } else if arp.is_none() {
+                "missing_metrics"
+            } else {
+                "ranked"
+            }
+        } else if input.matches.is_none()
+            || input.kills.is_none()
+            || scope.primary == "performance" && complete.is_none()
+        {
+            "missing_metrics"
+        } else if sample.is_none() {
+            "insufficient_sample"
+        } else if scope.primary == "performance" && saved["formula"].is_null() {
+            "reference_unavailable"
+        } else {
+            "ranked"
+        };
+        let score = if status == "ranked" {
+            match scope.primary {
+                "arp" => arp,
+                "killsPerMatch" => kills_per_match,
+                _ => performance,
+            }
+        } else {
+            None
+        };
+        if status == "ranked" && score.is_none() {
+            status = "missing_metrics";
+        }
+        let key = score.map(|score| {
+            if scope.primary == "arp" {
+                [
+                    score,
+                    input.matches.unwrap_or(-1.),
+                    f64::from(kd_class),
+                    kd.unwrap_or(0.),
+                    kills_per_match.unwrap_or(-1.),
+                ]
+            } else {
+                [score, -1., -1., -1., -1.]
+            }
+        });
         Self {
             status,
             score,
+            key,
             stats: json!({
-                "raidsOrMatches":input.matches,"kills":input.kills,"deaths":input.deaths,"kd":kd,"performanceScore":score,
+                "raidsOrMatches":input.matches,"kills":input.kills,"deaths":input.deaths,"kd":kd,"performanceScore":performance,
                 "deathless":deathless,"killsPerMatch":kills_per_match,"hours":input.hours,"prestige":input.prestige,
-                "arp":null,"currentArp":null,"bestArp":null,"arpSource":null,
+                "arp":arp,"currentArp":input.current_arp,"bestArp":input.best_arp,"arpSource":arp_source,
             }),
         }
     }
@@ -153,16 +203,16 @@ fn insertion(
     scope: &Scope,
     generation: i64,
     aid: i64,
-    value: f64,
+    [k1, k2, k3, k4, k5]: [f64; 5],
     old: Option<i64>,
     exclusions: &str,
 ) -> rusqlite::Result<i64> {
     let preceding: Option<i64> = db.query_row(&format!(
         "SELECT o.ordinal FROM leaderboard_order o WHERE o.scope=?1 AND o.generation=?2 AND o.sort='primary'
-           AND (o.k1,o.k2,o.k3,o.k4,o.k5,o.stable_key) > (?4,-1,-1,-1,-1,?5) AND o.aid<>?6
+           AND (o.k1,o.k2,o.k3,o.k4,o.k5,o.stable_key) > (?4,?5,?6,?7,?8,?9) AND o.aid<>?10
            AND NOT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=o.aid)
          ORDER BY o.k1 ASC,o.k2 ASC,o.k3 ASC,o.k4 ASC,o.k5 ASC,o.stable_key ASC LIMIT 1"),
-        params![scope.scope,generation,scope.cycle,value,-aid,aid], |r|r.get(0),
+        params![scope.scope,generation,scope.cycle,k1,k2,k3,k4,k5,-aid,aid], |r|r.get(0),
     ).optional()?;
     match preceding {
         Some(ordinal) => Ok(adjust_position(db, scope, generation, ordinal, exclusions)?
@@ -231,20 +281,20 @@ fn read_db(db: &Connection, scope: &Scope, aid: i64) -> Result<Read, DbError> {
                         .is_some_and(|p| p.status == "insufficient_sample"),
                 );
             let position = candidate
-                .score
-                .map(|score| {
+                .key
+                .map(|key| {
                     insertion(
                         &tx,
                         scope,
                         generation,
                         aid,
-                        score,
+                        key,
                         previous.as_ref().and_then(|p| p.ordinal),
                         exclusions,
                     )
                 })
                 .transpose()?;
-            json!({"aid":fresh.aid,"nickname":fresh.nickname,"position":position,"primaryRank":position,
+            json!({"aid":fresh.aid,"nickname":if fresh.nickname.is_empty(){"Unknown"}else{&fresh.nickname},"position":position,"primaryRank":position,
                 "groupStart":(candidate.status=="insufficient_sample").then_some(ranked.max(0)+1),
                 "status":candidate.status,"score":candidate.score,"stats":candidate.stats,"selected":true})
         } else if let Some(previous) = previous {
@@ -299,9 +349,6 @@ pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQue
         || env::var("SQLITE_PATH").map_or(true, |s| s.is_empty())
     {
         return unavailable("Leaderboard has not been published");
-    }
-    if scope.mode == "arena" {
-        return unavailable("Leaderboard is temporarily unavailable");
     }
     static SLOTS: OnceLock<Semaphore> = OnceLock::new();
     let Ok(permit) = SLOTS.get_or_init(|| Semaphore::new(4)).try_acquire() else {

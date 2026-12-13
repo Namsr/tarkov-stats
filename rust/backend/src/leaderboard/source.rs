@@ -1,3 +1,5 @@
+mod arena_source;
+
 use super::{MAX_SAFE_INTEGER, Scope};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 
@@ -8,11 +10,14 @@ pub(super) struct Source {
     source_updated_at: f64,
     pub(super) parser_version: f64,
     pub(super) activity_at: Option<f64>,
+    activity_source: Option<&'static str>,
     pub(super) matches: Option<f64>,
     pub(super) kills: Option<f64>,
     pub(super) deaths: Option<f64>,
     pub(super) hours: Option<f64>,
     pub(super) prestige: Option<i64>,
+    pub(super) current_arp: Option<f64>,
+    pub(super) best_arp: Option<f64>,
 }
 impl Source {
     pub(super) fn fingerprint(&self) -> String {
@@ -25,13 +30,13 @@ impl Source {
             print(Some(self.source_updated_at)),
             print(Some(self.parser_version)),
             print(self.activity_at),
-            self.activity_at.map(|_| "skill").unwrap_or("").into(),
+            self.activity_source.unwrap_or("").into(),
             print(self.matches),
             print(self.kills),
             print(self.deaths),
             print(self.hours),
-            String::new(),
-            String::new(),
+            print(self.current_arp),
+            print(self.best_arp),
             self.prestige.map(|v| v.to_string()).unwrap_or_default(),
         ]
         .join("|")
@@ -54,6 +59,20 @@ fn count(row: &Row<'_>, col: usize) -> rusqlite::Result<Option<f64>> {
     Ok(metric(row, col)?.filter(|v| *v <= MAX_SAFE_INTEGER && v.fract() == 0.))
 }
 
+fn read_nickname(row: &Row<'_>, blank_unknown: bool) -> rusqlite::Result<String> {
+    let nickname = row.get_ref(1)?;
+    let nickname = match nickname {
+        ValueRef::Text(value) if !blank_unknown || !value.is_empty() => {
+            String::from_utf8_lossy(value).into_owned()
+        }
+        ValueRef::Integer(n) if n != 0 => n.to_string(),
+        ValueRef::Real(n) if n != 0. && n.is_finite() => {
+            ryu_js::Buffer::new().format_finite(n).into()
+        }
+        _ => "Unknown".into(),
+    };
+    Ok(nickname)
+}
 fn point(row: &Row<'_>, seasonal: bool) -> rusqlite::Result<Source> {
     let v = number(row, 8)?.unwrap_or(0.);
     let known = v >= 1. && (seasonal || number(row, 9)? == Some(1.));
@@ -62,15 +81,8 @@ fn point(row: &Row<'_>, seasonal: bool) -> rusqlite::Result<Source> {
     } else {
         v
     };
-    let nickname = row.get_ref(1)?;
-    let nickname = match nickname {
-        ValueRef::Text(value) if !value.is_empty() => String::from_utf8_lossy(value).into_owned(),
-        ValueRef::Integer(n) if n != 0 => n.to_string(),
-        ValueRef::Real(n) if n != 0. && n.is_finite() => {
-            ryu_js::Buffer::new().format_finite(n).into()
-        }
-        _ => "Unknown".into(),
-    };
+    let nickname = read_nickname(row, true)?;
+    let activity_at = metric(row, 7)?;
     Ok(Source {
         aid: row.get(0)?,
         nickname,
@@ -80,12 +92,18 @@ fn point(row: &Row<'_>, seasonal: bool) -> rusqlite::Result<Source> {
         deaths: if known { count(row, 4)? } else { None },
         matches: if known { count(row, 5)? } else { None },
         hours: metric(row, 6)?,
-        activity_at: metric(row, 7)?,
+        activity_at,
+        activity_source: activity_at.map(|_| "skill"),
         prestige: count(row, 10)?.map(|v| v as i64),
+        current_arp: None,
+        best_arp: None,
     })
 }
 
 pub(super) fn find(db: &Connection, scope: &Scope, aid: i64) -> rusqlite::Result<Option<Source>> {
+    if let (Some(mode), Some(period)) = (&scope.arena, scope.period) {
+        return arena_source::find(db, mode, period, aid);
+    }
     if scope.mode == "pvp-season" {
         return seasonal(
             db,
