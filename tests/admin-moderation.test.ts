@@ -775,3 +775,101 @@ test('startup reconciles known manual provenance before legacy backfill', () => 
     assert.equal(db.prepare('SELECT confirmed_banned FROM progression_db.player_profiles WHERE aid=42').get().confirmed_banned, 0);
   } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("Axum admin review preserves the existing moderation and audit contract without touching bans", async (t) => {
+  const { SignJWT } = await import("jose");
+  const { existsSync } = await import("node:fs");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const f=fixture({walExclusions:true});
+  const auth="synthetic test-only review session secret";
+  const common={ADMIN_ANALYTICS_SQLITE_PATH:join(f.directory,"admin.db"),
+    AUTH_SECRET:auth,NODE_ENV:"production",ADMIN_GOOGLE_SUB:"review-admin",
+    PUBLIC_BASE_URL:"https://tarkovstats.online",PATH:""};
+  const apps=[];
+  t.after(async()=>{
+    for(const app of apps) await app.stop();
+    f.db.close();
+    try {rmSync(f.directory,{recursive:true,force:true});} catch { /* SQLite can keep handles in Windows. */ }
+  });
+  const sign=(sub:string,expires:string="1h")=>new SignJWT({name:"Same Display Name",email:"same@example.test"})
+    .setProtectedHeader({alg:"HS256"}).setSubject(sub).setExpirationTime(expires)
+    .sign(new TextEncoder().encode(auth));
+  const [admin,viewer,expired]=await Promise.all([sign("review-admin"),sign("axis-editor"),sign("review-admin","1 second ago")]);
+  async function start(extra={}) {
+    const app=await startRustBackend({...common,...extra});
+    apps.push(app);
+    return app;
+  }
+  const live=await start();
+  async function patch(body:unknown,token=admin,headers={},app=live) {
+    const result=await fetch(app.base+"/api/admin/reviews",{method:"PATCH",headers:{
+      "content-type":"application/json","origin":"https://tarkovstats.online",cookie:token?"session="+token:"",...headers},
+      body:typeof body==="string"?body:JSON.stringify(body),signal:AbortSignal.timeout(4000)});
+    for (const [header,value] of [["cache-control","no-store"],["x-robots-tag","noindex"],["referrer-policy","no-referrer"]]) {
+      assert.equal(result.headers.get(header),value);
+    }
+    return [result.status,await result.json()];
+  }
+  const seed={aid:42,mode:"regular",cycleId:"persistent",score:69,tier:"high",factors:[{type:"synthetic"}],
+    evaluatedAt:100,profileUpdatedAt:50,scoreVersion:4,sampleN:59,confidence:0.91,availability:"partial",profileParserVersion:2};
+  f.store.saveRisk(seed);
+  f.store.saveRisk({...seed,mode:"arena",score:99,tier:"severe",evaluatedAt:102});
+  f.store.saveRisk({...seed,mode:"seasonal",cycleId:"s1",evaluatedAt:101});
+  f.store.confirmManualBan({aid:42,reason:"fixture only",now:10});
+  const body={aid:"0x2a",status:"false_positive",note:" \u00a0 Игрок проверен \ufeff "};
+  assert.deepEqual(await patch(body,""),[401,{error:"Unauthorized"}]);
+  assert.deepEqual(await patch(body,expired),[401,{error:"Unauthorized"}]);
+  assert.deepEqual(await patch(body,viewer),[403,{error:"Forbidden"}]);
+  assert.deepEqual(await patch(body,admin,{"content-type":"text/plain"}),[415,{error:"Content-Type must be application/json"}]);
+  assert.deepEqual(await patch(body,admin,{origin:"https://outside.invalid","x-forwarded-host":"outside.invalid","x-forwarded-proto":"https"}),[403,{error:"Invalid origin"}]);
+  for(const payload of ["{",null,{...body,aid:-1},{...body,aid:Number.MAX_SAFE_INTEGER+1},{...body,status:"confirmed"},{...body,note:3}]) {
+    assert.deepEqual(await patch(payload),[400,{error:"Invalid review"}]);
+  }
+  assert.deepEqual(await patch({...body,note:"💙".repeat(1001)}),[400,{error:"text is too long"}]);
+  function external() {
+    return ["bans_db.banned_accounts","bans_db.ban_confirmations","progression_db.player_profiles",
+      "progression_db.excluded_players","players_db.excluded_players","reports_db.suspect_reports"].map(table=>
+      f.db.prepare("SELECT * FROM "+table+" ORDER BY rowid").all());
+  }
+  let before=external();
+  const [status,data]=await patch(body);
+  assert.equal(status,200,JSON.stringify(data));
+  assert.deepEqual(data,{ok:true,moderation:f.store.forAids([42])[0]});
+  assert.equal(data.moderation.risk.mode,"seasonal");
+  assert.equal(data.moderation.review.note,"Игрок проверен");
+  assert.equal(data.moderation.canRestoreManualBan,true);
+  assert.equal(data.moderation.sources.communityReports,1);
+  assert.deepEqual(external(),before);
+  f.db.exec("INSERT INTO progression_db.upstream_ban_confirmations VALUES(42,'seasonal','s1','source_fixture',15)");
+  before=external();
+  const [second,revised]=await patch({aid:42,status:"reviewed",note:" \t "});
+  assert.equal(second,200,JSON.stringify(revised));
+  assert.deepEqual(revised,{ok:true,moderation:f.store.forAids([42])[0]});
+  assert.equal(revised.moderation.canRestoreManualBan,false);
+  assert.equal(revised.moderation.review.note,null);
+  assert.deepEqual(external(),before);
+  assert.deepEqual(f.db.prepare("SELECT previous_status,next_status,detail FROM admin_audit_log WHERE action='review' ORDER BY id")
+    .all().map(row=>({...row})),[
+      {previous_status:"confirmed",next_status:"false_positive",detail:null},
+      {previous_status:"false_positive",next_status:"reviewed",detail:null},
+    ]);
+  f.db.exec("CREATE TRIGGER broken_review BEFORE INSERT ON admin_audit_log WHEN new.action='review' "+
+    "BEGIN SELECT RAISE(ABORT,'fixture interrupted audit'); END");
+  assert.deepEqual(await patch(body),[503,{error:"Review failed"}]);
+  assert.deepEqual(f.store.forAids([42])[0],revised.moderation);
+  f.db.exec("DROP TRIGGER broken_review");
+  const parallel=await Promise.all([patch(body),patch({...body,status:"reviewed",note:"second"})]);
+  assert.deepEqual(parallel.map(item=>item[0]),[200,200]);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE action='review'").get().n,4);
+  const empty=join(f.directory,"never-opened.db");
+  const missing={BANS_SQLITE_PATH:join(f.directory,"absent-ban"),PROGRESSION_SQLITE_PATH:join(f.directory,"absent-progression"),
+    REPORTS_SQLITE_PATH:join(f.directory,"absent-reports"),ADMIN_ANALYTICS_SQLITE_PATH:empty};
+  const cold=await start(missing);
+  assert.deepEqual(await patch({aid:42,status:"reviewed"},viewer,{},cold),[403,{error:"Forbidden"}]);
+  assert.equal(existsSync(empty),false);
+  const [native,newReview]=await patch({aid:42,status:"reviewed"},admin,{},cold);
+  assert.equal(native,200,JSON.stringify(newReview));
+  assert.equal(newReview.moderation.risk,null);
+  assert.deepEqual(newReview.moderation.sources,{automaticRisk:false,communityReports:0,confirmedBan:false});
+  assert.equal(Object.values(missing).slice(0,3).some(existsSync),false);
+});
