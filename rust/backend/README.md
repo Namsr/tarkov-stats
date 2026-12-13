@@ -558,3 +558,11 @@ the PvE estimate from the last trusted `mode_players` snapshot, its own
 PvE cohort, and the published PvE achievement sample. Dry-run is default;
 `--publish` updates only the version-fenced PvE risk row. Nothing is made
 public, scheduled, or migrated by this command.
+
+Set `RUST_PVE_PROFILE_API_ENABLED=true` to opt into the PvE branch of the
+same endpoint, independently of Arena and Regular. It uses the PvE-only
+snapshot/risk and preserves the cold profile's skill cutoff and mode not found
+summary. Stale results never invoke Next. Supported newly captured snapshots
+refresh risk in Rust; profiles that do not meet the capture contract are
+shown from the public upstream without publishing a new evaluation. Proxy,
+default flags and production are unchanged.

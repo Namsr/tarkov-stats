@@ -52,6 +52,7 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   process.env.STORED_PVP_PROFILE_BACKEND = "typescript";
 
   const progress = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  progress.exec("PRAGMA busy_timeout=1000");
   const recent = Date.now();
   progress.prepare(`UPDATE progression_snapshots SET captured_at=?1,stats_json=json_set(stats_json,'$.pvpStatsParserVersion',2)
     WHERE aid=2100 AND mode='regular'`).run(recent);
@@ -159,6 +160,7 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       await until(() => versioned(updated), "cold capture published natively");
       const admin = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
       try {
+        admin.exec("PRAGMA busy_timeout=1000");
         await until(() => admin.prepare("SELECT 1 FROM risk_evaluations WHERE aid=9900 AND profile_updated_at=?").get(updated),
           "native Regular risk published for saved capture");
       } finally { admin.close(); }

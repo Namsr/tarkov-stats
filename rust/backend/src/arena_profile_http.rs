@@ -36,6 +36,8 @@ type RiskFlights = HashMap<(i64, i64), watch::Receiver<Option<Arc<Value>>>>;
 struct Service {
     app: Arc<App>,
     arena_enabled: bool,
+    regular_enabled: bool,
+    pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
     db: PathBuf,
     source: Option<Source>,
@@ -91,6 +93,8 @@ impl Reply {
 pub(crate) fn router(
     app: Arc<App>,
     arena_enabled: bool,
+    regular_enabled: bool,
+    pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
 ) -> Router {
     Router::new()
@@ -104,6 +108,8 @@ pub(crate) fn router(
         .with_state(Arc::new(Service {
             app,
             arena_enabled,
+            regular_enabled,
+            pve_enabled,
             regular,
             db: configured_path(&["SQLITE_PATH"], "/data/players.db"),
             source: Source::connect(),
@@ -522,12 +528,26 @@ async fn respond(
         let wait = get("wait") == Some("1");
         match mode {
             "arena" if state.arena_enabled => profile(&state, aid, force, wait, &mut phases).await,
-            "regular" if state.regular.is_some() => {
+            "regular" if state.regular_enabled && state.regular.is_some() => {
                 state
                     .regular
                     .as_ref()
                     .unwrap()
                     .profile(aid, force, wait, &mut phases)
+                    .await
+            }
+            "pve" if state.pve_enabled && state.regular.is_some() => {
+                state
+                    .regular
+                    .as_ref()
+                    .unwrap()
+                    .pve_profile(
+                        aid,
+                        force,
+                        wait,
+                        get("allowStaleRisk") == Some("1"),
+                        &mut phases,
+                    )
                     .await
             }
             _ => Reply::error(

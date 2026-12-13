@@ -5,7 +5,7 @@ use crate::{
     http::App,
     now_ms,
     persistent_profile_view::{self, Portrait, ProfileSource},
-    player_risk, profile_enrichment,
+    player_risk, profile_enrichment, pve_risk_sql,
     reference::Reference,
     regular_risk_sql,
     snapshot_normalization::Mode,
@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, watch};
 const CYCLE: &str = "persistent";
 const REFRESH_MS: i64 = 5 * 60_000;
 const LIMIT: usize = 16;
-type Flights = HashMap<(i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
+type Flights = HashMap<(&'static str, i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
 pub(crate) struct Service {
     app: Arc<App>,
     worker: Worker,
@@ -35,6 +35,7 @@ pub(crate) struct Service {
     history: PathBuf,
     source: Option<Source>,
     fetch: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
     writes: Arc<Semaphore>,
     risk: Arc<Semaphore>,
     risk_read: Arc<Semaphore>,
@@ -65,6 +66,7 @@ impl Service {
             ),
             source: Source::connect(),
             fetch: Arc::new(Semaphore::new(4)),
+            reads: Arc::new(Semaphore::new(8)),
             writes: Arc::new(Semaphore::new(2)),
             risk: Arc::new(Semaphore::new(2)),
             risk_read: Arc::new(Semaphore::new(8)),
@@ -90,7 +92,7 @@ impl Service {
         .ok_or(())
     }
 
-    async fn load(&self, aid: i64, force: bool) -> Upstream {
+    async fn load(&self, mode: Mode, aid: i64, force: bool) -> Upstream {
         let Some(source) = &self.source else {
             return Upstream::Unavailable;
         };
@@ -99,7 +101,7 @@ impl Service {
         else {
             return Upstream::Unavailable;
         };
-        let url = source.url_mode(Mode::Regular, aid);
+        let url = source.url_mode(mode, aid);
         let upstream = if force {
             tracked_profile_sync::fetch(&source.client, &url).await
         } else {
@@ -139,8 +141,8 @@ impl Service {
         }
     }
 
-    async fn upstream(self: &Arc<Self>, aid: i64, force: bool) -> Arc<Upstream> {
-        let key = (aid, force);
+    async fn upstream(self: &Arc<Self>, mode: Mode, aid: i64, force: bool) -> Arc<Upstream> {
+        let key = (mode.as_str(), aid, force);
         let mut pending = {
             let mut flights = self.flights.lock().unwrap();
             if let Some(existing) = flights.get(&key) {
@@ -153,7 +155,7 @@ impl Service {
                 flights.insert(key, recv.clone());
                 let state = self.clone();
                 tokio::spawn(async move {
-                    let reply = state.load(aid, force).await;
+                    let reply = state.load(mode, aid, force).await;
                     let _ = send.send(Some(Arc::new(reply)));
                     state.flights.lock().unwrap().remove(&key);
                 });
@@ -192,7 +194,7 @@ impl Service {
         });
     }
 
-    async fn capture(self: &Arc<Self>, aid: i64, snapshot: &Fetched) {
+    async fn capture(self: &Arc<Self>, mode: Mode, aid: i64, snapshot: &Fetched) {
         if snapshot.version <= 0 {
             return;
         }
@@ -205,7 +207,7 @@ impl Service {
         let job = Job {
             progression: self.history.clone(),
             players: self.players.clone(),
-            mode: Mode::Regular,
+            mode,
             aid,
             expected: snapshot.version,
         };
@@ -214,26 +216,51 @@ impl Service {
                 .await
                 .unwrap_or(false);
         if persisted {
-            self.schedule_risk(aid);
+            self.schedule_mode_risk(mode, aid);
         }
     }
 
-    fn schedule_risk(self: &Arc<Self>, aid: i64) {
-        self.background(aid, "risk", 0, move |state| async move {
+    fn schedule_mode_risk(self: &Arc<Self>, mode: Mode, aid: i64) {
+        let kind = match mode {
+            Mode::Regular => "risk",
+            Mode::Pve => "pve-risk",
+        };
+        self.background(aid, kind, 0, move |state| async move {
             let Ok(Ok(_permit)) =
                 tokio::time::timeout(Duration::from_secs(2), state.risk.clone().acquire_owned())
                     .await
             else {
                 return;
             };
-            let _ = regular_risk_sql::refresh_with_worker(&state.worker, aid, now_ms(), true).await;
+            match mode {
+                Mode::Regular => {
+                    let _ =
+                        regular_risk_sql::refresh_with_worker(&state.worker, aid, now_ms(), true)
+                            .await;
+                }
+                Mode::Pve => {
+                    let players = state.players.clone();
+                    let admin = configured_path(
+                        &["ADMIN_ANALYTICS_SQLITE_PATH"],
+                        "/data/admin-analytics.db",
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        pve_risk_sql::evaluate(&players, &admin, aid, now_ms(), true)
+                    })
+                    .await;
+                }
+            }
         });
     }
 
-    fn schedule_refresh(self: &Arc<Self>, aid: i64) {
-        self.background(aid, "refresh", 0, move |state| async move {
-            if let Upstream::Loaded(loaded) = state.upstream(aid, true).await.as_ref() {
-                state.capture(aid, loaded).await;
+    fn schedule_refresh(self: &Arc<Self>, mode: Mode, aid: i64) {
+        let kind = match mode {
+            Mode::Regular => "refresh",
+            Mode::Pve => "pve-refresh",
+        };
+        self.background(aid, kind, 0, move |state| async move {
+            if let Upstream::Loaded(loaded) = state.upstream(mode, aid, true).await.as_ref() {
+                state.capture(mode, aid, loaded).await;
             }
         });
     }
@@ -268,12 +295,12 @@ impl Service {
             let stale_storage =
                 now_ms().saturating_sub(saved["capturedAt"].as_i64().unwrap_or(0)) >= REFRESH_MS;
             if force || stale_parser || stale_storage {
-                self.schedule_refresh(aid);
+                self.schedule_refresh(Mode::Regular, aid);
             }
             return self.saved_reply(aid, saved, force).await;
         }
         let source_started = Instant::now();
-        let upstream = self.upstream(aid, force).await;
+        let upstream = self.upstream(Mode::Regular, aid, force).await;
         phases.profile = Some(source_started.elapsed().as_millis() as u64);
         match upstream.as_ref() {
             Upstream::Loaded(current) => {
@@ -301,7 +328,7 @@ impl Service {
                 let publish = upstream.clone();
                 self.background(aid, "capture", current.version, move |state| async move {
                     if let Upstream::Loaded(loaded) = publish.as_ref() {
-                        state.capture(aid, loaded).await;
+                        state.capture(Mode::Regular, aid, loaded).await;
                     }
                 });
                 Reply::success(
@@ -387,7 +414,7 @@ impl Service {
             )
             .await;
         if body["viewModel"]["risk"].is_null() {
-            self.schedule_risk(aid);
+            self.schedule_mode_risk(Mode::Regular, aid);
         }
         let updated = tarkov_profile_parser::number(&stats["profileUpdatedAt"])
             .filter(|n| *n != 0.0)
@@ -400,6 +427,244 @@ impl Service {
             "viewModel":body["viewModel"]}),
             !force,
             "stored",
+        )
+    }
+}
+
+struct PvePortrait<'a> {
+    stats: &'a Value,
+    ids: Vec<String>,
+    captured_at: Value,
+    source: ProfileSource,
+    profile: Value,
+    capture: &'static str,
+}
+
+impl Service {
+    async fn stored_pve(&self, aid: i64) -> Result<Option<pve_risk_sql::StoredPve>, ()> {
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.reads.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return Err(());
+        };
+        let players = self.players.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pve_risk_sql::load(&players, aid).map_err(|_| ())
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    pub(crate) async fn pve_profile(
+        self: &Arc<Self>,
+        aid: i64,
+        force: bool,
+        wait: bool,
+        allow_stale: bool,
+        phases: &mut Phases,
+    ) -> Reply {
+        let unavailable = || Reply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            data: json!({"error":"Failed to load player profile"}),
+            public: false,
+            source: "upstream",
+        };
+        let started = Instant::now();
+        let stored = self.stored_pve(aid).await;
+        phases.store = Some(started.elapsed().as_millis() as u64);
+        let Ok(saved) = stored else {
+            return unavailable();
+        };
+        if let Some(saved) = saved.as_ref().filter(|_| !(force && wait)) {
+            if force
+                || saved.stats["pvpStatsParserVersion"].as_i64().unwrap_or(0)
+                    < tarkov_profile_parser::PARSER as i64
+            {
+                self.schedule_refresh(Mode::Pve, aid);
+            }
+            return self.saved_pve(aid, saved, force, allow_stale).await;
+        }
+        let started = Instant::now();
+        let upstream = self.upstream(Mode::Pve, aid, force).await;
+        phases.profile = Some(started.elapsed().as_millis() as u64);
+        match upstream.as_ref() {
+            Upstream::Loaded(loaded) => {
+                if let Some(saved) = saved
+                    .as_ref()
+                    .filter(|saved| saved.revision > loaded.version)
+                {
+                    return self.saved_pve(aid, saved, force, allow_stale).await;
+                }
+                let Ok(source) = ProfileSource::from_raw(&loaded.source) else {
+                    return unavailable();
+                };
+                let Ok(profile) = serde_json::from_str::<Value>(loaded.source.get()) else {
+                    return unavailable();
+                };
+                let mut stats = loaded.parsed["stats"].clone();
+                let timestamp = tarkov_profile_parser::number(&profile["updated"]).unwrap_or(0.0);
+                stats["profileUpdatedAt"] = json!(timestamp);
+                let capture = match loaded.parsed["pveDecision"]["state"].as_str() {
+                    Some("store") if loaded.version > 0 => "queued",
+                    Some("skipped_before_cutoff") => "skipped_before_cutoff",
+                    Some("skipped_missing_skill_date") => "skipped_missing_skill_date",
+                    _ => return unavailable(),
+                };
+                let captured_at = if capture == "queued" {
+                    json!(now_ms())
+                } else {
+                    Value::Null
+                };
+                if capture == "queued" {
+                    let upstream = upstream.clone();
+                    self.background(
+                        aid,
+                        "pve-capture",
+                        loaded.version,
+                        move |state| async move {
+                            if let Upstream::Loaded(loaded) = upstream.as_ref() {
+                                state.capture(Mode::Pve, aid, loaded).await;
+                            }
+                        },
+                    );
+                }
+                self.pve_reply(
+                    aid,
+                    force,
+                    allow_stale,
+                    PvePortrait {
+                        stats: &stats,
+                        ids: loaded.aids.clone(),
+                        source,
+                        profile,
+                        captured_at,
+                        capture,
+                    },
+                )
+                .await
+            }
+            _ if saved.is_some() => {
+                self.saved_pve(aid, saved.as_ref().unwrap(), force, allow_stale)
+                    .await
+            }
+            Upstream::Missing => {
+                let mut data = json!({"code":"mode_profile_unavailable","error":"Profile mode is not available in the public cache"});
+                let Ok(Ok(permit)) = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    self.reads.clone().acquire_owned(),
+                )
+                .await
+                else {
+                    return Reply {
+                        status: StatusCode::NOT_FOUND,
+                        data,
+                        public: false,
+                        source: "upstream",
+                    };
+                };
+                let players = self.players.clone();
+                if let Ok(Some(summary)) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    pve_risk_sql::other_mode_summary(&players, aid)
+                })
+                .await
+                {
+                    data["profileSummary"] = summary;
+                }
+                Reply {
+                    status: StatusCode::NOT_FOUND,
+                    data,
+                    public: false,
+                    source: "upstream",
+                }
+            }
+            Upstream::Unavailable => unavailable(),
+        }
+    }
+
+    async fn saved_pve(
+        self: &Arc<Self>,
+        aid: i64,
+        stored: &pve_risk_sql::StoredPve,
+        force: bool,
+        allow_stale: bool,
+    ) -> Reply {
+        self.pve_reply(
+            aid,
+            force,
+            allow_stale,
+            PvePortrait {
+                stats: &stored.stats,
+                ids: stored.ids.clone(),
+                source: ProfileSource::default(),
+                profile: Value::Null,
+                captured_at: Value::Null,
+                capture: "stored",
+            },
+        )
+        .await
+    }
+
+    async fn pve_reply(
+        self: &Arc<Self>,
+        aid: i64,
+        force: bool,
+        allow_stale: bool,
+        input: PvePortrait<'_>,
+    ) -> Reply {
+        let updated =
+            tarkov_profile_parser::number(&input.stats["profileUpdatedAt"]).filter(|n| *n != 0.0);
+        let version = updated.unwrap_or(0.0) as i64;
+        let (risk, fresh) = match tokio::time::timeout(
+            Duration::from_millis(250),
+            self.risk_read.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                player_risk::read_pve_profile(aid, version, allow_stale).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default(),
+            _ => (Value::Null, false),
+        };
+        if !fresh && input.capture == "stored" {
+            self.schedule_mode_risk(Mode::Pve, aid);
+        }
+        let mut reply = persistent_profile_view::project(&Portrait {
+            aid,
+            mode: "pve",
+            cycle_id: CYCLE,
+            profile: input.source,
+            stats: input.stats.clone(),
+            achievement_ids: input.ids.clone(),
+            captured_at: input.captured_at,
+            risk,
+        });
+        profile_enrichment::persistent(
+            &self.app.storage,
+            Some(&self.references),
+            "pve",
+            &mut reply["viewModel"],
+        )
+        .await;
+        Reply::success(
+            json!({"profile":input.profile,"stats":input.stats,"achievementIds":input.ids,
+            "profileUpdatedAt":updated,"identity":{"aid":aid,"mode":"pve","cycleId":CYCLE},
+            "risk":reply["viewModel"]["risk"],"comparisonStats":reply["comparisonStats"],
+            "capture":{"inserted":false,"status":input.capture},"freshness":reply["viewModel"]["freshness"],
+            "viewModel":reply["viewModel"]}),
+            !force,
+            if input.capture == "stored" {
+                "stored"
+            } else {
+                "upstream"
+            },
         )
     }
 }
