@@ -1,6 +1,10 @@
 //! Public support payment metadata and revision-addressed QR bytes. No writes.
 #[cfg(debug_assertions)]
 pub(crate) mod edit;
+#[cfg(debug_assertions)]
+mod normalize;
+#[cfg(debug_assertions)]
+pub(crate) mod normalize_fixture;
 use crate::{arena, config, http};
 use axum::{
     Json, Router,
