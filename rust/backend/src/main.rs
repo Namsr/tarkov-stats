@@ -43,6 +43,7 @@ mod persistent_profile_view;
 mod player_risk;
 mod profile_drain_rounds;
 mod profile_enrichment;
+mod profile_parser_candidates;
 mod progression;
 mod progression_aggregates;
 mod progression_pending;
@@ -126,6 +127,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
+        std::process::exit(profile_parser_candidates::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-profile-queues")) {
         std::process::exit(profile_drain_rounds::run());
     }
