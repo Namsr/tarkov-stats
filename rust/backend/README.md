@@ -812,3 +812,13 @@ routes or Node. A missing profile is distinguished from a stale/retryable
 source version (exit 75). Seasonal only admits the configured active capture
 cycle. This does not yet pace concurrent/rerun candidates or update a legacy
 refresh checkpoint; the nightly schedule is unchanged.
+
+`refresh-profile-parser-debt PLAYERS PROGRESSION CHECKPOINT LOCK` runs the
+native parser-refresh pass with the existing version-1 checkpoint, a shared
+exclusive lock, and default limits of 100 captures, three minutes and one
+request start per second. It fetches the PvE version feed only when legacy
+stored rows do not have a known version; live candidates then use the native
+writers and checkpoint after each result. A previous incomplete pass can
+resume; malformed state is not overwritten. Use the existing checkpoint and
+lock paths with the existing outer operator locks. This command does not
+replace the nightly launcher, remove a stale foreign lock or change a timer.

@@ -1,6 +1,8 @@
 //! Workflow for stored profiles that still need a newer parser.
 mod capture;
+mod refresh;
 pub(crate) use capture::run as run_capture;
+pub(crate) use refresh::run as run_refresh;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
