@@ -198,11 +198,16 @@ fn main() {
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("publish-pve-achievement-baseline"))
     {
-        std::process::exit(pve_achievement_baseline::run());
+        std::process::exit(pve_achievement_baseline::run(false));
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-regular-risk-owners"))
     {
         std::process::exit(regular_risk_owner_publish::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-regular-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(true));
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
         std::process::exit(leaderboard::full_writer::run(true));
