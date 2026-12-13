@@ -340,6 +340,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/home/showcase/"
             | "/api/axis-league/"
             | "/api/axis-league/history/"
+            | "/api/axis-league/player/"
             | "/api/home/coverage/"
             | "/api/language/"
             | "/api/average/"

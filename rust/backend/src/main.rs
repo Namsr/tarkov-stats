@@ -8,6 +8,7 @@ mod axis_archive_sync;
 mod axis_archive_wire;
 mod axis_history;
 mod axis_match_photo;
+mod axis_player_route;
 mod axis_player_summary;
 mod axis_stats;
 mod axis_worker;
@@ -373,6 +374,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(admin_data_audit::router());
     let app = app.merge(admin_traffic::router());
     let app = app.merge(axis_history::router());
+    let app = app.merge(axis_player_route::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;

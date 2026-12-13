@@ -27,7 +27,7 @@ fn query_ids<T: rusqlite::ToSql, U>(
     Ok(found)
 }
 
-pub(super) fn decorate(db: &Connection, mut matches: Vec<Value>) -> rusqlite::Result<Vec<Value>> {
+pub(crate) fn decorate(db: &Connection, mut matches: Vec<Value>) -> rusqlite::Result<Vec<Value>> {
     if matches.is_empty() {
         return Ok(matches);
     }

@@ -21,6 +21,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod decorate;
+pub(crate) use decorate::decorate as decorate_matches;
 const PAGE_SIZE: i64 = 25;
 const MAX_MATCH_BYTES: i64 = 1_048_576;
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -34,7 +35,7 @@ enum Selection {
         map: Option<String>,
     },
 }
-fn positive(raw: &str, max_len: usize, limit: i64) -> Option<i64> {
+pub(crate) fn positive(raw: &str, max_len: usize, limit: i64) -> Option<i64> {
     if raw.is_empty()
         || raw.len() > max_len
         || raw.starts_with('0')
@@ -128,7 +129,7 @@ struct History {
     cache: SummaryCache,
     pending: Arc<Semaphore>,
 }
-fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(crate) fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
