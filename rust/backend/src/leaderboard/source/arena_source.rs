@@ -1,82 +1,20 @@
 use super::{Source, count, number, read_nickname};
 use crate::{arena, progression_timeline::stats_json};
-use flate2::bufread::GzDecoder;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::io::Read;
 
-const MAX_GROUP: usize = 1024 * 1024;
-const MAX_ROWS: usize = 64;
-const REF: &str = "__tarkovstats_arena_history";
-const MAX_RAW: usize = 12 * MAX_GROUP;
-
-fn hex(s: &str, len: usize) -> bool {
-    s.len() == len
-        && s.bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
+const MAX_RAW: usize = crate::arena_history_payload::MAX_RAW;
 fn decode_reference(db: &Connection, raw: String) -> Option<String> {
-    let v: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let Some(parts) = v[REF].as_array() else {
-        return Some(raw);
-    };
-    if v.as_object()?.len() != 1 || parts.len() != 4 || parts[0].as_f64() != Some(1.) {
-        return None;
+    use crate::arena_history_payload::{self as payload, Schema};
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    match payload::reference(&value).ok()? {
+        Some(reference) => payload::chunk(db, Schema::Players, &reference.digest)
+            .ok()?
+            .values
+            .into_iter()
+            .nth(reference.index),
+        None => Some(raw),
     }
-    let sha = parts[1].as_str().filter(|s| hex(s, 64))?;
-    let index = parts[2]
-        .as_f64()
-        .filter(|i| (0. ..MAX_ROWS as f64).contains(i) && i.fract() == 0.)?
-        as usize;
-    let checksum = parts[3].as_str().filter(|s| hex(s, 16))?;
-    let expected = format!("{:x}", Sha256::digest(format!("{sha}:{index}")));
-    if &expected[..16] != checksum {
-        return None;
-    }
-    let (rows, expected_bytes, payload): (i64, i64, Vec<u8>) = db
-        .query_row(
-            "SELECT row_count,plain_bytes,payload FROM players_db.arena_history_payload_chunks
-         WHERE sha256=?1 AND row_count BETWEEN 1 AND ?2 AND plain_bytes BETWEEN 2 AND ?3
-           AND length(payload)<=?4",
-            params![
-                sha,
-                MAX_ROWS as i64,
-                MAX_GROUP as i64,
-                (MAX_GROUP + 1024) as i64
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok()?;
-    let mut remaining = payload.as_slice();
-    let mut decoded = Vec::new();
-    loop {
-        let mut reader = GzDecoder::new(remaining);
-        reader
-            .by_ref()
-            .take((MAX_GROUP + 1 - decoded.len()) as u64)
-            .read_to_end(&mut decoded)
-            .ok()?;
-        if decoded.len() > MAX_GROUP {
-            return None;
-        }
-        remaining = reader.into_inner();
-        if remaining.is_empty() || remaining[0] == 0 {
-            break;
-        }
-    }
-    if decoded.len() as i64 != expected_bytes || format!("{:x}", Sha256::digest(&decoded)) != sha {
-        return None;
-    }
-    let strings: Vec<String> = serde_json::from_slice(&decoded).ok()?;
-    if strings.len() as i64 != rows || index >= strings.len() {
-        return None;
-    }
-    strings.into_iter().nth(index)
 }
 fn best_arp(db: &Connection, raw: String) -> Option<f64> {
     let raw = decode_reference(db, raw)?;
