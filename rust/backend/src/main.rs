@@ -59,6 +59,7 @@ mod seasonal_manual_capture;
 mod seasonal_operator;
 mod seasonal_population;
 mod seasonal_portrait;
+mod seasonal_profile_http;
 mod seasonal_queue;
 mod seasonal_reader;
 mod seasonal_refresh_http;
@@ -485,15 +486,20 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
-    let app = if arena_profile || regular_profile || pve_profile {
-        let regular = (regular_profile || pve_profile)
-            .then(|| regular_profile_http::Service::new(state.clone(), worker.clone(), reference));
+    let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile || pve_profile || seasonal_profile {
+        let regular = (regular_profile || pve_profile).then(|| {
+            regular_profile_http::Service::new(state.clone(), worker.clone(), reference.clone())
+        });
+        let seasonal =
+            seasonal_profile.then(|| seasonal_profile_http::Service::new(state.clone(), reference));
         app.merge(arena_profile_http::router(
             state.clone(),
             arena_profile,
             regular_profile,
             pve_profile,
             regular,
+            seasonal,
         ))
     } else {
         app

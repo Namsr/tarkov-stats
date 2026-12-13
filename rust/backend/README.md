@@ -580,3 +580,10 @@ cycle's neighbors and prepared achievement owner samples. It is dry-run by
 default. Persistence requires the configured active cycle, an unchanged
 source profile, and a version-fenced existing risk table. Archives, reviews,
 bans, proxy configuration and scheduling are untouched.
+
+Set `RUST_SEASONAL_PROFILE_API_ENABLED=true` to opt into active-cycle Seasonal
+profiles on the same endpoint. It reads a saved compatible portrait, validates
+and captures public upstream changes when requested, keeps the saved result
+on transient source failure, and schedules native Seasonal risk and scanner
+bookkeeping. Requires a configured and already initialized cycle. Does not
+publish archived cycles or turn on any proxy/deployment setting.
