@@ -43,6 +43,16 @@ struct Api {
     width: Property,
     height: Property,
     pages: Property,
+    #[cfg(feature = "axis-ocr-onnx")]
+    has_alpha: Property,
+    #[cfg(feature = "axis-ocr-onnx")]
+    bands: Property,
+    #[cfg(feature = "axis-ocr-onnx")]
+    pixel_format: Property,
+    #[cfg(feature = "axis-ocr-onnx")]
+    add_alpha: Autoro,
+    #[cfg(feature = "axis-ocr-onnx")]
+    pixel_memory: unsafe extern "C" fn(Pointer, *mut usize) -> Pointer,
     interpretation: Property,
     has_property: unsafe extern "C" fn(Pointer, *const c_char) -> usize,
     unref: Release,
@@ -143,6 +153,16 @@ impl Api {
             width: sym(&library, b"vips_image_get_width\0")?,
             height: sym(&library, b"vips_image_get_height\0")?,
             pages: sym(&library, b"vips_image_get_n_pages\0")?,
+            #[cfg(feature = "axis-ocr-onnx")]
+            has_alpha: sym(&library, b"vips_image_hasalpha\0")?,
+            #[cfg(feature = "axis-ocr-onnx")]
+            bands: sym(&library, b"vips_image_get_bands\0")?,
+            #[cfg(feature = "axis-ocr-onnx")]
+            pixel_format: sym(&library, b"vips_image_get_format\0")?,
+            #[cfg(feature = "axis-ocr-onnx")]
+            add_alpha: sym(&library, b"vips_addalpha\0")?,
+            #[cfg(feature = "axis-ocr-onnx")]
+            pixel_memory: sym(&library, b"vips_image_write_to_memory\0")?,
             interpretation: sym(&library, b"vips_image_get_interpretation\0")?,
             has_property: sym(&library, b"vips_image_get_typeof\0")?,
             unref: sym(&library, b"g_object_unref\0")?,
@@ -350,12 +370,78 @@ pub(crate) fn run(args: &[String]) -> std::result::Result<Value, Box<dyn std::er
             "usage: normalize-axis-photo <absolute verified libvips path> < base64-input".into(),
         );
     };
-    let mut buffer = String::new();
-    std::io::stdin()
-        .take((MAX_BASE64 + 1) as u64)
-        .read_to_string(&mut buffer)?;
+    let buffer = read_photo_input()?;
     let result = normalize(Path::new(path), &buffer)?;
     Ok(
         json!({"width":result.width,"height":result.height,"revision":result.revision,"data":STANDARD.encode(result.bytes)}),
     )
+}
+
+#[cfg(feature = "axis-ocr-onnx")]
+pub(crate) fn rgba(path: &Path, photo: &Photo) -> Result<Vec<u8>> {
+    Api::open(path)?.pixels(photo)
+}
+
+#[cfg(feature = "axis-ocr-onnx")]
+impl Api {
+    fn pixels(&self, photo: &Photo) -> Result<Vec<u8>> {
+        let end = ptr::null::<c_char>();
+        let image = self.image(unsafe {
+            (self.load)(
+                photo.bytes.as_ptr().cast(),
+                photo.bytes.len(),
+                c"".as_ptr(),
+                c"fail-on".as_ptr(),
+                FAIL_ON_ERROR,
+                end,
+            )
+        })?;
+        let (width, height) = self.require_image_size(&image)?;
+        if width != photo.width
+            || height != photo.height
+            || unsafe { (self.pages)(image.ptr()) } != 1
+        {
+            return Err(PhotoError::Invalid);
+        }
+        let mut colored = ptr::null_mut();
+        if unsafe { (self.colour)(image.ptr(), &mut colored, SRGB, end) } != 0 {
+            return Err(self.invalid());
+        }
+        let colored = self.image(colored)?;
+        let alpha = if unsafe { (self.has_alpha)(colored.ptr()) } == 0 {
+            let mut out = ptr::null_mut();
+            if unsafe { (self.add_alpha)(colored.ptr(), &mut out, end) } != 0 {
+                return Err(self.invalid());
+            }
+            Some(self.image(out)?)
+        } else {
+            None
+        };
+        let rgba = alpha.as_ref().unwrap_or(&colored);
+        // No arbitrary Vips format reaches the Vec; only the four UCHAR planes of our normalized PNG.
+        if unsafe { (self.bands)(rgba.ptr()) } != 4
+            || unsafe { (self.pixel_format)(rgba.ptr()) } != 0
+        {
+            return Err(PhotoError::Invalid);
+        }
+        let mut length = 0_usize;
+        let output = unsafe { (self.pixel_memory)(rgba.ptr(), &mut length) };
+        let bytes = Bytes {
+            ptr: NonNull::new(output).ok_or_else(|| self.invalid())?,
+            api: self,
+        };
+        if length != width * height * 4 {
+            return Err(PhotoError::Invalid);
+        }
+        // vips owns the allocated memory until Bytes drops, so copy before release.
+        Ok(unsafe { slice::from_raw_parts(bytes.ptr.as_ptr().cast::<u8>(), length) }.to_vec())
+    }
+}
+
+pub(crate) fn read_photo_input() -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let mut buffer = String::new();
+    std::io::stdin()
+        .take((MAX_BASE64 + 1) as u64)
+        .read_to_string(&mut buffer)?;
+    Ok(buffer)
 }

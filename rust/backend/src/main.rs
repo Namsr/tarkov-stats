@@ -18,6 +18,8 @@ mod axis_ocr_onnx;
 #[cfg(feature = "axis-ocr-vips")]
 mod axis_ocr_photo;
 mod axis_ocr_tensor;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+mod axis_ocr_upload;
 mod axis_player_route;
 mod axis_player_summary;
 mod axis_review_names;
@@ -80,6 +82,22 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-upload")) {
+        #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+        let result = axis_ocr_upload::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips")))]
+        let result = Err::<serde_json::Value, _>(
+            "this build lacks the combined axis-ocr-onnx and axis-ocr-vips features",
+        );
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native upload failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("normalize-axis-photo")) {
         #[cfg(feature = "axis-ocr-vips")]
         let result = axis_ocr_photo::run(&env::args().skip(2).collect::<Vec<_>>());

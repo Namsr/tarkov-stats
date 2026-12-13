@@ -34,3 +34,13 @@ equality alone does not establish parity across independently packaged
 codec builds. Tests require `RUST_AXIS_TEST_VIPS_LIBRARY` and compare
 PNG bytes before switching any mixed-ingest workflow. The feature makes
 no library downloads and leaves the default backend untouched.
+
+
+With both features, `tarkov-backend recognize-axis-upload <absolute-libvips>
+<absolute-ONNX-library> <trusted-assets-dir>` accepts the same encoded photo on
+stdin and returns the normalized photo and complete recognition result.
+It does not save the photo or change match statistics. This path was replayed
+with PNG, JPEG and WebP; photo revisions, decoded pixels and recognized text
+and counts matched, while CPU-vs-WASM confidence differences of up to
+0.000207 were seen on one counter. Real screenshot replay remains required
+before wiring writes or routing this as a replacement.
