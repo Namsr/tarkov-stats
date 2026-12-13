@@ -108,6 +108,27 @@ impl Source {
         }
         format!("https://players.tarkov.dev/arena/{aid}.json")
     }
+    pub(crate) fn seasonal_profile_url(&self, mut url: url::Url) -> String {
+        let pairs = url
+            .query_pairs()
+            .into_owned()
+            .filter(|(key, _)| key != "v")
+            .collect::<Vec<_>>();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+        url.set_fragment(None);
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &self.test_origin {
+            let test = url::Url::parse(origin).expect("validated fixture origin");
+            url.set_scheme("http").expect("fixture HTTP scheme");
+            url.set_host(test.host_str())
+                .expect("fixture loopback host");
+            url.set_port(test.port()).expect("fixture loopback port");
+        }
+        url.to_string()
+    }
     pub(crate) fn levels_url(&self) -> String {
         #[cfg(debug_assertions)]
         if let Some(origin) = &self.test_origin {

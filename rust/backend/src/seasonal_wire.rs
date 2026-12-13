@@ -21,7 +21,7 @@ static LEVELS: LazyLock<Vec<Level>> = LazyLock::new(|| {
         .expect("validated embedded Seasonal XP reference")
 });
 type Validation<T> = Result<T, (&'static str, String)>;
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Contract {
     GameMode,
@@ -40,6 +40,21 @@ pub(crate) struct Options {
     lifetime_pvp_hours: Option<Option<f64>>,
 }
 impl Options {
+    pub(crate) fn collector(
+        cycle_id: String,
+        season_starts_at: i64,
+        season_ends_at: Option<i64>,
+        contract: Contract,
+    ) -> Self {
+        Self {
+            enabled: true,
+            confirmed_contract: Some(contract),
+            cycle_id,
+            season_starts_at,
+            season_ends_at,
+            lifetime_pvp_hours: None,
+        }
+    }
     pub(crate) fn bounds(&self) -> (i64, Option<i64>) {
         (self.season_starts_at, self.season_ends_at)
     }

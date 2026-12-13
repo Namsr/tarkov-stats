@@ -26,6 +26,7 @@ mod pve_seed;
 pub mod reference;
 mod seasonal_capture;
 mod seasonal_lifecycle;
+mod seasonal_operator;
 mod seasonal_population;
 mod seasonal_wire;
 mod showcase;
@@ -326,7 +327,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = http::secure(
         app.merge(tracked_pve_http::router())
-            .merge(operator_profile_sync::router()),
+            .merge(operator_profile_sync::router())
+            .merge(seasonal_operator::router()),
     );
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;

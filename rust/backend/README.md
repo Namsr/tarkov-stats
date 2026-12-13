@@ -352,3 +352,10 @@ longitudinal panel tables, with trusted public playtime and current
 eligibility. It reads the public players DB without modifying it and does
 not claim scanner tasks or make network requests. The current Seasonal
 SQLite schema and its cycle must already exist.
+
+The standalone Axum **POST /api/operator/seasonal/profile-sync** route
+runs a confirmed, active Seasonal feed capture. It checks the existing
+operator bearer, resolves the configured public source without forwarding
+that token, and writes SQLite capture and lifecycle results together.
+Average publication is marked after commit, only for a new snapshot.
+The Caddy default and any live route selection remain unchanged.

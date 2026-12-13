@@ -287,13 +287,27 @@ fn execute(path: &Path) -> Result<Value> {
         captured_at,
     } = serde_json::from_slice(&data)?;
     let at = captured_at.unwrap_or_else(now_ms);
+    store(path, &profile, &options, aid, expected_updated_at, at, None)
+}
+pub(crate) struct Lifecycle {
+    pub(crate) hours: Option<f64>,
+}
+pub(crate) fn store(
+    path: &Path,
+    profile: &Value,
+    options: &Options,
+    aid: i64,
+    expected_updated_at: i64,
+    at: i64,
+    lifecycle: Option<Lifecycle>,
+) -> Result<Value> {
     if [aid, expected_updated_at, at]
         .iter()
         .any(|v| !(1..=MAX_SAFE).contains(v))
     {
         return Err("invalid Seasonal capture identifiers".into());
     }
-    let profile = match seasonal_wire::parse(&profile, &options) {
+    let profile = match seasonal_wire::parse(profile, options) {
         Ok(result) => result["profile"].clone(),
         Err((code, message)) => return Ok(json!({"ok":false,"code":code,"message":message})),
     };
@@ -329,8 +343,23 @@ fn execute(path: &Path) -> Result<Value> {
         }
         _ => {}
     }
-    let lifetime = upsert_profile(&tx, &profile, at)?;
+    let mut lifetime = upsert_profile(&tx, &profile, at)?;
     let (status, inserted) = snapshot(&tx, &profile, at)?;
+    if let Some(lifecycle) = lifecycle {
+        let cycle = profile["cycleId"]
+            .as_str()
+            .ok_or("missing Seasonal cycle")?;
+        let name = profile["nickname"]
+            .as_str()
+            .ok_or("missing Seasonal nickname")?;
+        crate::seasonal_lifecycle::record(&tx, cycle, aid, name, lifecycle.hours, inserted, at)?;
+        lifetime = tx.query_row(
+            "SELECT lifetime_pvp_hours FROM player_profiles
+            WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2",
+            params![cycle, aid],
+            |r| r.get(0),
+        )?;
+    }
     tx.commit()?;
     Ok(
         json!({"ok":true,"state":if inserted{"updated"}else{status},"profileUpdatedAt":version,
