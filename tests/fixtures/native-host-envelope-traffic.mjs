@@ -76,7 +76,8 @@ export async function rehearseEnvelopeBurst({ request, launchWriter, measureWal,
 
   assert.ok(window.length >= routes.length, "UNPROVEN: not enough traffic during writer");
   assert.ok(end !== undefined || performance.now() < trafficStop, "writer did not finish in the overlap window");
-  const final = await completed;
+  const final = await Promise.race([completed, delay(Math.max(0, trafficStop - performance.now()), null, { ref: false })]);
+  assert.ok(final, "writer missed the reviewed pressure window");
   if (final.error) throw final.error;
   assert.ok(final.end <= trafficStop, "writer missed the reviewed pressure window");
   const writerDelta = countBracketedReads(window, growth, { start, end: final.end });

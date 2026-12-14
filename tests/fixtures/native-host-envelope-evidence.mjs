@@ -82,7 +82,7 @@ export function sampleEnvelopeAncestors(readText = read, inode = identity) {
   return {
     main: sample(parent, { cpu: 1 }, readText, inode),
     http: sample(http, { cpu: null, memory: 896 * MiB, swap: 256 * MiB }, readText, inode),
-    writer: sample(background, { cpu: null, memory: 512 * MiB, swap: 256 * MiB, ioWeight: 10 }, readText, inode),
+    writer: sample(background, { cpu: 0.5, memory: 512 * MiB, swap: 256 * MiB, ioWeight: 10 }, readText, inode),
   };
 }
 

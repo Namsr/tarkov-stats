@@ -1,7 +1,8 @@
 // Only the dedicated, disposable hosted runner may execute this fixture.
 // The hardcoded resources are the launcher contract: never run on a VPS.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, copyFileSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -9,7 +10,14 @@ import { DatabaseSync } from "node:sqlite";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./rust-arena-seasonal-data.mjs";
 import { syntheticCohortRows } from "./rust-cohort-data.mjs";
 import { createSeasonalPopulationFixture, seasonalPopulationRows, SEASONAL_TEST_CYCLE } from "./rust-seasonal-population-data.mjs";
-import { assertRankThroughHostedCaddy } from "./native-rank-caddy-proof.mjs";
+import { assertRankThroughHostedCaddy, withRankThroughHostedCaddy } from "./native-rank-caddy-proof.mjs";
+import { assertRankReadback } from "./rust-rank-readback.mjs";
+import { sampleEnvelopeAncestors, sampleEnvelopeRole } from "./native-host-envelope-evidence.mjs";
+import { rehearseEnvelopeBurst } from "./native-host-envelope-traffic.mjs";
+
+const envelope = process.argv[2] === "--host-envelope";
+assert.deepEqual(process.argv.slice(2), envelope ? ["--host-envelope"] : []);
+const exec = promisify(execFile);
 
 const rev = process.env.GITHUB_SHA ?? "";
 assert.equal(process.platform, "linux");
@@ -64,11 +72,17 @@ function removeOwned(path, identity, remove = unlinkSync) { assertOwned(path, id
 
 const slice = "tarkovstats-background.slice";
 const parentSlice = "tarkovstats.slice";
+const httpSlice = "tarkovstats-http.slice";
 const unitPath = "/run/systemd/system/" + slice;
+const envelopeUnits = [
+  [parentSlice, "CPUQuota=100%\n"],
+  [httpSlice, "MemoryMax=896M\nMemorySwapMax=256M\n"],
+];
 const readyDir = "/run/tarkovstats-native-writes";
 const ready = readyDir + "/ready";
 const lockPaths = ["/run/tarkovstats-data-sync.lock", "/run/tarkovstats-leaderboard.lock", "/run/tarkovstats-background-job.lock"];
-for (const path of [unitPath, readyDir, ...lockPaths]) assert.ok(absent(path), "cannot reuse installed resources");
+for (const path of [unitPath, readyDir, ...lockPaths,
+  ...(envelope ? envelopeUnits.map(([name]) => "/run/systemd/system/" + name) : [])]) assert.ok(absent(path), "cannot reuse installed resources");
 function vacantSlice(unit) {
   // systemd synthesizes implicit .slice units for a valid name, even without
   // a unit file. Permit only that inactive, entirely unconfigured shape.
@@ -96,6 +110,7 @@ function vacantSlice(unit) {
 }
 vacantSlice(parentSlice);
 vacantSlice(slice);
+if (envelope) vacantSlice(httpSlice);
 assert.equal(docker("info", "--format", "{{.OSType}} {{.CgroupDriver}} {{.CgroupVersion}}"), "linux systemd 2");
 const nativeContainers = () => docker("container", "ls", "--all", "--filter", "label=org.tarkovstats.native-job-owner", "--format", "{{.ID}}");
 assert.equal(nativeContainers(), "");
@@ -132,11 +147,12 @@ try {
   assert.ok(source.startsWith(scratch + "/rank-host-oci-"), "fixture must be inside private runner scratch");
   assert.equal(realpathSync(source), source);
   const now = Date.now();
-  fixture.seed(seasonalPopulationRows(61, now), now);
-  const active = [...syntheticCohortRows(61)].map(row => ({ ...row, last_played_at: now - 60_000 }));
+  const count = envelope ? 1200 : 61;
+  fixture.seed(seasonalPopulationRows(count, now), now);
+  const active = [...syntheticCohortRows(count)].map(row => ({ ...row, last_played_at: now - 60_000 }));
   for (const mode of ["regular", "pve"]) fixture.seedPlayers(active, now, mode);
   fixture.playersDb.exec("UPDATE players SET pmc_deaths=20; UPDATE mode_players SET pmc_deaths=20 WHERE mode='pve'");
-  for (const mode of ARENA_TEST_MODES) fixture.seedArena(syntheticArenaRows(61, { arenaMode: mode }));
+  for (const mode of ARENA_TEST_MODES) fixture.seedArena(syntheticArenaRows(count, { arenaMode: mode }));
   for (const name of ["bans", "community-reports", "admin-analytics", "leaderboards", "system-metrics", "average-publications"]) {
     const db = new DatabaseSync(join(source, name + ".db"));
     try { db.exec("CREATE TABLE rank_host_fixture(value TEXT); INSERT INTO rank_host_fixture VALUES ('synthetic');"); }
@@ -167,14 +183,25 @@ try {
   check("cp", ["-a", "--", join(source, "restored") + "/.", mount]);
   check("chown", ["1001:1001", "--", mount]);
 
-  const sliceId = ownedFile(unitPath, "[Unit]\nDescription=Disposable TarkovStats rank fixture slice\n[Slice]\nMemoryMax=512M\nMemorySwapMax=256M\n", 0o644);
   cleanups.push(() => check("systemctl", ["daemon-reload"]));
+  if (envelope) for (const [name, settings] of envelopeUnits) {
+    const path = "/run/systemd/system/" + name;
+    const id = ownedFile(path, "[Unit]\nDescription=Disposable rank envelope slice\n[Slice]\n" + settings, 0o644);
+    cleanups.push(() => removeOwned(path, id));
+  }
+  const bgSettings = envelope ? "CPUQuota=50%\nIOWeight=10\n" : "";
+  const sliceId = ownedFile(unitPath, "[Unit]\nDescription=Disposable TarkovStats rank fixture slice\n[Slice]\nMemoryMax=512M\nMemorySwapMax=256M\n" + bgSettings, 0o644);
   cleanups.push(() => removeOwned(unitPath, sliceId));
   check("systemctl", ["daemon-reload"]);
   check("systemctl", ["start", slice]);
   // The parent was also proven vacant before starting this disposable unit.
   cleanups.push(() => check("systemctl", ["stop", parentSlice]));
   cleanups.push(() => check("systemctl", ["stop", slice]));
+  if (envelope) {
+    cleanups.push(() => check("systemctl", ["stop", httpSlice]));
+    check("systemctl", ["start", httpSlice]);
+    sampleEnvelopeAncestors();
+  }
   const cgroup = check("systemctl", ["show", "--property=ControlGroup", "--value", slice]);
   assert.equal(cgroup, "/tarkovstats.slice/tarkovstats-background.slice");
   assert.equal(readFileSync("/sys/fs/cgroup" + cgroup + "/memory.max", "utf8").trim(), "536870912");
@@ -192,7 +219,7 @@ try {
   const settings = {
     ...env, TMPDIR: scratch, TARKOVSTATS_NATIVE_JOB_ROLE: "rank-all", TARKOVSTATS_NATIVE_IMAGE_ID: image,
     TARKOVSTATS_NATIVE_REVISION: rev, TARKOVSTATS_NATIVE_VOLUME: volume,
-    TARKOVSTATS_NATIVE_VOLUME_STAMP_SHA256: digest, TARKOVSTATS_NATIVE_JOB_TIMEOUT_SECONDS: "25",
+    TARKOVSTATS_NATIVE_VOLUME_STAMP_SHA256: digest, TARKOVSTATS_NATIVE_JOB_TIMEOUT_SECONDS: envelope ? "35" : "25",
     SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: SEASONAL_TEST_CYCLE, SEASONAL_STARTS_AT: "2020-01-01",
     SEASONAL_UPSTREAM_CONTRACT: "direct_profile", TARKOVSTATS_NATIVE_RANK_ACTIVITY_CUTOFF_MS: "0",
     TARKOVSTATS_NATIVE_ARENA_RANK_CUTOFF_MS: "0", TARKOVSTATS_NATIVE_REGULAR_RANK_MIN_SAMPLE: "6",
@@ -201,33 +228,50 @@ try {
     TARKOVSTATS_NATIVE_ARENA_ARP_CONFIRMED: "true", TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY: "enabled",
     TARKOVSTATS_NATIVE_SEASONAL_RANK_MIN_SAMPLE: "6",
   };
-  function launch(phase, extra = {}) {
+  function launch(phase, extra = {}, inBackground = false) {
     const unit = "native-rank-proof-" + nonce + "-" + phase + ".service";
     launched.push(unit);
-    return run("systemd-run", ["--unit", unit, "--quiet", "--wait", "--pipe", "--collect",
+    const args = ["--unit", unit, "--quiet", "--wait", "--pipe", "--collect",
       "--property=TimeoutStartSec=10s", "--property=RuntimeMaxSec=70s", "--property=TimeoutStopSec=45s",
       ...Object.entries({ ...settings, ...extra }).map(([key, value]) => "--setenv=" + key + "=" + value),
-      "/bin/sh", resolve("ops/run-native-pinned-role.sh")], 135_000);
+      "/bin/sh", resolve(extra.TARKOVSTATS_NATIVE_JOB_ROLE === "averages-progression"
+        ? "ops/run-native-publications-role.sh" : "ops/run-native-pinned-role.sh")];
+    return inBackground
+      ? exec("systemd-run", args, { env, encoding: "utf8", timeout: 125_000, maxBuffer: 512 * 1024 })
+      : run("systemd-run", args, 135_000);
   }
-  function current() {
+  function snapshotDatabase(name, inspect) {
     // Copy the physical database and optional WAL only while the writer and
     // the HTTP test peers are stopped. Host root never opens the site volume
     // with SQLite (which can create root-owned sidecars even for RO handles).
-    const snapshot = mkdtempSync(join(scratch, "rank-receipt-"));
+    assert.ok(["leaderboards", "average-publications", "progression"].includes(name));
+    const file = name + ".db";
+    const snapshot = mkdtempSync(join(scratch, "publication-receipt-"));
     try {
       for (const suffix of ["", "-wal"]) {
-        const from = join(mount, "leaderboards.db" + suffix);
+        const from = join(mount, file + suffix);
         if (suffix && absent(from)) continue;
-        assert.ok(lstatSync(from).isFile());
-        copyFileSync(from, join(snapshot, "leaderboards.db" + suffix), constants.COPYFILE_EXCL);
+        const stat = lstatSync(from);
+        assert.ok(stat.isFile() && stat.uid === 1001 && stat.nlink === 1);
+        copyFileSync(from, join(snapshot, file + suffix), constants.COPYFILE_EXCL);
       }
-      const db = new DatabaseSync(join(snapshot, "leaderboards.db"), { readOnly: true });
-      try {
-        return db.prepare("SELECT c.scope,c.generation,g.generated_at,g.ranked_count AS ranked FROM leaderboard_current c "
-          + "JOIN leaderboard_generations g USING(scope,generation) ORDER BY c.scope").all();
-      } finally { db.close(); }
+      const db = new DatabaseSync(join(snapshot, file), { readOnly: true });
+      try { return inspect(db); } finally { db.close(); }
     } finally { rmSync(snapshot, { recursive: true }); }
   }
+  const current = () => snapshotDatabase("leaderboards", db =>
+    db.prepare("SELECT c.scope,c.generation,g.generated_at,g.ranked_count AS ranked FROM leaderboard_current c "
+      + "JOIN leaderboard_generations g USING(scope,generation) ORDER BY c.scope").all());
+  const currentPublications = () => ({
+    average: snapshotDatabase("average-publications", db => db.prepare(
+      "SELECT c.scope,c.generation,c.generated_at,p.payload_json FROM average_publication_current c "
+      + "LEFT JOIN average_publication_payloads p ON c.scope=p.scope AND c.generation=p.generation "
+      + "AND p.variant='standard:trimmed_mean:all' ORDER BY c.scope").all()),
+    progression: snapshotDatabase("progression", db => db.prepare(
+      "SELECT c.mode,c.cycle_id,c.generation,g.generated_at,json_extract(g.payload,'$.average') payload "
+      + "FROM progression_population_current c JOIN progression_population_generations g USING(mode,cycle_id,generation) "
+      + "ORDER BY c.mode,c.cycle_id").all()),
+  });
   const badStamp = launch("bad-volume", { TARKOVSTATS_NATIVE_VOLUME_STAMP_SHA256: "0".repeat(64) });
   assert.notEqual(badStamp.status, 0);
   assert.match(badStamp.stderr, /differs from the reviewed identity/);
@@ -271,6 +315,140 @@ try {
   assert.deepEqual(current(), persisted, "readback must not change any ranked publication");
   assert.equal(existsSync(join(mount, "achievement-tempo.db")), false);
   console.log("Pinned host wrapper: one real child, four modes/13 persisted and Caddy-read scopes, drift rejected with 503; identity/authority refusals and successful child removal.");
+  if (envelope) {
+    // Advance only real synthetic Regular source inputs after the first
+    // publication. Never open the Docker volume's DB as root. The fixture
+    // source connection makes the separate checked copy for the next run.
+    fixture.playersDb.exec("UPDATE players SET nickname='Updated synthetic ' || aid, fetched_at=fetched_at+1");
+    const updated = join(scratch, "next-players.db");
+    fixture.playersDb.prepare("VACUUM INTO ?").run(updated);
+    const updatedId = inode(lstatSync(updated));
+    cleanups.push(() => removeOwned(updated, updatedId));
+    assert.equal(nativeContainers(), "");
+    assert.equal(volumeLabel(), nonce);
+    assert.equal(realpathSync(mount), mount);
+    for (const suffix of ["-wal", "-shm"]) {
+      const file = join(mount, "players.db" + suffix);
+      if (!absent(file)) {
+        const owner = lstatSync(file);
+        assert.ok(owner.isFile() && owner.uid === 1001 && owner.nlink === 1);
+        removeOwned(file, inode(owner));
+      }
+    }
+    const target = join(mount, "players.db");
+    const targetStat = lstatSync(target);
+    assert.ok(targetStat.isFile() && targetStat.uid === 1001 && targetStat.nlink === 1);
+    check("cp", ["--", updated, target]);
+    assert.deepEqual(inode(lstatSync(target)), inode(targetStat));
+    assert.ok(!existsSync(join(mount, "achievement-tempo.db")));
+    const getContainer = id => JSON.parse(docker("container", "inspect", id))[0];
+    const withBudgetPeers = work => withRankThroughHostedCaddy({ docker, image, volume, nonce, scratch,
+      cycle: SEASONAL_TEST_CYCLE, cliEnv: env, envelope: true }, work);
+    const round = (name, role, walName) => withBudgetPeers(async ({
+      request, site, admission, caddy, caddyImage, inspectPeer,
+    }) => {
+      const captureSteady = () => ({ ...sampleEnvelopeAncestors(),
+        site: sampleEnvelopeRole("site", inspectPeer(site, "site"), image),
+        admission: sampleEnvelopeRole("admission", inspectPeer(admission, "admission"), image),
+        caddy: sampleEnvelopeRole("caddy", inspectPeer(caddy, "caddy"), caddyImage) });
+      return rehearseEnvelopeBurst({
+        request: path => request("8080", path),
+        launchWriter: () => launch(name, { TARKOVSTATS_NATIVE_JOB_ROLE: role }, true),
+        measureWal: () => {
+          const wal = join(mount, walName);
+          try {
+            const file = lstatSync(wal);
+            assert.ok(file.isFile() && file.uid === 1001 && file.nlink === 1, "unexpected synthetic WAL owner");
+            return file.size;
+          } catch (error) {
+            if (error.code === "ENOENT") return 0;
+            throw error;
+          }
+        },
+        captureSteady,
+        captureWriter: () => {
+          const id = nativeContainers();
+          if (!id) return null;
+          assert.match(id, /^[0-9a-f]{12,64}$/);
+          const spec = getContainer(id);
+          if (!spec.State.Running) return null;
+          assert.equal(spec.Name, "/tarkovstats-native-" + role + "-job");
+          assert.match(spec.Config.Labels["org.tarkovstats.native-job-owner"], /^[a-zA-Z0-9.-]+$/);
+          assert.deepEqual(spec.Mounts.filter(item => item.Destination === "/data")
+            .map(item => [item.Type, item.Name, item.RW]), [["volume", volume, true]]);
+          return sampleEnvelopeRole("writer", spec, image);
+        },
+        writerStillOwned: observation => {
+          try {
+            return readFileSync("/proc/" + observation.pid + "/cgroup", "utf8").trim() === "0::" + observation.path
+              && JSON.stringify(inode(statSync("/sys/fs/cgroup" + observation.path)).slice(0, 2)) === JSON.stringify(observation.id);
+          } catch (error) {
+            if (error.code === "ENOENT" || error.code === "ESRCH") return false;
+            throw error;
+          }
+        },
+      });
+    });
+    const proof = await round("envelope-rank", "rank-all", "leaderboards.db-wal");
+    const data = JSON.parse(proof.writer.stdout);
+    assert.equal(data.ok, true);
+    assert.ok(data.scopes.some(item => item.scope === "regular" && item.status === "published"));
+    assert.equal(nativeContainers(), "");
+    const after = current();
+    assert.equal(after.length, 13);
+    const regular = values => values.find(({ scope }) => scope === "regular");
+    assert.ok(regular(after).generation > regular(persisted).generation, "expected Regular advance during the burst");
+    assert.ok(regular(after).generated_at >= regular(persisted).generated_at);
+    assert.ok(regular(after).ranked > 0);
+    // Re-open internal HTTP peers after the physical SQLite receipt is
+    // extracted and compare each scope's persisted generation and time.
+    await withBudgetPeers(async ({ request }) => {
+      assert.equal(await assertRankReadback(path => request("8080", path), after,
+        { cycle: SEASONAL_TEST_CYCLE, arpSeason: "initial" }), 13);
+    });
+    assert.deepEqual(current(), after);
+    assert.ok(!existsSync(join(mount, "achievement-tempo.db")));
+    console.log("Synthetic rank shared cgroup proof (not VPS/production capacity): " + JSON.stringify(proof.proof));
+    // The publications volume is still the exact v3-restored scratch. No
+    // average/progression job ran in the rank round; now run its own due
+    // production wrapper with no network in the same cgroup limits.
+    const publications = await round("envelope-publications", "averages-progression", "average-publications.db-wal");
+    const publication = JSON.parse(publications.writer.stdout);
+    assert.equal(publication.ok, true);
+    assert.deepEqual(publication.omitted, ["achievementTempo"]);
+    assert.deepEqual(publication.phases.map(p => [p.phase, p.status, p.report.scopes.filter(s => s.status === "published").length]),
+      [["averages", "completed", 4], ["progression", "completed", 3]]);
+    assert.equal(nativeContainers(), "");
+    const output = currentPublications();
+    assert.deepEqual(output.average.map(row => row.scope),
+      ["arena", "pve", "regular", "seasonal:" + SEASONAL_TEST_CYCLE]);
+    assert.deepEqual(output.progression.map(row => row.mode + ":" + row.cycle_id),
+      ["pve:persistent", "regular:persistent", "seasonal:" + SEASONAL_TEST_CYCLE]);
+    for (const row of [...output.average, ...output.progression]) {
+      assert.ok(row.generation > 0 && row.generated_at > 0);
+    }
+    await withBudgetPeers(async ({ request }) => {
+      for (const mode of ["regular", "pve"]) {
+        const avg = output.average.find(row => row.scope === mode);
+        const progress = output.progression.find(row => row.mode === mode);
+        const a = await request("8080", "/api/average?mode=" + mode);
+        assert.equal(a.status, 200);
+        assert.equal(a.averageSource, "publication");
+        assert.equal(a.averageGeneration, String(avg.generation));
+        assert.equal(a.averageGeneratedAt, String(avg.generated_at));
+        assert.deepEqual(a.body, JSON.parse(avg.payload_json));
+        const p = await request("8080", "/api/progression/average?mode=" + mode);
+        assert.equal(p.status, 200);
+        assert.equal(p.statisticsGeneratedAt, String(progress.generated_at));
+        assert.deepEqual(p.body, JSON.parse(progress.payload));
+      }
+    });
+    assert.deepEqual(currentPublications(), output);
+    assert.deepEqual(current(), after, "publication round must not change ranked generations");
+    assert.ok(!existsSync(join(mount, "achievement-tempo.db")));
+    console.log("Synthetic average/progression shared cgroup proof (not VPS/production capacity): "
+      + JSON.stringify(publications.proof));
+  }
 } catch (error) {
   failure = error;
 } finally {
@@ -294,6 +472,9 @@ try {
       assert.ok(terminal.includes(state()), "transient role remains active: " + unit);
     }
     if (launched.length) assert.equal(nativeContainers(), "", "an owned native job still exists");
+    assert.equal(docker("container", "ls", "--all", "--filter",
+      "label=org.tarkovstats.synthetic-rank-readback=" + nonce, "--format", "{{.ID}}"), "",
+    "an owned Caddy or native read peer still exists");
   } catch (error) {
     throw new AggregateError([failure, error].filter(Boolean), "retained fixture writer barriers until runner disposal");
   }

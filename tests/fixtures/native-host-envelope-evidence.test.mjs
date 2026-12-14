@@ -34,7 +34,7 @@ function fixture() {
   const input = {
     [parent]: group("100000 100000", null, null),
     [http]: group("max 100000", 896, 256),
-    [bg]: group("max 100000", 512, 256, { "io.weight": "default 10" }),
+    [bg]: group("50000 100000", 512, 256, { "io.weight": "default 10" }),
     [site]: group("100000 100000", 768, 256),
     [writer]: group("50000 100000", 512, 256),
   };
@@ -142,4 +142,17 @@ test("traffic scheduler reports finite pressure evidence only after a real brack
   await assert.rejects(rehearseEnvelopeBurst(make({ grows: false })), /UNPROVEN/);
   await assert.rejects(rehearseEnvelopeBurst(make({ owns: false })), /UNPROVEN/);
   await assert.rejects(rehearseEnvelopeBurst(make({ good: false })), /Caddy request failed/);
+});
+
+test("admission wire health requires exact plain response and cannot replace JSON", async () => {
+  const { decodeRankHttp, rankCaddyfile } = await import("./native-rank-caddy-proof.mjs");
+  const env = { PATH: "/usr/bin:/bin", LANG: "C" };
+  const wire = (body, contentType) => Buffer.from("HTTP/1.1 200 OK\r\nX-Tarkov-Rank-Fixture: native\r\n"
+    + "Content-Type: " + contentType + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
+  assert.deepEqual(decodeRankHttp(wire("ok", "text/plain"), env, 262144, true).body, { admission: "ok" });
+  assert.throws(() => decodeRankHttp(wire("ok", "text/plain"), env));
+  assert.throws(() => decodeRankHttp(wire("ok", "text/html"), env, 262144, true), /unexpected synthetic admission/);
+  assert.equal(decodeRankHttp(wire('{"service":"rust-api"}', "application/json"), env).body.service, "rust-api");
+  assert.doesNotMatch(rankCaddyfile(false), /rank-admission/);
+  assert.doesNotMatch(rankCaddyfile(true), /rank-mismatch/);
 });
