@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_CHANNEL_ID, AXIS_SERVER_ID } from "../lib/axis-league.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -22,12 +23,22 @@ const invoke = promisify(execFile);
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-history-sync-"));
   const path = join(dir, "analytics.db");
-  const db = new DatabaseSync(path);
+  let db;
+  let server;
+  t.after(async () => {
+    try {
+      server?.closeAllConnections();
+      if (server?.listening) await new Promise(done => server.close(done));
+    } finally {
+      try { db?.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  });
+  db = new DatabaseSync(path);
   const legacy = createAxisLeagueStore(db);
   let mode = "normal";
   let failInitial = false;
   const seen = [];
-  const server = createServer((req, res) => {
+  server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     const page = Number(url.searchParams.get("page"));
     const size = Number(url.searchParams.get("page_size"));
@@ -50,12 +61,6 @@ async function fixture(t) {
     const data = numbers.slice((page - 1) * 50, page * 50).map(item);
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ pagination: { total_items: total, total_pages: Math.ceil(total / 50), current_page: page, per_page: size }, data }));
-  });
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise((done) => server.close(done));
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
   });
   await new Promise((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
   const origin = `http://127.0.0.1:${server.address().port}/archive`;

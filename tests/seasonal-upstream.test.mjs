@@ -395,3 +395,71 @@ test("runtime validation rejects malformed counters and timestamps", async () =>
     "outside_season"
   );
 });
+
+test("standalone Rust Seasonal wire projection matches existing validator and stored-profile fields", async (t) => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const { execFileSync } = await import("node:child_process");
+  const direct=await loadFixture("seasonal-direct-profile.json");
+  const wrapped=await loadFixture("seasonal-game-mode.json");
+  const section=await loadFixture("seasonal-profile-section.json");
+  const fields=["leaderboardActivityAt","pvpStatsParserVersion","seasonalStats","seasonalAchievements","commonSkills","weaponMastery","pvpEnrichment"];
+  const native=(profile,options)=>JSON.parse(execFileSync(binary,["parse-seasonal-profile"],{
+    input:JSON.stringify({profile,options}),encoding:"utf8",timeout:8000,env:{...process.env,PATH:""},
+  }));
+  const verify=(payload,options,label)=>{
+    const expected=validateSeasonalProfile(payload,options);
+    if (expected.ok) expected.profile={...expected.profile,...Object.fromEntries(fields.map(k=>[k,expected.profile[k]]))};
+    assert.deepEqual(native(payload,options),expected,label);
+  };
+  const wrapOpts={...baseOptions,confirmedContract:"game_mode"};
+  const directOpts={...baseOptions,confirmedContract:"direct_profile",seasonStartsAt:1_785_800_000_000,seasonEndsAt:null};
+  verify(wrapped,wrapOpts,"confirmed wrapped");
+  verify(section,{...baseOptions,confirmedContract:"profile_section"},"confirmed nested");
+  verify(direct,directOpts,"confirmed direct");
+  for(const hours of [undefined,0,null,144.5,-0.5]){
+    verify(wrapped,{...wrapOpts,lifetimePvpHours:hours},"explicit lifetime hours "+hours);
+  }
+  for(const opts of [{enabled:false},{confirmedContract:null},{confirmedContract:"profile_section"},
+    {cycleId:"another-cycle"},{seasonStartsAt:1_783_600_000_000},{seasonEndsAt:1_783_100_000_000}]){
+    verify(wrapped,{...wrapOpts,...opts},JSON.stringify(opts));
+  }
+  const set=(target,key,value)=>{target[key]=value;};
+  const mutations=[
+    ["known no achievements",p=>set(p,"achievements",[])],
+    ["unknown achievements",p=>delete p.achievements],
+    ["invalid achievements",p=>set(p,"achievements",[1])],
+    ["known object without achievements",p=>set(p,"achievements",{})],
+    ["negative terminal activity",p=>set(p,"skills",{Common:[{LastAccess:-1,Progress:1}]})],
+    ["future positive-progress activity",p=>set(p,"skills",{Common:[{LastAccess:1_784_600_000,Progress:1}]})],
+    ["positive activity carries no leaderboard progress",p=>set(p,"skills",{Common:[{LastAccess:1_783_800_000,Progress:0}]})],
+    ["no skills",p=>delete p.skills],
+    ["no mastery data",p=>delete p.skills.Mastering],
+    ["invalid skills",p=>set(p,"skills",null)],
+    ["invalid common skills",p=>set(p,"skills",{Common:{}})],
+    ["invalid mastery array",p=>set(p,"skills",{Common:[],Mastering:{}})],
+    ["skill malformed time",p=>set(p,"skills",{Common:[{LastAccess:"x",Progress:1}]})],
+    ["skill malformed progress",p=>set(p,"skills",{Common:[{LastAccess:1_783_800_000,Progress:"x"}]})],
+    ["mastery conversion and dedupe",p=>set(p,"skills",{Common:[],Mastering:[{Id:"id1",Progress:"17.5"},{Id:"id1",Progress:999},{id:"id2",progress:0},{Id:"bad",Progress:-5}]} )],
+    ["unsafe aid",(_p,outer)=>set(outer,"aid",Number.MAX_SAFE_INTEGER+1)],
+    ["negative prestige",p=>set(p.info,"prestigeLevel",-1)],
+    ["inferred prestige",p=>{p.info.prestigeLevel=0;p.achievements={ "6842c27a38482d35ac0bd847":1_783_495_000 };}],
+    ["blank side",p=>set(p.info,"side"," \t ")],
+    ["preserve nickname spaces",p=>set(p.info,"nickname","  game name  ")],
+    ["empty nickname",p=>delete p.info.nickname],
+    ["scav counters unobserved",p=>set(p.scavStats.eft.overAllCounters,"Items",[])],
+    ["counter absent stays unavailable",p=>{p.pmcStats.eft.overAllCounters.Items=p.pmcStats.eft.overAllCounters.Items.filter(({Key})=>!Key.includes("Deaths"));}],
+    ["zero kills",p=>{for(const c of p.pmcStats.eft.overAllCounters.Items) if(c.Key.includes("Kills")||c.Key.includes("KilledPmc")) c.Value=0;}],
+    ["partial Scav outcomes stay unavailable",p=>{p.scavStats.eft.overAllCounters.Items=[{Key:["Sessions","Scav"],Value:3},{Key:["ExitStatus","Survived","Scav"],Value:1},{Key:["ExitStatus","Killed","Scav"],Value:1}];p.pmcStats.eft.overAllCounters.Items.push({Key:["ExitStatus","Runner","Pmc"],Value:0});}],
+    ["complete Scav outcomes infer zero",p=>{p.scavStats.eft.overAllCounters.Items=[{Key:["Sessions","Scav"],Value:3},{Key:["ExitStatus","Survived","Scav"],Value:1},{Key:["ExitStatus","Killed","Scav"],Value:2}];p.pmcStats.eft.overAllCounters.Items.push({Key:["ExitStatus","Runner","Pmc"],Value:0});}],
+    ["profiling fractional XP rejected",p=>set(p.info,"experience",1.5)],
+    ["impossible relationship",p=>{for(const c of p.pmcStats.eft.overAllCounters.Items) if(c.Key.includes("Survived")) c.Value=800;}],
+    ["second-resolution version accepted",p=>{p.updated/=1000;}],
+    ["negative playtime",p=>set(p.pmcStats.eft,"totalInGameTime",-1)],
+  ];
+  for(const [name, mutate] of mutations){
+    const candidate=structuredClone(wrapped);
+    mutate(candidate.profile,candidate);
+    verify(candidate,wrapOpts,name);
+  }
+});

@@ -21,13 +21,14 @@ pub(crate) fn install_messages(source: &str) -> bool {
 }
 
 #[cfg(feature = "ssr")]
-pub(crate) fn document_messages(lang: Lang) -> &'static str {
+pub(crate) fn document_messages(lang: Lang, with_legacy_contact: bool) -> &'static str {
     use std::{collections::BTreeMap, sync::LazyLock};
 
-    fn encode(lang: Lang) -> String {
+    fn encode(lang: Lang, with_legacy_contact: bool) -> String {
         let entries: BTreeMap<_, _> = MESSAGES["en"]
             .iter()
             .chain(&MESSAGES[lang.as_str()])
+            .filter(|(key, _)| with_legacy_contact || key.as_str() != "about.contact.email")
             .collect();
         // Keep JSON text inside the script element even if a translation contains HTML.
         serde_json::to_string(&entries)
@@ -35,11 +36,15 @@ pub(crate) fn document_messages(lang: Lang) -> &'static str {
             .replace('<', "\\u003c")
     }
 
-    static EN: LazyLock<String> = LazyLock::new(|| encode(Lang::En));
-    static RU: LazyLock<String> = LazyLock::new(|| encode(Lang::Ru));
-    match lang {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
+    static EN: LazyLock<String> = LazyLock::new(|| encode(Lang::En, true));
+    static RU: LazyLock<String> = LazyLock::new(|| encode(Lang::Ru, true));
+    static EN_PUBLIC: LazyLock<String> = LazyLock::new(|| encode(Lang::En, false));
+    static RU_PUBLIC: LazyLock<String> = LazyLock::new(|| encode(Lang::Ru, false));
+    match (lang, with_legacy_contact) {
+        (Lang::En, true) => &EN,
+        (Lang::Ru, true) => &RU,
+        (Lang::En, false) => &EN_PUBLIC,
+        (Lang::Ru, false) => &RU_PUBLIC,
     }
 }
 
