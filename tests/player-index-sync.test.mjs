@@ -142,3 +142,82 @@ test("index search stops at the limit once the exact matches fill the page", asy
     // the process, and Windows refuses to delete an open database file.
   }
 });
+
+test("Rust Regular sync streams a disk-spooled index and matches Node while preserving the previous directory", async t => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { gzipSync } = await import("node:zlib");
+  const { existsSync, readdirSync } = await import("node:fs");
+  const directory = await mkdtemp(join(tmpdir(), "rust-regular-index-"));
+  const file = join(directory, "native.db"), old = join(directory, "reference.db");
+  let raw = JSON.stringify(Object.fromEntries(Array.from({ length: 60_000 }, (_, i) => [i+1, "Nickname_" + (i+1)])));
+  let etag = '"fixture-v1"', encoding = "gzip", terminate = false;
+  const lastModified = "Mon, 24 Aug 2026 00:00:00 GMT";
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.headers);
+    if (request.headers["if-none-match"] === etag) { response.writeHead(304); response.end(); return; }
+    response.writeHead(200, {
+      etag, "last-modified": lastModified, "content-type": "application/json",
+      ...(encoding === "gzip" ? { "content-encoding": "gzip" } : {}),
+    });
+    if (terminate) {
+      response.write('{"1":"Partial",');
+      setTimeout(() => response.destroy(), 10);
+      return;
+    }
+    const body = encoding === "gzip" ? gzipSync(raw) : Buffer.from(raw);
+    for (let offset = 0; offset < body.length; offset += 64 * 1024) response.write(body.subarray(offset, offset + 64 * 1024));
+    response.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); try { await rm(directory, { recursive: true, force: true }); } catch { /* Windows */ } });
+  const url = "http://127.0.0.1:" + server.address().port + "/profile/index.json";
+  async function run(...flags) {
+    const child = await execFileAsync(rustBackendBinary(), ["sync-nickname-index", "regular", ...flags], { env: {
+      ...process.env, SQLITE_PATH: file, PLAYER_INDEX_URL: url, SQLITE_TMPDIR: directory,
+    }, timeout: 15000 });
+    assert.ok(!readdirSync(directory).some(p => p.endsWith(".part")));
+    return JSON.parse(child.stdout);
+  }
+  const count = (db, table) => db.prepare("SELECT count(*) n FROM " + table).get().n;
+  const metadata = (db, key) => db.prepare("SELECT value FROM player_index_meta WHERE key=?").get(key)?.value;
+  const fields = ["row_count", "source_rows", "skipped", "etag", "last_modified", "last_status", "bytes"];
+  const dry = await run("--dry-run");
+  assert.equal(dry.inserted, 60_000);
+  assert.equal(dry.bytes, Buffer.byteLength(raw));
+  assert.equal(existsSync(file), false);
+  await launch(old, url, "--force");
+  const ts = new DatabaseSync(old, { readOnly: true });
+  const first = await run("--force");
+  assert.equal(first.inserted, 60_000);
+  const db = new DatabaseSync(file);
+  t.after(() => { db.close(); ts.close(); });
+  const saved = db.prepare("SELECT aid,nickname,nickname_lower FROM player_index ORDER BY aid").all();
+  assert.deepEqual(saved, ts.prepare("SELECT aid,nickname,nickname_lower FROM player_index ORDER BY aid").all());
+  assert.deepEqual(fields.map(key => metadata(db,key)), fields.map(key => metadata(ts,key)));
+  assert.equal((await run()).unchanged, true);
+  assert.equal(requests.at(-1)["if-none-match"], etag);
+  assert.equal(requests.at(-1)["if-modified-since"], lastModified);
+
+  const priorEtag = etag;
+  etag = '"fixture-v2"'; encoding = "identity"; terminate = true;
+  await assert.rejects(run("--force"));
+  terminate = false;
+  raw = JSON.stringify({ "1": "Tiny" });
+  await assert.rejects(run("--force"), /truncated/);
+  raw = JSON.stringify({ "1": "bad".repeat(9000) });
+  await assert.rejects(run("--force"), /string exceeds 16 KiB/);
+  assert.equal(count(db, "player_index"), 60_000);
+  assert.equal(metadata(db, "etag"), priorEtag);
+  assert.ok(!readdirSync(directory).some(p => p.endsWith(".part")));
+
+  db.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY); INSERT INTO players VALUES(60000)");
+  raw = JSON.stringify(Object.fromEntries(Array.from({ length: 30_000 }, (_, i) => [i+1, "New_" + (i+1)])));
+  await run("--force");
+  assert.equal(count(db, "player_index_previous"), 60_000);
+  assert.equal(count(db, "player_index"), 30_001);
+  assert.equal(db.prepare("SELECT nickname FROM player_index WHERE aid=60000").get().nickname, "Nickname_60000");
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('idx_player_index_nickname_lower','idx_player_index_previous_nickname_lower') ORDER BY name").all().map(row => row.name),
+    ["idx_player_index_nickname_lower", "idx_player_index_previous_nickname_lower"]);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE name LIKE '%pve_player_index%'").get().n, 0);
+});

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import sharp from "sharp";
 import { captureAxisPhotoUpload } from "../lib/server-axis-ocr.ts";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
@@ -20,7 +21,7 @@ const now = Date.parse("2026-12-13T04:30:00Z");
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-capture-")), path = join(dir, "axis.db");
   const db = new DatabaseSync(path), shadow = new DatabaseSync(":memory:");
-  t.after(() => { db.close(); shadow.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => { try { db.close(); } finally { try { shadow.close(); } finally { removeClosedFixture(t, dir); } } });
   const prep = sql => {
     const store = createAxisLeagueStore(sql);
     const team = n => ({ name: null, players: Array.from({ length: 5 }, (_, i) => ({

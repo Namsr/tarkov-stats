@@ -36,7 +36,7 @@ test("native OCR fails closed on blank images and tampered assets", requiresLibr
   assert.notEqual(blankResult.status, 0);
   assert.match(blankResult.stderr, /detect the Axis scoreboard/);
   const tampered = mkdtempSync(join(tmpdir(), "axis-onnx-tampered-"));
-  t.after(() => rmSync(tampered, { recursive: true, force: true }));
+  t.after(() => rmSync(tampered, { recursive: true }));
   writeFileSync(join(tampered, "model.onnx"), "not the project OCR model");
   const bad = run(blank, tampered);
   assert.notEqual(bad.status, 0);
