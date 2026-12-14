@@ -96,6 +96,16 @@ jobs:
         env:
           TARKOVSTATS_TEST_NATIVE_OCI: tarkovstats-native-site-preview:ci
         run: node --experimental-strip-types --experimental-sqlite --test tests/rust-daily-publications-role.test.mjs tests/rust-daily-ranks.test.mjs
+      - name: Verify the pinned host rank launcher and native Caddy readback
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR="$RUNNER_TEMP" \
+            RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
+            "$(command -v node)" --experimental-strip-types --experimental-sqlite tests/fixtures/native-rank-launcher-oci.mjs
       - name: Record the exact tested OCI archive on this runner only
         run: |
           set -euo pipefail
