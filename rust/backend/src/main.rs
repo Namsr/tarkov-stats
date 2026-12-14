@@ -7,9 +7,11 @@ mod arena_cohort;
 mod arena_collector;
 mod arena_feed;
 mod arena_normalized_writer;
+mod arena_profile_http;
 mod arena_profile_read;
 mod arena_queue;
 mod arena_repair;
+mod arena_risk_native;
 mod arena_wire;
 mod axis_access;
 mod axis_archive_publish;
@@ -373,6 +375,9 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profile")) {
         std::process::exit(arena_capture::run_live());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-arena-risk")) {
+        std::process::exit(arena_risk_native::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-arena-profile")) {
         std::process::exit(arena_capture::run());
     }
@@ -650,6 +655,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         || env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
     {
         app.merge(leaderboard::preview_router(state.clone()))
+    } else {
+        app
+    };
+    let app = if env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true") {
+        app.merge(arena_profile_http::router(state.clone()))
     } else {
         app
     };
