@@ -350,3 +350,14 @@ for a separate refresh; this command does not download it. It writes coverage,
 backlog and last-run metadata for the existing operator dashboards. The
 index-only option avoids a feed request, not the fresh individual profile
 requests for queued accounts. No schedule or routing is switched.
+
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
