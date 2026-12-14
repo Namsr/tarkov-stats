@@ -1,4 +1,3 @@
-pub(crate) mod site_entry;
 pub(crate) mod account_page;
 pub(crate) mod admin_page;
 mod browser;
@@ -8,6 +7,7 @@ pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
 pub(crate) mod player_page;
 pub(crate) mod population_page;
+pub(crate) mod site_entry;
 pub(crate) mod support_page;
 
 use crate::{

@@ -1,0 +1,47 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+# Whole-site rehearsal only, with no legacy upstream and no public listener.
+http://:{$TARKOVSTATS_STAGING_PORT:38080} {
+	bind 127.0.0.1
+
+	route {
+		@challenge path /__profile-check
+		reverse_proxy @challenge 127.0.0.1:{$TARKOVSTATS_STAGING_ADMISSION_PORT:38082} {
+			header_up X-Profile-Client-IP {http.request.remote.host}
+			header_up X-Profile-Proxy-Auth {$TARKOVSTATS_STAGING_PROXY_TAG}
+			transport http {
+				dial_timeout 500ms
+				response_header_timeout 6s
+			}
+		}
+
+		# The admission endpoint and its per-service health route are not public.
+		@privateAdmission path /internal/profile-admission /internal/profile-admission/* /__health
+		respond @privateAdmission 404
+
+		@profile {
+			method GET HEAD
+			path /player /player/* /api/player/profile
+		}
+		forward_auth @profile 127.0.0.1:{$TARKOVSTATS_STAGING_ADMISSION_PORT:38082} {
+			uri /internal/profile-admission
+			header_up X-Profile-Client-IP {http.request.remote.host}
+			header_up X-Profile-Proxy-Auth {$TARKOVSTATS_STAGING_PROXY_TAG}
+			transport http {
+				dial_timeout 500ms
+				response_header_timeout 6s
+			}
+		}
+
+		reverse_proxy 127.0.0.1:{$TARKOVSTATS_STAGING_RUST_PORT:38081} {
+			transport http {
+				dial_timeout 500ms
+				response_header_timeout 20s
+			}
+		}
+	}
+}

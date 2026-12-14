@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { createUiFixture, readBuiltAssets, raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 const messages = JSON.parse(readFileSync("lib/i18n/messages.json", "utf8"));
@@ -65,6 +66,45 @@ test("real Rust Arena SSR and built assets preserve useful HTML, locale, queries
     assert.ok(html.includes(`/_rust/arena/${assets.manifest.hash}/tarkov_ui.js`));
     assert.ok(html.includes(`/_rust/arena/${assets.manifest.hash}/tarkov_ui_bg.wasm`));
     assert.ok(html.includes(`/_rust/arena/${assets.manifest.hash}/tarkov_ui.css`));
+  });
+  await t.test("the real SSR island loader has a deadline without changing later idle work", async () => {
+    const { html } = assertDocument(await raw(server.base, "/population/arena", { headers: { "accept-language": "en" } }), "en");
+    const modules = [...html.matchAll(/<script[^>]* type="module"[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+    const guard = modules.findIndex((source) => source.includes("document.addEventListener") && source.includes("window.requestIdleCallback = bounded"));
+    assert.notEqual(guard, -1, "the native document must install the bounded scheduler");
+    assert.ok(modules[guard + 1]?.includes("window.requestIdleCallback(c)"), "the guard must precede the Leptos bootstrap");
+
+    const submitted = [];
+    let onReady;
+    const window = { requestIdleCallback: schedule };
+    function schedule(callback, options) {
+      assert.equal(this, window);
+      submitted.push({ callback, budget: options?.timeout });
+      return submitted.length;
+    }
+    const document = { addEventListener(name, callback, options) {
+      assert.equal(name, "DOMContentLoaded");
+      assert.equal(options.once, true);
+      onReady = callback;
+    } };
+    let completed = 0;
+    const initialize = () => { completed++; };
+    runInNewContext(modules[guard], { window, document });
+    assert.equal(window.requestIdleCallback(initialize), 1);
+    assert.equal(submitted[0].budget, 500);
+    submitted[0].callback();
+    assert.equal(completed, 1);
+    assert.equal(window.requestIdleCallback, schedule);
+    window.requestIdleCallback(initialize);
+    assert.equal(submitted[1].budget, undefined, "later idle work keeps the browser default");
+
+    runInNewContext(modules[guard], { window, document });
+    window.requestIdleCallback(initialize, { timeout: 42 });
+    assert.equal(submitted[2].budget, 42, "an explicit deadline is respected");
+    runInNewContext(modules[guard], { window, document });
+    onReady();
+    assert.equal(window.requestIdleCallback, schedule, "skip the guard if the loader did not run");
+    assert.doesNotThrow(() => runInNewContext(modules[guard], { window: {}, document }));
   });
   await t.test("language cookie, domain defaults and Accept-Language reach HTML and island props", async () => {
     for (const [headers, lang] of [[{ "accept-language": "ru-RU,en;q=0.9" }, "ru"], [{ cookie: "lang=en", "accept-language": "ru" }, "en"],
