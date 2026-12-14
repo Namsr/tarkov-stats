@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import type { PlayerProfile } from "../types/tarkov.ts";
 import * as tested from "../lib/tarkov-api.ts";
 
@@ -506,8 +507,8 @@ test("native Arena raw parser preserves whole public and legacy DTOs plus per-mo
   assert.match(rejected.stderr,/Arena profile must be an object/);
 });
 
-test("normalized Arena Rust writer matches SQLite history, version ordering and lease fencing", async () => {
-  const { existsSync, mkdtempSync, rmSync } = await import("node:fs");
+test("normalized Arena Rust writer matches SQLite history, version ordering and lease fencing", async t => {
+  const { existsSync, mkdtempSync } = await import("node:fs");
   const { spawnSync } = await import("node:child_process");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -576,5 +577,5 @@ test("normalized Arena Rust writer matches SQLite history, version ordering and 
     const none=exec(raw(174,version,40),version+5000,[],missing);
     assert.equal(none.status,1);
     assert.equal(existsSync(missing),false);
-  } finally { old.close();live.close();rmSync(dir,{recursive:true,force:true}); }
+  } finally { old.close();live.close();removeClosedFixture(t, dir); }
 });
