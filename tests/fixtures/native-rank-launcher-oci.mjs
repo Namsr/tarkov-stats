@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./rust-arena-seasonal-data.mjs";
@@ -12,7 +12,7 @@ import { syntheticCohortRows } from "./rust-cohort-data.mjs";
 import { createSeasonalPopulationFixture, seasonalPopulationRows, SEASONAL_TEST_CYCLE } from "./rust-seasonal-population-data.mjs";
 import { assertRankThroughHostedCaddy, withRankThroughHostedCaddy } from "./native-rank-caddy-proof.mjs";
 import { assertRankReadback } from "./rust-rank-readback.mjs";
-import { sampleEnvelopeAncestors, sampleEnvelopeRole } from "./native-host-envelope-evidence.mjs";
+import { makeSyntheticWal, sampleEnvelopeAncestors, sampleEnvelopeRole } from "./native-host-envelope-evidence.mjs";
 import { rehearseEnvelopeBurst } from "./native-host-envelope-traffic.mjs";
 
 const envelope = process.argv[2] === "--host-envelope";
@@ -69,30 +69,6 @@ function updateOwned(path, identity, value) {
   } finally { closeSync(fd); }
 }
 function removeOwned(path, identity, remove = unlinkSync) { assertOwned(path, identity); remove(path); }
-function makeSyntheticWal(path, root) {
-  // Caller already proved this scratch directory was made by the fixture.
-  // Never run PRAGMA on the Docker volume or any mounted input itself.
-  assert.ok(path.startsWith(root + "/") && realpathSync(path) === path);
-  const info = lstatSync(path);
-  assert.ok(info.isFile() && info.nlink === 1);
-  const db = new DatabaseSync(path);
-  try {
-    assert.equal(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode, "wal");
-    assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
-  } finally { db.close(); }
-  for (const suffix of ["-wal", "-shm"]) assert.ok(absent(path + suffix), "synthetic source sidecar still present");
-  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    assert.deepEqual(inode(fstatSync(file)), inode(info));
-    const header = Buffer.alloc(18);
-    assert.equal(readSync(file, header), header.length);
-    assert.equal(header.subarray(0, 16).toString(), "SQLite format 3\0");
-    const format = Buffer.alloc(2);
-    assert.equal(readSync(file, format), 2);
-    assert.deepEqual([...format], [2, 2], "synthetic WAL header not persisted");
-  } finally { closeSync(file); }
-}
-
 
 const slice = "tarkovstats-background.slice";
 const parentSlice = "tarkovstats.slice";

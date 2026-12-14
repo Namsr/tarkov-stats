@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { countBracketedReads, quota, sampleEnvelopeAncestors, sampleEnvelopeRole, verifyEnvelopeDelta } from "./native-host-envelope-evidence.mjs";
+import { countBracketedReads, quota, sampleEnvelopeAncestors, sampleEnvelopeRole, verifyEnvelopeDelta } from "./fixtures/native-host-envelope-evidence.mjs";
 
 const MiB = 1024 * 1024;
 const prefix = "/sys/fs/cgroup";
@@ -115,7 +115,7 @@ test("overlap requires actual growth inside both a successful read bracket and t
 });
 
 test("traffic scheduler reports finite pressure evidence only after a real bracket", async () => {
-  const { rehearseEnvelopeBurst } = await import("./native-host-envelope-traffic.mjs");
+  const { rehearseEnvelopeBurst } = await import("./fixtures/native-host-envelope-traffic.mjs");
   const { setTimeout: delay } = await import("node:timers/promises");
   const { read } = fixture();
   const running = { image, path: writer };
@@ -145,7 +145,7 @@ test("traffic scheduler reports finite pressure evidence only after a real brack
 });
 
 test("admission wire health requires exact plain response and cannot replace JSON", async () => {
-  const { decodeRankHttp, rankCaddyfile } = await import("./native-rank-caddy-proof.mjs");
+  const { decodeRankHttp, rankCaddyfile } = await import("./fixtures/native-rank-caddy-proof.mjs");
   const env = { PATH: "/usr/bin:/bin", LANG: "C" };
   const wire = (body, contentType) => Buffer.from("HTTP/1.1 200 OK\r\nX-Tarkov-Rank-Fixture: native\r\n"
     + "Content-Type: " + contentType + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
@@ -155,4 +155,35 @@ test("admission wire health requires exact plain response and cannot replace JSO
   assert.equal(decodeRankHttp(wire('{"service":"rust-api"}', "application/json"), env).body.service, "rust-api");
   assert.doesNotMatch(rankCaddyfile(false), /rank-admission/);
   assert.doesNotMatch(rankCaddyfile(true), /rank-mismatch/);
+});
+
+test("owned synthetic rollback-journal source becomes WAL without losing journal or leaving sidecars", async () => {
+  const { mkdtempSync, lstatSync, readFileSync, rmSync, symlinkSync } = await import("node:fs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { join } = await import("node:path");
+  const { makeSyntheticWal } = await import("./fixtures/native-host-envelope-evidence.mjs");
+  const root = mkdtempSync("/tmp/native-rank-host-proof-");
+  const file = join(root, "players.db");
+  try {
+    const source = new DatabaseSync(file);
+    try {
+      source.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY, nickname TEXT); "
+        + "CREATE TABLE changes(id INTEGER PRIMARY KEY AUTOINCREMENT, aid INTEGER); "
+        + "CREATE TRIGGER saved_journal AFTER UPDATE ON players BEGIN INSERT INTO changes(aid) VALUES (old.aid); END; "
+        + "INSERT INTO players VALUES (4, 'first'); UPDATE players SET nickname='pre-restored' WHERE aid=4;");
+    } finally { source.close(); }
+    assert.deepEqual([...readFileSync(file).subarray(18, 20)], [1, 1]);
+    const symlink = join(root, "external-link");
+    symlinkSync(file, symlink);
+    assert.throws(() => makeSyntheticWal(file, "/tmp"), /only accepts/);
+    assert.throws(() => makeSyntheticWal(symlink, root), /different tree/);
+    makeSyntheticWal(file, root);
+    assert.deepEqual([...readFileSync(file).subarray(18, 20)], [2, 2]);
+    for (const suffix of ["-wal", "-shm"]) assert.throws(() => lstatSync(file + suffix), { code: "ENOENT" });
+    const check = new DatabaseSync(file);
+    try {
+      check.exec("UPDATE players SET nickname='updated' WHERE aid=4");
+      assert.deepEqual(check.prepare("SELECT id FROM changes ORDER BY id").all().map(row => row.id), [1, 2]);
+    } finally { check.close(); }
+  } finally { rmSync(root, { recursive: true }); }
 });

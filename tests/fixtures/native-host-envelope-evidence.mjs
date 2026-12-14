@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 const MiB = 1024 * 1024;
 const groupRoot = "/sys/fs/cgroup";
@@ -168,4 +169,35 @@ export function countBracketedReads(reads, growth, writer) {
   }
   assert.ok(seen.size > 0, "UNPROVEN: no successful request bracketing owned WAL growth");
   return seen.size;
+}
+
+export function makeSyntheticWal(path, root) {
+  // Caller already proved this scratch directory was made by the fixture.
+  // Never run PRAGMA on the Docker volume or any mounted input itself.
+  assert.ok(/^\/tmp\/native-rank-host-proof-[a-zA-Z0-9]+(?:\/[a-zA-Z0-9._-]+)*$/.test(root),
+    "WAL setup only accepts native rank fixture scratch");
+  assert.ok(path.startsWith(root + "/") && realpathSync(path) === path,
+    "synthetic WAL setup may not touch a different tree");
+  const inode = ({dev, ino, uid}) => [dev, ino, uid];
+  const info = lstatSync(path);
+  assert.ok(info.isFile() && info.nlink === 1);
+  const db = new DatabaseSync(path);
+  try {
+    assert.equal(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode, "wal");
+    assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
+  } finally { db.close(); }
+  for (const suffix of ["-wal", "-shm"]) {
+    assert.throws(() => lstatSync(path + suffix), error => error.code === "ENOENT",
+      "synthetic source sidecar still present");
+  }
+  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    assert.deepEqual(inode(fstatSync(file)), inode(info));
+    const header = Buffer.alloc(18);
+    assert.equal(readSync(file, header), header.length);
+    assert.equal(header.subarray(0, 16).toString(), "SQLite format 3\0");
+    const format = Buffer.alloc(2);
+    assert.equal(readSync(file, format), 2);
+    assert.deepEqual([...format], [2, 2], "synthetic WAL header not persisted");
+  } finally { closeSync(file); }
 }
