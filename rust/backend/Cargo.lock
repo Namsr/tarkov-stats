@@ -2448,6 +2448,7 @@ dependencies = [
  "leptos_axum",
  "percent-encoding",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "ryu-js",

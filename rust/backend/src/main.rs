@@ -7,9 +7,12 @@ mod axis_stats;
 mod baseline;
 mod browser_beacon;
 mod cache;
+mod caddy_topology;
 mod compute;
 mod config;
+mod donation_payment;
 mod home_coverage;
+mod home_coverage_sampler;
 mod http;
 mod language;
 mod leaderboard;
@@ -21,9 +24,13 @@ mod progression_timeline;
 pub mod reference;
 mod search;
 mod seasonal_population;
+mod security_contact;
 mod showcase;
 mod storage;
+mod support_content;
 mod ui;
+
+mod portrait;
 
 use axum::{
     Json, Router,
@@ -35,6 +42,8 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod pageview;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -48,6 +57,13 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
+    {
+        std::process::exit(caddy_topology::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
+        std::process::exit(home_coverage_sampler::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
     {
@@ -86,6 +102,12 @@ fn main() {
         }
         return;
     }
+    // Only the argument-free container entrypoint is allowed to start HTTP.
+    // Unknown or unavailable worker commands must not start a second listener.
+    if env::args_os().nth(1).is_some() {
+        eprintln!("Unknown tarkov-backend command; start HTTP with no arguments");
+        std::process::exit(2);
+    }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
@@ -98,6 +120,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
+    let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
     let progression = progression::ProgressionService::new(storage.clone(), config.clone());
     let cache = cache::Cache::new(storage.clone(), worker.clone());
@@ -244,6 +267,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(donation_payment::router());
+    let app = app.merge(auth_entry::router()?);
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {
@@ -251,6 +276,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(security_contact::router());
+    let app = app.merge(pageview::router());
     let app = if let Some(state) = site_ui {
         let mut router = Router::new().route(
             "/_rust/arena/{version}/{name}",
@@ -284,6 +311,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(support_content::router()).merge(portrait);
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -318,3 +346,8 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+mod auth_callback;
+mod auth_entry;
+mod auth_me;
+mod favorites;
