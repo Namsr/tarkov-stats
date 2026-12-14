@@ -2,7 +2,8 @@
 // @ts-nocheck -- node:sqlite types are not present in the project's Node 20 type package.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +14,8 @@ import { isValidMutationOrigin } from "../lib/admin/origin.ts";
 import { createSqliteBanStore } from "../lib/ban-db.ts";
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
 import { materializeRegularProgression } from "../lib/regular-progression.ts";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
+import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 test("cold moderation storage reports contention without blocking HTTP for thirty seconds", () => {
   const directory = mkdtempSync(join(tmpdir(), "moderation-busy-"));
@@ -963,4 +966,78 @@ test("Rust native manual ban and restore keep the authority audit atomic and WAL
   assert.deepEqual(await post(recovered,"",ban),[503,{error:"Ban failed"}]);
   assert.equal(f.db.prepare("PRAGMA bans_db.journal_mode").get().journal_mode,"wal");
   assert.equal(authority(),undefined);
+});
+
+test("native review authorization and audit rollback are independent of the optional manual ban routes", async t => {
+  const root = mkdtempSync(join(tmpdir(), "native-admin-review-"));
+  const adminDb = join(root, "admin.db");
+  const secret = randomBytes(32).toString("base64url");
+  const origin = "https://example.invalid";
+  const actor = "fixture-owner";
+  const backends = [];
+  t.after(async () => {
+    try {
+      const results = await Promise.allSettled(backends.map(backend => backend.stop()));
+      const failed = results.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally { removeClosedFixture(t, root); }
+  });
+  const env = {
+    NODE_ENV: "test", PUBLIC_BASE_URL: origin, AUTH_SECRET: secret, ADMIN_GOOGLE_SUB: actor,
+    ADMIN_ANALYTICS_SQLITE_PATH: adminDb, SQLITE_PATH: join(root, "players.db"),
+    BANS_SQLITE_PATH: join(root, "bans.db"), PROGRESSION_SQLITE_PATH: join(root, "progression.db"),
+    REPORTS_SQLITE_PATH: join(root, "reports.db"), AVERAGE_PUBLICATION_SQLITE_PATH: join(root, "averages.db"),
+    LEADERBOARD_SQLITE_PATH: join(root, "ranks.db"), SYSTEM_METRICS_SQLITE_PATH: join(root, "metrics.db"),
+    ACHIEVEMENT_TEMPO_SQLITE_PATH: join(root, "tempo.db"), SEASONAL_ENABLED: "false", ARENA_UI_UPSTREAM: "web:3000",
+  };
+  function session(subject) {
+    const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const signed = encode({ alg: "HS256" }) + "." +
+      encode({ sub: subject, name: "Synthetic fixture", exp: Math.floor(Date.now() / 1000) + 3600 });
+    return "session=" + signed + "." + createHmac("sha256", secret).update(signed).digest("base64url");
+  }
+  const review = "/api/admin/reviews", manual = "/api/admin/bans", aid = 2100;
+  const attempt = (base, route, method, subject, requestOrigin = origin, status = "reviewed") =>
+    fetch(base + route, {
+      method, redirect: "error", signal: AbortSignal.timeout(4000),
+      headers: { "content-type": "application/json", origin: requestOrigin,
+        ...(subject ? { cookie: session(subject) } : {}) },
+      body: JSON.stringify({ aid, status, note: "Synthetic review only" }),
+    });
+  const backend = await startRustBackend({ ...env, RUST_ADMIN_BANS_API_ENABLED: "false" });
+  backends.push(backend);
+  for (const [subject, requestOrigin, status] of [[null, origin, 401],
+    ["fixture-viewer", origin, 403], [actor, "https://unrelated.invalid", 403]]) {
+    const denied = await attempt(backend.base, review, "PATCH", subject, requestOrigin);
+    assert.equal(denied.status, status);
+    assert.match(denied.headers.get("cache-control"), /no-store/);
+    await denied.text();
+  }
+  assert.equal(existsSync(adminDb), false, "denied writes must not open storage");
+  const accepted = await attempt(backend.base, review, "PATCH", actor);
+  assert.equal(accepted.status, 200);
+  assert.match(accepted.headers.get("cache-control"), /no-store/);
+  const initial = await accepted.json();
+  assert.equal(initial.moderation.aid, aid);
+  assert.equal(initial.moderation.review.note, "Synthetic review only");
+  const db = new DatabaseSync(adminDb);
+  try {
+    const count = db.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE action='review' AND aid=?");
+    assert.equal(count.get(aid).n, 1);
+    db.exec("CREATE TRIGGER reject_second_audit BEFORE INSERT ON admin_audit_log BEGIN SELECT RAISE(ABORT,'synthetic fixture'); END");
+    const failed = await attempt(backend.base, review, "PATCH", actor, origin, "false_positive");
+    assert.equal(failed.status, 503);
+    await failed.text();
+    assert.equal(db.prepare("SELECT status FROM admin_reviews WHERE aid=?").get(aid).status, "reviewed");
+    assert.equal(count.get(aid).n, 1);
+  } finally { db.close(); }
+  const off = await attempt(backend.base, manual, "POST", actor);
+  assert.equal(off.status, 404);
+  await off.text();
+  const withBans = await startRustBackend({ ...env, RUST_ADMIN_BANS_API_ENABLED: "true",
+    ADMIN_ANALYTICS_SQLITE_PATH: join(root, "enabled-admin.db") });
+  backends.push(withBans);
+  const on = await attempt(withBans.base, manual, "POST", null);
+  assert.equal(on.status, 401);
+  await on.text();
 });

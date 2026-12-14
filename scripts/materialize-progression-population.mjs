@@ -136,7 +136,11 @@ function materializeAchievementBaselines(reason) {
     }
     const result = materializeDueAchievementBaselines(db, {
       publish: process.env.ACHIEVEMENT_PUBLICATION_BACKEND === "rust"
-        ? (db, mode, now) => materializeAchievementBaseline(db, mode, now, nativeAchievementEstimate(mode))
+        ? (db, mode, now) => {
+          const estimate = nativeAchievementEstimate(mode);
+          if (!estimate) throw new Error("Rust achievement estimate unavailable; previous publication retained");
+          return materializeAchievementBaseline(db, mode, now, estimate);
+        }
         : undefined,
     });
     const published = result.published.map(({ mode, generation, generatedAt, total, achievements }) => ({
@@ -161,12 +165,16 @@ export function nativePopulationPublisher(databasePath, { signal } = {}) {
   const executable = rustBackendExecutable();
   return async (db, mode, cycleId, now) => {
     signal?.throwIfAborted();
-    if (!compatibleAchievementOrder) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    if (!compatibleAchievementOrder) {
+      throw new Error("Rust progression population does not support the configured achievement locale");
+    }
     const stdout = await runRustProgressionCommand(executable, [
       "materialize-progression-population", databasePath, mode, cycleId, String(now),
     ], signal);
     const result = JSON.parse(stdout);
-    if (result?.fallback === true) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    if (result?.fallback === true) {
+      throw new Error("Rust progression population declined the source; previous publication retained");
+    }
     if (!Number.isSafeInteger(result?.generation) || !Number.isSafeInteger(result?.generatedAt)) {
       throw new Error("Rust progression population returned an invalid generation");
     }

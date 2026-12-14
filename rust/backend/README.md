@@ -143,6 +143,77 @@ with a 150 ms interval showed lower Rust p95 in every tested mode and view. In
 both [back-to-back Linux rounds](https://github.com/Namsr/tarkov-stats/actions/runs/47016617789)
 at 0.5 CPU, the full Regular view had higher Rust p95 on cache hits and misses.
 
+## Persistent snapshot normalization
+
+`tarkov-backend normalize-persistent-progression PATH regular|pve AID`
+normalizes one stored PvP or PvE profile inside a single SQLite transaction.
+It maintains the Moscow calendar date, interval/reset status, current profile,
+ban/exclusion flags and personal normalization revision, without fetching or
+replacing raw profiles. The schema must already exist. A missing identity is
+a no-op; a held write lock yields the retryable exit status 75. This command
+does not publish population averages or switch any existing service.
+
+The same native normalizer also runs inside
+`tarkov-backend capture-persistent-snapshot PATH regular|pve < snapshot.json`.
+This takes one already-normalized snapshot (`aid`, `upstreamUpdatedAt`,
+`capturedAt`, `achievementIds`, `stats`) up to 8 MiB on stdin. The native
+writer records or repairs it and refreshes only the corresponding personal
+history, atomically. It honors the existing `STORAGE_JSON_COMPRESSION` opt-in.
+It does not fetch upstream data, write the separate cross-section database
+or invalidate publication jobs. No CI, supervisor or HTTP route selects it
+automatically yet.
+
+## Local Persistent profile parser
+
+`tarkov-backend parse-persistent-profile < source.json` accepts a raw public
+profile and an optional supplied experience table as `{profile, levels}`.
+It produces the existing stored `stats` DTO and the separate PvE cutoff
+decision. The parser does not fetch references or profiles, write SQLite or
+switch any routes. Missing exact PMC counters stay distinct from zero.
+
+`tarkov-backend capture-public-profile PATH regular|pve AID EXPECTED_VERSION < source.json`
+connects that parser and the persistent snapshot writer. It accepts the same
+raw profile and optional level table, plus optional `capturedAt`, from stdin.
+It verifies the requested identity and observed feed version before opening
+SQLite, preserves the one-second timestamp tolerance and PvE activity gate,
+and records only the requested persistent scope. This command does not fetch
+the source, update the separate players database or switch the HTTP provider.
+
+`tarkov-backend publish-public-profile PLAYERS_PATH regular|pve AID EXPECTED_VERSION < source.json`
+writes the separate cross-section of current player data. It composes the same
+verified raw payload, respects local exclusions, source versions and
+`MAX_PLAYERS`, and updates the nickname directory and Regular achievement
+ownership in a single transaction. It requires the existing players schema.
+For the current write order, record personal history with
+`capture-public-profile` before publishing the latest view. A failed
+publication can safely be retried after that existing history commit.
+Neither command changes an active service or proxy selection.
+
+`tarkov-backend profile-levels` is the native reader for the public XP
+reference. It validates a complete bounded version and uses the same bundled
+2026-07-22 table as the legacy parser when the source is unavailable. Use
+`--offline` to print the bundled version without the network or
+`--from-stdin` to validate an already downloaded reference. It does not update
+any profile or start a scheduler.
+
+`tarkov-backend sync-persistent-profile PROGRESSION_DB PLAYERS_DB regular|pve AID EXPECTED_VERSION`
+runs the native single-profile tracked update from the static public source,
+including existing history-first writes, the current profile publication and
+the existing best-effort average-publication dirty marker when enabled.
+It reads the bundled XP reference by default; `--live-levels` explicitly
+requests the live reference for a standalone run. For caller-cached levels
+and fixture replay, `--from-stdin` uses a supplied `{profile, levels, capturedAt}`
+envelope and never contacts the network. The history/current DB transactions
+are separate, so a failed current write can be retried after history commits.
+None of these commands switches the web service or scheduled worker.
+
+The internal Axum `POST /api/operator/pve/profile-sync` runs the same native
+pipeline with the existing operator Bearer and fixed public PvE source,
+using the bundled (versioned) level table just as the current PvE operator
+does. Existing response states and capture receipt remain compatible; a
+tracking version conflict does not touch either database. This path does not
+change Caddy routing or enable the Rust handler on production by itself.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service
@@ -158,6 +229,331 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+The separate one-shot command **reconcile-pve-profile-feed PLAYERS PROGRESSION**
+fetches the fixed public PvE updated feed and updates the existing lease, queue and
+feed validators without Node. It checks the raw feed before obtaining the queue
+write lock, attaches progression read-only, and honors the same queue lease as
+the old collector. With **--from-stdin** it reads a local fixture instead of using
+the network, clears prior HTTP validators and does not create missing database
+files. This command handles queue reconciliation only; it does not fetch player
+profiles, seed a new history DB, drain the queue, or change the current schedule.
+
+**drain-pve-profile-queue PLAYERS PROGRESSION** processes that SQLite queue
+with the same lease and 4:1 fresh/debt ordering. It uses the public PvE
+profile source and Rust snapshot writer directly, with no operator bearer or
+HTTP to the site's backend. It respects the existing PvE request rate,
+retry and run budget variables (including **PROFILE_QUEUE_DEADLINE_MS**).
+This is an executable migration slice, not an enabled scheduler; fresh-DB
+baseline bootstrap is still separate.
+
+**seed-pve-progression-baselines PLAYERS PROGRESSION** bootstraps the existing
+PvE history schema from stored player profiles. It refuses to create missing
+database files, does not replace existing histories or invent intervals for a
+single baseline, and commits new snapshots, normalizations and the refreshed
+population aggregates together. The current players database is read-only.
+
+**sync-pve-profiles PLAYERS PROGRESSION** runs all three native phases under
+one existing PvE queue lease: optional first-run seed, conditional feed
+reconciliation, then paced profile capture. It updates the legacy operational
+summary in SQLite only after an accepted feed. Feed and profile requests share
+the run deadline; a bootstrap still performs one atomic local rebuild, so plan
+a separate scratch rehearsal on large restored data before the first live run.
+The Docker/systemd schedule and existing Next routes are not changed here.
+
+**drain-regular-profile-queue PLAYERS PROGRESSION** processes the existing
+Regular PvP SQLite queue under its own legacy lease and **REGULAR_PROFILE_SYNC_\***
+settings. It loads the live XP reference at most once per invocation (with
+the bundled reference available offline on error), fetches public profiles
+directly, and stores the upstream version for an expired conflicting target
+so the next drain does not retry it until feed reconciliation changes the row.
+This command does not switch the old mixed operator HTTP route, poll the
+Regular feed, or enable any schedule.
+
+**reconcile-regular-profile-feed PLAYERS PROGRESSION [--from-stdin]** is
+the corresponding Regular PvP queue producer. Preserves tracked old
+versions and first-snapshot candidates, excludes blocked IDs, and retries
+deferred stale versions at most once per Moscow calendar day unless the feed
+or stored snapshot advances the version. HTTP validators and queue changes
+are committed together. Existing PvE history and schedules are unaffected.
+
+**sync-regular-profiles PLAYERS PROGRESSION** runs the complete Regular PvP
+collection under a single existing queue lease: conditional feed poll, paced
+direct profile capture, and the existing SQLite coverage/deferred summary.
+The queue feed and profile requests share a deadline. Unlike the PvE variant,
+Regular has no baseline import from its current player rows: the first history
+snapshot comes from the source profile. Deployment and schedules are unchanged.
+
+**parse-arena-profile < profile.json** parses public Arena profile objects
+without Node. The output separates the complete legacy/public stats envelope
+from its raw Arena counter groups (stored under a TypeScript symbol in the old
+parser). Includes the current named modes, sparse-overall rules and exact
+zero-versus-missing behavior. This is a bounded parser only, with no network
+requests, database writes, or routing changes.
+
+**store-arena-normalized DB [--captured-at EPOCH_MS] [--lease-owner OWNER]**
+writes all six normalized Arena mode rows and immutable history in one
+existing-DB transaction. It uses the raw Arena parser, preserves prior
+history/current-version ordering, skips excluded accounts, and checks an
+optional current lease in the write transaction. This is only the normalized
+storage writer: it does not touch the cross-section profile, search index,
+risk or average publications, run a collector or enable any schedule.
+
+**publish-arena-profile DB AID EXPECTED_UPDATED_AT [--captured-at EPOCH_MS]
+[--lease-owner OWNER] < profile.json** writes the full version-checked Arena
+profile to an existing SQLite DB. Current profile, search nickname, normalized
+mode rows and immutable history share a writer transaction. The Arena
+average dirty flag is marked best-effort only after that commit, never on a
+rejected profile. Does not fetch, change shared HTTP routing or enable schedules.
+
+Native forced profile captures use the existing public source with a unique
+request version and no-store headers. A version from updated.json is a lower
+bound for rejecting stale replies, not the CDN cache key for the fetch.
+
+**sync-arena-profile DB AID EXPECTED_UPDATED_AT [--lease-owner OWNER]**
+fetches one fresh profile from the public Arena source and invokes the
+same version-checked atomic writer. If a collector lease is supplied, it
+must still be held before the network request and at the database commit.
+No Next backend, bearer or user-facing routing is involved; there is no
+scheduler activation.
+
+The mixed operator write endpoint **POST /api/operator/profile-refresh/sync**
+is also implemented in standalone Axum for Regular, PvE and Arena. It keeps
+the existing Bearer and no-store contract, checks Arena leases both before
+fetching and during the write, and shares a bounded native XP cache for
+Regular/PvE. The normal site proxy is not changed by this implementation.
+
+**drain-arena-profile-queue PLAYERS** processes an already initialized
+Arena queue without the old internal HTTP backend. It retains mode/schema
+version checks, current six-row filtering, exclusive lease, bounded
+concurrency, global request pacing, retry/deadline and completion cap.
+This command does not create/poll the Arena feed or switch the schedule.
+
+**reconcile-arena-profile-feed PLAYERS [--from-stdin|--index-only]** fills
+the existing Arena queue from the public conditional feed and untouched local
+index. It keeps old-parser and already-complete rows distinct, preserves HTTP
+validators during a source outage while still admitting eligible indexed
+accounts, and commits accepted feed metadata and queue changes together.
+This does not download the index, drain the queue or enable scheduling.
+
+**repair-arena-parser-history PLAYERS** reparses legacy Arena v2/v3/v4
+rows from their saved raw counter groups without contacting the upstream.
+It keeps historical rows and capture timestamps, queues unverifiable or
+mixed versions for a separate fresh capture, and retries publication
+notification before setting the migration-complete marker. It does not
+touch cross-section profiles or enable any schedule.
+
+**sync-arena-profiles PLAYERS [--index-only]** runs Arena offline repair, feed
+reconciliation, and queue drain with a single fenced SQLite lease and a single
+run deadline. It uses the existing Arena index and reports when that index is due
+for a separate refresh; this command does not download it. It writes coverage,
+backlog and last-run metadata for the existing operator dashboards. The
+index-only option avoids a feed request, not the fresh individual profile
+requests for queued accounts. No schedule or routing is switched.
+
+**parse-seasonal-profile** reads a bounded JSON envelope containing
+`profile` and explicit cycle/contract `options`. It validates Seasonal
+timing and exact counters using the confirmed profile format and exposes
+the storage-only portrait fields as ordinary JSON for native callers.
+An omitted achievement list remains different from a known-empty one.
+This decoder does not contact the network, write SQLite, or enable any route.
+
+**capture-seasonal-profile PROGRESSION** accepts the confirmed Seasonal
+profile envelope on stdin plus an account and exact expected version. It
+uses the installed Seasonal SQLite schema and existing cycle only, and
+commits the profile, nickname index, snapshot and interval together.
+The standalone command does not fetch, notify scanner/average workers, or
+enable scheduling and HTTP routes.
+
+**record-seasonal-capture PROGRESSION PLAYERS CYCLE AID inserted|duplicate
+[OBSERVED_AT]** records a captured account in the Seasonal candidate and
+longitudinal panel tables, with trusted public playtime and current
+eligibility. It reads the public players DB without modifying it and does
+not claim scanner tasks or make network requests. The current Seasonal
+SQLite schema and its cycle must already exist.
+
+The standalone Axum **POST /api/operator/seasonal/profile-sync** route
+runs a confirmed, active Seasonal feed capture. It checks the existing
+operator bearer, resolves the configured public source without forwarding
+that token, and writes SQLite capture and lifecycle results together.
+Average publication is marked after commit, only for a new snapshot.
+The Caddy default and any live route selection remain unchanged.
+
+**drain-seasonal-profile-queue PROGRESSION [PLAYERS]** drains an already
+populated active Seasonal JSON-sync queue, with versioned rows, fresh/debt
+selection, exact snapshot short-circuit and public-only fetches. The
+existing cycle lease is checked in the capture transaction. There is no
+call to an HTTP operator, no Node fallback, no feed polling and no timer
+activation.
+
+**poll-seasonal-profile-feed PROGRESSION [--from-stdin]** reconciles the
+confirmed Seasonal feed with the cycle's existing nickname index. It
+accepts delayed updates for tracked players and older-index backfill
+without admitting stale unknown accounts from the feed. Network failure,
+truncation or transaction failure cannot replace prior poll validators.
+It only populates the queue; there is no timer or routing activation.
+
+**sync-seasonal-profiles PROGRESSION [PLAYERS]** reconciles the confirmed
+feed and drains the versioned queue with one deadline and one cycle lease,
+using the already loaded Seasonal index. It records the same coverage,
+freshness, backlog and materialization keys as the old collector. It reports
+whether the optional cohort covering index exists rather than building the
+index during collection. It does not schedule itself or switch production.
+
+Standalone Axum also handles **POST /api/operator/seasonal/ban**. Existing
+operator authorization, evidence, active lease, account, mode and cycle checks
+apply. A confirmed Seasonal record and panel membership change atomically; the
+route does not globally ban an account or remove its history. Production route
+selection is unchanged.
+
+**prepare-seasonal-scanner PROGRESSION PLAYERS CYCLE [OBSERVED_AT]** prepares
+the optional manual Seasonal scanner without Node. It starts one batch of
+daily requeues per Moscow day and discovers a bounded deterministic page
+from the existing public player index. Candidate/task changes and cursor
+advance are atomic for each page. This does not automatically claim work,
+switch the JSON collector, or schedule the manual scanner.
+
+Standalone Axum **POST /api/operator/seasonal/run** handles authenticated
+manual scanner claims and outcomes. It leaves the confirmed JSON feed in
+sole control when that mode is enabled. Atomic lease checks protect active
+runs, stop a run after five systemic errors and preserve the existing
+linked-PvP/profile follow-up queue. No route selection or timer changes.
+
+**associate-seasonal-pvp PROGRESSION PLAYERS CYCLE AID [OBSERVED_AT]**
+applies an already stored public Regular PvP snapshot's playtime and
+achievement IDs to the Seasonal enrichment fields. The Regular database is
+read-only; the version-monotonic link, candidate and panel update are one
+transaction. Seasonal combat history and other cycles stay unchanged.
+
+Standalone Axum handles **POST /api/operator/seasonal/profile** for the
+optional manual scanner, independently of the JSON collector route. Both a
+submitted Seasonal payload and a linked Regular PvP lookup require a
+matching live task lease, checked again in SQLite before writing. The linked
+public projection may commit before the Seasonal transaction because they
+live in separate database files; a versioned retry is safe. No production
+route selection or scanner configuration changes.
+
+**manage-seasonal-refresh PROGRESSION** accepts a bounded JSON job on stdin
+with explicit cycle, owner and action (claim, restart, release, lease or
+outcome). It operates the existing targeted refresh candidate queue with
+version order, exclusion filtering and exact lease fencing. It does not
+fetch profiles or enable the HTTP refresh route by itself.
+
+Standalone Axum **POST /api/operator/seasonal/refresh** handles explicit
+progression refreshes. It honors candidate ownership and validates the
+confirmed upstream profile. New history and queue completion share a
+transaction; an already saved eligible Seasonal profile can satisfy the
+same job when the source fails. No Node or production routing change.
+
+**read-seasonal-profile PROGRESSION CYCLE AID** reads one durable Seasonal
+profile and its exact matching snapshot from SQLite, without contacting
+the upstream or producing data for another cycle. Current and historical
+portrait fields preserve the distinction between unknown and empty, and
+an unmatched older snapshot does not add stale skills or achievement data.
+No public profile endpoint or routing changes in this command.
+
+**render-seasonal-profile PROGRESSION CYCLE AID** assembles the existing
+Seasonal base portrait and comparison metrics from the read-only native
+profile. It preserves current UI labels, nullable versus zero counters, and
+the overview/comparison K/D distinction. No external reference lookups,
+live risk evaluation, HTTP route or frontend changes.
+
+**render-seasonal-enriched PROGRESSION REFERENCES CYCLE AID** adds the
+already published Seasonal achievement sample and the cached achievement
+labels/images and weapon mastery thresholds to the native portrait.
+It reads only the explicitly selected local files, preserves the 30-player
+display floor and refuses untrusted image hosts. It makes no network
+request and does not overwrite the reference cache.
+
+**sync-weapon-mastery REFERENCES [--force|--from-stdin]** validates and
+atomically replaces the versioned mastery reference from the official
+handbook, or from a supplied local JSON fixture. It keeps the last known
+good cache on upstream failure and skips the network while the cache is
+fresh. It does not enable scheduling or a production route.
+
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Native AXIS worker
+
+`tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
+
+The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Optional packaged AXIS OCR rehearsal
+
+`ops/Dockerfile.rust-ocr-staging` is an unpublished AMD64 Debian/glibc
+candidate on top of the native AXIS intake. The current Alpine/Next deployment,
+compose, runtime routes and scheduler do not reference it. It locks matching
+builder/runtime base image digests, verifies the two native upstream downloads
+and includes their license/source notices with the checked-in model. The shape
+and revision of a synthetic scoreboard are checked by the dedicated pull-request
+workflow inside the final image without network, under UID 1001 and with PATH
+empty for OCR, at one CPU and 768 MiB. GitHub does not push this image.
+
+To rehearse on an AMD64 Docker workbench (not the VPS):
+
+```sh
+docker build --platform linux/amd64 -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:local .
+node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:local
+```
+
+This gate tests packaging, not real screenshot acceptance, public routes or a
+production budget. The browser, Discord and moderator AXIS submission selectors
+remain off unless deliberately enabled through a separate rollout.
+
+### Persistent player comparison HTTP
+
+`RUST_PERSISTENT_COHORT_API_ENABLED=true` opts the standalone backend into
+the Regular and PvE modes of `GET /api/average/cohort`. It reads the saved
+progression snapshot first, and only if absent uses a non-forced read from the
+public Tarkov.dev profile CDN. It never writes profiles or starts a Node worker.
+The shared 60-second comparison cache keeps the last good response during a
+refresh and validates the identity as it restores from SQLite. The standalone
+Arena opt-in remains separate; the site proxy and production defaults are
+unchanged.
+
+### Private favorite statistics
+
+`RUST_FAVORITE_STATS_API_ENABLED=true` opts the standalone backend into
+`GET /api/favorites/stats`. It validates the current signed session, reads only
+that account's favorites, and never shares the private response through a cache.
+The Regular, PvE, Arena and Seasonal rows use the existing stored contracts.
+Only Regular and explicitly refreshed Arena rows may fetch a public profile,
+with two active fetches per response and a ten-second refresh budget. Started
+atomic writes use the existing Rust publishers. Deployment routing is unchanged.
+
+### Standalone Arena player profile
+
+`RUST_ARENA_PROFILE_API_ENABLED=true` opts the standalone backend into
+`GET /api/player/profile?mode=arena&aid=...`. This covers saved or incomplete
+legacy rows, public cold reads, both refresh policies, Arena TSR and display
+risk. Same-account source reads and risk work are coalesced; normal refreshes
+return the saved profile while a bounded re-fetch runs in the background.
+Other modes intentionally return unavailable on this opt-in service.
+Do not globally switch the site's player profile route while these modes
+still need a separate native handler. Existing production routing is unchanged.
 
 ### Manual admin bans
 
