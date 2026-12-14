@@ -338,7 +338,7 @@ fn apply(db: &Connection, operation: Edit, now: i64) -> Result<Value> {
         json!({"ok":true,"groups":saved})
     })
 }
-fn normalized_origin(raw: &str) -> Option<Origin> {
+pub(crate) fn normalized_origin(raw: &str) -> Option<Origin> {
     let url = Url::parse(raw).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()

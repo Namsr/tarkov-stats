@@ -470,3 +470,55 @@ atomically replaces the versioned mastery reference from the official
 handbook, or from a supplied local JSON fixture. It keeps the last known
 good cache on upstream failure and skips the network while the cache is
 fresh. It does not enable scheduling or a production route.
+
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Native AXIS worker
+
+`tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
+
+The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Optional packaged AXIS OCR rehearsal
+
+`ops/Dockerfile.rust-ocr-staging` is an unpublished AMD64 Debian/glibc
+candidate on top of the native AXIS intake. The current Alpine/Next deployment,
+compose, runtime routes and scheduler do not reference it. It locks matching
+builder/runtime base image digests, verifies the two native upstream downloads
+and includes their license/source notices with the checked-in model. The shape
+and revision of a synthetic scoreboard are checked by the dedicated pull-request
+workflow inside the final image without network, under UID 1001 and with PATH
+empty for OCR, at one CPU and 768 MiB. GitHub does not push this image.
+
+To rehearse on an AMD64 Docker workbench (not the VPS):
+
+```sh
+docker build --platform linux/amd64 -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:local .
+node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:local
+```
+
+This gate tests packaging, not real screenshot acceptance, public routes or a
+production budget. The browser, Discord and moderator AXIS submission selectors
+remain off unless deliberately enabled through a separate rollout.

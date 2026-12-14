@@ -1258,6 +1258,18 @@ test("Rust AXIS standings GET matches saved previews, refreshes natively and doe
   const coldPath = join(directory,"axis-cold.db");
   const db = new DatabaseSync(path);
   const old = createAxisLeagueStore(db);
+  const observedName = () => {
+    try { return old.read().players[0]?.name; }
+    catch (error) {
+      // The independent, zero-timeout Node observer can read during the
+      // Rust commit. Leave only transient SQLite lock states to the existing
+      // bounded poll; any other storage error still fails the test.
+      if (error.code === "ERR_SQLITE_ERROR" && Number.isInteger(error.errcode) && [5, 6].includes(error.errcode & 255)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
   const coldDb = new DatabaseSync(coldPath);
   createAxisLeagueStore(coldDb);
   const now = Date.now();
@@ -1290,6 +1302,15 @@ test("Rust AXIS standings GET matches saved previews, refreshes natively and doe
   const env=(p)=>({ADMIN_ANALYTICS_SQLITE_PATH:p,RUST_AXIS_STANDINGS_TEST_URL:fixture});
   let runtime, cold;
   try {
+    // Demonstrate the observer's real SQLite busy path without changing
+    // service behavior or the journal mode on this synthetic database.
+    const locker = new DatabaseSync(path);
+    try {
+      locker.exec("BEGIN EXCLUSIVE");
+      assert.equal(observedName(), undefined);
+      locker.exec("ROLLBACK");
+      assert.equal(observedName(), "Before");
+    } finally { locker.close(); }
     runtime=await startRustBackend(env(path));
     const endpoint=runtime.base+"/api/axis-league";
     const oldBody=old.read(now);
@@ -1308,7 +1329,7 @@ test("Rust AXIS standings GET matches saved previews, refreshes natively and doe
     assert.equal(old.read().players[0].name,"Before","stale response must finish before the upstream sends any bytes");
     hold=false;
     waiting();
-    await waitForCondition(()=>old.read().players[0].name==="After","native refresh published");
+    await waitForCondition(()=>observedName()==="After","native refresh published");
     const fresh=await (await fetch(endpoint)).json();
     assert.deepEqual(fresh,old.read());
     assert.equal(fresh.stale,false);
