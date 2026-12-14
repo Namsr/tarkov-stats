@@ -3,11 +3,6 @@
 use crate::i18n::Lang;
 use leptos::prelude::*;
 
-// Public project destinations mirror lib/support.ts until shared public
-// metadata replaces the TypeScript constants for the remaining legacy pages.
-const GITHUB: &str = "https://github.com/Namsr/tarkov-stats";
-const DISCORD: &str = "https://discord.gg/aKqG9JgC2X";
-
 #[derive(Clone, Debug)]
 struct User {
     name: String,
@@ -93,7 +88,7 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
             <p>{"Tarkov Stats"}{" — "}{move ||lang.get().t("footer.independent")}{" "}<a href="/about">{"Namsr"}</a></p>
             <nav aria-label=move ||lang.get().t("footer.navigation")>
                 <a href="/about">{move ||lang.get().t("nav.about")}</a><a href="/support">{move ||lang.get().t("nav.support")}</a><a href="/community">{move ||lang.get().t("nav.community")}</a>
-                <a href=GITHUB target="_blank" rel="noopener noreferrer">{"GitHub"}</a><a href=DISCORD target="_blank" rel="noopener noreferrer">{"Discord"}</a>
+                <a href=crate::about::LINK.github.as_str() target="_blank" rel="noopener noreferrer">{"GitHub"}</a><a href=crate::about::LINK.discord.as_str() target="_blank" rel="noopener noreferrer">{"Discord"}</a>
             </nav>
         </div></footer>
         <Faq lang state=faq question/>

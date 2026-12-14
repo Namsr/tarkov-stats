@@ -548,9 +548,15 @@ test('scheduled population generation matches the native writer across all scope
       WHERE mode='regular' AND profile_updated_at=3 AND aid=3`;
     native.exec(legacy);
     reference.exec(legacy);
-    assert.deepEqual(await publish(native, 'regular', 'persistent', now + 1),
-      materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1));
-    assert.deepEqual(payload(native), payload(reference));
+    // The main-branch native writer deliberately declines legacy identifiers
+    // outside its exact collation contract. Never satisfy parity via a silent
+    // TypeScript publication once Rust has been explicitly selected.
+    const beforeLegacy = generations(native);
+    await assert.rejects(publish(native, 'regular', 'persistent', now + 1),
+      /Rust progression population declined the source; previous publication retained/);
+    assert.deepEqual(payload(native), beforeFailure);
+    assert.deepEqual(generations(native), beforeLegacy);
+    assert.equal(materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1).generatedAt, now + 1);
   } finally {
     if (previousBackend === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previousBackend;

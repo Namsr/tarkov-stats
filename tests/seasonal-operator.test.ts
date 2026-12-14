@@ -2,6 +2,7 @@
 // @ts-nocheck -- node:sqlite types are not present in the project's Node 20 type package.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalOperatorStore } from "../lib/seasonal/operator.ts";
@@ -242,5 +243,5 @@ test("native explicit Seasonal refresh state matches the existing operator store
     assert.equal(claim(staleAt+3).candidate.aid,7);
     assert.throws(()=>invoke("restart",staleAt+4,{candidates:[{aid:7,updatedAt:0}]}),/invalid Seasonal refresh candidate/);
     same();
-  }finally{reference.close();db.close();await rm(dir,{recursive:true,force:true});}
+  }finally{reference.close();db.close();removeClosedFixture(t, dir);}
 });

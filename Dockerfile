@@ -16,6 +16,7 @@ COPY rust/ui/ ./rust/ui/
 COPY rust/leaderboard-wasm/ ./rust/leaderboard-wasm/
 COPY rust/shared/ ./rust/shared/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
 RUN cargo build --release --locked --target wasm32-unknown-unknown --manifest-path rust/leaderboard-wasm/Cargo.toml
 RUN cargo build --release --locked --manifest-path rust/ui/Cargo.toml --target wasm32-unknown-unknown --features hydrate
 # Official static musl CLI; version matches the locked wasm-bindgen dependency.
@@ -33,9 +34,11 @@ RUN set -eu; case "$TARGETARCH" in \
 FROM rust-builder AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
+COPY rust/axis-probability/ ./rust/axis-probability/
 COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.
@@ -90,6 +93,7 @@ LABEL org.tarkovstats.rust-arena-cohort-api="v1"
 LABEL org.tarkovstats.rust-arena-batch-api="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
+LABEL org.tarkovstats.rust-axis-statistics="v1"
 LABEL org.tarkovstats.rust-progression-timeline="v1"
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
