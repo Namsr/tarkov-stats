@@ -9,7 +9,7 @@ use std::{
 };
 use url::Url;
 
-const SERVER: &str = "1343726035136413716";
+pub(crate) const SERVER: &str = "1343726035136413716";
 pub(crate) const CHANNEL: &str = "1343726040421367842";
 pub(crate) const REFRESH_MS: i64 = 5 * 60_000;
 const PAGE_LIMIT: u64 = 20;
@@ -51,7 +51,7 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn avatar(input: &Value) -> Option<String> {
+pub(crate) fn avatar(input: &Value) -> Option<String> {
     let mut url = Url::parse(input.as_str()?).ok()?;
     if url.scheme() != "https"
         || url.port().is_some()
@@ -232,6 +232,9 @@ async fn fetch(client: &reqwest::Client, base: &Url) -> std::result::Result<Vec<
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
+    run_inner(args).await
+}
+pub(crate) async fn run_inner(args: &[String]) -> Result<Value> {
     let mut source = Url::parse(&format!(
         "https://api.neatqueue.com/api/v2/leaderboard/{SERVER}/{CHANNEL}"
     ))?;

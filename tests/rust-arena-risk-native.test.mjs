@@ -1,6 +1,7 @@
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { registerHooks } from "node:module";
 import { createArenaSeasonalFixture } from "./fixtures/rust-arena-seasonal-data.mjs";
@@ -18,7 +19,7 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 test("native Arena risk scores and stored publication match the existing display-only model",{timeout:30000},async(t)=>{
   const f=await createArenaSeasonalFixture("native-arena-risk-");
-  t.after(()=>{f.close();try{rmSync(f.directory,{force:true,recursive:true});}catch{/* Next can keep its handles on Windows. */}});
+  t.after(()=>{f.close();removeClosedFixture(t,f.directory);});
   const { getArenaProfileRisk, getStoredArenaProfileRisk }=await import("../lib/arena/service.ts");
   const notNode={};
   if(process.platform!=="win32"){

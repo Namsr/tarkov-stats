@@ -7,6 +7,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {promisify} from "node:util";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import {rustBackendBinary} from "./fixtures/rust-seasonal-http.mjs";
 
 const data=entries=>JSON.stringify({data:{mastering:entries}});
@@ -69,12 +70,12 @@ test("native mastery reference persists only complete accepted data and keeps st
     assert.deepEqual(await readdir(dir),["weapon-mastery.json"]);
   }finally {
     source.closeAllConnections();source.close();
-    await rm(dir,{recursive:true,force:true});
+    removeClosedFixture(t, dir);
   }
 });
 
 // Scheduled CI uses an optimized backend without debug network overrides.
-test("native mastery reference validates offline reload without network",async()=>{
+test("native mastery reference validates offline reload without network",async(t)=>{
   const dir=await mkdtemp(join(tmpdir(),"native-offline-mastery-"));
   try {
     const run=async(stdin)=>{
@@ -91,6 +92,6 @@ test("native mastery reference validates offline reload without network",async()
     await assert.rejects(run("{"),/invalid mastery reference document/);
     assert.equal(await readFile(join(dir,"weapon-mastery.json"),"utf8"),last);
   }finally {
-    await rm(dir,{recursive:true,force:true});
+    removeClosedFixture(t, dir);
   }
 });

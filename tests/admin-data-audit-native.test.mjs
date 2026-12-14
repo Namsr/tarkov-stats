@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { AUDIT_LEASE_MS, compareAuditCounts, createDataAuditStore, runDataAudit } from "../lib/admin/data-audit.ts";
 import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
@@ -25,7 +26,11 @@ async function fixture(t) {
   const path = join(dir, "admin.db");
   let db;
   let server;
-  t.after(async () => { db?.close(); await server?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await server?.stop(); } finally {
+      try { db?.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  });
   server = await startRustBackend({
     PATH: "", RUST_COHORT_BIN: join(dir, "missing"), ADMIN_ANALYTICS_SQLITE_PATH: path,
     SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: join(dir, "progress.db"),

@@ -436,7 +436,25 @@ test("saving a Seasonal profile restores only its cycle from the reserve", async
 test("native nickname reads preserve the real GET, mode hydration and legacy fallback", async t => {
   const prior = { ...process.env };
   const { ComputeWorker } = await import("../lib/compute-worker.ts");
-  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved");
+  const computeObserved = ComputeWorker.prototype.computeObserved;
+  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved", function (...args) {
+    const job = args[0]?.[0];
+    if (this.options.name !== "Player nickname index" || args[0]?.length !== 1
+        || !["nickname_index", "nickname_index_batch"].includes(job?.kind)) {
+      return computeObserved.apply(this, args);
+    }
+    // This suite compares the real native and TS results, not runner timing.
+    // A warm worker at nice 19 can exceed the production budget in a busy
+    // parallel shard. Keep the real worker and prove the default is unchanged.
+    const budget = this.options.totalTimeoutMs;
+    assert.equal(budget, 200);
+    try {
+      this.options.totalTimeoutMs = 3_000;
+      return computeObserved.apply(this, args);
+    } finally {
+      this.options.totalTimeoutMs = budget;
+    }
+  });
   const db = new DatabaseSync(process.env.SQLITE_PATH);
   t.after(() => {
     db.close();
@@ -464,7 +482,7 @@ test("native nickname reads preserve the real GET, mode hydration and legacy fal
   for (const mode of ["all", "regular", "pve", "arena"]) for (const name of [" RaVeN ", "raven_", "unmatched"]) {
     const expected = await query(mode, name, "typescript");
     const count = calls.mock.callCount();
-    assert.deepEqual(await query(mode, name, "rust"), expected);
+    assert.deepEqual(await query(mode, name, "rust"), expected, `native nickname parity: ${mode} ${JSON.stringify(name)}`);
     assert.ok(calls.mock.callCount() > count);
     for (const call of calls.mock.calls.slice(count)) assert.ok(call.this.nativeChildren.has(call.this.child));
     if (mode === "all" && name === " RaVeN ") {

@@ -1,5 +1,6 @@
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { registerHooks } from "node:module";
@@ -18,7 +19,14 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 test("native Arena player profile preserves the public mode-specific contract", {timeout:30000}, async(t)=>{
   const f=await createArenaSeasonalFixture("native-arena-profile-");
-  t.after(()=>{ f.close();try{rmSync(f.directory,{force:true,recursive:true});}catch{/* Next can keep fixture handles on Windows. */} });
+  const apps=[];
+  t.after(async()=>{
+    try {
+      const results=await Promise.allSettled(apps.map(app=>app.stop()));
+      const failed=results.find(result=>result.status==="rejected");
+      if(failed)throw failed.reason;
+    }finally{f.close();removeClosedFixture(t,f.directory);}
+  });
   const { getArenaProfile, getArenaProfileRisk, getStoredArenaProfileRisk }=await import("../lib/arena/service.ts");
   const { rateArena }=await import("../lib/arena/ts-rating.ts");
   const { arenaTsReference }=await import("../lib/arena/ts-rating-reference.ts");
@@ -45,7 +53,7 @@ test("native Arena player profile preserves the public mode-specific contract", 
   async function start(extra={}) {
     const app=await startRustBackend({...notNode,RUST_COHORT_BIN:rustCohortBinary(),
       TRUSTED_IP_HEADER:"x-test-ip",RUST_ARENA_PROFILE_API_ENABLED:"true",NODE_ENV:"production",...extra});
-    t.after(()=>app.stop());
+    apps.push(app);
     return app;
   }
   let ip=20;
