@@ -105,6 +105,23 @@ test("real Rust Arena SSR and built assets preserve useful HTML, locale, queries
     onReady();
     assert.equal(window.requestIdleCallback, schedule, "skip the guard if the loader did not run");
     assert.doesNotThrow(() => runInNewContext(modules[guard], { window: {}, document }));
+
+    const masked = {
+      requestIdleCallback: undefined,
+      setTimeout(callback, budget) {
+        assert.equal(this, masked);
+        assert.equal(budget, 0);
+        callback();
+        return 17;
+      },
+    };
+    runInNewContext(modules[guard], { window: masked, document });
+    assert.equal(masked.requestIdleCallback(initialize), 17, "bootstrap works with a non-callable idle property");
+    assert.equal(completed, 2);
+    assert.equal(masked.requestIdleCallback, undefined, "leave the previous property value intact afterwards");
+    runInNewContext(modules[guard], { window: masked, document });
+    onReady();
+    assert.equal(masked.requestIdleCallback, undefined, "restore it even when the bootstrap did not run");
   });
   await t.test("language cookie, domain defaults and Accept-Language reach HTML and island props", async () => {
     for (const [headers, lang] of [[{ "accept-language": "ru-RU,en;q=0.9" }, "ru"], [{ cookie: "lang=en", "accept-language": "ru" }, "en"],

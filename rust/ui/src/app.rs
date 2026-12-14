@@ -9,10 +9,14 @@ use leptos::prelude::*;
 const BOUND_ISLAND_IDLE: &str = r#"
 {
     const schedule = window.requestIdleCallback;
-    if (typeof schedule === "function") {
+    const callable = typeof schedule === "function";
+    // Leptos checks property presence, not callability, before scheduling.
+    if (callable || "requestIdleCallback" in window) {
         const bounded = (callback, options) => {
             window.requestIdleCallback = schedule;
-            return schedule.call(window, callback, { ...options, timeout: options?.timeout ?? 500 });
+            return callable
+                ? schedule.call(window, callback, { ...options, timeout: options?.timeout ?? 500 })
+                : window.setTimeout(callback, 0);
         };
         window.requestIdleCallback = bounded;
         document.addEventListener("DOMContentLoaded", () => {
