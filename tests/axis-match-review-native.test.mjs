@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_CHANNEL_ID } from "../lib/axis-league.ts";
@@ -21,7 +22,10 @@ async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-review-"));
   const path = join(dir, "axis.db"), playersPath = join(dir, "players.db");
   let db, players, server;
-  t.after(async () => { db?.close(); players?.close(); await server?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await server?.stop(); }
+    finally { try { db?.close(); } finally { try { players?.close(); } finally { removeClosedFixture(t, dir); } } }
+  });
   server = await startRustBackend({
     PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: playersPath,
     PROGRESSION_SQLITE_PATH: join(dir, "progression.db"), NODE_ENV: "production",

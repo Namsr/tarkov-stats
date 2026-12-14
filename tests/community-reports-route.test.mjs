@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const state = globalThis.__reportRouteTest = { session: { sub: "alice" }, unavailable: false, failWrite: false };
 const moduleUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
@@ -84,8 +85,8 @@ test("DELETE shares the report write rate limit", async () => {
   assert.equal((await remove({ aid: 999 }, "203.0.113.50")).status, 429);
 });
 
-test("Rust community reports keeps per-account ownership and verifies stored profiles before write", async () => {
-  const { existsSync, rmSync } = await import("node:fs");
+test("Rust community reports keeps per-account ownership and verifies stored profiles before write", async t => {
+  const { existsSync } = await import("node:fs");
   const { DatabaseSync } = await import("node:sqlite");
   const { SignJWT } = await import("jose");
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
@@ -168,15 +169,15 @@ test("Rust community reports keeps per-account ownership and verifies stored pro
     assert.equal((await ask("POST",owner,regular,"","203.0.113.200")).status,429);
     assert.equal((await ask("GET",owner,null,"?aid=950","203.0.113.200")).status,200);
   } finally {
-    await runtime?.stop();
-    db?.close(); x.close(); p.close();
-    rmSync(directory,{recursive:true,force:true});
+    try { await runtime?.stop(); } finally {
+      try { db?.close(); x.close(); p.close(); } finally { removeClosedFixture(t, directory); }
+    }
   }
 });
 
-test("native claim/vote preserves signed helper identity and writes only the intended vote", async () => {
+test("native claim/vote preserves signed helper identity and writes only the intended vote", async t => {
   const { DatabaseSync } = await import("node:sqlite");
-  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { mkdtempSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { SignJWT } = await import("jose");
@@ -266,5 +267,9 @@ test("native claim/vote preserves signed helper identity and writes only the int
     await runtime.stop();
     runtime = await startRustBackend({ ...env, HELPER_COOKIE_SECRET:"short" });
     assert.deepEqual(await check(await send("claim", { limit:3 }, nodeToken), 404), { error:"Feature unavailable" });
-  } finally { await runtime?.stop(); db.close(); rmSync(dir, { recursive:true, force:true }); }
+  } finally {
+    try { await runtime?.stop(); } finally {
+      try { db.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  }
 });

@@ -293,6 +293,10 @@ test("Rust callback verifies the state and signs a session that the existing Nex
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const database = join(directory, "rust-callback.db");
   const db = new DatabaseSync(database);
+  // The callback and session route perform bounded background DB writes.
+  // This fixture observes their rows with a separate rollback-journal handle:
+  // let a brief exclusive commit finish, but still fail on persistent locking.
+  db.exec("PRAGMA busy_timeout = 1000");
   createAnalyticsStore(db);
   createAxisLeagueStore(db);
   const oldSecret = process.env.AUTH_SECRET;

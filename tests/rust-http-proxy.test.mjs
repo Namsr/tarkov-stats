@@ -279,6 +279,15 @@ test("population API routing is independent and preserves first-mode semantics",
   await resumed;
   assert.deepEqual(JSON.parse(recovered.body), { backend: "next", path: arena });
   assert.equal(nativeCount, nativeBefore + 1, "disabled Arena must not be sent to native after a refused Next dial");
+  await close(native);
+  const nextAfter = nextCount;
+  for (const host of ["tarkovstats.ru", "tarkovstats.online"]) {
+    for (const path of ["/api/axis-league/statistics?season=current", "/api/axis-league/statistics/"]) {
+      assert.equal((await request(port, path, host)).status, 502, path);
+    }
+  }
+  assert.equal(nextCount, nextAfter, "refused AXIS must never reach Next");
+
 });
 
 test("Seasonal population selector is independent, bounded and never falls back", {
