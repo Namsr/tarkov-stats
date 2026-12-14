@@ -110,12 +110,12 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
            'TARKOVSTATS_NATIVE_VOLUME':volume}
     def compose(*args, check=True, timeout=100):
         return docker('compose','--project-name',name,'--file',compose_file,*args,env=env,check=check,timeout=timeout)
-    def request(probe, host, path, *, user_agent='synthetic-origin-check', spoof=False):
+    def request(probe, host, path, *, accept='text/html', user_agent='synthetic-origin-check', spoof=False):
         result = docker('exec',probe,'/bin/bash','-ec',
             'exec 3<>/dev/tcp/' + alias + '/8080; printf "GET %s HTTP/1.1\r\nHost: %s\r\n'
-            'User-Agent: %s\r\nCF-Connecting-IP: %s\r\nX-Profile-Proxy-Auth: fixture-untrusted\r\n'
-            'Connection: close\r\n\r\n" "$1" "$2" "$3" "$4" >&3; head -c 1048577 <&3',
-            'request',path,host,user_agent,str(trusted_ip if spoof else '192.0.2.10'),timeout=6)
+            'User-Agent: %s\r\nCF-Connecting-IP: %s\r\nAccept: %s\r\nX-Profile-Proxy-Auth: fixture-untrusted\r\n'
+            'Connection: close\r\n\r\n" "$1" "$2" "$3" "$4" "$5" >&3; head -c 1048577 <&3',
+            'request',path,host,user_agent,str(trusted_ip if spoof else '192.0.2.10'),accept,timeout=6)
         assert len(result.stdout)<=1048576
         response = http.client.HTTPResponse(SocketBytes(result.stdout))
         response.begin()
@@ -205,7 +205,10 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
             expect(request(trusted,host,'/internal/profile-admission'),404)
             # /player has no subject in this fixture; 404 HTML proves native
             # serving got past admission, not a 404 returned by admission.
-            assert b'<html' in expect(request(trusted,host,'/player'),404)
+            body = expect(request(trusted,host,'/player'),404)
+            assert b'<html' in body,(host,'missing native HTML with Accept text/html',len(body))
+            api_body = expect(request(trusted,host,'/player',accept='application/json'),404)
+            assert b'<html' not in api_body,(host,'unexpected native HTML for API Accept')
             expect(request(trusted,host,'/player',user_agent='Firefox/123.0 synthetic'),403)
             if host.endswith('.online'):
                 expect(request(direct,host,'/player',spoof=True),403)
