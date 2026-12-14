@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from private_fixture_context import (CADDY, DOCKER, IMAGE_TAG, LABEL, Rejected,
                                      docker_environment, empty_project, inspect_owned, private_context)
@@ -273,6 +274,40 @@ def verify_admin_www(request, expect, database, secret):
         assert observed==[(f'native-www-notice-{i}','Synthetic only') for i in range(4)]
 
 
+def verify_oauth_canonical(request, expect):
+    canonical='tarkovstats.ru'
+    start='/api/auth/google'
+    for host in SITE_HOSTS:
+        status,body,headers=request(host,start+'?returnTo=%2Fabout')
+        expect((status,body),307)
+        assert headers.get('Cache-Control')=='no-store'
+        redirect=urlsplit(headers.get('Location',''))
+        cookies=headers.get_all('Set-Cookie') or []
+        if host!=canonical:
+            assert redirect.geturl()=='https://'+canonical+start and not cookies
+            continue
+        assert redirect.scheme=='https' and redirect.netloc=='accounts.google.com'
+        params=parse_qs(redirect.query)
+        assert params.get('redirect_uri')==['https://'+canonical+start+'/callback']
+        state,=params['state']
+        assert re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4})-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}',state) and len(cookies)==1
+        cookie,=cookies
+        attrs=cookie.lower().split('; ')
+        assert (cookie.startswith('oauth_state='+state+';') and 'secure' in attrs
+                and 'httponly' in attrs and 'samesite=lax' in attrs
+                and not any(attr.startswith('domain=') for attr in attrs))
+    status,body,headers=request(canonical,start+'/callback?code=synthetic&state=unpaired')
+    expect((status,body),307)
+    assert headers.get('Location')=='https://'+canonical+'/?auth_error=invalid_state'
+    # Login has no user-selected redirect destination. Keep the separately
+    # supported relative returnTo for the language handler intact.
+    for target,wanted in (('/about?tab=fixture','/about?tab=fixture'),('https://unused.invalid/','/')):
+        query=urlencode({'lang':'en','returnTo':target})
+        status,body,headers=request('www.tarkovstats.online','/api/language?'+query)
+        expect((status,body),303)
+        assert headers.get('Location')==wanted
+
+
 with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     root = Path(tmp)
     if private:
@@ -295,6 +330,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     site_env = write_env(root/'site.env', {
         'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
         'AUTH_SECRET':axis_secret, 'ADMIN_GOOGLE_SUB':'999',
+        'PUBLIC_BASE_URL':'https://tarkovstats.ru', 'GOOGLE_CLIENT_ID':'synthetic-client-only',
         'SEASONAL_ENABLED':'true', 'SEASONAL_CYCLE_ID':'timeline-fixture', 'SEASONAL_STARTS_AT':'2020-01-01',
         'SEASONAL_COLLECTION_SOURCE':'operator', 'SEASONAL_UPSTREAM_CONTRACT':'direct_profile',
         'SEASONAL_PROFILE_URL_TEMPLATE':'https://players.tarkov.dev/pvp-season/{aid}.json',
@@ -315,7 +351,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
            'TARKOVSTATS_NATIVE_VOLUME':volume}
     def compose(*args, check=True, timeout=100):
         return docker('compose','--project-name',name,'--file',compose_file,'--file',str(overlay),*args,env=env,check=check,timeout=timeout)
-    def request(probe, host, path, *, accept='text/html', user_agent='synthetic-origin-check', spoof=False):
+    def request(probe, host, path, *, accept='text/html', user_agent='synthetic-origin-check',
+                spoof=False, with_headers=False):
         result = docker('exec',probe,'/bin/bash','-ec',
             'exec 3<>/dev/tcp/' + alias + '/8080; printf "GET %s HTTP/1.1\r\nHost: %s\r\n'
             'User-Agent: %s\r\nCF-Connecting-IP: %s\r\nAccept: %s\r\nX-Profile-Proxy-Auth: fixture-untrusted\r\n'
@@ -324,7 +361,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         assert len(result.stdout)<=1048576
         response = http.client.HTTPResponse(SocketBytes(result.stdout))
         response.begin()
-        return response.status,response.read()
+        data=response.read()
+        return (response.status,data,response.headers) if with_headers else (response.status,data)
     def private_mutation(wire):
         # The synthetic cookie is sent as stdin, never an argument or log.
         result = docker('exec','-i',trusted,'/bin/bash','-ec',
@@ -441,6 +479,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
                 expect(request(direct,host,'/player',spoof=True),403)
         verify_axis_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
         verify_admin_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
+        verify_oauth_canonical(lambda host,path:request(trusted,host,path,with_headers=True),expect)
         verify_timeline(lambda path:request(trusted,'tarkovstats.online',path,accept='application/json'),expect)
         compose('stop','profile-admission-native')
         expect(request(trusted,'tarkovstats.online','/player'),502)
