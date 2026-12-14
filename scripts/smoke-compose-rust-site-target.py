@@ -57,6 +57,52 @@ def docker_text(*args):
     return docker(*args).stdout.decode().strip()
 
 
+
+def seed_timeline(db):
+    # Minimal synthetic projection of a prior publisher's private SQLite rows;
+    # equivalent timestamp controls share one known saved generation.
+    db.executescript("""
+        CREATE TABLE player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,nickname TEXT,
+            experience INTEGER,pmc_raids INTEGER,scav_raids INTEGER,pmc_survived INTEGER,
+            pmc_deaths INTEGER,pmc_kills INTEGER,killed_pmc INTEGER,lifetime_pvp_hours INTEGER);
+        CREATE TABLE progression_snapshots(id INTEGER PRIMARY KEY,mode TEXT,cycle_id TEXT,aid INTEGER,
+            profile_updated_at INTEGER,local_date TEXT,experience INTEGER,pmc_raids INTEGER,level INTEGER,
+            pmc_survived INTEGER,pmc_deaths INTEGER,pmc_kills INTEGER,killed_pmc INTEGER,stats_json TEXT,
+            series_id INTEGER,hours INTEGER,prestige INTEGER,longest_win_streak INTEGER,achievements TEXT);
+        CREATE TABLE progression_intervals(id INTEGER,mode TEXT,cycle_id TEXT,aid INTEGER,from_snapshot_id INTEGER,
+            to_snapshot_id INTEGER,local_date TEXT,ended_at INTEGER,elapsed_days INTEGER,status TEXT,experience INTEGER,
+            pmc_raids INTEGER,scav_raids INTEGER,pmc_survived INTEGER,pmc_deaths INTEGER,pmc_kills INTEGER,killed_pmc INTEGER,
+            tempo_score REAL,form_score REAL);
+        CREATE TABLE progression_personal_revisions(mode TEXT,cycle_id TEXT,aid INTEGER,revision INTEGER);
+        CREATE TABLE progression_population_current(mode TEXT,cycle_id TEXT,generation INTEGER);
+        CREATE TABLE progression_population_generations(mode TEXT,cycle_id TEXT,generation INTEGER,
+            generated_at INTEGER,payload TEXT);
+        INSERT INTO progression_population_current VALUES('seasonal','timeline-fixture',41);
+    """)
+    starts = 1577836800000  # 2020-01-01 UTC
+    observed = starts + 30*86400000
+    payload = {'metrics':{}, 'riskBaselines':[], 'achievementBaseline':{'seasonStartsAt':starts,
+               'achievements':[{'id':'synthetic-season-rare','owners':15,'eligibleN':102,
+                                'timestampOwners':15,'samplePct':15,'unlockDayP20':20}]}}
+    db.execute("INSERT INTO progression_population_generations VALUES('seasonal','timeline-fixture',41,?,?)",
+               (observed,json.dumps(payload)))
+    early = starts + 86400000
+    for aid, timestamp in enumerate((hex(early), [[str(early)]], early, [1,2]), start=1):
+        db.execute("INSERT INTO player_profiles VALUES('seasonal','timeline-fixture',?,'Synthetic fixture',3000,30,3,15,15,60,15,100)",(aid,))
+        db.execute("""INSERT INTO progression_snapshots VALUES(?,'seasonal','timeline-fixture',?,?,'2020-01-31',
+                   3000,30,10,15,15,60,15,'{"pmcKilledPmc":15,"pvpStatsKnown":true}',1,100,0,2,?)""",
+                   (aid,aid,observed,json.dumps([{'id':'synthetic-season-rare','unlockedAt':timestamp}])))
+
+
+def verify_timeline(request, expect):
+    for aid,early in ((1,True),(2,True),(3,True),(4,False)):
+        path=f'/api/progression/timeline?mode=seasonal&cycle=timeline-fixture&aid={aid}'
+        body=json.loads(expect(request(path),200))
+        assert body['comparison']['generation']==41,(aid,'unexpected comparison publication')
+        assert ('ach_early' in body['risk']['staticReasons']) is early,(aid,'legacy achievement parity')
+
+
+
 def fixture(root):
     data = root/'sqlite'
     data.mkdir(mode=0o777)
@@ -66,7 +112,9 @@ def fixture(root):
         file = data/(name+'.db')
         with sqlite3.connect(file) as db:
             db.execute('CREATE TABLE fixture(marker TEXT)')
-            if name == 'admin-analytics':
+            if name == 'progression':
+                seed_timeline(db)
+            elif name == 'admin-analytics':
                 db.executescript("""
                     CREATE TABLE axis_archive_state(id INTEGER PRIMARY KEY, updated_at INTEGER, complete INTEGER);
                     INSERT INTO axis_archive_state VALUES(1,1797240000000,1);
@@ -168,6 +216,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     site_env = write_env(root/'site.env', {
         'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
         'AUTH_SECRET':axis_secret, 'ADMIN_GOOGLE_SUB':'999',
+        'SEASONAL_ENABLED':'true', 'SEASONAL_CYCLE_ID':'timeline-fixture', 'SEASONAL_STARTS_AT':'2020-01-01',
+        'SEASONAL_COLLECTION_SOURCE':'operator', 'SEASONAL_UPSTREAM_CONTRACT':'direct_profile',
         'RUST_SUPPORT_GITHUB_URL':'https://github.com/example-fixture/project',
         'RUST_SUPPORT_DISCORD_URL':'https://discord.gg/example-fixture',
     })
@@ -307,6 +357,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
             if host.endswith('.online'):
                 expect(request(direct,host,'/player',spoof=True),403)
         verify_axis_www(axis_request,expect,data/'admin-analytics.db',axis_secret)
+        verify_timeline(lambda path:request(trusted,'tarkovstats.online',path,accept='application/json'),expect)
         compose('stop','profile-admission-native')
         expect(request(trusted,'tarkovstats.online','/player'),502)
         expect(request(direct,'tarkovstats.online','/player'),403)
