@@ -1,12 +1,11 @@
 use super::{Reply, Submit, deny, is_json, read_bounded, recognize, response, user};
 use crate::{
     auth_callback::cookie,
-    axis_access::can_moderate,
+    axis_access::{allowed_mutation_origin, can_moderate},
     axis_match_edits::{self, Actor, Edited},
     axis_ocr_context::{self, UploadRoster},
     config::trim,
     http,
-    showcase_admin::allowed_origin,
 };
 use axum::{
     Router,
@@ -126,7 +125,7 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
             "Content-Type must be application/json",
         ));
     }
-    if !allowed_origin(request.headers(), state.origin.as_ref()) {
+    if !allowed_mutation_origin(request.headers(), state.origin.as_ref()) {
         return response(deny(StatusCode::FORBIDDEN, "Invalid origin"));
     }
     let bytes = match read_bounded(request).await {

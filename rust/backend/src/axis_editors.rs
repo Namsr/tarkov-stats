@@ -1,8 +1,9 @@
 use crate::{
     admin_access::AdminAuth,
     auth_callback::valid_subject,
+    axis_access::allowed_mutation_origin,
     http,
-    showcase_admin::{allowed_origin, configured_origin, private},
+    showcase_admin::{configured_origin, private},
 };
 use axum::{
     Router,
@@ -167,7 +168,7 @@ async fn route(State(state): State<Arc<EditorState>>, request: Request) -> Respo
                 "Content-Type must be application/json",
             );
         }
-        if !allowed_origin(request.headers(), state.origin.as_ref()) {
+        if !allowed_mutation_origin(request.headers(), state.origin.as_ref()) {
             return error(StatusCode::FORBIDDEN, "Invalid origin");
         }
         let Some(change) = tokio::time::timeout(

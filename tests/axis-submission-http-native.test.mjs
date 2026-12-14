@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { SignJWT } from "jose";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
@@ -24,7 +25,10 @@ async function cookie(sub, expiration = "1h") {
 async function fixture(t, { enabled = true, config = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-browser-submit-")), path = join(dir, "axis.db");
   let db, server;
-  t.after(async () => { db?.close(); await server?.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
+  t.after(async () => {
+    try { await server?.stop(); }
+    finally { try { db?.close(); } finally { removeClosedFixture(t, dir); } }
+  });
   server = await startRustBackend({
     PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: join(dir, "players.db"),
     PROGRESSION_SQLITE_PATH: join(dir, "progression.db"), NODE_ENV: "production",
@@ -102,7 +106,7 @@ test("browser AXIS native endpoint requires authorization and returns only trust
   const chunked = await f.chunked(player);
   assert.equal(chunked.status, 413);
   assert.equal(store.readMatchKda(1).size, 0);
-  const success = await f.send(body, player);
+  const success = await f.send(body, player, { origin: "https://www.tarkovstats.online" });
   assert.equal(success.status, 200);
   privateResponse(success);
   const response = await success.json();

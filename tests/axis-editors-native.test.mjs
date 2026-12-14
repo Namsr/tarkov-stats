@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
+import { isValidMutationOrigin } from "../lib/admin/origin.ts";
 import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 const secret = "local signed session test for AXIS editor role";
@@ -18,7 +20,10 @@ async function cookie(sub) {
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-editors-")), path = join(dir, "axis.db");
   let db, server;
-  t.after(async () => { db?.close(); await server?.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { } });
+  t.after(async () => {
+    try { await server?.stop(); }
+    finally { try { db?.close(); } finally { removeClosedFixture(t, dir); } }
+  });
   server = await startRustBackend({
     PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: join(dir, "players.db"),
     PROGRESSION_SQLITE_PATH: join(dir, "progression.db"), NODE_ENV: "production",
@@ -91,4 +96,24 @@ test("private editor endpoints fail closed and the role and legacy mirror roll b
   sql.exec("DROP TRIGGER reject_fixture_editor");
   assert.equal((await mutate(body)).status, 200);
   assert.equal(old.readAxisRole("valid-subject"), "moderator");
+});
+
+test("AXIS editor mutations accept same-origin on all four served hosts and no adjacent host", async t => {
+  const f = await fixture(t);
+  const old = createAxisLeagueStore(f.db());
+  for (const [i, host] of ["tarkovstats.ru", "www.tarkovstats.ru", "tarkovstats.online", "www.tarkovstats.online"].entries()) {
+    const origin = "https://" + host;
+    assert.ok(isValidMutationOrigin(new Request("http://legacy.local/api/admin/axis-league/editors", {
+      headers: { origin, "x-forwarded-host": host, "x-forwarded-proto": "https" },
+    })), "legacy same-origin " + host);
+    const subject = "fixture-known-" + i;
+    const body = { subject, enabled: true, role: "player" };
+    assert.equal((await f.request({ body, auth: f.admin, override: { origin } })).status, 200, host);
+    assert.equal(old.readAxisRole(subject), "player", host);
+  }
+  for (const origin of ["http://www.tarkovstats.ru", "https://www.tarkovstats.ru:444", "https://unrelated.example.test"]) {
+    const body = { subject: "not-saved", enabled: true, role: "player" };
+    assert.equal((await f.request({ body, auth: f.admin, override: { origin, "x-forwarded-host": "www.tarkovstats.ru" } })).status, 403, origin);
+    assert.equal(old.readAxisRole("not-saved"), null, origin);
+  }
 });
