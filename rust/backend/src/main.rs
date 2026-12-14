@@ -10,12 +10,17 @@ mod arena_normalized_writer;
 mod arena_queue;
 mod arena_repair;
 mod arena_wire;
+mod axis_access;
 mod axis_archive_publish;
 mod axis_archive_sync;
 mod axis_archive_wire;
+mod axis_editors;
 mod axis_history;
 mod axis_match_photo;
+mod axis_ocr_context;
+mod axis_player_route;
 mod axis_player_summary;
+mod axis_review_names;
 mod axis_stats;
 mod axis_worker;
 mod baseline;
@@ -111,6 +116,16 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
     {
         std::process::exit(caddy_topology::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recheck-axis-review")) {
+        match axis_review_names::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS review verification failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("summarize-axis-player")) {
         match axis_player_summary::run(&env::args().skip(2).collect::<Vec<_>>()) {
@@ -485,7 +500,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             )
             .route("/api/average/achievements/", any(http::trailing))
             .with_state(achievements)
-            .merge(axis_standings::router()?),
+            .merge(axis_standings::router(
+                env::var("NODE_ENV").as_deref() == Ok("production"),
+            )?),
     );
     let app = if ui_selector("ARENA_BATCH_API_UPSTREAM")? {
         app.merge(arena_batch::router(
@@ -571,6 +588,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(seasonal_manual_capture::router());
     let app = app.merge(seasonal_refresh_http::router());
     let app = app.merge(axis_history::router());
+    let app = app.merge(axis_player_route::router());
+    let app = app.merge(axis_editors::router());
+    let app = app.merge(axis_ocr_context::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
