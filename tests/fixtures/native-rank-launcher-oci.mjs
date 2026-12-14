@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./rust-arena-seasonal-data.mjs";
@@ -193,10 +193,10 @@ try {
   const sliceId = ownedFile(unitPath, "[Unit]\nDescription=Disposable TarkovStats rank fixture slice\n[Slice]\nMemoryMax=512M\nMemorySwapMax=256M\n" + bgSettings, 0o644);
   cleanups.push(() => removeOwned(unitPath, sliceId));
   check("systemctl", ["daemon-reload"]);
-  check("systemctl", ["start", slice]);
-  // The parent was also proven vacant before starting this disposable unit.
+  // Register cleanup before start: systemctl can time out after the manager begins starting a unit.
   cleanups.push(() => check("systemctl", ["stop", parentSlice]));
   cleanups.push(() => check("systemctl", ["stop", slice]));
+  check("systemctl", ["start", slice]);
   if (envelope) {
     cleanups.push(() => check("systemctl", ["stop", httpSlice]));
     check("systemctl", ["start", httpSlice]);
@@ -240,11 +240,11 @@ try {
       ? exec("systemd-run", args, { env, encoding: "utf8", timeout: 125_000, maxBuffer: 512 * 1024 })
       : run("systemd-run", args, 135_000);
   }
-  function snapshotDatabase(name, inspect) {
+  function snapshotDatabase(name, inspect, readOnly = true) {
     // Copy the physical database and optional WAL only while the writer and
     // the HTTP test peers are stopped. Host root never opens the site volume
     // with SQLite (which can create root-owned sidecars even for RO handles).
-    assert.ok(["leaderboards", "average-publications", "progression"].includes(name));
+    assert.ok(["players", "leaderboards", "average-publications", "progression"].includes(name));
     const file = name + ".db";
     const snapshot = mkdtempSync(join(scratch, "publication-receipt-"));
     try {
@@ -255,13 +255,16 @@ try {
         assert.ok(stat.isFile() && stat.uid === 1001 && stat.nlink === 1);
         copyFileSync(from, join(snapshot, file + suffix), constants.COPYFILE_EXCL);
       }
-      const db = new DatabaseSync(join(snapshot, file), { readOnly: true });
+      const db = new DatabaseSync(join(snapshot, file), { readOnly });
       try { return inspect(db); } finally { db.close(); }
     } finally { rmSync(snapshot, { recursive: true }); }
   }
   const current = () => snapshotDatabase("leaderboards", db =>
     db.prepare("SELECT c.scope,c.generation,g.generated_at,g.ranked_count AS ranked FROM leaderboard_current c "
       + "JOIN leaderboard_generations g USING(scope,generation) ORDER BY c.scope").all());
+  const rankMember = () => snapshotDatabase("leaderboards", db => db.prepare(
+    "SELECT m.nickname FROM leaderboard_members m JOIN leaderboard_current c USING(scope,generation) "
+    + "WHERE c.scope='regular' AND m.aid=4").get()?.nickname);
   const currentPublications = () => ({
     average: snapshotDatabase("average-publications", db => db.prepare(
       "SELECT c.scope,c.generation,c.generated_at,p.payload_json FROM average_publication_current c "
@@ -316,30 +319,53 @@ try {
   assert.equal(existsSync(join(mount, "achievement-tempo.db")), false);
   console.log("Pinned host wrapper: one real child, four modes/13 persisted and Caddy-read scopes, drift rejected with 503; identity/authority refusals and successful child removal.");
   if (envelope) {
-    // Advance only real synthetic Regular source inputs after the first
-    // publication. Never open the Docker volume's DB as root. The fixture
-    // source connection makes the separate checked copy for the next run.
-    fixture.playersDb.exec("UPDATE players SET nickname='Updated synthetic ' || aid, fetched_at=fetched_at+1");
+    // Make the incremental round genuinely due on the restored history:
+    // keep the migration, cursor and trigger rows installed by the first
+    // writer. Only edit a private copy of that stopped database + WAL.
+    const previousMember = rankMember();
+    assert.ok(previousMember && !previousMember.startsWith("Updated synthetic "), "initial eligible Regular member missing");
+    assert.equal(nativeContainers(), "");
+    assert.equal(docker("container", "ls", "--all", "--filter", "volume=" + volume, "--format", "{{.ID}}"), "",
+      "cannot rebuild restored synthetic players DB while peers use it");
+    assert.equal(volumeLabel(), nonce);
+    assert.equal(docker("volume", "inspect", "--format", "{{.Name}}|{{.Driver}}|{{.Mountpoint}}|{{.CreatedAt}}", volume), stamp);
+    assert.equal(realpathSync(mount), mount);
     const updated = join(scratch, "next-players.db");
-    fixture.playersDb.prepare("VACUUM INTO ?").run(updated);
+    snapshotDatabase("players", db => {
+      db.exec("UPDATE players SET nickname='Updated synthetic ' || aid, fetched_at=fetched_at+1");
+      assert.equal(db.prepare("PRAGMA quick_check(1)").get().quick_check, "ok");
+      db.prepare("VACUUM INTO ?").run(updated);
+    }, false);
     const updatedId = inode(lstatSync(updated));
     cleanups.push(() => removeOwned(updated, updatedId));
-    assert.equal(nativeContainers(), "");
-    assert.equal(volumeLabel(), nonce);
-    assert.equal(realpathSync(mount), mount);
+    const target = join(mount, "players.db");
+    const targetStat = lstatSync(target);
+    assert.ok(targetStat.isFile() && targetStat.uid === 1001 && targetStat.nlink === 1);
+    const staged = join(mount, ".next-players-" + nonce);
+    const fd = openSync(staged, "wx", 0o600);
+    let stagedIdentity;
+    try {
+      stagedIdentity = inode(fstatSync(fd)).slice(0, 2);
+      writeFileSync(fd, readFileSync(updated));
+      fchownSync(fd, 1001, 1001);
+      fchmodSync(fd, targetStat.mode & 0o777);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    assert.deepEqual(inode(lstatSync(staged)), [...stagedIdentity, 1001]);
+    assertOwned(target, inode(targetStat));
     for (const suffix of ["-wal", "-shm"]) {
-      const file = join(mount, "players.db" + suffix);
+      const file = target + suffix;
       if (!absent(file)) {
         const owner = lstatSync(file);
         assert.ok(owner.isFile() && owner.uid === 1001 && owner.nlink === 1);
         removeOwned(file, inode(owner));
       }
     }
-    const target = join(mount, "players.db");
-    const targetStat = lstatSync(target);
-    assert.ok(targetStat.isFile() && targetStat.uid === 1001 && targetStat.nlink === 1);
-    check("cp", ["--", updated, target]);
-    assert.deepEqual(inode(lstatSync(target)), inode(targetStat));
+    // rename replaces the checked synthetic inode without opening a
+    // potentially changed destination pathname for writing.
+    assertOwned(target, inode(targetStat));
+    renameSync(staged, target);
+    assert.deepEqual(inode(lstatSync(target)), [...stagedIdentity, 1001]);
     assert.ok(!existsSync(join(mount, "achievement-tempo.db")));
     const getContainer = id => JSON.parse(docker("container", "inspect", id))[0];
     const withBudgetPeers = work => withRankThroughHostedCaddy({ docker, image, volume, nonce, scratch,
@@ -397,8 +423,9 @@ try {
     const after = current();
     assert.equal(after.length, 13);
     const regular = values => values.find(({ scope }) => scope === "regular");
-    assert.ok(regular(after).generation > regular(persisted).generation, "expected Regular advance during the burst");
-    assert.ok(regular(after).generated_at >= regular(persisted).generated_at);
+    assert.equal(regular(after).generation, regular(persisted).generation, "expected same-policy incremental generation");
+    assert.ok(regular(after).generated_at > regular(persisted).generated_at, "expected Regular publication advance during the burst");
+    assert.equal(rankMember(), "Updated synthetic 4");
     assert.ok(regular(after).ranked > 0);
     // Re-open internal HTTP peers after the physical SQLite receipt is
     // extracted and compare each scope's persisted generation and time.
