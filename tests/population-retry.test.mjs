@@ -306,7 +306,7 @@ test("explicit Rust progression does not fall back to TypeScript on an unsupport
     process.chdir(cwd);
     if (previous === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previous;
-    rmSync(directory, { recursive: true, force: true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });
 
@@ -337,6 +337,6 @@ test("missing Rust achievement worker fails the one-shot scheduler and retains b
     assert.deepEqual(modes.map(mode => readPublishedAchievementBaseline(db, mode)), before);
   } finally {
     db.close();
-    rmSync(directory, { recursive: true, force: true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });
