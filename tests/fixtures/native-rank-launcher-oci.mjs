@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./rust-arena-seasonal-data.mjs";
@@ -69,6 +69,30 @@ function updateOwned(path, identity, value) {
   } finally { closeSync(fd); }
 }
 function removeOwned(path, identity, remove = unlinkSync) { assertOwned(path, identity); remove(path); }
+function makeSyntheticWal(path, root) {
+  // Caller already proved this scratch directory was made by the fixture.
+  // Never run PRAGMA on the Docker volume or any mounted input itself.
+  assert.ok(path.startsWith(root + "/") && realpathSync(path) === path);
+  const info = lstatSync(path);
+  assert.ok(info.isFile() && info.nlink === 1);
+  const db = new DatabaseSync(path);
+  try {
+    assert.equal(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode, "wal");
+    assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
+  } finally { db.close(); }
+  for (const suffix of ["-wal", "-shm"]) assert.ok(absent(path + suffix), "synthetic source sidecar still present");
+  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    assert.deepEqual(inode(fstatSync(file)), inode(info));
+    const header = Buffer.alloc(18);
+    assert.equal(readSync(file, header), header.length);
+    assert.equal(header.subarray(0, 16).toString(), "SQLite format 3\0");
+    const format = Buffer.alloc(2);
+    assert.equal(readSync(file, format), 2);
+    assert.deepEqual([...format], [2, 2], "synthetic WAL header not persisted");
+  } finally { closeSync(file); }
+}
+
 
 const slice = "tarkovstats-background.slice";
 const parentSlice = "tarkovstats.slice";
@@ -180,7 +204,12 @@ try {
   assert.equal(realpathSync(mount), mount);
   assert.ok(stamp.startsWith(volume + "|local|"));
   const digest = createHash("sha256").update(stamp).digest("hex");
-  check("cp", ["-a", "--", join(source, "restored") + "/.", mount]);
+  const restoredRoot = join(source, "restored");
+  assert.equal(realpathSync(restoredRoot), restoredRoot);
+  if (envelope) for (const database of ["players", "progression", "leaderboards", "average-publications"]) {
+    makeSyntheticWal(join(restoredRoot, database + ".db"), restoredRoot);
+  }
+  check("cp", ["-a", "--", restoredRoot + "/.", mount]);
   check("chown", ["1001:1001", "--", mount]);
 
   cleanups.push(() => check("systemctl", ["daemon-reload"]));
@@ -336,6 +365,7 @@ try {
       assert.equal(db.prepare("PRAGMA quick_check(1)").get().quick_check, "ok");
       db.prepare("VACUUM INTO ?").run(updated);
     }, false);
+    makeSyntheticWal(updated, scratch);
     const updatedId = inode(lstatSync(updated));
     cleanups.push(() => removeOwned(updated, updatedId));
     const target = join(mount, "players.db");
