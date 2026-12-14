@@ -568,6 +568,33 @@ fn summary(job: &Publication<'_>, counts: Counts, inserted: usize, dry: bool) ->
     json!({"sourceRows":counts.source,"inserted":inserted,"skipped":counts.skipped,"bytes":counts.bytes,
      "unchanged":false,"dryRun":dry,"url":job.source.as_str(),"durationMs":job.start.elapsed().as_millis()})
 }
+fn seasonal_index_url(configured: &str) -> Result<Url> {
+    Ok(Url::parse(
+        &configured.trim().replace("{mode}", "pvp-season"),
+    )?)
+}
+
+#[cfg(test)]
+mod seasonal_index_url_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_the_legacy_configured_mode_before_requesting_the_index() {
+        let url =
+            seasonal_index_url(" https://players.tarkov.dev/{mode}/index.json?lang=ru ").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://players.tarkov.dev/pvp-season/index.json?lang=ru"
+        );
+        assert_eq!(
+            seasonal_index_url("https://players.tarkov.dev/pvp-season/index.json")
+                .unwrap()
+                .path(),
+            "/pvp-season/index.json"
+        );
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
@@ -639,7 +666,10 @@ pub async fn run(args: &[String]) -> Result<Value> {
         let source = values
             .get("SEASONAL_PROFILE_INDEX_URL")
             .ok_or("Seasonal index URL is missing")?;
-        let url = fixture.unwrap_or(Url::parse(source)?);
+        let url = match fixture {
+            Some(url) => url,
+            None => seasonal_index_url(source)?,
+        };
         (db_path, url, Some(cycle))
     } else {
         let path = env::var_os("SQLITE_PATH")
