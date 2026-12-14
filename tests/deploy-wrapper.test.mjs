@@ -39,7 +39,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     'the admission script must be healed after the checkout is written');
   const { createHash } = await import('node:crypto');
   const checksum = createHash('sha256').update('fixture').digest('hex');
-  const scenarios = ['routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'native-candidate-incompatible', 'native-upgrade', 'current-rust', 'current-rust-sick', 'current-rust-mismatch', 'current', 'current-sick', 'current-redirect', 'current-no-ip',
+  const scenarios = ['startup-drift', 'stale-mount', 'rollback-tag-fail', 'rollback-up-fail', 'routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'native-candidate-incompatible', 'native-upgrade', 'current-rust', 'current-rust-sick', 'current-rust-mismatch', 'current', 'current-sick', 'current-redirect', 'current-no-ip',
     'current-unreachable', 'current-sync-busy', 'current-isolated-sync-busy', 'current-restart-fail', 'checkout-ahead',
     'tag-fail', 'sync-busy', 'image-missing', 'download-fail', 'checksum-fail',
     'invalid-checksum', 'multiline-checksum', 'load-fail', 'revision-mismatch', 'tag-target-fail', 'merge-fail',
@@ -52,7 +52,6 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'HOME_COVERAGE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_UI_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'LEADERBOARD_API_UPSTREAM' })),
-    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PROGRESSION_TIMELINE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'AXIS_STATISTICS_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PROGRESSION_TIMELINE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'BASELINE_API_UPSTREAM' })),
@@ -70,13 +69,19 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
         echo "git $*" >> "$APP/calls"
         case "$*" in
           'rev-parse HEAD'|'rev-parse origin/main') echo remote;;
-          'merge --ff-only origin/main') echo "git-umask $(umask)" >> "$APP/calls"; [ "$SCENARIO" != merge-fail ];;
+          'merge --ff-only origin/main') touch "$APP/merged"; echo "git-umask $(umask)" >> "$APP/calls"; [ "$SCENARIO" != merge-fail ];;
           *'diff --quiet'*'ops/Caddyfile'*) case "$SCENARIO" in admission-healthy|admission-missing) return 1;; esac;;
         esac
       }
       docker() {
         echo "docker $*" >> "$APP/calls"
         case "$*" in
+          *'sha256sum /etc/caddy/Caddyfile')
+            if [ "$SCENARIO" = startup-drift ] || { [ "$SCENARIO" = stale-mount ] && [ -f "$APP/merged" ]; }; then
+              echo stale
+            else
+              sha256sum "$APP/Caddyfile"
+            fi;;
           *'ps -q web') echo web;;
           *'ps -q caddy') echo fixture-caddy;;
           *'ps -q profile-challenge') case "$SCENARIO" in admission-healthy|admission-missing) echo admission;; esac;;
@@ -117,7 +122,9 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
             if [ "$SCENARIO" = load-fail ]; then return 3; fi
             if [ "$SCENARIO" = signal ]; then kill -TERM $$; fi;;
           'image tag tarkovstats-web:remote tarkovstats-web:latest') [ "$SCENARIO" != tag-target-fail ];;
+          'image tag old-image tarkovstats-web') [ "$SCENARIO" != rollback-tag-fail ];;
           *'up -d --no-build web'*)
+            if [ "$SCENARIO" = rollback-up-fail ] && [ -f "$APP/started" ]; then return 55; fi
             if [ "$SCENARIO" = start-fail ]; then return 4; fi
             touch "$APP/started";;
           *'restart -t 10 web') [ "$SCENARIO" != current-restart-fail ];;
@@ -146,7 +153,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
             case "$SCENARIO" in
               current-redirect) echo 308;; current-unreachable) return 7;;
               current-rust|current-rust-sick|current-rust-mismatch) echo 200;;
-              current-*|health-fail) echo 503;; *) echo 200;;
+              current-*|health-fail|rollback-tag-fail|rollback-up-fail) echo 503;; *) echo 200;;
             esac;;
           *) return 90;;
         esac
@@ -169,7 +176,14 @@ native_target() {
       const result = run();
       assert.ifError(result.error);
       const calls = await readFile(join(dir, 'calls'), 'utf8');
-      if (['routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'current-rust-mismatch'].includes(scenario)) {
+      if (scenario === 'stale-mount') {
+        assert.equal(result.status, 75, calls);
+        assert.match(calls, /git merge --ff-only/);
+        assert.match(calls, /git reset --hard/);
+        assert.doesNotMatch(calls, /up -d|caddy reload|image prune|image tag/);
+        continue;
+      }
+      if (['startup-drift', 'routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'current-rust-mismatch'].includes(scenario)) {
         assert.equal(result.status, 75, `${scenario}: ${result.stderr}\n${calls}`);
         assert.doesNotMatch(calls, /releases\/download|git reset --hard|git merge|up -d/);
         assert.match(calls, /deploy deferred:/);
@@ -209,10 +223,17 @@ native_target() {
           assert.equal((repeated.match(/container-remote\/web.tar.gz.sha256/g) ?? []).length, 2);
         } else if (['download-fail', 'checksum-fail', 'invalid-checksum', 'multiline-checksum'].includes(scenario)) {
           assert.doesNotMatch(calls, /image load|git merge|up -d/);
-        } else if (['load-fail', 'revision-mismatch', 'tag-target-fail', 'signal', 'native-candidate-incompatible'].includes(scenario)) {
+        } else if (['load-fail', 'revision-mismatch', 'signal', 'native-candidate-incompatible'].includes(scenario)) {
           assert.doesNotMatch(calls, /git merge|up -d/);
         } else {
-          assert.match(calls, /image tag tarkovstats-web:remote tarkovstats-web:latest/);
+          if (scenario === 'merge-fail') assert.doesNotMatch(calls, /image tag .*:latest/);
+          else assert.match(calls, /image tag tarkovstats-web:remote tarkovstats-web:latest/);
+          if (scenario === 'tag-target-fail') assert.doesNotMatch(calls, /up -d/);
+          if (scenario === 'rollback-tag-fail') {
+            assert.match(calls, /rollback image tag failed; operator intervention required/);
+            assert.equal((calls.match(/up -d --no-build web/g) ?? []).length, 1);
+          }
+          if (scenario === 'rollback-up-fail') assert.match(calls, /web rollback failed; operator intervention required/);
           assert.match(calls, /git-umask 0022/, 'the checkout must not inherit the private download umask');
           assert.ok(calls.indexOf('image inspect') < calls.indexOf('git merge'));
         }
@@ -224,7 +245,8 @@ native_target() {
       } else assert.doesNotMatch(calls, /image prune/);
       if (!succeeds && scenario !== 'sync-busy') {
         assert.match(calls, /git reset --hard remote/);
-        assert.match(calls, /image tag old-image tarkovstats-web/);
+        if (calls.includes("image tag tarkovstats-web:remote tarkovstats-web:latest")) assert.match(calls, /image tag old-image tarkovstats-web/);
+        else assert.doesNotMatch(calls, /image tag/);
         await writeFile(join(dir, 'calls'), '');
         assert.equal(run().status, 0, 'failed image/deploy must enter the retry cooldown');
         assert.doesNotMatch(await readFile(join(dir, 'calls'), 'utf8'), /releases\/download|git merge/);

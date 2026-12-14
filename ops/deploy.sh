@@ -21,7 +21,14 @@ wait_admission() {
   done
   return 1
 }
-# Compare active routes with the mounted Caddyfile, allowing only the
+# Caddy restarts from its bind mount, not the last JSON submitted to admin.
+# Never write the operator's mount or accept a runtime-only route change.
+startup_matches_checkout() {
+  startup_hash=$(compose exec -T caddy sha256sum /etc/caddy/Caddyfile) || return 1
+  checkout_hash=$(sha256sum < ops/Caddyfile) || return 1
+  [ "${startup_hash%% *}" = "${checkout_hash%% *}" ]
+}
+# Compare active routes with the checkout Caddyfile, allowing only the
 # all-native dial substitution. Never log the proxy configuration.
 native_target() {
   (
@@ -269,6 +276,10 @@ if [ "$deployed" = "$remote" ]; then
 fi
 # This updater can only roll back web. Do not overwrite a split configuration
 # with the unmodified Caddyfile or change a container it does not own.
+if ! startup_matches_checkout; then
+  logger -t tarkovstats-deploy "deploy deferred: Caddy startup file differs from checkout or is unreadable"
+  exit 75
+fi
 proxy_target=$(native_target) || proxy_target=unknown
 case "$proxy_target:$desired_rust" in
   web:true|none:false) ;;
@@ -294,6 +305,7 @@ if [ -f "$state/retry" ]; then
   esac
 fi
 success=0
+tagging=0
 starting=0
 proxy_reloaded=0
 download_dir=
@@ -307,15 +319,21 @@ rollback() {
       mv "$state/retry.tmp" "$state/retry" || true
     fi
     git reset --hard "$previous" || true
-    if [ -n "$previous_image" ]; then
-      docker image tag "$previous_image" tarkovstats-web || true
-      if [ "$starting" -eq 1 ]; then compose up -d --no-build web || true; fi
+    if [ "$tagging" -eq 1 ] && [ -n "$previous_image" ]; then
+      if ! docker image tag "$previous_image" tarkovstats-web; then
+        logger -t tarkovstats-deploy "rollback image tag failed; operator intervention required"
+      elif [ "$starting" -eq 1 ] && ! compose up -d --no-build web; then
+        logger -t tarkovstats-deploy "web rollback failed; operator intervention required"
+      fi
     fi
     if [ "$proxy_reloaded" -eq 1 ]; then
       if [ "$(git rev-parse HEAD)" != "$previous" ] ||
           ! compose exec -T caddy caddy reload --config - --adapter caddyfile < ops/Caddyfile; then
         logger -t tarkovstats-deploy "proxy rollback failed; operator intervention required"
       fi
+    fi
+    if ! startup_matches_checkout; then
+      logger -t tarkovstats-deploy "Caddy startup file not restored; operator intervention required"
     fi
     logger -t tarkovstats-deploy "deploy failed status=$status target=$remote; attempted previous checkout/image restoration"
   elif [ "$starting" -eq 1 ]; then
@@ -364,18 +382,25 @@ docker image load --input "$download_dir/web.tar.gz"
 image_revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate")
 [ "$image_revision" = "$remote" ]
 image_supports_routing "$candidate"
-docker image tag "$candidate" tarkovstats-web:latest
 # Download staging needs umask 077, but a checkout written under it gets 0600.
 # The admission script is bind-mounted and must stay readable for the container
 # user, so restore a normal umask before git writes the checkout. The rollback
 # reset later in this script writes under the same umask.
 umask 022
 git merge --ff-only origin/main
+# A separate bind mount (or stale inode) may not follow the checkout.
+# Restore the checkout without starting the new web or reloading Caddy.
+if ! startup_matches_checkout; then
+  logger -t tarkovstats-deploy "deploy deferred: changed Caddy startup file requires coordinated rollout"
+  exit 75
+fi
 # The merge only rewrites changed paths. Heal a file that still carries a
 # private mode from an earlier deploy, so a restart does not loop on EACCES.
 if [ -f "$APP/ops/profile-challenge.mjs" ]; then
   chmod 0644 "$APP/ops/profile-challenge.mjs"
 fi
+tagging=1
+docker image tag "$candidate" tarkovstats-web:latest
 starting=1
 compose up -d --no-build web
 if [ -n "$admission_service" ]; then
@@ -399,7 +424,7 @@ while [ "$attempt" -lt 30 ]; do
       compose exec -T caddy caddy reload --config - --adapter caddyfile < ops/Caddyfile
     fi
     # Re-check the active routes against the candidate after reload.
-    if ! healthy; then exit 1; fi
+    if ! startup_matches_checkout || ! healthy; then exit 1; fi
     success=1
     rm -f "$state/retry" || true
     logger -t tarkovstats-deploy "deployed $remote"
