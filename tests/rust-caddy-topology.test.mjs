@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 const caddy = process.env.CADDY_BIN;
 const listen = async server => {
@@ -32,11 +33,12 @@ test("split Caddy topology dials only the selected real native upstream, never a
   const admission = createServer((_req, res) => res.end("admission"));
   const reservation = createServer();
   const sockets = [old, split, next, admission];
-  let proxy;
+  let proxy, backend;
   t.after(async () => {
     if (proxy && proxy.exitCode === null) {
       const closed = once(proxy, "close"); proxy.kill(); await closed;
     }
+    await backend?.stop();
     await Promise.all(sockets.filter(x => x.listening).map(close));
     try { rmSync(directory, { recursive: true, force: true }); } catch { }
   });
@@ -112,4 +114,44 @@ test("split Caddy topology dials only the selected real native upstream, never a
     assert.equal(nextHits, before, "no native failure reaches Next");
     const stopped = once(proxy, "close"); proxy.kill(); await stopped;
   }
+
+  // The backend health endpoint does not read the AXIS archive. Exercise an
+  // actual statistics GET through Caddy, first unavailable and then restored.
+  const path = join(directory, "synthetic-axis.db");
+  backend = await startRustBackend({
+    ADMIN_ANALYTICS_SQLITE_PATH: path, ARENA_UI_UPSTREAM: "web:3000",
+    SQLITE_PATH: join(directory, "players.db"), BANS_SQLITE_PATH: join(directory, "bans.db"),
+    PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+    AVERAGE_PUBLICATION_SQLITE_PATH: join(directory, "average-publications.db"),
+    LEADERBOARD_SQLITE_PATH: join(directory, "leaderboards.db"),
+  });
+  targets.set("rust-api:3001", new URL(backend.base).host);
+  await stage("rust-api:3001");
+  const before = nextHits;
+  assert.equal((await fetch(backend.base + "/healthz")).status, 200);
+  assert.equal((await request(axis[0])).status, 503);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE axis_archive_state(id,updated_at,complete);
+      INSERT INTO axis_archive_state VALUES(1,123,1);
+      CREATE TABLE axis_league_snapshot(id,payload);
+      CREATE TABLE axis_archive_seasons(id,payload);
+      INSERT INTO axis_archive_seasons VALUES(1,'[{"id":"current","startsAt":0}]');
+      CREATE TABLE axis_archive_matches(number,payload);
+      CREATE TABLE axis_match_kda(match_number,discord_id,kills,deaths,assists);
+    `);
+    db.prepare("INSERT INTO axis_archive_matches VALUES(1,?)").run(JSON.stringify({
+      number: 1, queueId: "1343726040421367842", time: 1000, winner: 0,
+      teams: ["a", "b"].map(id => ({ players: [{ id, name: id }] })),
+    }));
+  } finally { db.close(); }
+  const restored = await request(axis[0]);
+  assert.equal(restored.status, 200);
+  const stats = JSON.parse(restored.body);
+  assert.equal(stats.season, "current");
+  assert.equal(stats.available, true);
+  assert.equal(stats.totals.matches, 1);
+  assert.equal(stats.totals.players, 2);
+  assert.equal(nextHits, before);
 });
