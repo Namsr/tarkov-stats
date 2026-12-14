@@ -54,7 +54,9 @@ def make_files(root,tags):
  compose={'networks':{'default':{'internal':True}},'services':{
   'web':{**h,'image':tags['current'],'pull_policy':'never','entrypoint':['node','-e',web],'tmpfs':['/tmp:rw,noexec']},
   'rust-api':{**h,'image':'${GATE_IMAGE}','pull_policy':'never','user':'1001:1001','entrypoint':['${GATE_BIN}'],'environment':api_env,'mem_limit':'768m','cpus':1,'tmpfs':['/tmp:rw,noexec'],'volumes':['${GATE_DATA}:/data','./staged:/staged']},
-  'caddy':{**h,'image':tags['caddy'],'pull_policy':'never','entrypoint':['caddy','run','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],'environment':{'AXIS_STATISTICS_API_UPSTREAM':'rust-api:3001','GOMEMLIMIT':'128MiB'},'tmpfs':['/tmp','/data','/config'],'volumes':['./Caddyfile:/etc/caddy/Caddyfile:ro']}
+  # Match the single capability in production Compose. The packaged Caddy
+  # executable has a file capability and cannot exec if it is out of bounds.
+  'caddy':{**h,'cap_add':['NET_BIND_SERVICE'],'image':tags['caddy'],'pull_policy':'never','entrypoint':['caddy','run','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],'environment':{'AXIS_STATISTICS_API_UPSTREAM':'rust-api:3001','GOMEMLIMIT':'128MiB'},'tmpfs':['/tmp','/data','/config'],'volumes':['./Caddyfile:/etc/caddy/Caddyfile:ro']}
  }}
  f=root/'compose.json';f.write_text(json.dumps(compose,indent=2))
  return f
@@ -83,25 +85,48 @@ with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-') as name:
   sh(D+['tag',target,tags[k]])
  def compose(*args,check=True):
   return sh(D+['compose','--project-name',project,'--file',str(f)]+list(args),env=env,check=check)
+ # The legacy fixture image already includes Node. Use a typed status from
+ # Node's HTTP parser on the same isolated Compose network, not output-format
+ # assumptions about the Caddy base image's BusyBox wget.
+ probe = """const http = require("node:http");
+ const [path, host] = process.argv.slice(1);
+ const req = http.request({hostname:"caddy",port:8080,path,
+   headers:{Host:host,Connection:"close"}}, res => {
+   let length=0; const chunks=[];
+   res.on("data", chunk => {
+     length+=chunk.length;
+     if (length>1048576) req.destroy(new Error("fixture response exceeds 1 MiB"));
+     else chunks.push(chunk);
+   });
+   res.on("end",()=>process.stdout.write(JSON.stringify({
+     status:res.statusCode,body:Buffer.concat(chunks).toString("utf8")})));
+ });
+ req.setTimeout(3000,()=>req.destroy(new Error("fixture HTTP timeout")));
+ req.on("error",err=>{console.error(err.message);process.exitCode=2;});
+ req.end();"""
  def request(path,host):
-  r=compose('exec','-T','caddy','wget','-Y','off','-T','4','-S','-O','-','--header',f'Host: {host}',f'http://127.0.0.1:8080{path}',check=False)
-  statuses=re.findall(r'HTTP/\d\.\d (\d{3})',r.stderr)
-  return int(statuses[-1]) if statuses else 0,r.stdout
- def verify():
+  r=compose('exec','-T','web','node','-e',probe,path,host,check=False)
+  if r.returncode:return 0,r.stderr[-600:]
+  reply=json.loads(r.stdout)
+  assert isinstance(reply['status'],int) and 100<=reply['status']<=599
+  return reply['status'],reply['body']
+ def verify(key):
   for host in ('tarkovstats.ru','tarkovstats.online'):
    for _ in range(40):
     code,body=request('/api/axis-league/statistics?season=current',host)
     if code==200:break
     time.sleep(.2)
-   assert code==200,(host,code,body[-160:])
+   assert code==200,(key,host,code,body[-400:])
    doc=json.loads(body);assert doc.get('available') is True and doc['totals']['matches']==1 and doc['totals']['players']==2,host
  try:
-  assert sh(D+['run','--rm','--network','none','--entrypoint','caddy',tags['caddy'],'version']).stdout.startswith('v2.11.4 ')
+  assert sh(D+['run','--rm','--network','none','--read-only','--cap-drop','ALL','--cap-add','NET_BIND_SERVICE',
+               '--security-opt','no-new-privileges','--entrypoint','caddy',
+               tags['caddy'],'version']).stdout.startswith('v2.11.4 ')
   compose('up','-d','web','caddy')
   for key in ('current','candidate'):
    phase(key)
    compose('up','-d','--force-recreate','--no-deps','rust-api')
-   verify()
+   verify(key)
    print(key+' AXIS exact response on both host routes',flush=True)
   if A.native_candidate:
    compose('exec','-T','rust-api','sh','-ec','! command -v node')
@@ -125,9 +150,15 @@ with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-') as name:
    assert 'legacy-next-marker' in request('/probe-legacy',host)[1]
   phase('rollback')
   compose('up','-d','--force-recreate','--no-deps','rust-api')
-  verify()
+  verify('rollback')
   compose('restart','caddy')
-  verify()
+  verify('rollback after Caddy restart')
   print('rollback and Caddy restart preserve native AXIS; failed candidate did not reach legacy',flush=True)
+ except (Exception, KeyboardInterrupt):
+  # All services here use synthetic fixtures and a fresh isolated project.
+  for diagnostic in (('ps','--all'),('logs','--no-color','--tail','60','caddy','rust-api','web')):
+   result=compose(*diagnostic,check=False)
+   print(result.stdout+result.stderr,flush=True)
+  raise
  finally:
   compose('down','--timeout','5',check=False)
