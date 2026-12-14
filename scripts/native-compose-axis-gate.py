@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic split rollback on a private GitHub-hosted Docker runner."""
 import argparse,contextlib,fcntl,hashlib,json,os,pathlib,re,sqlite3,subprocess,tempfile,time
-from private_fixture_context import (DOCKER, LABEL, Rejected, docker_environment, empty_project, private_context)
+from private_fixture_context import (DOCKER, LABEL, Rejected, docker_environment, empty_project, private_context, require_legacy_images)
 P=argparse.ArgumentParser()
 for n in ('current-id','rollback-id','candidate-id','caddy-id'):P.add_argument('--'+n,required=True)
 P.add_argument('--current-config-id')
@@ -23,6 +23,8 @@ if A.private_attested:
  try:ctx=private_context()
  except (Rejected,OSError,ValueError,TypeError):P.error('private fixture context did not match a reviewed local engine')
  if A.candidate_id!=ctx['image']: P.error('candidate ID differs from the private receipt')
+ try:require_legacy_images(pathlib.Path.cwd(),(A.current_id,A.current_config_id,A.rollback_id,A.rollback_config_id,A.caddy_id))
+ except (Rejected,OSError,ValueError):P.error('private rollback does not match the fixed legacy/Caddy fixtures')
  if A.caddyfile.resolve()!=pathlib.Path('ops/Caddyfile').resolve(): P.error('use only the reviewed checkout legacy Caddyfile')
 elif not A.render_only and (os.environ.get('GITHUB_ACTIONS')!='true' or os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted'):
  P.error('use a hosted runner or explicit reviewed private fixture; --render-only is safe locally')

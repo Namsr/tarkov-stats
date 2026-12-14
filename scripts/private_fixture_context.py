@@ -47,7 +47,7 @@ def filesystem_receipt(path):
          path.parent.name.startswith('tarkov-private-fixtures-') and
          path.parent.stat().st_uid==os.geteuid() and stat.S_IMODE(path.parent.stat().st_mode)==0o700,
          'explicit private receipt directory required')
-    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
         meta=os.fstat(f.fileno())
         need(stat.S_ISREG(meta.st_mode) and meta.st_uid==os.geteuid()
              and stat.S_IMODE(meta.st_mode)==0o600 and meta.st_size<=MAX_RECEIPT,
@@ -95,6 +95,24 @@ def private_context():
          'Docker redirection is not permitted in private fixture mode')
     path=Path(os.environ.get('TARKOVSTATS_PRIVATE_FIXTURE_ATTESTATION',''))
     return check_receipt(filesystem_receipt(path),Path.cwd().resolve())
+
+def fixed_legacy_images(workspace, callback=run):
+    # Read the literal immutable pins in the tracked, clean, reviewed wrapper.
+    # This applies the same receipt to direct Python and Bash entrypoints.
+    wrapper=(workspace/'scripts/smoke-native-compose-rollback.sh').read_text()
+    pins=[]
+    for field in ('current_manifest','current_config','rollback_manifest','rollback_config'):
+        prefix='sha256:' if field.endswith('_config') else ''
+        found=re.findall(r'^[ \t]*'+field+'='+prefix+r'([a-f0-9]{64})$',wrapper,re.M)
+        need(len(found)==1,'fixed prior fixture pins not available')
+        pins.append('sha256:'+found[0])
+    caddy=callback(DOCKER+['image','inspect','--format','{{.Id}}',CADDY],workspace).strip()
+    pins.append(no_placeholder(caddy,r'sha256:[a-f0-9]{64}','pinned Caddy image must be available'))
+    return tuple(pins)
+
+def require_legacy_images(workspace, selected, callback=run):
+    need(selected==fixed_legacy_images(workspace,callback),
+         'private rollback roles cannot change the approved legacy or Caddy identities')
 
 def docker_environment(root):
     # A new empty config directory cannot inherit stored Docker credentials.

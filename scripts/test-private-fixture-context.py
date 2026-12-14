@@ -74,6 +74,29 @@ class PrivateFixtureTest(unittest.TestCase):
         symlink.symlink_to(file)
         with self.assertRaises(guard.Rejected):
             guard.filesystem_receipt(symlink)
+    def test_refuse_fifo_without_blocking(self):
+        marker=self.scratch/'native-fixture-receipt.json'
+        os.mkfifo(marker,mode=0o600)
+        with self.assertRaises(guard.Rejected):
+            guard.filesystem_receipt(marker)
+
+    def test_direct_fixture_ids_must_match_known_wrapper_pins(self):
+        repo=Path(__file__).resolve().parents[1]
+        caddy='sha256:'+'5'*64
+        def fake(argv,cwd):
+            self.assertEqual(cwd,repo)
+            self.assertEqual(argv[:5],guard.DOCKER+['image','inspect'])
+            self.assertEqual(argv[-1],guard.CADDY)
+            return caddy+'\n'
+        approved=guard.fixed_legacy_images(repo,fake)
+        self.assertEqual(len(set(approved)),5)
+        self.assertEqual(approved[-1],caddy)
+        guard.require_legacy_images(repo,approved,fake)
+        for i in range(len(approved)):
+            wrong=tuple('sha256:'+'0'*64 if i==j else value for j,value in enumerate(approved))
+            with self.subTest(role_index=i),self.assertRaises(guard.Rejected):
+                guard.require_legacy_images(repo,wrong,fake)
+
     def test_cleanup_refuses_mismatched_labels(self):
         self.assertTrue(guard.inspect_owned(lambda *a,**k:SimpleNamespace(returncode=0,stdout='true-owner\n'),
                                            'container','random-project-service','true-owner'))
