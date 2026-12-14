@@ -35,7 +35,7 @@ function fixture() {
     [parent]: group("100000 100000", null, null),
     [http]: group("max 100000", 896, 256),
     [bg]: group("max 100000", 512, 256, { "io.weight": "default 10" }),
-    [site]: group("max 100000", 768, 256),
+    [site]: group("100000 100000", 768, 256),
     [writer]: group("50000 100000", 512, 256),
   };
   for (const [dir, data] of Object.entries(input)) {
@@ -112,4 +112,34 @@ test("overlap requires actual growth inside both a successful read bracket and t
   assert.throws(() => countBracketedReads(reads, [{ ...witness, after: 10 }], { start: 4, end: 20 }), /UNPROVEN/);
   assert.throws(() => countBracketedReads(reads, [{ ...witness, bytesAfter: 0 }], { start: 4, end: 20 }), /positive WAL/);
   assert.throws(() => countBracketedReads([{ ...reads[0], status: 503 }], [witness], { start: 4, end: 20 }), /unexpected response/);
+});
+
+test("traffic scheduler reports finite pressure evidence only after a real bracket", async () => {
+  const { rehearseEnvelopeBurst } = await import("./native-host-envelope-traffic.mjs");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const { read } = fixture();
+  const running = { image, path: writer };
+  const make = ({ good = true, grows = true, owns = true } = {}) => {
+    let calls = 0, bytes = 0;
+    return {
+      async request(path) {
+        calls++;
+        await delay(25);
+        return path === "/healthz" ? { status: good ? 200 : 503, body: { service: "rust-api" } }
+          : { status: 200, cacheControl: "private, no-store", body: { meta: { generation: 1 }, top: [] } };
+      },
+      async launchWriter() { await delay(65); return "writer receipt"; },
+      measureWal: () => { if (calls > 0 && grows) bytes += 4096; return bytes; },
+      captureSteady: () => sampleEnvelopeAncestors(read, inode),
+      captureWriter: async () => running,
+      writerStillOwned: () => owns,
+    };
+  };
+  const { writer: result, proof } = await rehearseEnvelopeBurst(make());
+  assert.equal(result, "writer receipt");
+  assert.ok(proof.requests >= 4 && proof.requests <= 64 && proof.bracketedReads > 0);
+  assert.throws(() => quota("200000 100000", 1));
+  await assert.rejects(rehearseEnvelopeBurst(make({ grows: false })), /UNPROVEN/);
+  await assert.rejects(rehearseEnvelopeBurst(make({ owns: false })), /UNPROVEN/);
+  await assert.rejects(rehearseEnvelopeBurst(make({ good: false })), /Caddy request failed/);
 });

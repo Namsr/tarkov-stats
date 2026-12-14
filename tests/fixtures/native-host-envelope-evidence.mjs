@@ -112,7 +112,7 @@ export function sampleEnvelopeRole(role, inspected, image, readText = read, inod
   assert.equal(readText(pid + "/cgroup"), "0::" + path, role + " PID is not in the reviewed cgroup");
   const expectedOom = readText(pid + "/oom_score_adj");
   assert.equal(expectedOom, String(oom));
-  const bounds = sample(path, { cpu: role === "writer" ? 0.5 : null, memory, swap }, readText, inode);
+  const bounds = sample(path, { cpu: role === "writer" ? 0.5 : role === "site" ? 1 : null, memory, swap }, readText, inode);
   assert.equal(readText(pid + "/cgroup"), "0::" + path, role + " cgroup changed while sampling");
   return { ...bounds, image, container: Id, pid: State.Pid };
 }
