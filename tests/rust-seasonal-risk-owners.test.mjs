@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,11 +8,13 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { prepareSeasonalRiskAchievements } from "../lib/seasonal/risk-achievement-population.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const day = 86_400_000;
 
-test("native Seasonal owner sample is exact across legacy JSON, owner exclusion, cycle and P1/P5 threshold", async () => {
+test("native Seasonal owner sample is exact across legacy JSON, owner exclusion, cycle and P1/P5 threshold", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "seasonal-risk-owners-"));
+  t.after(() => removeClosedFixture(t, dir));
   const file = join(dir, "progression.db");
   const db = new DatabaseSync(file);
   const startsAt = 1730000000000;
@@ -74,6 +76,5 @@ test("native Seasonal owner sample is exact across legacy JSON, owner exclusion,
     assert.equal(db.prepare("PRAGMA data_version").get().data_version, fingerprint);
   } finally {
     db.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });

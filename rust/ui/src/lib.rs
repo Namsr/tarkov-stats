@@ -12,6 +12,9 @@ pub mod shell;
 #[cfg(any(feature = "ssr", feature = "hydrate"))]
 pub mod app;
 
+#[cfg(any(feature = "ssr", feature = "hydrate"))]
+mod about;
+
 #[cfg(all(target_arch = "wasm32", feature = "hydrate"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn hydrate() {
