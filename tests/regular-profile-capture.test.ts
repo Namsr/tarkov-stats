@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 registerHooks({
@@ -176,8 +177,8 @@ test("every branch of the per-account favorites stats route stays no-store", () 
 // The favorites route's synchronous snapshot-construction failure is exercised
 // behaviorally by tests/favorites-stats.test.mjs, including the actual response.
 
-test("native player publication updates real search/index and regular owners without crossing modes", async () => {
-  const { existsSync, rmSync } = await import("node:fs");
+test("native player publication updates real search/index and regular owners without crossing modes", async (t) => {
+  const { existsSync } = await import("node:fs");
   const { backup } = await import("node:sqlite");
   const { spawnSync } = await import("node:child_process");
   const { getStore } = await import("../lib/db.ts");
@@ -267,11 +268,11 @@ test("native player publication updates real search/index and regular owners wit
     assert.deepEqual(inspect(native),unchanged,"player, search and owner changes roll back together");
     assert.equal(call("regular",row("missing schema"),version,"false",missing).status,1);
     assert.equal(existsSync(missing),false);
-  } finally {Date.now=now;native?.close();reference.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {Date.now=now;native?.close();reference.close();removeClosedFixture(t, dir);}
 });
 
-test("native tracked profile sync connects both databases, level reference and monotonic dirty state", async () => {
-  const { existsSync, rmSync } = await import("node:fs");
+test("native tracked profile sync connects both databases, level reference and monotonic dirty state", async (t) => {
+  const { existsSync } = await import("node:fs");
   const { spawnSync } = await import("node:child_process");
   const { backup } = await import("node:sqlite");
   const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
@@ -346,10 +347,10 @@ test("native tracked profile sync connects both databases, level reference and m
     assert.deepEqual(result(job("regular",updated,version+1300)),{state:"duplicate",profileUpdatedAt:version+1200,playersState:"updated"});
     assert.equal(playerDb.prepare("SELECT profile_updated_at FROM players WHERE aid=?").get(a).profile_updated_at,version+1200);
     assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at,version+1250);
-  } finally {playerDb?.close();db.close();source.close();published.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {playerDb?.close();db.close();source.close();published.close();removeClosedFixture(t, dir);}
 });
 
-test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipeline", async () => {
+test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipeline", async (t) => {
   const { rmSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { backup } = await import("node:sqlite");
@@ -434,7 +435,7 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
     assert.deepEqual(current.prepare("SELECT aid,profile_updated_at AS version FROM mode_players WHERE mode='pve' AND aid BETWEEN 82 AND 87").all()
       .map(row=>({...row})),[{aid:86,version:expected}]);
     assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
-  } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();removeClosedFixture(t, dir);}
 });
 
 test("native PvE queue drains through fixed-source Rust profile capture without Node or operator HTTP", async (t) => {
@@ -543,7 +544,7 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM pve_profile_sync_lease").get().n,0);
   } finally {
     srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close();
-    rmSync(dir,{recursive:true,force:true});
+    removeClosedFixture(t, dir);
   }
 });
 
@@ -638,7 +639,7 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     const stopped=await invoke({PROFILE_QUEUE_DEADLINE_MS:"1"});
     assert.deepEqual(stopped,{stopped:true,stopReason:"max_run_ms"});
     assert.ok(requests.every(({auth})=>auth===null));
-  } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); rmSync(dir,{recursive:true,force:true}); }
+  } finally { srv.closeAllConnections(); srv.close(); current?.close(); sourceDb.close(); old.close(); removeClosedFixture(t, dir); }
 });
 
 test("native Regular queue preserves expired stale versions and loads XP once without Node", async (t) => {
@@ -712,7 +713,7 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
     assert.ok(events.slice(before).every(x=>x.path!=="/profile/724.json"));
     assert.deepEqual(rows().find(row=>row[0]===724),[724,"error",1,409,expired-10001]);
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
-  } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();rmSync(dir,{recursive:true,force:true});}
+  } finally { fixture.closeAllConnections();fixture.close(); current?.close(); sourceDb.close();old.close();removeClosedFixture(t, dir);}
 });
 
 test("native Regular collector composes the feed, queue and deferred coverage without Node", async (t) => {
@@ -802,5 +803,5 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
       .map(row=>row.aid),[811,812,814]);
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
     assert.ok(events.every(x=>x.auth===null));
-  } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();removeClosedFixture(t, dir);}
 });
