@@ -175,3 +175,56 @@ test("PvP season requests resolve the active cycle and reject aliases or stale c
 });
 
 test.after(() => db.close());
+
+test("Arena projects legacy JSON only when stored BestArp is unusable", async () => {
+  const fixtureDb = new DatabaseSync(":memory:");
+  try {
+    fixtureDb.exec(`
+      CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+      CREATE TABLE mode_players(mode TEXT,aid INTEGER,nickname TEXT,PRIMARY KEY(mode,aid));
+      CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kills INTEGER,
+        deaths INTEGER,upstream_version INTEGER,parser_version INTEGER,raw_json TEXT,fetched_at INTEGER,
+        best_arp REAL,current_arp REAL,PRIMARY KEY(aid,arena_mode));
+      CREATE TABLE arena_mode_stats_history AS SELECT * FROM arena_mode_stats WHERE 0;
+    `);
+    const { storeArenaHistoryPayloadGroup } = await import("../lib/arena/history-payloads.ts");
+    const json = (score: number) => JSON.stringify({ sourceCounters: { BestArp: score }, padding: "a".repeat(16000) });
+    const current = json(1900);
+    const references = storeArenaHistoryPayloadGroup(fixtureDb, [json(1800)]);
+    assert.ok(references);
+    const archived = references[0];
+    const beforeInsert = fixtureDb.prepare("INSERT INTO arena_mode_stats_history VALUES (?,?,10,20,30,10,100,1,?,100,?,1100)");
+    const afterInsert = fixtureDb.prepare("INSERT INTO arena_mode_stats VALUES (?,?,10,20,30,10,300,1,?,200,?,1200)");
+    for (const [index, pair] of [[0,0],[2600,2500],[null,null],[-10,"invalid"],[Infinity,Infinity]].entries()) {
+      afterInsert.run(index + 1, "blastGang", "{}", null);
+      beforeInsert.run(index + 1, "blastGang", "{}", null);
+      afterInsert.run(index + 1, "overall", current, pair[0]);
+      beforeInsert.run(index + 1, "overall", archived, pair[1]);
+    }
+    const received: unknown[] = [];
+    const observedDb = {
+      prepare(sql: string) {
+        const stmt = fixtureDb.prepare(sql);
+        return !sql.includes(" best_arp_raw") ? stmt : {
+          *iterate(...args: Parameters<typeof stmt.iterate>) {
+            for (const row of stmt.iterate(...args)) {
+              received.push(row.best_arp_raw);
+              yield row;
+            }
+          },
+        };
+      },
+    };
+    const after = [...leaderboardSourceRows(observedDb, { ...blast, arenaPeriod: "after-pve", arenaScanCutoffMs: 150 })];
+    assert.deepEqual(after.map((row) => row.bestArp), [0,2600,1900,1900,1900]);
+    assert.deepEqual(received.splice(0), [null,null,current,current,current]);
+    const beforeConfig = { ...blast, arenaPeriod: "before-pve", arenaScanCutoffMs: 150 } as const;
+    const before = [...leaderboardSourceRows(observedDb, beforeConfig)];
+    assert.deepEqual(before.map((row) => row.bestArp), [0,2500,1800,1800,1800]);
+    assert.deepEqual(received.splice(0), [null,null,archived,archived,archived]);
+    assert.equal(before[0].currentArp, 1100);
+    assert.equal(after[0].currentArp, 1200);
+    fixtureDb.exec("ALTER TABLE arena_mode_stats_history DROP COLUMN best_arp");
+    assert.deepEqual([...leaderboardSourceRows(observedDb, beforeConfig)].map((row) => row.bestArp), [1800,1800,1800,1800,1800]);
+  } finally { fixtureDb.close(); }
+});
