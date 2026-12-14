@@ -522,6 +522,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/api/leaderboard", get(leaderboard::get))
         .route(
+            "/api/leaderboard/rank",
+            get(leaderboard::rank)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/leaderboard/rank/", any(http::trailing))
+        .route(
             "/api/language",
             get(language::get)
                 .options(http::options)
@@ -634,6 +641,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = if ui_selector("BASELINE_API_UPSTREAM")? {
         app.merge(baseline::router(cache.clone(), state.storage.clone()))
+    } else {
+        app
+    };
+    let app = if env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+        || env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+        || env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+    {
+        app.merge(leaderboard::preview_router(state.clone()))
     } else {
         app
     };
