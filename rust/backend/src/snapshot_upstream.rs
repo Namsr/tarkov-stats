@@ -29,6 +29,11 @@ struct ProfileKeys {
 struct AchievementKeys {
     achievements: Option<OrderedKeys>,
 }
+pub(crate) fn achievement_ids(json: &[u8]) -> Result<Vec<String>, &'static str> {
+    let keys = serde_json::from_slice::<AchievementKeys>(json)
+        .map_err(|_| "invalid profile achievement map")?;
+    Ok(keys.achievements.map(|keys| keys.0).unwrap_or_default())
+}
 struct OrderedKeys(Vec<String>);
 impl<'de> Deserialize<'de> for OrderedKeys {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

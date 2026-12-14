@@ -365,8 +365,10 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
   let current, runtime; const events=[];
   const requestMap=new Map();
   const origin=createServer((req,res)=>{
-    events.push({url:req.url, auth:req.headers.authorization ?? null, method:req.method});
-    const result=requestMap.get(req.url) ?? {status:404};
+    const request=new URL(req.url ?? "/", "http://127.0.0.1");
+    events.push({url:request.pathname,nonce:request.searchParams.get("v"),auth:req.headers.authorization ?? null,method:req.method,
+      cacheControl:req.headers["cache-control"]});
+    const result=requestMap.get(request.pathname) ?? {status:404};
     res.writeHead(result.status ?? 200,{"content-type":"application/json"});
     res.end(result.body === undefined ? "" : JSON.stringify(result.body));
   });
@@ -435,6 +437,8 @@ test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipe
     assert.deepEqual(current.prepare("SELECT aid,profile_updated_at AS version FROM mode_players WHERE mode='pve' AND aid BETWEEN 82 AND 87").all()
       .map(row=>({...row})),[{aid:86,version:expected}]);
     assert.ok(events.every(e=>e.auth===null && e.method==="GET"),"operator credential remains private");
+    assert.ok(events.every(e=>/^\d+$/.test(e.nonce ?? "") && e.cacheControl.includes("no-store")));
+    assert.equal(new Set(events.map(e=>e.nonce)).size,events.length);
   } finally {await runtime?.stop();origin.close();current?.close();db.close();sourceDb.close();removeClosedFixture(t, dir);}
 });
 
@@ -470,7 +474,7 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     achievements: { x: 12 },
   });
   const srv = createServer((req, res) => {
-    const aid = Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    const aid = Number(/^\/pve\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
     attempts.push({ aid, auth: req.headers.authorization, at: performance.now() });
     const status = statuses.get(aid) ?? 200;
     if (status !== 200) { res.writeHead(status).end(); return; }
@@ -578,7 +582,7 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     skills:{Common:[{Id:"skill",Progress:1,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},achievements:{x:12},
   });
   const srv=createServer((req,res)=>{
-    const aid=Number(/^\/pve\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
+    const aid=Number(/^\/pve\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
     requests.push({aid:aid||null,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
     if (aid) { res.end(JSON.stringify(raw(aid))); return; }
     assert.match(req.url ?? "",/^\/pve\/updated\.json\?v=\d+$/);
@@ -669,8 +673,8 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
       ]}}},
       achievements:{x:12}});
   const fixture = createServer((req,res)=>{
-    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(req.url ?? "")?.[1]);
-    events.push({ path:req.url, auth:req.headers.authorization ?? null });
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec((req.url ?? "").split("?")[0])?.[1]);
+    events.push({ path:(req.url ?? "").split("?")[0], auth:req.headers.authorization ?? null });
     if (req.url==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:levels}}));
     if (aid===722) {res.writeHead(404).end();return;}
     const source=aid===723?expected-10001:aid===724?expired-10001:expected;
@@ -742,14 +746,15 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
   });
   const server=createServer((req,res)=>{
     const path=req.url ?? "";
-    events.push({path,etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
+    events.push({path:path.startsWith("/profile/updated.json?")?path:path.split("?")[0],
+      etag:req.headers["if-none-match"]??null,auth:req.headers.authorization??null});
     if (path==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:1000}]}}));
     if (path.startsWith("/profile/updated.json?")) {
       if (notModified) return res.writeHead(304).end();
       res.setHeader("ETag",'"regular-feed"');
       return res.end(JSON.stringify({812:recent,813:aged}));
     }
-    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(path)?.[1]);
+    const aid=Number(/^\/profile\/(\d+)\.json$/.exec(path.split("?")[0])?.[1]);
     return res.end(JSON.stringify(raw(aid)));
   });
   try {
@@ -804,4 +809,314 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
     assert.ok(events.every(x=>x.auth===null));
   } finally {server.closeAllConnections();server.close();current?.close();input.close();prior.close();removeClosedFixture(t, dir);}
+});
+
+test("native Arena capture publishes current, search and normalized history in one fenced transaction", async (t) => {
+  const { existsSync, rmSync }=await import("node:fs");
+  const { spawnSync }=await import("node:child_process");
+  const { backup }=await import("node:sqlite");
+  const { rustBackendBinary }=await import("./fixtures/rust-seasonal-http.mjs");
+  const { getStore }=await import("../lib/db.ts");
+  const { parseArenaProfileStats }=await import("../lib/tarkov-api.ts");
+  const { decodeStorageJson }=await import("../lib/storage-json.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test full Arena capture");
+  const ts=await getStore("arena");
+  assert.ok(ts);
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-capture-"));
+  const file=join(dir,"players.db"), avgPath=join(dir,"average.db");
+  const old=new DatabaseSync(playersPath), average=new DatabaseSync(avgPath);
+  let live;
+  const version=Date.parse("2026-07-14T11:00:00Z");
+  const raw=(aid,updated,nickname)=>({
+    aid,updated,info:{nickname,side:"Usec",experience:30400,prestigeLevel:2},
+    stat:{totalInGameTime:4200,arenaOverAllCounters:{
+      UnrankedOverall:{Counters:{GamesCount:12,BestArp:2030,LongestWinStreak:3}},
+      UnrankedTeamFight:{Counters:{GamesCount:12,ArenaWins:6,Kills:30,Deaths:15,DamageDealt:100.5}},
+    }},
+    achievements:{z:12,"10":1,"2":3,a:20},
+  });
+  const call=(profile,aid,expected,captured=version+9000,flags=[],env={})=>spawnSync(binary,
+    ["publish-arena-profile",file,String(aid),String(expected),"--captured-at",String(captured),...flags],{
+      input:JSON.stringify(profile),encoding:"utf8",timeout:8000,env:{...process.env,PATH:"",
+        AVERAGE_PUBLICATIONS_ENABLED:"true",AVERAGE_PUBLICATION_SQLITE_PATH:avgPath,STORAGE_JSON_COMPRESSION:"true",...env},
+    });
+  const image=(db,aid)=>{
+    const tables=["mode_players","arena_player_index","arena_mode_stats","arena_mode_stats_history"];
+    return Object.fromEntries(tables.map(table=>[table,db.prepare("SELECT * FROM "+table+
+      " WHERE aid=?"+(table==="mode_players"||table==="arena_player_index"?" AND mode='arena'":" ORDER BY arena_mode,upstream_version")
+      ).all(aid).map(row=>{
+        const out={...row};
+        for(const key of ["stats_json","raw_json"]) if(key in out)out[key]=decodeStorageJson(out[key]);
+        return out;
+      })]));
+  };
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    average.exec("CREATE TABLE average_publication_state(scope TEXT PRIMARY KEY,dirty_at INTEGER)");
+    const nickname="  Arena Fixture  ";
+    const at=version+10000;
+    const profile=raw(91231,version-500,nickname);
+    const stored=call(profile,91231,version,at);
+    assert.equal(stored.status,0,stored.stderr);
+    assert.deepEqual(JSON.parse(stored.stdout),{state:"updated",profileUpdatedAt:version,schemaVersion:5,currentRows:6,historyRows:6});
+    const adjusted={...profile,updated:version};
+    const restore=t.mock.method(Date,"now",()=>at);
+    try { await ts.upsert(adjusted.aid,parseArenaProfileStats(adjusted),Object.keys(adjusted.achievements)); }
+    finally {restore.mock.restore();}
+    assert.deepEqual(image(live,profile.aid),image(old,profile.aid));
+    assert.deepEqual(JSON.parse(live.prepare("SELECT achievements FROM mode_players WHERE mode='arena' AND aid=?").get(profile.aid).achievements),["2","10","z","a"]);
+    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
+    const stale=call(raw(91232,version-2000,"stale"),91232,version);
+    assert.deepEqual(JSON.parse(stale.stdout),{state:"stale",actualUpdatedAt:version-2000});
+    assert.notEqual(call(raw(91233,version,"wrong"),91232,version).status,0);
+    const broken=call({...raw(91232,version,"bad counters"),stat:{}},91232,version);
+    assert.notEqual(broken.status,0);
+    assert.match(broken.stderr,/counters are missing/);
+
+    assert.deepEqual(Object.values(image(live,91232)).map(rows=>rows.length),[0,0,0,0]);
+
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'live-run',?)").run(Date.now());
+    const bad=call(raw(91234,version,"bad lease"),91234,version,at+1,["--lease-owner","dead-run"]);
+    assert.notEqual(bad.status,0);
+    assert.match(bad.stderr,/Arena profile sync lease was lost/);
+    const limit=call(raw(91234,version,"over cap"),91234,version,at+1,[],{MAX_PLAYERS:"1"});
+    assert.equal(JSON.parse(limit.stdout).state,"population_limit");
+    live.exec("CREATE TRIGGER rollback_arena_capture BEFORE INSERT ON arena_mode_stats_history WHEN NEW.arena_mode='checkpoint' BEGIN SELECT RAISE(ABORT,'forced atomic capture rollback'); END");
+    const abort=call(raw(91234,version,"rollback"),91234,version,at+1,["--lease-owner","live-run"]);
+    assert.notEqual(abort.status,0);
+    assert.match(abort.stderr,/forced atomic capture rollback/);
+    assert.deepEqual(Object.values(image(live,91234)).map(rows=>rows.length),[0,0,0,0]);
+    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM mode_players WHERE mode='pve' AND aid=?").get(profile.aid).n,0);
+  } finally { live?.close();old.close();average.close();removeClosedFixture(t, dir);}
+});
+
+test("native Arena live capture uses the fixed profile source and rechecks the lease before writing", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  assert.ok(await getStore("arena"));
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-live-")), file=join(dir,"players.db");
+  const old=new DatabaseSync(playersPath);
+  let live;
+  const version=Date.now()-50_000;
+  const requests=[];
+  const profile=(aid,updated)=>({aid,updated,info:{nickname:"Arena source",side:"Usec"},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    const aid=Number(/^\/arena\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    requests.push({aid,nonce:url.searchParams.get("v"),credential:req.headers.authorization ?? null,method:req.method,
+      cacheControl:req.headers["cache-control"]});
+    if (aid===92101) return res.writeHead(404).end();
+    if (aid===92102) return res.end(JSON.stringify(profile(aid,version-1001)));
+    if (aid===92103) return res.end(JSON.stringify(profile(aid+1,version)));
+    if (aid===92104) {
+      live.prepare("UPDATE arena_profile_sync_lease SET owner='replaced' WHERE id=1").run();
+    }
+    res.end(JSON.stringify(profile(aid,version-900)));
+  });
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'arena-run',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const sync=async(aid,owner="arena-run")=>{
+      const {stdout}=await promisify(execFile)(binary,["sync-arena-profile",file,String(aid),String(version),"--lease-owner",owner],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+        PROFILE_REFRESH_SECRET:"do-not-forward-test-secret",
+      }});
+      return JSON.parse(stdout);
+    };
+    await assert.rejects(sync(92100,"wrong-run"),/Arena profile sync lease was lost/);
+    assert.equal(requests.length,0);
+    assert.deepEqual(await sync(92101),{state:"not_found"});
+    assert.deepEqual(await sync(92102),{state:"stale",actualUpdatedAt:version-1001});
+    await assert.rejects(sync(92103),/identity is invalid/);
+    await assert.rejects(sync(92104),/Arena profile sync lease was lost/);
+    const notSaved=live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid BETWEEN 92100 AND 92104").get().n;
+    assert.equal(notSaved,0);
+    live.prepare("UPDATE arena_profile_sync_lease SET owner='arena-run',heartbeat_at=? WHERE id=1").run(Date.now());
+    const good=await sync(92105);
+    assert.deepEqual(good,{state:"updated",profileUpdatedAt:version,schemaVersion:5,currentRows:6,historyRows:6});
+    assert.equal(live.prepare("SELECT profile_updated_at FROM mode_players WHERE mode='arena' AND aid=92105").get().profile_updated_at,version);
+    assert.equal(live.prepare("SELECT upstream_version FROM arena_mode_stats_history WHERE arena_mode='blastGang' AND aid=92105").get().upstream_version,version);
+    assert.deepEqual(requests.map(({aid})=>aid),[92101,92102,92103,92104,92105]);
+    assert.ok(requests.every(x=>x.credential===null && x.method==="GET" && /^\d+$/.test(x.nonce) && x.cacheControl.includes("no-store")));
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();removeClosedFixture(t, dir);}
+});
+
+test("native operator profile-sync HTTP supports Regular, PvE and Arena without a Next fallback", async (t) => {
+  if(process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
+  const {getStore}=await import("../lib/db.ts");
+  const {createSqliteProgressionStore}=await import("../lib/progression-db.ts");
+  const {PVE_SKILL_CUTOFF_SECONDS}=await import("../lib/tarkov-api.ts");
+  assert.ok(await getStore("arena"));
+  assert.ok(await getStore("pve"));
+  const dir=mkdtempSync(join(tmpdir(),"native-mixed-operator-"));
+  const players=join(dir,"players.db"), history=join(dir,"progression.db");
+  const originDb=new DatabaseSync(playersPath), past=new DatabaseSync(history);
+  let live,runtime;
+  const expected=Date.now()-50_000, secret="native-operator-one-test-secret-more-than-32";
+  const events=[];
+  const raw=(aid,version,progress)=>({aid,updated:version,info:{nickname:"Operator Profile",side:"Usec",experience:30400},
+    pmcStats:{eft:{totalInGameTime:82_000,overAllCounters:{Items:[
+      {Key:["Sessions","Pmc"],Value:9},{Key:["Deaths"],Value:2},{Key:["Kills"],Value:10},
+    ]}}},
+    skills:{Common:[{Id:"skill",Progress:progress,LastAccess:PVE_SKILL_CUTOFF_SECONDS}]},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    events.push({path:url.pathname,auth:req.headers.authorization ?? null,lease:req.headers["x-profile-refresh-run-id"]??null});
+    if (url.pathname==="/regular/items") return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:2000}]}}));
+    const aid=Number(/^\/(?:profile|pve|arena)\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    if (aid===93100) return res.writeHead(404).end();
+    if (aid===93109) return res.writeHead(503).end();
+    if (aid===93105) live.prepare("UPDATE arena_profile_sync_lease SET owner='replaced' WHERE id=1").run();
+    res.end(JSON.stringify(raw(aid,aid===93103?expected-2000:expected-500,aid===93102?0:1)));
+  });
+  try {
+    createSqliteProgressionStore(past);
+    await backup(originDb,players);
+    live=new DatabaseSync(players);
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'arena-run',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    runtime=await startRustBackend({
+      NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",SQLITE_PATH:players,PROGRESSION_SQLITE_PATH:history,
+      PROFILE_REFRESH_SECRET:secret,RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+    });
+    const target=runtime.base+"/api/operator/profile-refresh/sync";
+    const send=(input,overrides={},suffix="")=>fetch(target+suffix,{redirect:"manual",method:"POST",
+      body:typeof input==="string"?input:JSON.stringify(input),
+      headers:{authorization:"Bearer "+secret,"content-type":"application/json",...overrides},
+    });
+    const check=async(response,status)=>{
+      assert.equal(response.status,status);
+      assert.equal(response.headers.get("cache-control"),"no-store");
+      assert.equal(response.headers.get("referrer-policy"),"no-referrer");
+      return response.json();
+    };
+    assert.deepEqual(await check(await send("invalid",{authorization:"Bearer wrong"}),401),{error:"Unauthorized"});
+    assert.deepEqual(await check(await send("invalid"),400),{error:"Invalid JSON"});
+    assert.deepEqual(await check(await send({mode:"seasonal",aid:93100,expectedUpdatedAt:expected}),400),{error:"Invalid sync payload"});
+    const options=await fetch(target,{method:"OPTIONS"});
+    assert.equal(options.status,204);
+    assert.equal(options.headers.get("allow"),"OPTIONS, POST");
+    const trailing=await send({},{},"/");
+    assert.equal(trailing.status,308);
+    assert.equal(trailing.headers.get("location"),"/api/operator/profile-refresh/sync");
+    const run=(aid,mode,lease)=>send({aid:String(aid),expectedUpdatedAt:String(expected),mode},lease?{"x-profile-refresh-run-id":lease}:{});
+    assert.deepEqual(await check(await run(93104,"arena","wrong-run"),409),{state:"stale"});
+    assert.equal(events.length,0);
+
+    assert.deepEqual(await check(await run(93100),404),{state:"not_found"});
+    assert.deepEqual(await check(await run(93101),200),{state:"updated",profileUpdatedAt:expected});
+    assert.deepEqual(await check(await run(93102,"pve"),200),{state:"skipped_missing_skill_date",profileUpdatedAt:expected,lastSkillAccess:null});
+    assert.deepEqual(await check(await run(93107,"pve"),200),{state:"updated",profileUpdatedAt:expected});
+    assert.deepEqual(await check(await run(93103,"regular"),409),{state:"stale",actualUpdatedAt:expected-2000});
+    assert.deepEqual(await check(await run(93105,"arena","arena-run"),409),{state:"stale"});
+    live.prepare("UPDATE arena_profile_sync_lease SET owner='arena-run',heartbeat_at=? WHERE id=1").run(Date.now());
+    assert.deepEqual(await check(await run(93106,"arena","arena-run"),200),{state:"updated",profileUpdatedAt:expected,schemaVersion:5});
+    assert.deepEqual(await check(await run(93109,"arena"),503),{error:"Tracked profile sync failed"});
+    assert.equal(events.filter(x=>x.path==="/regular/items").length,1);
+    assert.ok(events.every(x=>x.auth===null && x.lease===null));
+    assert.deepEqual(past.prepare("SELECT mode,aid FROM progression_snapshots WHERE aid BETWEEN 93100 AND 93109 ORDER BY aid").all()
+      .map(row=>Object.values(row)),[["regular",93101],["pve",93107]]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93105").get().n,0);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=93106").get().n,6);
+  } finally {await runtime?.stop();fixture.closeAllConnections();fixture.close();live?.close();originDb.close();past.close();removeClosedFixture(t, dir);}
+});
+
+test("native Arena queue enforces parallel claims, versioned outcomes, cap and deadline", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
+  const {execFile}=await import("node:child_process");
+  const {rmSync}=await import("node:fs");
+  const {createServer}=await import("node:http");
+  const {backup}=await import("node:sqlite");
+  const {promisify}=await import("node:util");
+  const {getStore}=await import("../lib/db.ts");
+  assert.ok(await getStore("arena"));
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-queue-")), file=join(dir,"players.db");
+  const old=new DatabaseSync(playersPath);
+  let live,inFlight=0,peak=0;
+  let delayTail=false;
+  const byRequest=[];
+  const base=Date.now()-50_000, expected=aid=>base+(94200-aid)*10;
+  const profile=(aid,updated)=>({aid,updated,info:{nickname:"Arena queue",side:"Usec"},
+    stat:{totalInGameTime:1800,arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:10,BestArp:1800}},
+      UnrankedBlastGang:{Counters:{GamesCount:10,Kills:30,Deaths:15}}}}});
+  const fixture=createServer((req,res)=>{
+    const url=new URL(req.url ?? "/", "http://127.0.0.1");
+    const aid=Number(/^\/arena\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    byRequest.push({aid,at:performance.now(),auth:req.headers.authorization ?? null,nonce:url.searchParams.get("v")});
+    inFlight+=1;peak=Math.max(peak,inFlight);
+    res.once("close",()=>{inFlight-=1;});
+    setTimeout(()=>{
+      if(res.destroyed)return;
+      if(aid===94102)return res.writeHead(404).end();
+      const version=expected(aid)-(aid===94103?3000:100);
+      res.end(JSON.stringify(profile(aid,version)));
+    },delayTail&&aid===94105?850:160).unref();
+  });
+  try {
+    await backup(old,file);
+    live=new DatabaseSync(file);
+    live.exec("CREATE TABLE arena_profile_sync_queue(aid INTEGER PRIMARY KEY,feed_updated_at INTEGER NOT NULL,schema_version INTEGER NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,http_status INTEGER,error TEXT,last_run_id TEXT,updated_at INTEGER NOT NULL)");
+    live.exec("CREATE TABLE IF NOT EXISTS arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+    const add=live.prepare("INSERT INTO arena_profile_sync_queue(aid,feed_updated_at,schema_version,status,updated_at) VALUES(?,?,?,'pending',?)");
+    for(const aid of [94101,94102,94103,94104,94105,94106,94107,94108]) add.run(aid,expected(aid),aid===94107?4:5,base);
+    live.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(94106,'synthetic',1)");
+    const saved=live.prepare("INSERT INTO arena_mode_stats(aid,arena_mode,upstream_version,parser_version,raw_json,fetched_at) VALUES(94108,?, ?,5,'{}', ?)");
+    for(const mode of ["overall","teamFight","lastHero","checkpoint","blastGang","shootOutDuo"]) saved.run(mode,expected(94108),base+1);
+    live.prepare("INSERT OR REPLACE INTO arena_profile_sync_lease VALUES(1,'already-running',?)").run(Date.now());
+    await new Promise(resolve=>fixture.listen(0,"127.0.0.1",resolve));
+    const drain=async(overrides={})=>{
+      const {stdout}=await promisify(execFile)(binary,["drain-arena-profile-queue",file],{timeout:8000,env:{
+        ...process.env,PATH:"",NODE_ENV:"test",AVERAGE_PUBLICATIONS_ENABLED:"false",
+        RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+fixture.address().port,
+        ARENA_PROFILE_SYNC_CONCURRENCY:"2",ARENA_PROFILE_SYNC_RPS:"20",ARENA_PROFILE_SYNC_MAX_RETRIES:"0",
+        ARENA_PROFILE_SYNC_MAX_COMPLETED:"2",...overrides,
+      }});
+      return JSON.parse(stdout);
+    };
+    await assert.rejects(drain(),/another Arena profile sync is active/);
+    assert.deepEqual(byRequest,[]);
+    live.exec("DELETE FROM arena_profile_sync_lease WHERE id=1 AND owner='already-running'");
+    const first=await drain();
+    assert.deepEqual(Object.fromEntries(["attempted","completed","notFound","stale","errors","superseded","stopReason"].map(key=>[key,first[key]])),
+      {attempted:4,completed:2,notFound:1,stale:1,errors:0,superseded:0,stopReason:"max_completed"});
+    assert.deepEqual(byRequest.map(x=>x.aid),[94101,94102,94103,94104]);
+    assert.equal(peak,2,"source concurrency must use both allowed slots and no more");
+    assert.ok(byRequest[3].at-byRequest[0].at>120);
+    assert.ok(byRequest.every(x=>x.auth===null && /^\d+$/.test(x.nonce)));
+    const status=()=>live.prepare("SELECT aid,status,attempts FROM arena_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row));
+    assert.deepEqual(status(),[[94101,"completed",1],[94102,"not_found",1],[94103,"stale",1],[94104,"completed",1],
+      [94105,"pending",0],[94106,"pending",0],[94107,"pending",0],[94108,"pending",0]]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid IN (94101,94104)").get().n,12);
+    delayTail=true;
+    const second=await drain({PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+350),ARENA_PROFILE_SYNC_MAX_COMPLETED:"1"});
+    assert.equal(second.stopReason,"max_run_ms");
+    assert.equal(second.attempted,1);
+    assert.deepEqual(status().find(row=>row[0]===94105),[94105,"pending",0]);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history WHERE aid=94105").get().n,0);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
+  } finally {fixture.closeAllConnections();fixture.close();live?.close();old.close();removeClosedFixture(t, dir);}
 });

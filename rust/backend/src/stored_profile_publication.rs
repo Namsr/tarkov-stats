@@ -87,7 +87,7 @@ fn sql_value(value: Option<&Value>) -> SqlValue {
         _ => SqlValue::Null,
     }
 }
-fn selected(input: &Input, now: i64) -> Result<Vec<SqlValue>, Box<dyn Error>> {
+fn selected(input: &Input, now: i64, arena_profile: bool) -> Result<Vec<SqlValue>, Box<dyn Error>> {
     let hours = input
         .stats
         .get("hoursPlayed")
@@ -126,6 +126,12 @@ fn selected(input: &Input, now: i64) -> Result<Vec<SqlValue>, Box<dyn Error>> {
                 .get(*key)
                 .and_then(Value::as_i64)
                 .map_or(SqlValue::Integer(0), SqlValue::Integer),
+            "risk_prestige" if arena_profile => input
+                .stats
+                .get("prestige")
+                .and_then(Value::as_f64)
+                .filter(|n| n.fract() == 0.0 && *n > 0.0 && *n <= MAX_SAFE as f64)
+                .map_or(SqlValue::Null, SqlValue::Real),
             s if s.starts_with("risk_") => sql_value(risk.and_then(|risk| risk.get(*key))),
             _ => sql_value(input.stats.get(*key)),
         })
@@ -140,20 +146,20 @@ fn table_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 fn upsert(
     db: &Connection,
-    mode: Mode,
+    mode: Option<&'static str>,
     input: &Input,
     at: i64,
     compressed: bool,
 ) -> Result<bool, Box<dyn Error>> {
-    let regular = matches!(mode, Mode::Regular);
+    let regular = mode.is_none();
     let table = if regular { "players" } else { "mode_players" };
     let mut cols = FIELDS.iter().map(|(col, _)| *col).collect::<Vec<_>>();
-    let mut values = selected(input, at)?;
+    let mut values = selected(input, at, mode == Some("arena"))?;
     let conflict = if regular {
         "aid"
     } else {
         cols.extend(["mode", "stats_json"]);
-        values.push(SqlValue::Text("pve".into()));
+        values.push(SqlValue::Text(mode.expect("cross-section mode").into()));
         values.push(SqlValue::Text(snapshot_capture::packed(
             &input.stats,
             compressed,
@@ -214,12 +220,17 @@ fn owners(db: &Connection, input: &Input) -> rusqlite::Result<()> {
     }
     Ok(())
 }
-fn search(db: &Connection, mode: Mode, input: &Input, at: i64) -> rusqlite::Result<()> {
-    let regular = matches!(mode, Mode::Regular);
-    let (index, table, where_mode) = if regular {
-        ("player_index", "players", "1=1")
-    } else {
-        ("pve_player_index", "pve_players", "mode='pve'")
+fn search(
+    db: &Connection,
+    mode: Option<&'static str>,
+    input: &Input,
+    at: i64,
+) -> rusqlite::Result<()> {
+    let regular = mode.is_none();
+    let (index, table, where_mode) = match mode {
+        None => ("player_index", "players", "1=1"),
+        Some("arena") => ("arena_player_index", "arena_players", "mode='arena'"),
+        Some(_) => ("pve_player_index", "pve_players", "mode='pve'"),
     };
     if !table_exists(db, index)? {
         return Ok(());
@@ -242,7 +253,11 @@ fn search(db: &Connection, mode: Mode, input: &Input, at: i64) -> rusqlite::Resu
             WHERE {where_mode} AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid={previous}.aid)"),[])?;
     }
     let conflict = if regular { "aid" } else { "mode,aid" };
-    let prefix = if regular { "" } else { "'pve'," };
+    let prefix = match mode {
+        None => "",
+        Some("arena") => "'arena',",
+        Some(_) => "'pve',",
+    };
     let nick = input
         .stats
         .get("nickname")
@@ -317,9 +332,10 @@ pub(crate) fn write(
             return Ok(outcome("population_limit"));
         }
     }
+    let cross_section = matches!(mode, Mode::Pve).then_some("pve");
     let changed = upsert(
         &tx,
-        mode,
+        cross_section,
         input,
         at,
         env::var("STORAGE_JSON_COMPRESSION").as_deref() == Ok("true"),
@@ -328,10 +344,47 @@ pub(crate) fn write(
         if matches!(mode, Mode::Regular) {
             owners(&tx, input)?;
         }
-        search(&tx, mode, input, at)?;
+        search(&tx, cross_section, input, at)?;
     }
     tx.commit()?;
     Ok(outcome(if changed { "updated" } else { "stale" }))
+}
+pub(crate) fn publish_arena_locked(
+    db: &Connection,
+    input: &Input,
+    at: i64,
+) -> Result<&'static str, Box<dyn Error>> {
+    if !input.stats.get("nickname").is_some_and(Value::is_string)
+        || !input.stats.get("side").is_some_and(Value::is_string)
+    {
+        return Err("invalid Arena profile header".into());
+    }
+    let cap = env::var("MAX_PLAYERS")
+        .ok()
+        .map_or(200_000.0, |v| arena::number(&v).unwrap_or(0.0));
+    if cap > 0.0
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM arena_players WHERE aid=?1)",
+            [input.aid],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM arena_players", [], |r| r.get(0))?;
+        if n as f64 >= cap {
+            return Ok("population_limit");
+        }
+    }
+    let changed = upsert(
+        db,
+        Some("arena"),
+        input,
+        at,
+        env::var("STORAGE_JSON_COMPRESSION").as_deref() == Ok("true"),
+    )?;
+    if changed {
+        search(db, Some("arena"), input, at)?;
+    }
+    Ok(if changed { "updated" } else { "stale" })
 }
 fn publish(path: &Path, mode: Mode, aid: i64, expected: i64) -> Result<Value, Box<dyn Error>> {
     let mut bytes = Vec::new();
