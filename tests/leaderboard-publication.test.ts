@@ -223,10 +223,19 @@ test("a current-cycle confirmed ban is excluded immediately from a Seasonal publ
     { formulaVersion: 2, params: { ...seasonalConfig, formula }, meta: {} },
     candidates.map((candidate) => candidate.member), candidates.flatMap((candidate) => candidate.orders), 90, 100);
   const reader = createLeaderboardReader(db, "excluded_players", "seasonal_excluded", "seasonal_profiles");
+  db.exec("INSERT INTO seasonal_profiles VALUES ('seasonal','retired',201,1),('regular','persistent',202,1)");
+  assert.equal(reader.excluded(seasonalConfig, 201), false, "an old cycle does not block this board");
+  assert.equal(reader.excluded(seasonalConfig, 202), false, "a nonseasonal row does not qualify");
   assert.equal(reader.readRank(seasonalConfig, 201)?.subject.status, "ranked");
   db.prepare("UPDATE seasonal_profiles SET confirmed_banned=1 WHERE cycle_id='s1' AND aid=201").run();
+  db.exec("INSERT INTO excluded_players VALUES (201); INSERT INTO seasonal_excluded VALUES (201)");
+  assert.equal(reader.excluded(seasonalConfig, 201), true);
   assert.equal(reader.readRank(seasonalConfig, 201)?.subject.status, "excluded");
-  assert.equal(reader.readPage(seasonalConfig, "primary", null, 500)?.top.some((row) => row.aid === 201), false);
+  const page = reader.readPage(seasonalConfig, "primary", null, 500);
+  assert.equal(page?.meta.rankedCount, 1, "subtract the overlapping exclusion only once");
+  assert.equal(page?.top.length, 1);
+  assert.equal(page?.top[0]?.aid, 202);
+  assert.equal(page?.top[0]?.position, 1);
 });
 
 test("a saved low-sample player keeps the shared group label in an alternate sort", () => {
