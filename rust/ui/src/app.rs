@@ -34,8 +34,49 @@ pub fn ArenaApp(initial: ArenaInitial, lang: Lang) -> impl IntoView {
     view! {<SiteShell lang=language return_to><ArenaDashboard initial lang=language/></SiteShell>}
 }
 
+#[island]
+pub fn AboutApp(
+    lang: Lang,
+    return_to: String,
+    contact: String,
+    contact_label: String,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {<SiteShell lang=language return_to><crate::about::About lang=language contact contact_label/></SiteShell>}
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
+    page_document(lang, package, true, view! { <ArenaApp initial lang/> })
+}
+
+#[cfg(feature = "ssr")]
+pub fn about_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    contact: String,
+) -> impl IntoView {
+    // Send only the localized label, never the address from the legacy dictionary.
+    let contact_label = lang
+        .t("about.contact.email")
+        .split_once(':')
+        .map_or_else(String::new, |(label, _)| label.into());
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <AboutApp lang return_to contact contact_label/> },
+    )
+}
+
+#[cfg(feature = "ssr")]
+fn page_document(
+    lang: Lang,
+    package: String,
+    with_legacy_contact: bool,
+    body: impl IntoView,
+) -> impl IntoView {
     let options = LeptosOptions::builder()
         .output_name("tarkov_ui")
         .site_pkg_dir(package.clone())
@@ -55,8 +96,8 @@ pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl Into
                 <HydrationScripts options islands=true/>
             </head>
             <body class="min-h-full flex flex-col bg-[var(--background)] text-[var(--foreground)]">
-                <ArenaApp initial lang/>
-                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang)></script>
+                {body}
+                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang, with_legacy_contact)></script>
             </body>
         </html>
     }
