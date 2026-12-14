@@ -48,6 +48,7 @@ mod backup_snapshot;
 mod baseline;
 mod browser_beacon;
 mod cache;
+mod caddy_topology;
 mod community_reports;
 mod compute;
 mod config;
@@ -707,6 +708,10 @@ fn main() {
             }
         };
         return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
+    {
+        std::process::exit(caddy_topology::run());
     }
     // Only the argument-free container entrypoint is allowed to start HTTP.
     // Unknown or unavailable worker commands must not start a second listener.
