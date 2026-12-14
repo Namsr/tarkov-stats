@@ -1,0 +1,33 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://127.0.0.1:{$TARKOVSTATS_STAGING_PORT:38080} {
+	bind 127.0.0.1
+
+	route {
+		@logo path /tarkovstats-logo.svg
+		handle @logo {
+			root * {$TARKOVSTATS_STAGING_PUBLIC_ROOT:./public}
+			file_server
+		}
+
+		# This is an allowlist for the SSR pilot, not a production routes file.
+		# Do not route player traffic until the admission guard is also native.
+		@pilot path /healthz /about /about/ /api/language /api/language/ /_rust/arena/*
+		handle @pilot {
+			reverse_proxy 127.0.0.1:{$TARKOVSTATS_STAGING_RUST_PORT:38081} {
+				transport http {
+					dial_timeout 500ms
+					response_header_timeout 5s
+				}
+			}
+		}
+
+		handle {
+			respond "Route not enabled in the Rust staging pilot" 404
+		}
+	}
+}
