@@ -100,7 +100,33 @@ test("native link demands an authenticated moderator, validates mutations and do
   assert.equal(old.read().players[0].profile, null);
   const moderator = await cookie("moderator");
   old.setAxisRole("moderator", "moderator");
-  const concurrent = await Promise.all([f.post(body, moderator), f.post({ ...body, discordId: "103" }, admin)]);
-  assert.deepEqual(concurrent.map(v => v.status).sort(), [200, 400]);
-  assert.equal(old.read().players.filter(p => p.profile?.aid === 500).length, 1);
+
+  // A real busy writer supplies an unambiguous unavailable response, not a
+  // duplicate result or a successful link. Release it before the two contenders.
+  const held = new DatabaseSync(f.path);
+  try {
+    held.exec("BEGIN IMMEDIATE");
+    try {
+      assert.deepEqual(await f.post(body, admin), { status: 503, data: { error: "axis_league_unavailable" } });
+    } finally { held.exec("ROLLBACK"); }
+  } finally { held.close(); }
+
+  const requests = [{ body, session: moderator }, { body: { ...body, discordId: "103" }, session: admin }];
+  const concurrent = await Promise.all(requests.map(({ body, session }) => f.post(body, session)));
+  const successful = concurrent.flatMap((reply, index) => reply.status === 200 ? [index] : []);
+  assert.equal(successful.length, 1, JSON.stringify(concurrent.map(({ status, data }) => [status, data.error])));
+  const [winner] = successful;
+  const loser = 1 - winner;
+  const linked = () => old.read().players.filter(p => p.profile?.aid === 500).map(p => p.id);
+  assert.deepEqual(linked(), [requests[winner].body.discordId]);
+  let rejected = concurrent[loser];
+  if (rejected.status === 503) {
+    // CI can exhaust the bounded SQLite window. Once both original responses
+    // are settled and the receipt proves the loser did not commit, the same
+    // request must still be rejected specifically as a duplicate.
+    assert.deepEqual(rejected.data, { error: "axis_league_unavailable" });
+    rejected = await f.post(requests[loser].body, requests[loser].session);
+  }
+  assert.deepEqual(rejected, { status: 400, data: { error: "invalid_or_duplicate_profile" } });
+  assert.deepEqual(linked(), [requests[winner].body.discordId]);
 });
