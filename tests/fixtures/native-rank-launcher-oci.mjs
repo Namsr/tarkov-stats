@@ -63,12 +63,39 @@ function updateOwned(path, identity, value) {
 function removeOwned(path, identity, remove = unlinkSync) { assertOwned(path, identity); remove(path); }
 
 const slice = "tarkovstats-background.slice";
+const parentSlice = "tarkovstats.slice";
 const unitPath = "/run/systemd/system/" + slice;
 const readyDir = "/run/tarkovstats-native-writes";
 const ready = readyDir + "/ready";
 const lockPaths = ["/run/tarkovstats-data-sync.lock", "/run/tarkovstats-leaderboard.lock", "/run/tarkovstats-background-job.lock"];
 for (const path of [unitPath, readyDir, ...lockPaths]) assert.ok(absent(path), "cannot reuse installed resources");
-assert.equal(check("systemctl", ["show", "--property=LoadState", "--value", slice]), "not-found");
+function vacantSlice(unit) {
+  // systemd synthesizes implicit .slice units for a valid name, even without
+  // a unit file. Permit only that inactive, entirely unconfigured shape.
+  const keys = ["LoadState", "ActiveState", "SubState", "FragmentPath", "SourcePath", "DropInPaths", "ControlGroup", "Transient"];
+  const lines = check("systemctl", ["show", "--all", "--property=" + keys.join(","), unit]).split("\n");
+  const pairs = lines.map(line => {
+    const equals = line.indexOf("=");
+    assert.ok(equals > 0, "missing slice property");
+    return [line.slice(0, equals), line.slice(equals + 1)];
+  });
+  const properties = new Map(pairs);
+  assert.equal(pairs.length, keys.length, "incomplete slice properties");
+  assert.equal(properties.size, keys.length, "duplicate slice properties");
+  assert.ok(["not-found", "loaded"].includes(properties.get("LoadState")), "not a vacant fixture slice");
+  assert.equal(properties.get("ActiveState"), "inactive");
+  assert.equal(properties.get("SubState"), "dead");
+  assert.equal(properties.get("Transient"), "no");
+  for (const key of ["FragmentPath", "SourcePath", "DropInPaths", "ControlGroup"]) {
+    assert.ok(properties.get(key) === "", "preexisting " + key + " for fixture slice");
+  }
+  const installed = check("systemctl", ["list-unit-files", "--type=slice", "--no-legend", "--no-pager"]);
+  assert.ok(installed.split("\n").every(row => row.trim().split(/\s+/)[0] !== unit), "slice unit file already installed");
+  const pending = check("systemctl", ["list-jobs", "--no-legend", "--no-pager"]);
+  assert.ok(pending.split("\n").every(row => row.trim().split(/\s+/)[1] !== unit), "fixture slice already has a systemd job");
+}
+vacantSlice(parentSlice);
+vacantSlice(slice);
 assert.equal(docker("info", "--format", "{{.OSType}} {{.CgroupDriver}} {{.CgroupVersion}}"), "linux systemd 2");
 const nativeContainers = () => docker("container", "ls", "--all", "--filter", "label=org.tarkovstats.native-job-owner", "--format", "{{.ID}}");
 assert.equal(nativeContainers(), "");
@@ -145,6 +172,8 @@ try {
   cleanups.push(() => removeOwned(unitPath, sliceId));
   check("systemctl", ["daemon-reload"]);
   check("systemctl", ["start", slice]);
+  // The parent was also proven vacant before starting this disposable unit.
+  cleanups.push(() => check("systemctl", ["stop", parentSlice]));
   cleanups.push(() => check("systemctl", ["stop", slice]));
   const cgroup = check("systemctl", ["show", "--property=ControlGroup", "--value", slice]);
   assert.equal(cgroup, "/tarkovstats.slice/tarkovstats-background.slice");
