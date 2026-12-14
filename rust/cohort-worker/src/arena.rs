@@ -399,13 +399,44 @@ fn population(db: &Connection) -> Result<Value, String> {
 
 pub(super) fn average(db: &mut Connection, input: &AverageInput) -> Result<Value, String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    let counts = population(&tx)?;
+    let [result] = averages(&tx, input, &counts, [input.median])?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+// Pin one snapshot across all five modes, but release per-mode samples
+// before reading the next mode. "overall" contributes to coverage only.
+pub(super) fn publication(db: &mut Connection) -> Result<Value, String> {
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let counts = population(&tx)?;
+    let mut variants = Map::new();
+    for mode in &MODES[1..] {
+        let input = parse_average(&[json!({"mode":mode})])?;
+        let medians = [false, true];
+        let results = averages(&tx, &input, &counts, medians)?;
+        for (median, result) in medians.into_iter().zip(results) {
+            let statistic = statistic_name(median);
+            variants.insert(format!("standard:{mode}:{statistic}"), result);
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Value::Object(variants))
+}
+
+fn averages<const N: usize>(
+    db: &Connection,
+    input: &AverageInput,
+    counts: &Value,
+    medians: [bool; N],
+) -> Result<[Value; N], String> {
     let mut samples = Samples::new();
     let mut budget = VectorBudget {
         used: 0,
         limit: MAX_VECTOR_BYTES,
     };
     let mut buckets: BTreeMap<String, (f64, Option<f64>, Samples)> = BTreeMap::new();
-    scan(&tx, &input.mode, None, input.ranges, |row| {
+    scan(db, &input.mode, None, input.ranges, |row| {
         samples.add(&row, &mut budget)?;
         if let Some(value) = row[if input.dimension == "hours" { 0 } else { 1 }] {
             let (min, max) = bucket(value, input.dimension == "hours");
@@ -416,7 +447,6 @@ pub(super) fn average(db: &mut Connection, input: &AverageInput) -> Result<Value
         }
         Ok(())
     })?;
-    let metrics = samples.metrics(input.median, 0);
     let coverage: Map<String, Value> = METRICS
         .iter()
         .enumerate()
@@ -433,12 +463,22 @@ pub(super) fn average(db: &mut Connection, input: &AverageInput) -> Result<Value
         .collect();
     let mut buckets: Vec<_> = buckets.into_values().collect();
     buckets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let buckets:Vec<_>=buckets.into_iter().map(|(min,max,mut samples)|json!({"min":min,"max":max,"sampleN":samples.n,"metrics":samples.metrics(input.median,0)})).collect();
-    let answer = json!({"filterIdentity":{"mode":input.mode,"statistic":statistic_name(input.median),"dimension":input.dimension,"metric":input.metric,"minHours":input.ranges[0],"maxHours":input.ranges[1],"minMatches":input.ranges[2],"maxMatches":input.ranges[3]},
-        "sampleN":samples.n,"total":samples.n,"coverage":coverage,"bounds":{"hours":nullable_bounds(samples.hours),"matches":nullable_bounds(samples.matches)},
-        "metrics":metrics,"averageMatches":summary(&mut samples.values[5],input.median,0),"buckets":buckets,"population":population(&tx)?});
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(answer)
+    Ok(medians.map(|median| {
+        let groups: Vec<_> = buckets.iter_mut().map(|(min, max, samples)| {
+            json!({"min":min, "max":max, "sampleN":samples.n, "metrics":samples.metrics(median, 0)})
+        }).collect();
+        json!({
+            "filterIdentity": {"mode": input.mode, "statistic": statistic_name(median),
+                "dimension": input.dimension, "metric": input.metric,
+                "minHours": input.ranges[0], "maxHours": input.ranges[1],
+                "minMatches": input.ranges[2], "maxMatches": input.ranges[3]},
+            "sampleN": samples.n, "total": samples.n, "coverage": coverage,
+            "bounds": {"hours": nullable_bounds(samples.hours), "matches": nullable_bounds(samples.matches)},
+            "metrics": samples.metrics(median, 0),
+            "averageMatches": summary(&mut samples.values[5], median, 0),
+            "buckets": groups, "population": counts
+        })
+    }))
 }
 
 use rusqlite::OptionalExtension;

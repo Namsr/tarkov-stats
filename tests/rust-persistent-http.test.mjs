@@ -57,7 +57,7 @@ test("native persistent HTTP preserves actual TS average/metric routes, publicat
   const fixture = await createPopulationFixture("rust-persistent-http-");
   for (const mode of ["regular", "pve", "arena"]) fixture.seed(syntheticPopulationRows(121, { mode }), mode);
   fixture.db.exec("INSERT INTO excluded_players(aid,reason,created_at) VALUES(7,'synthetic',1)");
-  const env = { NODE_ENV: "test", LOCAL_FAKE_AVERAGE: "0", AVERAGE_PUBLICATIONS_ENABLED: "false", ADMIN_ANALYTICS_SQLITE_PATH: fixture.directory,
+  const env = { NODE_ENV: "test", BASELINE_API_UPSTREAM: "web:3000", LOCAL_FAKE_AVERAGE: "0", AVERAGE_PUBLICATIONS_ENABLED: "false", ADMIN_ANALYTICS_SQLITE_PATH: fixture.directory,
     TRUSTED_IP_HEADER: ` ${TRUSTED.toUpperCase()} `, OBSERVABILITY_SAMPLE_RATE: "0", DYNAMIC_COMPUTE_TIMEOUT_MS: "25000", RUST_API_COMPUTE_TIMEOUT_MS: undefined,
     RUST_COHORT_BIN: rustCohortBinary(), REGULAR_COHORT_BACKEND: "typescript", PVE_COHORT_BACKEND: "typescript", ARENA_COHORT_BACKEND: "typescript", SEASONAL_COHORT_BACKEND: "typescript" };
   const old = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -69,6 +69,65 @@ test("native persistent HTTP preserves actual TS average/metric routes, publicat
   t.after(async () => { for (const value of instances) await value.stop(); resetAveragePublicationForTests(); await fixture.close(); for (const [key, value] of Object.entries(old)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
   const baseline = await ts(), backend = await native();
   const compare = async (q, path = "/api/average", actual = backend, expected = baseline) => { const wanted = await get(expected.base, q, path); const got = await get(actual.base, q, path); parity(got, wanted, `${path}?${q}`); return got; };
+  await t.test("standalone baseline: real SQLite, per-IP admission, cache and no Node retry", async () => {
+    const path = "/api/baseline";
+    const nativeDB = join(fixture.directory, "baseline-native.db");
+    const tsDB = join(fixture.directory, "baseline-ts.db");
+    const enabled = { NODE_ENV: "production", BASELINE_API_UPSTREAM: "web:3001", AVERAGE_PUBLICATION_SQLITE_PATH: nativeDB };
+    const rust = await native(enabled);
+    const legacy = await ts({ NODE_ENV: "production", BASELINE_COHORT_BACKEND: "typescript", AVERAGE_PUBLICATION_SQLITE_PATH: tsDB });
+    assert.equal((await fetch(backend.base + path)).status, 404);
+    for (const q of ["", "mode=regular&maxHours=", "minHours=100&maxHours=100", "maxHours=0&minHours=3",
+      "mode=pve&minHours=100.25&maxHours=2000", "mode=arena&minHours=0x40&maxHours=9e3",
+      "mode=pve&mode=seasonal&minHours=%20&maxHours=1e2", "mode=regular&minHours=-0"]) {
+      assert.equal((await compare(q, path, rust, legacy)).status, 200);
+    }
+    for (const q of ["mode=", "mode=seasonal", "mode=other", "minHours=-1", "maxHours=Infinity", "minHours=NaN"]) {
+      assert.equal((await compare(q, path, rust, legacy)).status, 400);
+    }
+    const jobs = () => rust.logs().split("\n").filter(line => line.includes('"cohort_job_v1"') && line.includes('"kind":"baseline"')).length;
+    const before = jobs();
+    const burst = await Promise.all(Array.from({ length: 10 }, () => get(rust.base, "minHours=42", path)));
+    assert.ok(burst.every(reply => reply.status === 200));
+    assert.equal(jobs() - before, 1, "identical cold requests must share one worker job");
+    for (let i = 0; i <= 30; i++) {
+      const headers = { "cf-connecting-ip": String(i), "x-forwarded-for": String(i) };
+      const actual = await get(rust.base, "", path, headers);
+      parity(actual, await get(legacy.base, "", path, headers), "unknown IP bucket");
+      assert.equal(actual.status, i === 30 ? 429 : 200);
+    }
+    const missing = join(fixture.directory, "no-worker");
+    const restored = await native({ ...enabled, AVERAGE_PUBLICATION_SQLITE_PATH: tsDB, RUST_COHORT_BIN: missing });
+    const cached = await get(restored.base, "", path);
+    const original = await get(legacy.base, "", path);
+    parity(cached, original, "preserve durable cache from TS");
+    assert.equal(cached.headers.get("x-statistics-generated-at"), original.headers.get("x-statistics-generated-at"));
+    const cold = await get(restored.base, "minHours=777", path);
+    assert.equal(cold.status, 503);
+    assert.equal(cold.headers.get("cache-control"), "no-store");
+    const empty = join(fixture.directory, "missing-schema.db");
+    new DatabaseSync(empty).close();
+    const invalid = await native({ ...enabled, SQLITE_PATH: empty });
+    assert.equal((await get(invalid.base, "minHours=-1", path)).status, 400);
+    assert.equal((await get(invalid.base, "minHours=733", path)).status, 503);
+    const db = new DatabaseSync(empty, { readOnly: true });
+    try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get().n, 0); } finally { db.close(); }
+    const key = 'statistics-v1:["baseline","regular",null,null]';
+    const entry = saved(nativeDB, key);
+    assert.equal(entry.expiresAt - entry.generatedAt, 60_000);
+    const cache = new DatabaseSync(nativeDB);
+    try {
+      entry.expiresAt = Date.now() - 1;
+      cache.prepare("UPDATE statistics_response_cache SET payload_json=? WHERE cache_key=?").run(JSON.stringify(entry), key);
+    } finally { cache.close(); }
+    const stale = await native({ ...enabled, RUST_COHORT_BIN: missing });
+    const response = await get(stale.base, "", path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-statistics-stale"), "1");
+    assert.equal(response.headers.get("retry-after"), "5");
+    assert.deepEqual(response.body, original.body);
+    for (const instance of [rust, legacy, restored, invalid, stale]) await instance.stop();
+  });
   const coreAverage = await computeAverage("pve", "pmc_raids", "kd_ratio", 8, "median", "all", null, null, true);
   const coreMetrics = await computeAverageMetricSeries({ mode: "pve", cycleId: "persistent", statistic: "median", period: "all" });
   async function privateCache() {

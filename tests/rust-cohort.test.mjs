@@ -110,10 +110,11 @@ test("Linux report validator rejects incomplete coverage, wrong limits and OOM e
 });
 
 test("Rust opt-in selects comparison and baseline jobs independently", () => {
-  const variables = ["REGULAR_COHORT_BACKEND", "PVE_COHORT_BACKEND", "ARENA_COHORT_BACKEND", "SEASONAL_COHORT_BACKEND", "BASELINE_COHORT_BACKEND"];
+  const variables = ["REGULAR_COHORT_BACKEND", "PVE_COHORT_BACKEND", "ARENA_COHORT_BACKEND", "SEASONAL_COHORT_BACKEND", "BASELINE_COHORT_BACKEND", "SEASONAL_AVERAGE_BACKEND", "AVERAGE_METRICS_BACKEND"];
   const saved = Object.fromEntries(variables.map((key) => [key, process.env[key]]));
   const jobs = [cohortJob(), cohortJob({ mode: "pve" }),
-    { kind: "arena", args: [1, "overall"] }, { kind: "seasonal", args: [{ aid: 1, cycleId: "test" }] }, { kind: "baseline", mode: "regular", args: [null, null] }];
+    { kind: "arena", args: [1, "overall"] }, { kind: "seasonal", args: [{ aid: 1, cycleId: "test" }] }, { kind: "baseline", mode: "regular", args: [null, null] },
+    { kind: "seasonal_average", args: [{}] }, { kind: "average_metrics", args: [{}] }];
   try {
     for (const job of [...jobs, { kind: "arena_population", args: [{}] }]) {
       assert.equal(cohortComputeBackend(job, "typescript"), "typescript");
@@ -131,9 +132,7 @@ test("Rust opt-in selects comparison and baseline jobs independently", () => {
       assert.equal(cohortComputeBackend({ kind: "arena_population", args: [{}] }), selected === 2 ? "rust" : "typescript");
     }
     assert.equal(cohortComputeBackend({ ...cohortJob(), mode: "arena" }, "rust"), "typescript");
-    for (const kind of ["seasonal_average", "average_metrics"]) {
-      assert.equal(cohortComputeBackend({ kind, mode: "pve", args: [] }, "rust"), "typescript");
-    }
+    assert.equal(cohortComputeBackend({ kind: "unknown", args: [] }, "rust"), "typescript");
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

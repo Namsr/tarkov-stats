@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -37,6 +38,46 @@ test("Arena and Seasonal native jobs preserve initialized TypeScript storage con
       for (const dimension of ["hours", "pmc_raids"]) await seasonal({ ...options, statistic, period, dimension });
     }
   }
+
+  await t.test("Arena publishes five mode pairs atomically and preserves the last generation on worker failure", async () => {
+    fixture.clearArena();
+    for (const arenaMode of ARENA_TEST_MODES) fixture.seedArena(syntheticArenaRows(61, { arenaMode }));
+    fixture.playersDb.exec("INSERT INTO excluded_players(aid, reason, created_at) VALUES (6, 'synthetic', 1)");
+    const { getArenaAveragePublicationPayloads } = await import("../lib/arena/service.ts");
+    const expected = await getArenaAveragePublicationPayloads();
+    assert.equal(expected.size, 10);
+    const path = join(fixture.directory, "arena-publications.db");
+    function run(executable) {
+      const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+        "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-average-publications.mjs"], {
+        encoding: "utf8", timeout: 60000,
+        env: { ...process.env, RUST_COHORT_BIN: executable, AVERAGE_MATERIALIZE_ONCE: "true",
+          AVERAGE_PUBLICATIONS_ENABLED: "true", AVERAGE_PUBLICATION_SQLITE_PATH: path,
+          SEASONAL_ENABLED: "false", ARENA_PUBLICATION_BACKEND: "rust" },
+      });
+      assert.ifError(result.error);
+      return result;
+    }
+    const updated = run(binary);
+    assert.equal(updated.status, 0, updated.stdout + updated.stderr);
+    const db = new DatabaseSync(path);
+    try {
+      const read = () => db.prepare(`SELECT variant, payload_json, generation FROM average_publication_payloads
+        JOIN average_publication_current USING (scope,generation) WHERE scope='arena' ORDER BY variant`).all();
+      const actual = read();
+      assert.equal(actual.length, 10);
+      for (const row of actual) {
+        assert.equal(row.generation, actual[0].generation);
+        assertNativeParity(JSON.parse(row.payload_json), expected.get(row.variant), row.variant);
+      }
+      db.exec("UPDATE average_publication_current SET generated_at=1 WHERE scope='arena'");
+      const failed = run(join(fixture.directory, "missing-worker"));
+      assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+      assert.match(failed.stderr, /average publication failed/);
+      assert.deepEqual(read(), actual);
+    } finally { db.close(); }
+    await assert.rejects(native.compute({ kind: "arena_publication", args: ["invalid"] }));
+  });
 
   await t.test("Arena missing, outdated, zero-match, unknown-hour and excluded targets remain unavailable", async () => {
     fixture.clearArena();

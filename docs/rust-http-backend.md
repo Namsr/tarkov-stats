@@ -120,6 +120,54 @@ and the candidate must carry the compatible capability label. Deployment health
 checks verify Next and the selected Rust listener; a healthy Next port alone is
 insufficient. Later compatible image updates retain the selected mode.
 
+## Published leaderboard pages
+
+`LEADERBOARD_API_UPSTREAM=web:3001` selects the Rust reader for the exact
+`GET /api/leaderboard` path when the query has no decoded `aid` key. The default
+`web:3000` keeps Next as the reader. Subject and rank requests, other methods
+and trailing-slash redirects continue through Next. Rust reads the existing
+publication and live player and Seasonal exclusions using read-only SQLite.
+The publication writer and its database schema stay with the existing jobs.
+
+Use the same coordinated web and Caddy recreation for this selector. With
+native routing enabled, the running rollback image and a candidate must carry
+`org.tarkovstats.rust-leaderboard-reads=v1`. Validate the HTTP differential
+test, proxy matcher and representative Linux traffic before switching.
+
+Before switching Caddy, require HTTP 200 from the native listener for an
+already published Regular scope and, when Seasonal is enabled, an already
+published Seasonal scope. This checks that the publication and the applicable
+exclusion databases are readable by the running web user. Run against the new
+image with the Rust listener running and Caddy still routing leaderboard
+traffic to Next.
+
+```sh
+docker compose -p tarkovstats -f /opt/tarkovstats-auto/docker-compose.vps.yml exec -T web node -e '
+  Promise.all(process.argv.slice(1).map(async (mode) => {
+    const url = "http://127.0.0.1:3001/api/leaderboard?limit=1&mode=" + mode;
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    await response.body?.cancel();
+    if (response.status !== 200) throw new Error(mode + " returned HTTP " + response.status);
+  })).catch((error) => { console.error(error.message); process.exitCode = 1; });
+' regular
+```
+
+Append `pvp-season` to the command when Seasonal is enabled. If an attachment is
+missing, use the existing jobs to initialize it and repeat the check. With a
+published generation and a missing attachment in a writable directory, a fresh
+Next connection can create an empty SQLite file and report temporary
+unavailability. Rust opens
+attachments read-only and reports that the leaderboard has not been published
+when the attachment cannot be opened. Both responses use HTTP 503 and
+`Retry-After: 300`.
+
+To move subject and rank reads later, first port the source-row decoders and
+candidate calculation with fixtures for each mode, then verify the on-demand
+overlay against the published formula, fingerprint, metric version, exclusions
+and generation. Compare rank, top and neighboring rows against Next on stale,
+new and excluded subjects before widening routing. Move the offline writer
+only once full and incremental publications match under the same inputs.
+
 ## Official implementation references
 
 [Axum HTTP serving](https://docs.rs/axum/latest/axum/serve/struct.Serve.html),

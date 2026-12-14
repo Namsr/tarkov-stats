@@ -154,6 +154,19 @@ pub fn revisions(db: &Connection, request: &TimelineRequest) -> rusqlite::Result
         })
     })
 }
+pub fn home(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Vec<Row>>> {
+    if one(
+        db,
+        "SELECT aid FROM player_profiles WHERE mode=? AND cycle_id=? AND aid=?",
+        request,
+    )?
+    .is_none()
+    {
+        return Ok(None);
+    }
+    all(db, TIMELINE_SNAPSHOT_SQL, request).map(Some)
+}
+
 pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Source>> {
     let Some(profile) = one(db, STATIC_PROFILE_SQL, request)? else {
         return Ok(None);

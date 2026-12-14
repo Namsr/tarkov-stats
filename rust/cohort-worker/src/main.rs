@@ -1,5 +1,7 @@
+mod achievement_publication;
 mod arena;
 mod baseline;
+mod nickname_index;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
@@ -722,6 +724,24 @@ impl Databases {
         self.progression_raw()
     }
 }
+// Next sends one metric-series job shape. Reuse the native HTTP jobs so
+// the two entry points cannot drift in their bucket math or schema checks.
+fn metric_series_job(job: &mut Job) -> Result<(), String> {
+    let [input] = job.args.as_slice() else {
+        return Err("Expected one metric series input".into());
+    };
+    match input["mode"].as_str() {
+        Some("seasonal") => job.kind = "seasonal_metrics".into(),
+        Some(mode @ ("regular" | "pve")) if input["cycleId"] == "persistent" => {
+            job.kind = "persistent_metrics".into();
+            job.mode = mode.into();
+            job.args = vec![input["statistic"].clone(), input["period"].clone()];
+        }
+        _ => return Err("Invalid metric series identity".into()),
+    }
+    Ok(())
+}
+
 fn handle(frame: &[u8], databases: &mut Databases) -> Value {
     let raw: Value = match serde_json::from_slice(frame) {
         Ok(value) => value,
@@ -734,11 +754,27 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         if request.version != 1 || request.id == 0 || request.id > 9_007_199_254_740_991 {
             return Err("Unsupported protocol version or request ID".into());
         }
-        let job = &request.args[0];
+        let [mut job] = request.args;
+        if job.kind == "average_metrics" {
+            metric_series_job(&mut job)?;
+        }
+        let job = &job;
         match job.kind.as_str() {
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "achievement_publication" if job.args.is_empty() => {
+                achievement_publication::calculate(databases.players()?, &job.mode)
+            }
+            "nickname_index_batch" => nickname_index::batch(databases, &job.args),
+            "nickname_index" => {
+                let db = if job.mode == "seasonal" {
+                    databases.progression_raw()?
+                } else {
+                    databases.players()?
+                };
+                nickname_index::read(db, &job.mode, &job.args)
             }
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
@@ -760,6 +796,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "seasonal_achievement_baseline" => {
                 seasonal_achievement_baseline::read(databases.progression_raw()?, &job.args)
             }
+            "stored_pvp_snapshot_v2" => persistent_snapshot::stored_pvp(databases, &job.args),
             "persistent_snapshot" => {
                 let Some(input) = persistent_snapshot::read(databases, job)? else {
                     return Ok(Value::Null);
@@ -773,12 +810,16 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 arena::cohort(db, &input)
             }
+            "arena_publication" if job.args.is_empty() => arena::publication(databases.arena()?),
             "arena_population" => {
                 let input = arena::parse_average(&job.args)?;
                 let Ok(db) = databases.arena() else {
                     return Ok(Value::Null);
                 };
                 arena::average(db, &input)
+            }
+            "persistent_publication" => {
+                population::publication(databases.population(&job.mode)?, &job.mode, &job.args)
             }
             "persistent_average" => {
                 let input = population::parse_average(&job.mode, &job.args)?;
@@ -801,6 +842,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     .map_err(|error| error.to_string())?
                     .as_millis() as f64;
                 population::compute_metrics(db, &input, now)
+            }
+            "seasonal_publication" => {
+                seasonal_population::publication(databases.seasonal_population()?, &job.args)
             }
             "seasonal_average" => {
                 let input = seasonal_population::parse(&job.args, false)?;

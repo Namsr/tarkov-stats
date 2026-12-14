@@ -33,6 +33,24 @@ pub fn valid_result(value: &Value, args: &Value) -> bool {
             && value["statistic"].as_str() == args[2].as_str())
 }
 
+pub(crate) async fn load(
+    app: &App,
+    aid: i64,
+    mode: &str,
+    statistic: &str,
+    version: u64,
+) -> Result<crate::cache::Loaded, crate::compute::Failure> {
+    let key = format!("cohort:arena:{aid}:{mode}:{statistic}:{version}");
+    // Match the durable cache key shared by both legacy Arena GET handlers.
+    let fallback = json!([
+        PARSER_VERSION,
+        format!("cohort:arena:{aid}:{mode}:{statistic}:0")
+    ])
+    .to_string();
+    let job = json!({"kind":"arena","args":[aid,mode,statistic]});
+    app.cache.load(key, fallback, job, crate::now_ms()).await
+}
+
 async fn cohort(
     State(app): State<Arc<App>>,
     RawQuery(raw): RawQuery,
@@ -100,16 +118,8 @@ async fn cohort(
 
     timing.aid = Some(aid);
     let version = app.storage.arena_version().await;
-    let key = format!("cohort:arena:{aid}:{mode}:{statistic}:{version}");
-    // Match the durable cache key shared by both legacy Arena GET handlers.
-    let fallback = json!([
-        PARSER_VERSION,
-        format!("cohort:arena:{aid}:{mode}:{statistic}:0")
-    ])
-    .to_string();
-    let job = json!({"kind":"arena","args":[aid,mode,statistic]});
     let started = Instant::now();
-    let loaded = app.cache.load(key, fallback, job, crate::now_ms()).await;
+    let loaded = load(&app, aid, mode, statistic, version).await;
     let report = Report {
         storage: Some("sqlite"),
         cohort_ms: Some(started.elapsed().as_millis() as u64),
@@ -151,7 +161,7 @@ async fn cohort(
                 },
                 body,
                 true,
-                Some(&info),
+                Some((info.stale, info.generated_at)),
             )
         }
         Err(error) => {

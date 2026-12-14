@@ -36,6 +36,8 @@ export function cohortComputeBackend(job: CohortJob, backend?: string): "rust" |
     case "arena":
     case "arena_population": configured = process.env.ARENA_COHORT_BACKEND; break;
     case "seasonal": configured = process.env.SEASONAL_COHORT_BACKEND; break;
+    case "seasonal_average": configured = process.env.SEASONAL_AVERAGE_BACKEND; break;
+    case "average_metrics": configured = process.env.AVERAGE_METRICS_BACKEND; break;
     case "baseline": configured = process.env.BASELINE_COHORT_BACKEND; break;
     default: return "typescript";
   }
