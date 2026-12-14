@@ -52,6 +52,58 @@ const identity = path => {
   return [dev, ino];
 };
 
+function cpuRanges(mask) {
+  assert.match(mask, /^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/, "unexpected CPU mask");
+  const ranges = [];
+  for (const token of mask.split(",")) {
+    const [start, finish = start] = token.split("-").map(natural);
+    assert.ok(start <= finish, "invalid CPU range");
+    const prior = ranges.at(-1);
+    assert.ok(!prior || prior[1] < start, "unordered or duplicate CPU range");
+    if (prior && prior[1] === start - 1) prior[1] = finish;
+    else ranges.push([start, finish]);
+  }
+  return ranges;
+}
+
+function effectiveCpuSet(path, readText, inode) {
+  let current = path;
+  for (;;) {
+    const directory = groupRoot + current;
+    const id = inode(directory);
+    let cpus;
+    try {
+      cpus = readText(directory + "/cpuset.cpus.effective");
+    } catch (error) {
+      // The top-down cgroup rule hides a controller's files in children
+      // unless their parent enabled it in cgroup.subtree_control.
+      if (error.code !== "ENOENT" || !current) throw error;
+      const ancestor = current.slice(0, current.lastIndexOf("/"));
+      const controllers = readText(groupRoot + ancestor + "/cgroup.subtree_control");
+      assert.match(controllers, /^(?:[a-z][a-z0-9_]*(?: [a-z][a-z0-9_]*)*)?$/,
+        "cannot establish cpuset inheritance");
+      assert.ok(!controllers.split(" ").includes("cpuset"),
+        "enabled cpuset is missing from " + current);
+      assert.deepEqual(inode(directory), id, "cgroup changed while resolving inherited cpuset");
+      current = ancestor;
+      continue;
+    }
+    cpuRanges(cpus);
+    assert.deepEqual(inode(directory), id, "effective cpuset changed identity");
+    return { cpus, source: current || "/", id };
+  }
+}
+
+function inspectInitAffinity(path, cgMask, readText) {
+  const values = [...readText(path + "/status").matchAll(/^Cpus_allowed_list:[ \t]+(\S+)$/gm)];
+  assert.equal(values.length, 1, "container init has no unambiguous CPU affinity");
+  const affinity = values[0][1];
+  const available = cpuRanges(cgMask);
+  assert.ok(cpuRanges(affinity).every(([start, finish]) =>
+    available.some(([lo, hi]) => lo <= start && finish <= hi)), "container init affinity exceeds its cgroup CPU set");
+  return affinity;
+}
+
 function sample(path, parameters, readText = read, inode = identity) {
   const directory = groupRoot + path;
   const get = name => readText(directory + "/" + name);
@@ -71,9 +123,8 @@ function sample(path, parameters, readText = read, inode = identity) {
     assert.match(weight, expected, "background I/O weight not applied");
   }
   const memoryKeys = ["high", "max", "oom", "oom_kill"];
-  const cpus = get("cpuset.cpus.effective");
-  assert.match(cpus, /^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/, "unexpected effective CPU set");
-  const result = { path, id, cpuQuota, usage, cpus, weight,
+  const cpuSet = effectiveCpuSet(path, readText, inode);
+  const result = { path, id, cpuQuota, usage, cpuSet, weight,
     cpuWeight: natural(get("cpu.weight")), ram, swapMax,
     current: natural(get("memory.current")), peak: natural(get("memory.peak")),
     swapUsed: natural(get("memory.swap.current")),
@@ -118,12 +169,13 @@ export function sampleEnvelopeRole(role, inspected, image, readText = read, inod
   const expectedOom = readText(pid + "/oom_score_adj");
   assert.equal(expectedOom, String(oom));
   const bounds = sample(path, { cpu: role === "writer" ? 0.5 : role === "site" ? 1 : null, memory, swap }, readText, inode);
+  const initAffinity = inspectInitAffinity(pid, bounds.cpuSet.cpus, readText);
   assert.equal(readText(pid + "/cgroup"), "0::" + path, role + " cgroup changed while sampling");
-  return { ...bounds, image, container: Id, pid: State.Pid };
+  return { ...bounds, image, container: Id, pid: State.Pid, initAffinity };
 }
 
 export function verifyEnvelopeDelta(before, after) {
-  for (const key of ["path", "id", "cpuQuota", "cpus", "cpuWeight", "ram", "swapMax", "weight", "pid", "container", "image"]) {
+  for (const key of ["path", "id", "cpuQuota", "cpuSet", "cpuWeight", "ram", "swapMax", "weight", "pid", "container", "image", "initAffinity"]) {
     assert.deepEqual(after[key], before[key], "changed cgroup identity or limit: " + key);
   }
   for (const key of ["events", "localEvents"]) {
@@ -139,7 +191,7 @@ export function verifyEnvelopeDelta(before, after) {
     assert.ok(after.usage[field] >= before.usage[field], "cgroup throttling counter reset");
   }
   return {
-    path: after.path,
+    path: after.path, cpuSet: after.cpuSet, initAffinity: after.initAffinity,
     cpuUsec: after.usage.usage_usec - before.usage.usage_usec,
     throttledUsec: after.usage.throttled_usec - before.usage.throttled_usec,
     high: after.events.high - before.events.high,

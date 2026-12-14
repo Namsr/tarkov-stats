@@ -30,6 +30,7 @@ function group(cpu, ram, swap, extra = {}) {
 function fixture() {
   const values = new Map([
     [pid + "/cgroup", "0::" + site], [pid + "/oom_score_adj", "-500"],
+    [pid + "/status", "Name:\ttarkov-backend\nCpus_allowed_list:\t0-3"],
   ]);
   const input = {
     [parent]: group("100000 100000", null, null),
@@ -43,7 +44,10 @@ function fixture() {
   }
   return {
     values,
-    read(path) { assert.ok(values.has(path), "fixture lacks " + path); return values.get(path); },
+    read(path) {
+      if (!values.has(path)) throw Object.assign(new Error("fixture lacks " + path), { code: "ENOENT" });
+      return values.get(path);
+    },
     container: {
       Id: id, Image: image, RestartCount: 0, State: { Running: true, Pid: 567 },
       HostConfig: { OomScoreAdj: -500, Privileged: false, ReadonlyRootfs: true, PortBindings: {},
@@ -78,6 +82,26 @@ test("valid optional kernel counter namespaces do not waive required numeric evi
   assert.throws(() => sampleEnvelopeAncestors(read, inode), /duplicate cgroup counter in cpu.stat: usage_usec/);
   values.set(file, "usage_usec 1234\ncore_sched.force_idle_usec 0");
   assert.throws(() => sampleEnvelopeAncestors(read, inode), /missing cgroup counter in cpu.stat: nr_throttled/);
+});
+
+test("non-delegated cpuset inherits the nearest checked mask, while an enabled missing controller fails", () => {
+  const { values, read, container } = fixture();
+  values.delete(prefix + http + "/cpuset.cpus.effective");
+  values.delete(prefix + site + "/cpuset.cpus.effective");
+  values.set(prefix + http + "/cgroup.subtree_control", "cpu memory");
+  values.set(prefix + parent + "/cgroup.subtree_control", "cpu io memory");
+  const role = sampleEnvelopeRole("site", container, image, read, inode);
+  assert.deepEqual(role.cpuSet, { source: parent, cpus: "0-3", id: [11, 22] });
+  assert.equal(role.initAffinity, "0-3");
+  values.set(pid + "/status", "Name:\ttarkov-backend\nCpus_allowed_list:\t2-5");
+  assert.throws(() => sampleEnvelopeRole("site", container, image, read, inode), /affinity exceeds its cgroup CPU set/);
+  values.set(pid + "/status", "Name:\ttarkov-backend\nCpus_allowed_list:\t1-2");
+  assert.equal(sampleEnvelopeRole("site", container, image, read, inode).initAffinity, "1-2");
+  values.set(prefix + parent + "/cgroup.subtree_control", "cpu cpuset io memory");
+  assert.throws(() => sampleEnvelopeRole("site", container, image, read, inode), /enabled cpuset is missing/);
+  values.set(prefix + parent + "/cgroup.subtree_control", "cpu io memory");
+  values.delete(prefix + parent + "/cpuset.cpus.effective");
+  assert.throws(() => sampleEnvelopeRole("site", container, image, read, inode), { code: "ENOENT" });
 });
 
 test("site PID, image, ports, budget and permissions must match observed kernel and Docker state", () => {
