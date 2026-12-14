@@ -88,3 +88,5 @@ jobs:
           grep -aiq '^content-type: application/wasm' "$out/wasm"
       - name: Run real AXIS OCR on synthetic data without provider access
         run: node --experimental-sqlite scripts/smoke-native-ocr-image.mjs tarkovstats-native-site-preview:ci
+      - name: Rehearse the pinned split AXIS update, backup, rollback and Caddy restart
+        run: bash scripts/smoke-native-compose-rollback.sh tarkovstats-native-site-preview:ci

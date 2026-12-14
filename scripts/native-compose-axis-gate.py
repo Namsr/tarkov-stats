@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Synthetic split rollback on a private GitHub-hosted Docker runner."""
+import argparse,fcntl,hashlib,json,os,pathlib,re,sqlite3,subprocess,tempfile,time
+P=argparse.ArgumentParser()
+for n in ('current-id','rollback-id','candidate-id','caddy-id'):P.add_argument('--'+n,required=True)
+P.add_argument('--current-config-id')
+P.add_argument('--rollback-config-id')
+P.add_argument('--caddyfile',type=pathlib.Path,required=True)
+P.add_argument('--native-candidate',action='store_true',help='require no Node, matched worker, and v2 backup restore')
+P.add_argument('--render-only',action='store_true',help='emit synthetic compose/Caddy inputs without Docker')
+A=P.parse_args()
+for n in ('current_id','rollback_id','candidate_id','caddy_id','current_config_id','rollback_config_id'):
+ value=getattr(A,n)
+ if value is not None and not re.fullmatch(r'sha256:[a-f0-9]{64}',value):P.error(n+' must be an immutable SHA256')
+if not A.render_only and (os.environ.get('GITHUB_ACTIONS')!='true' or os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted'):
+ P.error('execution is restricted to a GitHub-hosted runner; --render-only is safe locally')
+D=['docker','--host','unix:///var/run/docker.sock']
+def sh(args,*,env=None,check=True):
+ r=subprocess.run(args,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=140)
+ if check and r.returncode:raise RuntimeError(f'{args[0]} returned {r.returncode}: {r.stderr[-4000:]}')
+ return r
+def prepare_fixture(path):
+ path.mkdir(mode=0o777); path.chmod(0o777)
+ names=['players','bans','progression','community-reports','admin-analytics','leaderboards','average-publications','achievement-tempo']
+ for name in names:
+  f=path/(name+'.db')
+  with sqlite3.connect(f) as c:
+   c.execute('CREATE TABLE gate_marker(name TEXT PRIMARY KEY)')
+   c.execute('INSERT INTO gate_marker VALUES(?)',(name,))
+   if name=='admin-analytics':
+    c.executescript('''
+     CREATE TABLE axis_archive_state(id INTEGER PRIMARY KEY, updated_at INTEGER, complete INTEGER);
+     INSERT INTO axis_archive_state VALUES(1,1797240000000,1);
+     CREATE TABLE axis_league_snapshot(id INTEGER PRIMARY KEY,payload TEXT);
+     CREATE TABLE axis_archive_seasons(id INTEGER PRIMARY KEY,payload TEXT);
+     INSERT INTO axis_archive_seasons VALUES(1,'[{"id":"current","startsAt":0}]');
+     CREATE TABLE axis_archive_matches(number INTEGER PRIMARY KEY,payload TEXT);
+     CREATE TABLE axis_match_kda(match_number INTEGER,discord_id TEXT,kills INTEGER,deaths INTEGER,assists INTEGER);
+    ''')
+    game={'number':1,'time':1797240000000,'queueId':'1343726040421367842','winner':0,'teams':[{'players':[{'id':'synthetic-a','name':'Synthetic A'}]},{'players':[{'id':'synthetic-b','name':'Synthetic B'}]}]}
+    c.execute('INSERT INTO axis_archive_matches VALUES(1,?)',(json.dumps(game),))
+  f.chmod(0o666)
+ return names
+def make_files(root,tags):
+ src=A.caddyfile.read_text()
+ tuned=src.replace('{','{\n admin off\n persist_config off\n auto_https off\n',1)
+ tuned=re.sub(r'^tarkovstats\.(ru|online), www\.tarkovstats\.\1 \{',lambda m:f'http://tarkovstats.{m[1]}:8080 {{',tuned,flags=re.M)
+ assert src!=tuned and 'http://tarkovstats.ru:8080' in tuned and 'http://tarkovstats.online:8080' in tuned
+ c=root/'Caddyfile';c.write_text(tuned);c.chmod(0o644)
+ web='const h=require("node:http"); h.createServer((q,s)=>s.end("legacy-next-marker")).listen(3000,"0.0.0.0");'
+ h={'read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'pids_limit':128}
+ api_env={'RUST_API_BIND':'0.0.0.0:3001','NODE_ENV':'production','ARENA_UI_UPSTREAM':'web:3000','RUST_REQUIRE_COHORT_CONTRACT':'${GATE_WORKER_CONTRACT}','RUST_COHORT_BIN':'${GATE_WORKER}',
+  'SQLITE_PATH':'/data/players.db','PROGRESSION_SQLITE_PATH':'/data/progression.db','BANS_SQLITE_PATH':'/data/bans.db','ADMIN_ANALYTICS_SQLITE_PATH':'/data/admin-analytics.db','AVERAGE_PUBLICATION_SQLITE_PATH':'/data/average-publications.db','LEADERBOARD_SQLITE_PATH':'/data/leaderboards.db','ACHIEVEMENT_TEMPO_SQLITE_PATH':'/data/achievement-tempo.db'}
+ compose={'networks':{'default':{'internal':True}},'services':{
+  'web':{**h,'image':tags['current'],'pull_policy':'never','entrypoint':['node','-e',web],'tmpfs':['/tmp:rw,noexec']},
+  'rust-api':{**h,'image':'${GATE_IMAGE}','pull_policy':'never','user':'1001:1001','entrypoint':['${GATE_BIN}'],'environment':api_env,'mem_limit':'768m','cpus':1,'tmpfs':['/tmp:rw,noexec'],'volumes':['${GATE_DATA}:/data','./staged:/staged']},
+  'caddy':{**h,'image':tags['caddy'],'pull_policy':'never','entrypoint':['caddy','run','--config','/etc/caddy/Caddyfile','--adapter','caddyfile'],'environment':{'AXIS_STATISTICS_API_UPSTREAM':'rust-api:3001','GOMEMLIMIT':'128MiB'},'tmpfs':['/tmp','/data','/config'],'volumes':['./Caddyfile:/etc/caddy/Caddyfile:ro']}
+ }}
+ f=root/'compose.json';f.write_text(json.dumps(compose,indent=2))
+ return f
+with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-') as name:
+ root=pathlib.Path(name); root.chmod(0o755)
+ init=root/'fixture'; names=prepare_fixture(init)
+ backup=root/'staged';backup.mkdir(mode=0o777);backup.chmod(0o777)
+ project='tk-axis-'+hashlib.sha256(name.encode()).hexdigest()[:12]
+ tags={n:f'{project}-{n}:local' for n in ('current','candidate','rollback','caddy')}
+ f=make_files(root,tags)
+ env={**os.environ,'GATE_DATA':str(init)}
+ contexts={k:(tags[k], '/app/tarkov-backend' if new else '/app/rust/backend/target/release/tarkov-backend','/app/tarkov-cohort-worker' if new else '/app/rust/cohort-worker/target/release/tarkov-cohort-worker',str(new).lower()) for k,new in [('current',False),('candidate',A.native_candidate),('rollback',False)]}
+ def phase(key):
+  env.update(zip(('GATE_IMAGE','GATE_BIN','GATE_WORKER','GATE_WORKER_CONTRACT'),contexts[key]))
+ phase('current')
+ if A.render_only:
+  print(f.read_text());raise SystemExit(0)
+ for k in ('current','candidate','rollback','caddy'):
+  identity=getattr(A,k+'_id')
+  fallback=getattr(A,k+'_config_id',None)
+  target=identity
+  if sh(D+['image','inspect',target],check=False).returncode:
+   assert fallback,('expected image is not loaded',k,identity)
+   assert sh(D+['image','inspect','--format','{{.Id}}',fallback]).stdout.strip()==fallback
+   target=fallback
+  sh(D+['tag',target,tags[k]])
+ def compose(*args,check=True):
+  return sh(D+['compose','--project-name',project,'--file',str(f)]+list(args),env=env,check=check)
+ def request(path,host):
+  r=compose('exec','-T','caddy','wget','-Y','off','-T','4','-S','-O','-','--header',f'Host: {host}',f'http://127.0.0.1:8080{path}',check=False)
+  statuses=re.findall(r'HTTP/\d\.\d (\d{3})',r.stderr)
+  return int(statuses[-1]) if statuses else 0,r.stdout
+ def verify():
+  for host in ('tarkovstats.ru','tarkovstats.online'):
+   for _ in range(40):
+    code,body=request('/api/axis-league/statistics?season=current',host)
+    if code==200:break
+    time.sleep(.2)
+   assert code==200,(host,code,body[-160:])
+   doc=json.loads(body);assert doc.get('available') is True and doc['totals']['matches']==1 and doc['totals']['players']==2,host
+ try:
+  assert sh(D+['run','--rm','--network','none','--entrypoint','caddy',tags['caddy'],'version']).stdout.startswith('v2.11.4 ')
+  compose('up','-d','web','caddy')
+  for key in ('current','candidate'):
+   phase(key)
+   compose('up','-d','--force-recreate','--no-deps','rust-api')
+   verify()
+   print(key+' AXIS exact response on both host routes',flush=True)
+  if A.native_candidate:
+   compose('exec','-T','rust-api','sh','-ec','! command -v node')
+   boot=compose('logs','rust-api')
+   assert 'native_worker_contract' in boot.stdout+boot.stderr
+   lock=root/'writer.lock'
+   with lock.open('w') as held:
+    fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    assert sh(['flock','-n','-E','75',str(lock),'false'],check=False).returncode==75
+    compose('exec','-T','rust-api','/app/tarkov-backend','archive-sqlite-backup-set','--with-publications','/data','/staged/backup-synthetic','0')
+   compose('exec','-T','rust-api','/app/tarkov-backend','restore-sqlite-backup-set','/staged/backup-synthetic','/staged/restore-synthetic','0')
+   restored=backup/'restore-synthetic'
+   for db in names:
+    with sqlite3.connect(f'file:{restored}/{db}.db?mode=ro',uri=True) as c:
+     assert c.execute('SELECT name FROM gate_marker').fetchone()==(db,)
+   env['GATE_DATA']=str(restored)
+   print('archive/restore verified all 8 synthetic DBs',flush=True)
+  compose('stop','rust-api')
+  for host in ('tarkovstats.ru','tarkovstats.online'):
+   assert request('/api/axis-league/statistics',host)[0]==502
+   assert 'legacy-next-marker' in request('/probe-legacy',host)[1]
+  phase('rollback')
+  compose('up','-d','--force-recreate','--no-deps','rust-api')
+  verify()
+  compose('restart','caddy')
+  verify()
+  print('rollback and Caddy restart preserve native AXIS; failed candidate did not reach legacy',flush=True)
+ finally:
+  compose('down','--timeout','5',check=False)
