@@ -7,7 +7,7 @@ use std::io::Read;
 
 const LIMIT: u64 = 8 * 1024 * 1024;
 const ENVELOPE_LIMIT: usize = 12 * 1024 * 1024;
-const KEYS: &[&str] = &[
+pub const PROJECTION_KEYS: &[&str] = &[
     "pmcKilledPmc",
     "pmcKdRatio",
     "pvpStatsKnown",
@@ -93,7 +93,7 @@ pub fn decode(raw: &str) -> Option<Map<String, Value>> {
     {
         return None;
     }
-    if KEYS
+    if PROJECTION_KEYS
         .iter()
         .any(|key| match (object.get(*key), result.get(*key)) {
             (Some(Value::Number(left)), Some(Value::Number(right))) => {

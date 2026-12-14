@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_CHANNEL_ID, AXIS_SERVER_ID } from "../lib/axis-league.ts";
 import { parseAxisHistory } from "../lib/axis-history.ts";
@@ -26,13 +27,18 @@ function fixture(t, two = true) {
   const dir = mkdtempSync(join(tmpdir(), "axis-publish-"));
   const file = join(dir, "native.db");
   const other = join(dir, "legacy.db");
-  const nativeDb = new DatabaseSync(file);
-  const legacyDb = two ? new DatabaseSync(other) : null;
+  let nativeDb;
+  let legacyDb;
+  t.after(() => {
+    try { nativeDb?.close(); }
+    finally { try { legacyDb?.close(); } finally { removeClosedFixture(t, dir); } }
+  });
+  nativeDb = new DatabaseSync(file);
+  legacyDb = two ? new DatabaseSync(other) : null;
   const native = createAxisLeagueStore(nativeDb);
   const legacy = legacyDb && createAxisLeagueStore(legacyDb);
   assert.equal(native.claimArchiveRefresh(lease), true);
   if (legacy) assert.equal(legacy.claimArchiveRefresh(lease), true);
-  t.after(() => { nativeDb.close(); legacyDb?.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, file, nativeDb, legacyDb, native, legacy };
 }
 function call(path, pages, claim = lease, now = lease + 20) {

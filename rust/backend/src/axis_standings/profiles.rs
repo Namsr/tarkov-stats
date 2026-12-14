@@ -2,9 +2,9 @@ use super::{Axis, current_view};
 use crate::{
     auth_callback::signing_key,
     auth_me::session_subject,
-    axis_access::can_moderate,
+    axis_access::{allowed_mutation_origin, can_moderate},
     config, http,
-    showcase_admin::{allowed_origin, configured_origin, private},
+    showcase_admin::{configured_origin, private},
 };
 use axum::{
     Router,
@@ -221,7 +221,7 @@ async fn save(state: Arc<Links>, request: Request, admin_only: bool) -> Response
             "Content-Type must be application/json",
         );
     }
-    if !allowed_origin(request.headers(), state.origin.as_ref()) {
+    if !allowed_mutation_origin(request.headers(), state.origin.as_ref()) {
         return error(StatusCode::FORBIDDEN, "Invalid origin");
     }
     let Some(change) = tokio::time::timeout(

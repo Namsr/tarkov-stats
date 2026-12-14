@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_SERVER_ID, AXIS_CHANNEL_ID } from "../lib/axis-league.ts";
@@ -29,10 +30,20 @@ const run = promisify(execFile);
 async function provider(t, broken = false) {
   const dir = mkdtempSync(join(tmpdir(), "axis-native-worker-"));
   const path = join(dir, "analytics.db");
-  const db = new DatabaseSync(path);
+  let db;
+  let mock;
+  t.after(async () => {
+    try {
+      mock?.closeAllConnections();
+      if (mock?.listening) await new Promise(done => mock.close(done));
+    } finally {
+      try { db?.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  });
+  db = new DatabaseSync(path);
   const store = createAxisLeagueStore(db);
   const hits = [];
-  const mock = createServer((req, res) => {
+  mock = createServer((req, res) => {
     const query = new URL(req.url, "http://localhost");
     hits.push(query.pathname);
     if (broken && query.pathname === "/history") {
@@ -41,12 +52,6 @@ async function provider(t, broken = false) {
     }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify(query.pathname === "/history" ? history : standings));
-  });
-  t.after(async () => {
-    mock.closeAllConnections();
-    await new Promise((done) => mock.close(done));
-    db.close();
-    rmSync(dir, { recursive: true, force: true });
   });
   await new Promise((done, reject) => { mock.once("error", reject); mock.listen(0, "127.0.0.1", done); });
   const server = `http://127.0.0.1:${mock.address().port}`;
