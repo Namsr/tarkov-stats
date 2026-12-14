@@ -3,14 +3,17 @@ pub mod achievements;
 pub mod arena;
 mod arena_batch;
 mod arena_cohort;
+mod axis_match_photo;
 mod axis_stats;
 mod baseline;
 mod browser_beacon;
 mod cache;
 mod caddy_topology;
+mod community_reports;
 mod compute;
 mod config;
 mod donation_payment;
+mod helper_reviews;
 mod home_coverage;
 mod home_coverage_sampler;
 mod http;
@@ -23,9 +26,12 @@ mod progression_aggregates;
 mod progression_timeline;
 pub mod reference;
 mod search;
+mod seasonal_helper;
 mod seasonal_population;
 mod security_contact;
 mod showcase;
+mod showcase_admin;
+mod site_support_admin;
 mod storage;
 mod support_content;
 mod ui;
@@ -81,6 +87,16 @@ fn main() {
     {
         std::process::exit(progression_aggregates::run_cli());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-standings")) {
+        match axis_standings_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("AXIS standings sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-progression-population"))
     {
@@ -122,6 +138,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::Config::from_env();
     let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
+    let operator_status = operator_status::router(config.clone());
     let progression = progression::ProgressionService::new(storage.clone(), config.clone());
     let cache = cache::Cache::new(storage.clone(), worker.clone());
     let reference = reference::Reference::new(storage.clone()).map_err(std::io::Error::other)?;
@@ -130,6 +147,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
+    let community_reports = community_reports::router(config.clone());
     let site_ui = if ui_enabled || about_enabled {
         Some(ui::Ui::start(arena.clone(), &config, about_enabled).map_err(std::io::Error::other)?)
     } else {
@@ -170,6 +188,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_state(state.clone())
         .merge(browser_beacon::router())
+        .merge(seasonal_helper::router(&config))
         .merge(
             Router::new()
                 .route(
@@ -193,7 +212,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/average/metrics/", any(http::trailing))
-                .with_state(persistent),
+                .with_state(persistent)
+                .merge(community_reports),
         )
         .merge(
             Router::new()
@@ -215,7 +235,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/home/showcase/", any(http::trailing))
-                .with_state(showcase),
+                .with_state(showcase)
+                .merge(admin_health::router()),
         )
         .merge(
             Router::new()
@@ -227,7 +248,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/api/progression/average/", any(http::trailing))
                 .with_state(progression),
-        );
+        )
+        .merge(operator_status);
     let app = app.merge(
         Router::new()
             .route(
@@ -237,7 +259,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .fallback(http::method_not_allowed),
             )
             .route("/api/average/achievements/", any(http::trailing))
-            .with_state(achievements),
+            .with_state(achievements)
+            .merge(axis_standings::router()?),
     );
     let app = if ui_selector("ARENA_BATCH_API_UPSTREAM")? {
         app.merge(arena_batch::router(
@@ -269,6 +292,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = app.merge(donation_payment::router());
     let app = app.merge(auth_entry::router()?);
+    let app = app.merge(showcase_admin::router());
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {
@@ -312,6 +336,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(support_content::router()).merge(portrait);
+    let app = app.merge(admin_data_audit::router());
+    let app = app.merge(admin_traffic::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -326,6 +352,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     worker.stop().await;
     Ok(())
 }
+mod operator_status;
+
 fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
     match env::var(name).as_deref() {
         Err(_) | Ok("") | Ok("web:3000") => Ok(false),
@@ -333,6 +361,9 @@ fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
         _ => Err(format!("{name} must be web:3000 or web:3001").into()),
     }
 }
+mod axis_standings;
+mod axis_standings_sync;
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -347,6 +378,10 @@ async fn shutdown_signal() {
     }
 }
 
+mod admin_access;
+mod admin_data_audit;
+mod admin_health;
+mod admin_traffic;
 mod auth_callback;
 mod auth_entry;
 mod auth_me;

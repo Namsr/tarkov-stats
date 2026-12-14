@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 
 const mock = source => ({ shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(source) });
@@ -159,5 +160,96 @@ test("session flags share one role query for players and accounts without an AXI
     assert.equal(result.canEditAxisKda, false);
     assert.equal(result.canSubmitAxisScreenshot, subject === "player");
     assert.equal(queries.filter(sql => /axis_match_roles|axis_kda_editors/.test(sql)).length, 1);
+  }
+});
+
+test("native AXIS photo reads only authorized exact revisions and observes revocation", async t => {
+  const { existsSync, mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "rust-axis-photo-"));
+  const file = join(dir, "axis.db");
+  const missing = join(dir, "absent.db");
+  const key = "local-axis-photo-fixture-secret-at-least-32-bytes";
+  const revision = "a".repeat(64), history = "b".repeat(64), absent = "c".repeat(64);
+  const bytes = Buffer.from([137,80,78,71,13,10,26,10,0,1,2]);
+  const historyBytes = Buffer.from([137,80,78,71,13,10,26,10,0,3,4]);
+  const env = { AUTH_SECRET:key, NODE_ENV:"production", ADMIN_GOOGLE_SUB:"admin-photo", ADMIN_ANALYTICS_SQLITE_PATH:file };
+  const db = new DatabaseSync(file);
+  const reference = createAxisLeagueStore(db);
+  globalThis.axisStoreFailure = false;
+  globalThis.axisRoleStore = reference;
+  reference.setAxisRole("player-photo","player");
+  reference.setKdaEditor("editor-photo",true);
+  db.prepare("INSERT INTO axis_match_photos (match_number,revision,width,height,data) VALUES (9,?,80,40,?)")
+    .run(revision,bytes);
+  db.prepare(`INSERT INTO axis_match_submissions
+      (match_number,photo_revision,width,height,data,recognized_names,unmatched_names,missing_discord_ids,conflicts,google_sub,uploaded_at)
+      VALUES (9,?,81,41,?,'[]','[]','[]','[]','synthetic',1)`).run(history,historyBytes);
+  const token = (sub) => new SignJWT({ name:"Same display",email:"same@example.test" })
+    .setProtectedHeader({ alg:"HS256" }).setSubject(sub).setExpirationTime("1 hour")
+    .sign(new TextEncoder().encode(key));
+  const [player, editor, stranger, admin] = await Promise.all(["player-photo","editor-photo","stranger-photo","admin-photo"].map(token));
+  let runtime;
+  try {
+    runtime = await startRustBackend(env);
+    const get = (query, jwt, method = "GET") => fetch(runtime.base + "/api/axis-league/match-photo" + query, {
+      method, redirect:"manual", headers:jwt ? { cookie:"session=" + jwt } : {},
+    });
+    const check = (res, code) => {
+      assert.equal(res.status,code);
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      assert.equal(res.headers.get("referrer-policy"),"no-referrer");
+      assert.equal(res.headers.get("x-robots-tag"),"noindex");
+    };
+    check(await get("?match=9&meta=1"),401);
+    check(await get("?match=9&v=" + revision,stranger),403);
+    check(await get("?match=bad&meta=1",stranger),403);
+    check(await get("?match=9&v=" + revision,player.slice(0,-8)),401);
+    const dataVersion = db.prepare("PRAGMA data_version").get().data_version;
+    globalThis.axisUser = { sub:"player-photo", name:"Same display", email:"same@example.test" };
+    for (const [q, who] of [
+      ["?match=9&meta=1",player], ["?match=9&meta=1",editor], ["?match=0x9&meta=1",admin],
+      ["?match=8&meta=1",player], ["?match=9&v=" + revision,player],
+      ["?match=9&v=" + history,player], ["?match=9&v=" + absent,player],
+      ["?match=8&v=" + revision,player], ["?match=0&meta=1",player],
+      ["?match=9&v=" + revision.toUpperCase(),player], ["?match=9",player],
+    ]) {
+      const expected = await photoGet(new Request("https://tarkovstats.online/api/axis-league/match-photo" + q));
+      const actual = await get(q,who);
+      check(actual,expected.status);
+      assert.equal(actual.headers.get("content-disposition"),expected.headers.get("content-disposition"));
+      if (expected.headers.get("content-type")?.startsWith("application/json")) {
+        assert.deepEqual(await actual.json(),await expected.json());
+      } else {
+        assert.equal(actual.headers.get("content-type"),expected.headers.get("content-type"));
+        assert.deepEqual(Buffer.from(await actual.arrayBuffer()),Buffer.from(await expected.arrayBuffer()));
+      }
+    }
+    const head = await get("?match=9&v=" + revision,player,"HEAD");
+    check(head,200);
+    assert.equal(head.headers.get("content-length"),String(bytes.length));
+    assert.equal((await head.arrayBuffer()).byteLength,0);
+    const trailing = await get("/?match=9&meta=1",player);
+    assert.equal(trailing.status,308);
+    assert.equal(trailing.headers.get("location"),"/api/axis-league/match-photo?match=9&meta=1");
+    assert.equal(db.prepare("PRAGMA data_version").get().data_version,dataVersion);
+    reference.setAxisRole("player-photo",null);
+    check(await get("?match=9&v=" + history,player),403);
+    check(await get("?match=9&v=" + history,admin),200);
+    const oversized = "d".repeat(64);
+    db.prepare("INSERT INTO axis_match_photos(match_number,revision,width,height,data) VALUES(10,?,10,10,zeroblob(10485761))").run(oversized);
+    check(await get("?match=10&v=" + oversized,admin),503);
+    await runtime.stop();
+    runtime = await startRustBackend({ ...env, ADMIN_ANALYTICS_SQLITE_PATH:missing });
+    check(await get("?match=9&meta=1",admin),503);
+    check(await get("?match=9&meta=1",player),403);
+    assert.equal(existsSync(missing),false);
+  } finally {
+    try { await runtime?.stop(); } finally {
+      try { db.close(); } finally { removeClosedFixture(t, dir); }
+    }
   }
 });
