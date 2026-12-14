@@ -16,12 +16,22 @@ mod axis_archive_sync;
 mod axis_archive_wire;
 mod axis_editors;
 mod axis_history;
+mod axis_match_edits;
 mod axis_match_photo;
 mod axis_ocr_context;
+mod axis_ocr_layout;
+#[cfg(feature = "axis-ocr-onnx")]
+mod axis_ocr_onnx;
+#[cfg(feature = "axis-ocr-vips")]
+mod axis_ocr_photo;
+mod axis_ocr_tensor;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+mod axis_ocr_upload;
 mod axis_player_route;
 mod axis_player_summary;
 mod axis_review_names;
 mod axis_stats;
+mod axis_submission_write;
 mod axis_worker;
 mod baseline;
 mod browser_beacon;
@@ -116,6 +126,100 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
     {
         std::process::exit(caddy_topology::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("store-axis-upload")) {
+        match axis_submission_write::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native submission failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("validate-axis-upload")) {
+        match axis_review_names::check_upload(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS upload validation failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-upload")) {
+        #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+        let result = axis_ocr_upload::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips")))]
+        let result = Err::<serde_json::Value, _>(
+            "this build lacks the combined axis-ocr-onnx and axis-ocr-vips features",
+        );
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native upload failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("normalize-axis-photo")) {
+        #[cfg(feature = "axis-ocr-vips")]
+        let result = axis_ocr_photo::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-vips"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-vips feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native photo failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-ocr")) {
+        #[cfg(feature = "axis-ocr-onnx")]
+        let result = axis_ocr_onnx::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-onnx"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-onnx feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native OCR failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("axis-ocr-layout")) {
+        match axis_ocr_layout::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS OCR layout failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("axis-ocr-tensor")) {
+        match axis_ocr_tensor::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS OCR tensor failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("edit-axis-stats")) {
+        match axis_match_edits::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS manual match edit failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recheck-axis-review")) {
         match axis_review_names::run(&env::args().skip(2).collect::<Vec<_>>()) {

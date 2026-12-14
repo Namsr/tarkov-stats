@@ -24,3 +24,8 @@ pub(crate) fn allowed_mutation_origin(headers: &HeaderMap, configured: Option<&O
                 if scheme == "https" && matches!(host.to_string().as_str(), "www.tarkovstats.online" | "www.tarkovstats.ru")
         )
 }
+
+pub(crate) fn can_submit(db: &Connection, id: &str) -> bool {
+    can_moderate(db,id)||db.query_row("SELECT EXISTS(SELECT 1 FROM axis_match_roles WHERE google_sub=?1 AND role='player')",
+        [id],|row|row.get(0)).unwrap_or(false)
+}
