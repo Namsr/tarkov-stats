@@ -25,7 +25,7 @@ wait_admission() {
 # all-native dial substitution. Never log the proxy configuration.
 native_target() {
   (
-    compose exec -T caddy caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null || exit 1
+    compose exec -T caddy caddy adapt --config - --adapter caddyfile < ops/Caddyfile 2>/dev/null || exit 1
     compose exec -T caddy wget -Y off -q -T 5 -O - http://127.0.0.1:2019/config/apps/http/servers/ || exit 1
     printf '\nOK\n'
   ) | python3 -c '
@@ -67,7 +67,8 @@ except Exception:
 }
 
 healthy() {
-  health_target=$(native_target) || return 2
+  health_target=${1:-}
+  if [ -z "$health_target" ]; then health_target=$(native_target) || return 2; fi
   health_cid=$(container) || return 1
   [ -n "$health_cid" ] || return 1
   health_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$health_cid" | awk 'NF { print; exit }')
@@ -76,15 +77,12 @@ healthy() {
     --header 'Host: tarkovstats.ru' --output /dev/null --write-out '%{http_code}' \
     "http://$health_ip:3000/healthz") || return 1
   [ "$health_status" = 200 ] || return 1
-  # The web-only layout also needs a matching native listener in the running image.
-  health_native=$(docker inspect --format '{{range .Config.Env}}{{if or (eq . "SEASONAL_API_UPSTREAM=web:3001") (eq . "LEADERBOARD_API_UPSTREAM=web:3001") (eq . "PLAYER_SEARCH_API_UPSTREAM=web:3001") (eq . "HOME_SHOWCASE_API_UPSTREAM=web:3001") (eq . "HOME_COVERAGE_API_UPSTREAM=web:3001") (eq . "ARENA_UI_UPSTREAM=web:3001") (eq . "ARENA_COHORT_API_UPSTREAM=web:3001") (eq . "ARENA_BATCH_API_UPSTREAM=web:3001") (eq . "PLAYER_RISK_API_UPSTREAM=web:3001") (eq . "BASELINE_API_UPSTREAM=web:3001") (eq . "PERSISTENT_POPULATION_API_UPSTREAM=web:3001") (eq . "SEASONAL_POPULATION_API_UPSTREAM=web:3001") (eq . "PROGRESSION_TIMELINE_API_UPSTREAM=web:3001") (eq . "AXIS_STATISTICS_API_UPSTREAM=web:3001")}}rust{{end}}{{end}}' "$health_cid") || return 1
   if [ "$health_target" = split ]; then
     # Probe from the actual proxy network. Ignore the unused web:3001 port.
     split_headers=$(compose exec -T caddy wget -Y off -T 5 -S -O /dev/null \
       --header "Host: tarkovstats.ru" http://rust-api:3001/healthz 2>&1) || return 2
     [ "$(printf '%s\n' "$split_headers" | awk '$1 ~ /^HTTP\// {print $2}')" = 200 ] || return 2
-  elif [ -n "$health_native" ]; then
-    [ "$health_target" = web ] || return 2
+  elif [ "$health_target" = web ]; then
     health_rust_status=$(curl --silent --show-error --noproxy '*' --connect-timeout 2 --max-time 5 \
       --header 'Host: tarkovstats.ru' --output /dev/null --write-out '%{http_code}' \
       "http://$health_ip:3001/healthz") || return 1
@@ -118,6 +116,8 @@ if ! interpolation=$(compose config --environment); then
   logger -t tarkovstats-deploy "deploy deferred: cannot inspect routing configuration"
   exit 75
 fi
+proxy_cid=$(compose ps -q caddy) || exit 75
+[ -n "$proxy_cid" ] || exit 75
 desired_native=false
 desired_showcase=false
 desired_home_coverage=false
@@ -144,15 +144,22 @@ for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM PLAYER_SEARCH_A
     web:3000|web:3001) ;;
     *) logger -t tarkovstats-deploy "deploy deferred: invalid $selector selector"; exit 75 ;;
   esac
-  if [ -n "$cid" ]; then
-    current_native=$(docker inspect --format "{{range .Config.Env}}{{if eq . \"$selector=web:3001\"}}rust{{end}}{{end}}" "$cid")
-    current_api=web:3000
-    if [ "$current_native" = rust ]; then current_api=web:3001; fi
-    if [ "$current_api" != "$desired_api" ]; then
-      logger -t tarkovstats-deploy "deploy deferred: routing changes require coordinated web and Caddy recreation"
+  # Compare exact, named values and defaults in both running containers before
+  # either readiness/recovery or an update. Do not print their environments.
+  for routing_cid in "$cid" "$proxy_cid"; do
+    [ -n "$routing_cid" ] || continue
+    running_value=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$routing_cid") || exit 75
+    running_value=$(printf '%s\n' "$running_value" | sed -n "s/^$selector=//p")
+    if [ "$selector" = AXIS_STATISTICS_API_UPSTREAM ]; then
+      running_value=${running_value:-web:3001}
+    else
+      running_value=${running_value:-web:3000}
+    fi
+    if [ "$running_value" != "$desired_api" ]; then
+      logger -t tarkovstats-deploy "deploy deferred: $selector requires coordinated web and Caddy recreation"
       exit 75
     fi
-  fi
+  done
   if [ "$desired_api" = web:3001 ]; then
     desired_rust=true
     case "$selector" in AXIS_STATISTICS_API_UPSTREAM) desired_axis=true;; PLAYER_SEARCH_API_UPSTREAM) desired_search=true;; LEADERBOARD_API_UPSTREAM) desired_leaderboard=true;; SEASONAL_API_UPSTREAM) desired_native=true;; HOME_SHOWCASE_API_UPSTREAM) desired_showcase=true;; HOME_COVERAGE_API_UPSTREAM) desired_home_coverage=true;; ARENA_UI_UPSTREAM) desired_ui=true;; ARENA_COHORT_API_UPSTREAM) desired_arena_cohort=true;; ARENA_BATCH_API_UPSTREAM) desired_arena_batch=true;; PLAYER_RISK_API_UPSTREAM) desired_player_risk=true;; BASELINE_API_UPSTREAM) desired_baseline=true;; PERSISTENT_POPULATION_API_UPSTREAM) desired_population=true;; SEASONAL_POPULATION_API_UPSTREAM) desired_seasonal_population=true;; PROGRESSION_TIMELINE_API_UPSTREAM) desired_timeline=true;; esac
@@ -288,6 +295,7 @@ if [ -f "$state/retry" ]; then
 fi
 success=0
 starting=0
+proxy_reloaded=0
 download_dir=
 candidate="tarkovstats-web:$remote"
 rollback() {
@@ -303,7 +311,13 @@ rollback() {
       docker image tag "$previous_image" tarkovstats-web || true
       if [ "$starting" -eq 1 ]; then compose up -d --no-build web || true; fi
     fi
-    logger -t tarkovstats-deploy "deploy failed status=$status target=$remote; restored previous checkout/image"
+    if [ "$proxy_reloaded" -eq 1 ]; then
+      if [ "$(git rev-parse HEAD)" != "$previous" ] ||
+          ! compose exec -T caddy caddy reload --config - --adapter caddyfile < ops/Caddyfile; then
+        logger -t tarkovstats-deploy "proxy rollback failed; operator intervention required"
+      fi
+    fi
+    logger -t tarkovstats-deploy "deploy failed status=$status target=$remote; attempted previous checkout/image restoration"
   elif [ "$starting" -eq 1 ]; then
     # Successful deployments no longer need untagged images from older builds.
     # Preserve the last running image for a later manual rollback first.
@@ -373,7 +387,7 @@ attempt=0
 while [ "$attempt" -lt 30 ]; do
   cid=$(container)
   actual=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid" 2>/dev/null || true)
-  if [ "$actual" = "$remote" ] && healthy; then
+  if [ "$actual" = "$remote" ] && healthy "$proxy_target"; then
     # Bind-mounted Caddyfile changes are not applied by recreating web alone.
     # Reload only after the new Rust listener and the admission service are healthy.
     if ! git diff --quiet "$previous" "$remote" -- ops/Caddyfile; then
@@ -381,8 +395,11 @@ while [ "$attempt" -lt 30 ]; do
         logger -t tarkovstats-deploy "deploy deferred: profile admission service is not healthy"
         exit 1
       fi
-      compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+      proxy_reloaded=1
+      compose exec -T caddy caddy reload --config - --adapter caddyfile < ops/Caddyfile
     fi
+    # Re-check the active routes against the candidate after reload.
+    if ! healthy; then exit 1; fi
     success=1
     rm -f "$state/retry" || true
     logger -t tarkovstats-deploy "deployed $remote"

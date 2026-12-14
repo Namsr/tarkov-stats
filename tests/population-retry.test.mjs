@@ -261,7 +261,7 @@ test("Rust achievement calculation publishes the same result through the one-sho
       const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
         "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-progression-population.mjs"], {
         encoding: "utf8", timeout: 60000,
-        env: { ...process.env, SQLITE_PATH: path, RUST_COHORT_BIN: backend === "missing" ? join(directory, "missing") : binary,
+        env: { ...process.env, SQLITE_PATH: path, RUST_COHORT_BIN: binary,
           PROGRESSION_SQLITE_PATH: join(directory, backend + "-progression.db"),
           SEASONAL_ENABLED: "false", PROGRESSION_MATERIALIZE_ONCE: "true",
           ACHIEVEMENT_PUBLICATION_BACKEND: backend === "typescript" ? backend : "rust" },
@@ -272,14 +272,13 @@ test("Rust achievement calculation publishes the same result through the one-sho
       const state = db.prepare("SELECT total FROM regular_risk_reference_state").get().total;
       assert.equal(state, 500);
       db.prepare("UPDATE players SET achievements=? WHERE aid=1").run('{"legacy":"object-achievement"}');
-      assert.equal(nativeAchievementEstimate("regular", path), null, "legacy JSON uses the existing SQLite path");
+      assert.equal(nativeAchievementEstimate("regular", path), null, "unsupported legacy JSON is declined by the native estimator");
       return baseline.map(({ mode, total, achievements }) => ({ mode, total, achievements }));
     } finally { db.close(); }
   }
   try {
     const expected = run("typescript");
     assert.deepEqual(run("rust"), expected);
-    assert.deepEqual(run("missing"), expected);
     const common = expected[0].achievements.find(row => row.ach_id === "common");
     assert.equal(common.owners, 500);
     assert.equal(common.unlockHours, 4);
@@ -307,6 +306,37 @@ test("explicit Rust progression does not fall back to TypeScript on an unsupport
     process.chdir(cwd);
     if (previous === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previous;
-    rmSync(directory, { recursive: true, force: true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
+  }
+});
+
+test("missing Rust achievement worker fails the one-shot scheduler and retains both publications", () => {
+  const directory = mkdtempSync(join(tmpdir(), "missing-achievement-worker-"));
+  const path = join(directory, "players.db");
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`CREATE TABLE players (aid INTEGER PRIMARY KEY, hours REAL, achievements TEXT);
+      CREATE TABLE mode_players (mode TEXT, aid INTEGER, hours REAL, achievements TEXT);
+      CREATE TABLE excluded_players (aid INTEGER PRIMARY KEY);
+      INSERT INTO players VALUES (1, 10, '["a"]');
+      INSERT INTO mode_players VALUES ('pve', 2, 20, '["b"]');`);
+    const modes = ["regular", "pve"];
+    const before = modes.map(mode => materializeAchievementBaseline(db, mode, 1_000));
+    db.exec("UPDATE players SET achievements='[]'; UPDATE mode_players SET achievements='[]'");
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--experimental-sqlite",
+      "--experimental-loader", "./scripts/ts-alias-loader.mjs", "scripts/materialize-progression-population.mjs"], {
+      encoding: "utf8", timeout: 60000,
+      env: { ...process.env, SQLITE_PATH: path, RUST_COHORT_BIN: join(directory, "missing"),
+        PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+        SEASONAL_ENABLED: "false", PROGRESSION_MATERIALIZE_ONCE: "true",
+        ACHIEVEMENT_PUBLICATION_BACKEND: "rust" },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stdout, /Rust achievement estimate unavailable; previous publication retained/);
+    assert.deepEqual(modes.map(mode => readPublishedAchievementBaseline(db, mode)), before);
+  } finally {
+    db.close();
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
   }
 });

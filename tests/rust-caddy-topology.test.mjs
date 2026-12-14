@@ -27,7 +27,8 @@ test("split Caddy topology dials only the selected real native upstream, never a
   const directory = mkdtempSync(join(tmpdir(), "rust-caddy-topology-"));
   const old = createServer((_req, res) => res.end("legacy Rust"));
   const split = createServer((_req, res) => res.end("split Rust"));
-  const next = createServer((_req, res) => res.end("web"));
+  let nextHits = 0;
+  const next = createServer((_req, res) => { nextHits++; res.end("web"); });
   const admission = createServer((_req, res) => res.end("admission"));
   const reservation = createServer();
   const sockets = [old, split, next, admission];
@@ -95,13 +96,20 @@ test("split Caddy topology dials only the selected real native upstream, never a
       req.end();
     });
   }
-  await stage("web:3001");
-  assert.deepEqual(await request("/api/home/showcase"), { status: 200, body: "legacy Rust" });
-  let stopped = once(proxy, "close"); proxy.kill(); await stopped;
-  await stage("rust-api:3001");
-  assert.deepEqual(await request("/api/home/showcase"), { status: 200, body: "split Rust" });
-  assert.deepEqual(await request("/api/leaderboard"), { status: 200, body: "web" });
-  assert.deepEqual(await request("/__profile-check"), { status: 200, body: "admission" });
-  await close(split);
-  assert.equal((await request("/api/home/showcase")).status, 502);
+  const axis = ["/api/axis-league/statistics?season=current", "/api/axis-league/statistics/"];
+  for (const [target, selected, response] of [
+    ["rust-api:3001", split, "split Rust"],
+    ["web:3001", old, "legacy Rust"],
+  ]) {
+    await stage(target);
+    assert.deepEqual(await request("/api/home/showcase"), { status: 200, body: response });
+    assert.deepEqual(await request("/api/leaderboard"), { status: 200, body: "web" });
+    assert.deepEqual(await request("/__profile-check"), { status: 200, body: "admission" });
+    for (const path of axis) assert.deepEqual(await request(path), { status: 200, body: response });
+    await close(selected);
+    const before = nextHits;
+    for (const path of [...axis, "/api/home/showcase"]) assert.equal((await request(path)).status, 502, path);
+    assert.equal(nextHits, before, "no native failure reaches Next");
+    const stopped = once(proxy, "close"); proxy.kill(); await stopped;
+  }
 });
