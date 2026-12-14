@@ -500,3 +500,25 @@ is a single-page SSR slice, not a fully Node-free runtime image.
 `tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
 
 The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Optional packaged AXIS OCR rehearsal
+
+`ops/Dockerfile.rust-ocr-staging` is an unpublished AMD64 Debian/glibc
+candidate on top of the native AXIS intake. The current Alpine/Next deployment,
+compose, runtime routes and scheduler do not reference it. It locks matching
+builder/runtime base image digests, verifies the two native upstream downloads
+and includes their license/source notices with the checked-in model. The shape
+and revision of a synthetic scoreboard are checked by the dedicated pull-request
+workflow inside the final image without network, under UID 1001 and with PATH
+empty for OCR, at one CPU and 768 MiB. GitHub does not push this image.
+
+To rehearse on an AMD64 Docker workbench (not the VPS):
+
+```sh
+docker build --platform linux/amd64 -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:local .
+node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:local
+```
+
+This gate tests packaging, not real screenshot acceptance, public routes or a
+production budget. The browser, Discord and moderator AXIS submission selectors
+remain off unless deliberately enabled through a separate rollout.
