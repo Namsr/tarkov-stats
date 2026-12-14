@@ -215,11 +215,11 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const directory = mkdtempSync(join(tmpdir(), "rust-pageview-intake-"));
   const path = join(directory, "rust-analytics.db");
-  let runtime, db, oldDb;
+  const fixture = { runtime: undefined, db: undefined, oldDb: undefined };
   t.after(async () => {
-    try { await runtime?.stop(); } finally {
-      try { oldDb?.close(); } finally {
-        db?.close();
+    try { await fixture.runtime?.stop(); } finally {
+      try { fixture.oldDb?.close(); } finally {
+        fixture.db?.close();
         try { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); }
         catch (error) {
           if (process.platform !== "win32" || !["EPERM", "EBUSY"].includes(error.code)) throw error;
@@ -228,7 +228,7 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
       }
     }
   });
-  runtime = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: path, TRUSTED_IP_HEADER: "x-real-ip" });
+  const runtime = fixture.runtime = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: path, TRUSTED_IP_HEADER: "x-real-ip" });
   const external = { path: "/player/regular/732?secret=synthetic", visitor: "tarkov-test-visitor", referrer: "https://Example.org/search?q=synthetic" };
   const views = (db, visitor) => db.prepare(
     "SELECT host,path,visitor_id,referrer_host FROM page_views WHERE visitor_id=? ORDER BY rowid",
@@ -244,7 +244,7 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
   const receive = (data, headers = {}) => fetch(runtime.base + "/api/pageview", payload(data, headers));
   assert.equal((await receive(external)).status, 204);
   assert.equal(existsSync(path), false, "intake must not create or migrate a database");
-  db = new DatabaseSync(path);
+  const db = fixture.db = new DatabaseSync(path);
   createAnalyticsStore(db);
   const outcome = await receive(external);
   assert.equal(outcome.status, 204);
@@ -252,7 +252,7 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
   assert.equal(outcome.headers.get("x-robots-tag"), "noindex");
   const viaNode = await postPageview(new NextRequest("http://web:3000/api/pageview", payload(external)));
   assert.equal(viaNode.status, 204);
-  oldDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
+  const oldDb = fixture.oldDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
   assert.deepEqual(views(db, external.visitor), views(oldDb, external.visitor));
   assert.deepEqual(db.prepare("SELECT visitor_id,host,first_at FROM audience_visitors WHERE visitor_id=?").get(external.visitor),
     db.prepare("SELECT visitor_id,host,occurred_at AS first_at FROM page_views WHERE visitor_id=?").get(external.visitor));
