@@ -1,4 +1,4 @@
-mod preview;
+pub(crate) mod preview;
 pub(crate) use preview::router as preview_router;
 mod rank;
 mod source;

@@ -22,7 +22,7 @@ const COUNTERS: [&str; 14] = [
     "pmcKills",
 ];
 
-fn latest(mode: &str, aid: i64) -> rusqlite::Result<Option<Value>> {
+pub(crate) fn latest(mode: &str, aid: i64) -> rusqlite::Result<Option<Value>> {
     let path = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
         .into_iter()
         .find_map(|k| env::var_os(k).filter(|s| !s.is_empty()))
