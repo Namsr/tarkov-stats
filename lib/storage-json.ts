@@ -173,16 +173,17 @@ export function encodeStorageJsonForWrite(value: unknown): string {
   return process.env.STORAGE_JSON_COMPRESSION === "true" ? encodeStorageJson(raw) : raw;
 }
 
-/** Decode a legacy plaintext or a validated compressed envelope to its exact JSON text. */
-export function decodeStorageJsonText(value: unknown): string {
+function decodeStored(value: unknown, returnParsed: false): string;
+function decodeStored(value: unknown, returnParsed: true): unknown;
+function decodeStored(value: unknown, returnParsed: boolean): unknown {
   if (typeof value !== "string") throw new StorageJsonError("value is not text");
   const parsed = parseObject(value);
-  if (!parsed) return value;
+  if (!parsed) return returnParsed ? JSON.parse(value) : value;
   if (isArenaHistoryPayloadReferenceCandidate(parsed)) {
     throw new StorageJsonError("Arena history reference requires its database resolver");
   }
   const marker = readMarker(parsed);
-  if (!marker) return value;
+  if (!marker) return returnParsed ? parsed : value;
 
   let decodedBytes: Buffer;
   try {
@@ -202,10 +203,15 @@ export function decodeStorageJsonText(value: unknown): string {
     throw new StorageJsonError("Arena history reference requires its database resolver");
   }
   validateProjection(parsed, decodedObject);
-  return decoded;
+  return returnParsed ? decodedObject : decoded;
+}
+
+/** Decode a legacy plaintext or a validated compressed envelope to its exact JSON text. */
+export function decodeStorageJsonText(value: unknown): string {
+  return decodeStored(value, false);
 }
 
 /** Decode and parse either storage format. */
 export function decodeStorageJson<T = unknown>(value: unknown): T {
-  return JSON.parse(decodeStorageJsonText(value)) as T;
+  return decodeStored(value, true) as T;
 }

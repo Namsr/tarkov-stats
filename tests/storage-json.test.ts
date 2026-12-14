@@ -30,6 +30,20 @@ const { materializePersistentProgression } = await import("../lib/regular-progre
 const { createSqliteBanStore } = await import("../lib/ban-db.ts");
 const { initializeArenaSchema, upsertArenaSqlite } = await import("../lib/arena/storage.ts");
 
+test("decoded objects retain JSON values and text callers keep their exact source", () => {
+  for (const text of [' {"x":1,"x":2,"__proto__":{"safe":true}} ', ' [1,"b",null] ', ' -0 ', 'null', 'true', '"nickname"']) {
+    assert.deepEqual(decodeStorageJson(text), JSON.parse(text));
+    assert.equal(decodeStorageJsonText(text), text);
+  }
+  assert.equal(decodeStorageJsonText("{not json"), "{not json");
+  assert.throws(() => decodeStorageJson("{not json"), SyntaxError);
+  const raw = JSON.stringify({ values: ["unconsumed nested values".repeat(500)] });
+  const encoded = encodeStorageJson(raw);
+  assert.notEqual(encoded, raw);
+  assert.equal(decodeStorageJsonText(encoded), raw);
+  assert.deepEqual(decodeStorageJson(encoded), JSON.parse(raw));
+});
+
 function enableCompression(): () => void {
   const previous = process.env.STORAGE_JSON_COMPRESSION;
   process.env.STORAGE_JSON_COMPRESSION = "true";
