@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production-shaped Compose target on a private hosted runner."""
 import base64
+from contextlib import closing
 import hashlib
 import hmac
 import http.client
@@ -23,6 +24,7 @@ from private_fixture_context import (CADDY, DOCKER, IMAGE_TAG, LABEL, Rejected,
 REPO = 'Namsr/tarkov-stats'
 STAGING = 'refs/heads/dot/rust-site-image-preview'
 APP = ['site-native','profile-admission-native']
+SITE_HOSTS = ('tarkovstats.ru','www.tarkovstats.ru','tarkovstats.online','www.tarkovstats.online')
 expected = {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted',
             'GITHUB_REPOSITORY':REPO,'GITHUB_EVENT_NAME':'push','GITHUB_REF':STAGING}
 sha = os.environ.get('GITHUB_SHA','')
@@ -43,8 +45,9 @@ else:
 sandbox_env = None
 
 
-def docker(*args, env=None, check=True, timeout=70):
-    r = subprocess.run(DOCKER+list(args), env=env if env is not None else sandbox_env, capture_output=True, timeout=timeout)
+def docker(*args, env=None, check=True, timeout=70, data=None):
+    r = subprocess.run(DOCKER+list(args), env=env if env is not None else sandbox_env,
+                       input=data, capture_output=True, timeout=timeout)
     if check and r.returncode:
         raise RuntimeError(f'{args[0]} failed: {r.stderr[-3500:].decode(errors="replace")}')
     return r
@@ -72,6 +75,9 @@ def fixture(root):
                     INSERT INTO axis_archive_seasons VALUES(1,'[{"id":"current","startsAt":0}]');
                     CREATE TABLE axis_archive_matches(number INTEGER PRIMARY KEY,payload TEXT);
                     CREATE TABLE axis_match_kda(match_number INTEGER,discord_id TEXT,kills INTEGER,deaths INTEGER,assists INTEGER);
+                    CREATE TABLE axis_google_accounts(google_sub TEXT PRIMARY KEY, name TEXT);
+                    CREATE TABLE axis_match_roles(google_sub TEXT PRIMARY KEY, role TEXT NOT NULL);
+                    CREATE TABLE axis_kda_editors(google_sub TEXT PRIMARY KEY);
                 """)
                 value = {'number':1,'time':1797240000000,'queueId':'1343726040421367842','winner':0,
                          'teams':[{'players':[{'id':'synthetic-a','name':'Synthetic A'}]},
@@ -94,6 +100,52 @@ class SocketBytes:
         return io.BytesIO(self.value)
 
 
+
+def axis_cookie(secret, *, admin):
+    # This is scoped to the generated key of this disposable fixture.
+    assert re.fullmatch('[a-f0-9]{96}', secret)
+    def encoded(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b'=')
+    now = int(time.time())
+    unsigned = encoded({'alg':'HS256'}) + b'.' + encoded(
+        {'sub':'999' if admin else 'synthetic-nonadmin','iat':now,'exp':now+150})
+    signature = hmac.digest(secret.encode(),unsigned,hashlib.sha256)
+    return 'session=' + (unsigned + b'.' + base64.urlsafe_b64encode(signature).rstrip(b'=')).decode()
+
+
+def axis_editor_wire(host, origin, cookie, subject):
+    assert host in SITE_HOSTS
+    assert origin in ('https://'+host,'https://unrelated.example.invalid')
+    assert cookie is None or re.fullmatch(r'session=[A-Za-z0-9._-]+',cookie)
+    assert re.fullmatch(r'fixture-editor-[0-6]', subject)
+    body = json.dumps({'subject':subject,'enabled':True,'role':'player'},separators=(',',':')).encode()
+    return ('POST /api/admin/axis-league/editors HTTP/1.1\r\n'
+            f'Host: {host}\r\nOrigin: {origin}\r\n'
+            'User-Agent: synthetic-origin-check\r\nCF-Connecting-IP: 192.0.2.10\r\n'
+            'Accept: application/json\r\nContent-Type: application/json\r\n'
+            + (f'Cookie: {cookie}\r\n' if cookie else '')
+            + f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode() + body
+
+
+def verify_axis_www(request, expect, database, secret):
+    admin, other = axis_cookie(secret,admin=True), axis_cookie(secret,admin=False)
+    for i, host in enumerate(SITE_HOSTS):
+        subject = f'fixture-editor-{i}'
+        answer = json.loads(expect(request(axis_editor_wire(host,'https://'+host,admin,subject)),200))
+        assert answer.get('ok') is True and any(row.get('subject')==subject and row.get('role')=='player'
+                                               for row in answer['editors'])
+    host = 'www.tarkovstats.online'
+    for i, (origin, cookie, status) in enumerate((
+        ('https://'+host,None,401),('https://'+host,other,403),
+        ('https://unrelated.example.invalid',admin,403),
+    ),4):
+        expect(request(axis_editor_wire(host,origin,cookie,f'fixture-editor-{i}')),status)
+    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        saved = db.execute('SELECT google_sub,role FROM axis_match_roles ORDER BY google_sub').fetchall()
+        assert saved == [(f'fixture-editor-{i}','player') for i in range(4)]
+        assert db.execute('SELECT count(*) FROM axis_kda_editors').fetchone()==(0,)
+
+
 with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     root = Path(tmp)
     if private:
@@ -112,9 +164,10 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         fixture_image=image  # never retag or remove a preloaded private image
     if private and image != ctx['image']:
         raise Rejected('private fixture tag changed during preparation')
+    axis_secret = secrets.token_hex(48)
     site_env = write_env(root/'site.env', {
         'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
-        'AUTH_SECRET':secrets.token_hex(48), 'ADMIN_GOOGLE_SUB':'999',
+        'AUTH_SECRET':axis_secret, 'ADMIN_GOOGLE_SUB':'999',
         'RUST_SUPPORT_GITHUB_URL':'https://github.com/example-fixture/project',
         'RUST_SUPPORT_DISCORD_URL':'https://discord.gg/example-fixture',
     })
@@ -141,6 +194,16 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         assert len(result.stdout)<=1048576
         response = http.client.HTTPResponse(SocketBytes(result.stdout))
         response.begin()
+        return response.status,response.read()
+    def axis_request(wire):
+        # The synthetic cookie is sent as stdin, never an argument or log.
+        result = docker('exec','-i',trusted,'/bin/bash','-ec',
+            'exec 3<>/dev/tcp/' + alias + '/8080; cat >&3; head -c 8193 <&3',
+            data=wire,timeout=6)
+        assert len(result.stdout)<=8192
+        response = http.client.HTTPResponse(SocketBytes(result.stdout))
+        response.begin()
+        assert response.getheader('Cache-Control')=='no-store'
         return response.status,response.read()
     def expect(result, code):
         global hits
@@ -227,7 +290,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
                 time.sleep(.2)
             raise RuntimeError('private Caddy fixture did not reach native serving')
         ready()
-        for host in ('tarkovstats.ru','www.tarkovstats.ru','tarkovstats.online','www.tarkovstats.online'):
+        for host in SITE_HOSTS:
             assert b'/_next/' not in expect(request(trusted,host,'/about'),200)
             axis = json.loads(expect(request(trusted,host,'/api/axis-league/statistics?season=current'),200))
             assert axis['totals']['matches']==1 and axis['totals']['players']==2
@@ -243,6 +306,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
             expect(request(trusted,host,'/player',user_agent='Firefox/123.0 synthetic'),403)
             if host.endswith('.online'):
                 expect(request(direct,host,'/player',spoof=True),403)
+        verify_axis_www(axis_request,expect,data/'admin-analytics.db',axis_secret)
         compose('stop','profile-admission-native')
         expect(request(trusted,'tarkovstats.online','/player'),502)
         expect(request(direct,'tarkovstats.online','/player'),403)
