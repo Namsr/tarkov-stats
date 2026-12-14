@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -147,6 +148,54 @@ class SocketBytes:
     def makefile(self, *_):
         return io.BytesIO(self.value)
 
+
+
+def verify_idle_contract(html):
+    scripts = re.findall(rb'<script\b[^>]*type="module"[^>]*>(.*?)</script>', html, re.S)
+    guard, = [body for body in scripts if b'window.requestIdleCallback = bounded' in body]
+    node = shutil.which('node')
+    assert node and len(guard) <= 4096
+    probe = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const guard=readFileSync(0,"utf8");
+const hooks=[];
+function install(window){
+  hooks.length=0;
+  runInNewContext(guard,{window,document:{addEventListener(name,fn,opts){
+    assert.equal(name,"DOMContentLoaded"); assert.equal(opts.once,true); hooks.push(fn);
+  }}},{timeout:200});
+}
+const absent={};
+install(absent);
+assert.equal("requestIdleCallback" in absent,false);
+assert.equal(hooks.length,0);
+const wake=[];
+const partial={requestIdleCallback:undefined,setTimeout(fn,delay){
+  assert.equal(delay,0); wake.push(fn); return 77;
+}};
+install(partial);
+let done=0;
+assert.equal(partial.requestIdleCallback(()=>done++),77);
+assert.equal(partial.requestIdleCallback,undefined);
+assert.equal(done,0); wake.shift()(); assert.equal(done,1);
+install(partial); hooks[0]();
+assert.equal(partial.requestIdleCallback,undefined);
+const native=function(fn,opts){
+  assert.equal(this,full); assert.equal(opts.timeout,500); wake.push(fn); return 91;
+};
+const full={requestIdleCallback:native};
+install(full);
+assert.equal(full.requestIdleCallback(()=>done++),91);
+assert.equal(full.requestIdleCallback,native);
+wake.shift()(); assert.equal(done,2);
+console.log("SSR idle bootstrap: absent and callable behavior preserved; non-callable API hydrates via timer");
+"""
+    result = subprocess.run([node, '--input-type=module', '-e', probe], input=guard,
+                            env={'PATH':'/usr/bin:/bin','LANG':'C'}, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr[-3500:].decode(errors='replace')
+    print(result.stdout.strip().decode(), flush=True)
 
 
 def axis_cookie(secret, *, admin):
@@ -342,7 +391,10 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
             raise RuntimeError('private Caddy fixture did not reach native serving')
         ready()
         for host in SITE_HOSTS:
-            assert b'/_next/' not in expect(request(trusted,host,'/about'),200)
+            about = expect(request(trusted,host,'/about'),200)
+            assert b'/_next/' not in about
+            if host == SITE_HOSTS[0]:
+                verify_idle_contract(about)
             axis = json.loads(expect(request(trusted,host,'/api/axis-league/statistics?season=current'),200))
             assert axis['totals']['matches']==1 and axis['totals']['players']==2
             expect(request(trusted,host,'/.env'),404)
