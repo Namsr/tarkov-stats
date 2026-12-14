@@ -748,3 +748,24 @@ bot's volume and `axis-discord.db` without starting another bot instance.
 Inventory any parser checkpoints and reference caches needed for recovery
 as well. Do not mix deployment credentials or service configuration into
 the SQLite archive set.
+
+For a quiesced Rust site cutover only, use the separate opt-in
+`archive-sqlite-backup-set --cutover-inventory EXISTING_DATA NEW_BACKUP_DIR`.
+It verifies the five core databases, `leaderboards.db`,
+`average-publications.db`, and `system-metrics.db`. The v3 completion
+marker records `achievement-tempo.db` as present and verified, or absent
+with no archive or restored placeholder. Missing required files, invalid
+optional files, or orphaned tempo SQLite journals fail the run rather than
+being treated as intentional absence. The source must have no active writers
+across the entire set: this is not a cross-database snapshot guarantee.
+Restore into a **new scratch directory** using the same Rust generation;
+older versions reject the v3 marker. The five-database and strict
+`--with-publications` layouts and older markers are unchanged.
+
+This is the app SQLite inventory, not a whole-host backup. Keep the separate
+Discord database/volume, feed cursors, queue/parser checkpoints and caches,
+and protected signing/provider configuration in the operator's separate
+state/secret plan. Treat any additional standalone databases discovered in a
+live inventory as out of scope until their snapshot or regeneration is
+explicitly verified. In particular, keep the same authorized signing keys and
+upstream credentials rather than substituting fixture values.
