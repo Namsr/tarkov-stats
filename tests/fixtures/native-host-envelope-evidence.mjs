@@ -30,15 +30,19 @@ export function quota(value, expectedRatio) {
   return { budget, period };
 }
 
-function counters(value, mandatory) {
+function counters(value, mandatory, source) {
+  assert.ok(value.length <= 2048, "oversized cgroup counter list: " + source);
   const result = {};
   for (const row of value.split("\n")) {
-    const match = /^([a-z_]+) ([0-9]+)$/.exec(row);
-    assert.ok(match, "unexpected cgroup counter");
-    assert.ok(!Object.hasOwn(result, match[1]), "duplicate cgroup counter");
+    // Optional kernel fields can be namespaced, e.g.
+    // core_sched.force_idle_usec in CONFIG_SCHED_CORE builds.
+    const match = /^([a-z][a-z0-9_]*(?:[.][a-z][a-z0-9_]*)*)[ \t]+([0-9]+)$/.exec(row);
+    const key = row.split(/[ \t]/, 1)[0].slice(0, 64).replace(/[^a-zA-Z0-9_.-]/g, "?");
+    assert.ok(match && match[1].length <= 64, "unexpected cgroup counter in " + source + ": " + key);
+    assert.ok(!Object.hasOwn(result, match[1]), "duplicate cgroup counter in " + source + ": " + key);
     result[match[1]] = natural(match[2]);
   }
-  for (const name of mandatory) assert.ok(Object.hasOwn(result, name), "missing cgroup counter " + name);
+  for (const name of mandatory) assert.ok(Object.hasOwn(result, name), "missing cgroup counter in " + source + ": " + name);
   return result;
 }
 
@@ -54,7 +58,7 @@ function sample(path, parameters, readText = read, inode = identity) {
   const id = inode(directory);
   const { cpu, memory, swap, ioWeight } = parameters;
   const cpuQuota = quota(get("cpu.max"), cpu);
-  const usage = counters(get("cpu.stat"), ["usage_usec", "nr_throttled", "throttled_usec"]);
+  const usage = counters(get("cpu.stat"), ["usage_usec", "nr_throttled", "throttled_usec"], "cpu.stat");
   const ram = get("memory.max");
   const swapMax = get("memory.swap.max");
   if (memory !== undefined) assert.equal(ram, String(memory), "unexpected memory.max");
@@ -73,8 +77,8 @@ function sample(path, parameters, readText = read, inode = identity) {
     cpuWeight: natural(get("cpu.weight")), ram, swapMax,
     current: natural(get("memory.current")), peak: natural(get("memory.peak")),
     swapUsed: natural(get("memory.swap.current")),
-    events: counters(get("memory.events"), memoryKeys),
-    localEvents: counters(get("memory.events.local"), memoryKeys) };
+    events: counters(get("memory.events"), memoryKeys, "memory.events"),
+    localEvents: counters(get("memory.events.local"), memoryKeys, "memory.events.local") };
   assert.deepEqual(inode(directory), id, "cgroup changed while sampling");
   return result;
 }

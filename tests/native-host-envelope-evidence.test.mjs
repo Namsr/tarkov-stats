@@ -64,6 +64,22 @@ test("actual cpu.max needs a quota; multiple allowed CPUs are not evidence of a 
   assert.throws(() => sampleEnvelopeAncestors(proof.read, inode), /weight not applied/);
 });
 
+test("valid optional kernel counter namespaces do not waive required numeric evidence", () => {
+  const { values, read } = fixture();
+  const file = prefix + parent + "/cpu.stat";
+  const core = "usage_usec 1234\nnr_throttled 2\nthrottled_usec 8";
+  values.set(file, core + "\ncore_sched.force_idle_usec 0\nnr_bursts\t2");
+  const sampled = sampleEnvelopeAncestors(read, inode).main.usage;
+  assert.equal(sampled["core_sched.force_idle_usec"], 0);
+  assert.equal(sampled.nr_bursts, 2);
+  values.set(file, core + "\ncore_sched.force_idle_usec invalid");
+  assert.throws(() => sampleEnvelopeAncestors(read, inode), /unexpected cgroup counter in cpu.stat: core_sched.force_idle_usec/);
+  values.set(file, core + "\nusage_usec 1200");
+  assert.throws(() => sampleEnvelopeAncestors(read, inode), /duplicate cgroup counter in cpu.stat: usage_usec/);
+  values.set(file, "usage_usec 1234\ncore_sched.force_idle_usec 0");
+  assert.throws(() => sampleEnvelopeAncestors(read, inode), /missing cgroup counter in cpu.stat: nr_throttled/);
+});
+
 test("site PID, image, ports, budget and permissions must match observed kernel and Docker state", () => {
   const { values, read, container } = fixture();
   const verified = sampleEnvelopeRole("site", container, image, read, inode);
