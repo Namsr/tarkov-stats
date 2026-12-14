@@ -92,10 +92,10 @@ jobs:
         run: bash scripts/smoke-native-compose-rollback.sh tarkovstats-native-site-preview:ci
       - name: Exercise the production-shaped native origin on an internal network
         run: python3 scripts/smoke-compose-rust-site-target.py
-      - name: Publish averages and progression on restored synthetic data in the exact OCI
+      - name: Verify native publications and rank generations on synthetic SQLite in the exact OCI
         env:
           TARKOVSTATS_TEST_NATIVE_OCI: tarkovstats-native-site-preview:ci
-        run: node --experimental-strip-types --experimental-sqlite --test tests/rust-daily-publications-role.test.mjs
+        run: node --experimental-strip-types --experimental-sqlite --test tests/rust-daily-publications-role.test.mjs tests/rust-daily-ranks.test.mjs
       - name: Record the exact tested OCI archive on this runner only
         run: |
           set -euo pipefail

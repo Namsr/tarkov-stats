@@ -82,6 +82,7 @@ mod pve_feed;
 mod pve_queue;
 mod pve_risk_sql;
 mod pve_seed;
+mod rank_nightly;
 pub mod reference;
 mod regular_profile_http;
 mod regular_risk;
@@ -163,6 +164,9 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
         std::process::exit(publication_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-ranks")) {
+        std::process::exit(rank_nightly::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
         std::process::exit(profile_nightly::run());

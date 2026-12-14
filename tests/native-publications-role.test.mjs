@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,12 +19,22 @@ switch(args[0]+":"+args[1]){
  case "image:inspect": console.log(process.env.TEST_IMAGE+" "+(mode==="mismatch"?"wrong":process.env.TEST_REV)+" [\\"/app/tarkov-backend\\"]"); break;
  case "volume:inspect":
   console.log("scratch-fixture|local|/scratch-fixture|"+(mode==="replaced"&&fs.existsSync(process.env.TEST_OWNER)?"new":"original")); break;
+ case "container:ls":
+  if(mode==="importer-error")process.exitCode=64;
+  else if(mode==="another-native-role"&&args[4]==="label=org.tarkovstats.native-job-owner")console.log("previous-native-writer");
+  else if(mode==="importer"||mode==="importer-after-create"&&fs.existsSync(process.env.TEST_OWNER))console.log("known-foreign-importer");
+  break;
+ case "network:inspect":
+  console.log((mode==="network-swapped"&&args[4]==="approved-egress"?"e".repeat(64):process.env.TEST_NETWORK)
+    +"|bridge|"+(mode==="network-internal"?"true":"false")+"|local|approved-egress"); break;
  case "create:--name":
   if(mode==="foreign"){process.exitCode=125;break}
   fs.writeFileSync(process.env.TEST_OWNER,args[args.indexOf("--label")+1].split("=")[1]);
+  if(mode==="authority-revoked")fs.unlinkSync(process.env.TEST_AUTHORITY);
   console.log(process.env.TEST_ID); break;
  case "container:inspect":
   if(args[3].includes(".State"))console.log(mode==="running"?"true 0":"false 0");
+  else if(args[3].includes("NetworkMode"))console.log(mode==="network-mismatch"?"wrong":"approved-egress");
   else if(args[3].includes(".Mounts"))console.log(mode==="mismount"?"volume wrong-volume true":"volume scratch-fixture true");
   else console.log(process.env.TEST_ID+" foreign-owner");
   break;
@@ -51,24 +62,39 @@ case "$*" in
   *) exit 61;;
 esac
 `,{mode:0o700});
-  const original=readFileSync("ops/run-native-publications-role.sh","utf8");
+  writeFileSync(join(bin,"date"),`#!/bin/sh
+if [ "$1" = "+%s" ]; then echo 1800000000; else echo "\${TEST_NIGHT_END:-1800007200}"; fi
+`,{mode:0o700});
+  writeFileSync(join(bin,"id"), '#!/bin/sh\necho "${TEST_AUTH_UID:-0}"\n', {mode:0o700});
+  writeFileSync(join(bin,"stat"), '#!/bin/sh\nif [ "$2" = "%u:%a" ]; then\n  printf "0:%s\\n" "$(/usr/bin/stat -c "%a" -- "$4")"\nelse\n  exec /usr/bin/stat "$@"\nfi\n', {mode:0o700});
+  const original=readFileSync("ops/run-native-pinned-role.sh","utf8");
+  const authority = join(root, "authority", "ready");
+  mkdirSync(join(root, "authority"), {mode:0o700});
+  writeFileSync(authority, image + " " + revision + " scratch-fixture\n", {mode:0o600});
   const pair=[["/run/tarkovstats-data-sync.lock",join(root,"data-sync.lock")],
-    ["/run/tarkovstats-background-job.lock",join(root,"background.lock")]];
-  let source=original;
+    ["/run/tarkovstats-background-job.lock",join(root,"background.lock")],
+    ["/run/tarkovstats-leaderboard.lock",join(root,"leaderboard.lock")],
+    ["/run/tarkovstats-seasonal-sync.lock",join(root,"seasonal.lock")],
+    ["/run/tarkovstats-native-writes/ready",authority]];
+  assert.ok(original.includes("PATH=/usr/sbin:/usr/bin:/sbin:/bin"));
+  let source=original.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin", "PATH=\""+bin+":/usr/sbin:/usr/bin:/sbin:/bin\"");
   for(const [prod,local] of pair){
     assert.ok(source.includes(prod));
     source=source.replaceAll(prod,local);
     assert.ok(!source.includes(prod));
   }
   assert.equal((source.match(/flock -w 7200/g) ?? []).length,1);
-  source=source.replace("flock -w 7200","flock -w 0");
+  source=source.replace("flock -w 7200","flock -w 0").replaceAll("flock -w 3600","flock -w 0");
   writeFileSync(file,source);
-  const env={PATH:bin+":"+process.env.PATH,TMPDIR:root,TEST_LOG:log,TEST_OWNER:owner,
-    TEST_IMAGE:image,TEST_REV:revision,TEST_ID:id,
+  const env={PATH:bin+":"+process.env.PATH,TMPDIR:root,TEST_LOG:log,TEST_OWNER:owner,TEST_AUTHORITY:authority,
+    TEST_IMAGE:image,TEST_REV:revision,TEST_ID:id,TEST_NETWORK:"d".repeat(64),
+    TARKOVSTATS_NATIVE_VOLUME_STAMP_SHA256:createHash("sha256").update("scratch-fixture|local|/scratch-fixture|original").digest("hex"),
+    TARKOVSTATS_NATIVE_IMAGE_ID:image,TARKOVSTATS_NATIVE_REVISION:revision,TARKOVSTATS_NATIVE_VOLUME:"scratch-fixture",
+    TARKOVSTATS_NATIVE_COLLECTION_NETWORK_ID:"d".repeat(64),
     TARKOVSTATS_NATIVE_JOB_ROLE:"averages-progression",TARKOVSTATS_NATIVE_PUBLICATIONS_VOLUME:"scratch-fixture",
     TARKOVSTATS_NATIVE_PUBLICATIONS_IMAGE_ID:image,TARKOVSTATS_NATIVE_PUBLICATIONS_REVISION:revision,
     TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS:"2",};
-  return {file,env,log,locks:pair.map(([,local])=>local),
+  return {file,env,log,authority,locks:pair.map(([,local])=>local),
     calls:()=>existsSync(log)?readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line)):[],
     run:(extra={})=>spawnSync("/bin/sh",[file],{env:{...env,...extra},encoding:"utf8",timeout:12000})};
 }
@@ -83,7 +109,7 @@ test("native publications launcher requires explicit verified pin and role", {sk
   ])assert.equal(f.run(extra).status,64);
   assert.deepEqual(f.calls(),[]);
   assert.equal(f.run({TEST_MODE:"mismatch"}).status,64);
-  assert.deepEqual(f.calls().map(args=>args[0]),["image"]);
+  assert.deepEqual(f.calls().map(args=>args[0]),["container","container","image"]);
 });
 
 test("native publication command retains container and cgroup bounds and exact native-only role", {skip:process.platform!=="linux"}, t=>{
@@ -103,7 +129,7 @@ test("native publication command retains container and cgroup bounds and exact n
 
 test("existing data and background lock owners prevent a second native container", {skip:process.platform!=="linux"}, t=>{
   const f=fixture(t);
-  for(const lock of f.locks){
+  for(const lock of f.locks.slice(0,2)){
     const wrapped=execFileSync("flock",["-x",lock,process.execPath,"-e",
       `let r=require("child_process").spawnSync("/bin/sh",${JSON.stringify([f.file])});process.stdout.write(String(r.status));`],
     {env:f.env,encoding:"utf8",timeout:7000});
@@ -134,4 +160,105 @@ test("error, timeout, cancellation and ownership cleanup are bounded", {skip:pro
   child.kill("SIGTERM");
   assert.deepEqual(await exit,[143,null]);
   assert.deepEqual(f.calls().slice(-2),[["stop","-t","25",id],["rm","-f",id]]);
+});
+
+test("native index dispatch admits only a verified local egress bridge with importer excluded", { skip: process.platform !== "linux" }, t => {
+  for (const mode of ["regular", "pve", "arena", "seasonal"]) {
+    const f = fixture(t);
+    const result = f.run({ TARKOVSTATS_NATIVE_JOB_ROLE: "index-" + mode });
+    assert.equal(result.status, 0, result.stderr);
+    const calls = f.calls(), create = calls.find(args => args[0] === "create");
+    assert.deepEqual(create.slice(-3), [image, "sync-nickname-index", mode]);
+    assert.equal(create[create.indexOf("--network") + 1], "approved-egress");
+    assert.deepEqual(calls[0], ["container", "ls", "--all", "--filter",
+      "name=^/tarkovstats-public-profile-importer$", "--format", "{{.ID}}"]);
+    assert.equal(calls.filter(args => args[0] === "network").length, 2);
+    assert.ok(!create.some(arg => /AUTH_SECRET|OPERATOR.*TOKEN|(?:^|\/)node$|web:3000/.test(arg)));
+  }
+  for (const [mode, code] of [["importer", 75], ["importer-error", 64],
+    ["network-internal", 64], ["network-mismatch", 64], ["network-swapped", 64], ["importer-after-create",75]]) {
+    const f = fixture(t);
+    assert.equal(f.run({ TARKOVSTATS_NATIVE_JOB_ROLE: "index-regular", TEST_MODE: mode }).status, code);
+    assert.ok(!f.calls().some(args => args[0] === "start"));
+  }
+});
+
+test("native nightly role computes Moscow cutoff after locks, preserves distinct parser state and defers outside window",
+  { skip: process.platform !== "linux" }, t => {
+  const valid = fixture(t);
+  const worked = valid.run({ TARKOVSTATS_NATIVE_JOB_ROLE: "profiles-nightly" });
+  assert.equal(worked.status, 0, worked.stderr);
+  const create = valid.calls().find(args => args[0] === "create");
+  assert.ok(create.includes("PROFILE_QUEUE_DEADLINE_MS=1800007200000"));
+  assert.deepEqual(create.slice(-6), [image, "run-native-profile-night", "/data/players.db",
+    "/data/progression.db", "/data/native-parser-refresh.json", "/data/native-parser-refresh.lock"]);
+  const missed = fixture(t);
+  assert.equal(missed.run({ TARKOVSTATS_NATIVE_JOB_ROLE: "profiles-nightly", TEST_NIGHT_END: "1799999999" }).status, 75);
+  assert.ok(!missed.calls().some(args => args[0] === "create"));
+});
+
+test("rank-all uses one native container and the legacy secondary leaderboard fence", { skip: process.platform !== "linux" }, t => {
+  const f = fixture(t);
+  const blocked = execFileSync("flock", ["-x", f.locks[2], process.execPath, "-e",
+    `let r=require("child_process").spawnSync("/bin/sh",${JSON.stringify([f.file])});process.stdout.write(String(r.status));`],
+    {env:{...f.env,TARKOVSTATS_NATIVE_JOB_ROLE:"rank-all"},encoding:"utf8",timeout:7000});
+  assert.equal(blocked,"75");
+  assert.deepEqual(f.calls(),[]);
+  const result = f.run({ TARKOVSTATS_NATIVE_JOB_ROLE: "rank-all" });
+  assert.equal(result.status,0,result.stderr);
+  const calls = f.calls(), create = calls.find(args => args[0] === "create");
+  assert.equal(calls.filter(args => args[0] === "create").length, 1);
+  assert.deepEqual(create.slice(-5), [image, "run-native-ranks", "/data/players.db",
+    "/data/progression.db", "/data/leaderboards.db"]);
+  assert.equal(create[create.indexOf("--network")+1],"none");
+  assert.ok(!calls.some(args => args[0] === "network"));
+});
+
+test("publications compatibility entrypoint cannot select an index writer", { skip: process.platform !== "linux" }, () => {
+  const result = spawnSync("/bin/sh", ["ops/run-native-publications-role.sh"], {
+    env: { PATH: process.env.PATH, TARKOVSTATS_NATIVE_JOB_ROLE:"index-regular" },
+  });
+  assert.equal(result.status,64);
+});
+
+test("revoked, stale or publicly writable authority cannot start an OCI writer", { skip: process.platform !== "linux" }, t => {
+  const user = fixture(t);
+  assert.equal(user.run({TEST_AUTH_UID:"1000"}).status,64);
+  assert.deepEqual(user.calls(),[]);
+  const absent = fixture(t);
+  unlinkSync(absent.authority);
+  assert.equal(absent.run().status,64);
+  assert.deepEqual(absent.calls(),[]);
+  const stale = fixture(t);
+  writeFileSync(stale.authority, image + " " + "c".repeat(40) + " scratch-fixture\\n");
+  assert.equal(stale.run().status,64);
+  assert.deepEqual(stale.calls(),[]);
+  const mode = fixture(t);
+  chmodSync(mode.authority,0o644);
+  assert.equal(mode.run().status,64);
+  assert.deepEqual(mode.calls(),[]);
+  const replacedEarlier = fixture(t);
+  assert.equal(replacedEarlier.run({TARKOVSTATS_NATIVE_VOLUME_STAMP_SHA256:"f".repeat(64)}).status,64);
+  assert.ok(!replacedEarlier.calls().some(args=>args[0]==="create"));
+  const revoked = fixture(t);
+  assert.equal(revoked.run({TEST_MODE:"authority-revoked"}).status,64);
+  assert.ok(!revoked.calls().some(args=>args[0]==="start"));
+  assert.deepEqual(revoked.calls().slice(-2),[["stop","-t","25",id],["rm","-f",id]]);
+});
+
+test("Seasonal index acquires its exact secondary writer fence", { skip: process.platform !== "linux" }, t => {
+  const f = fixture(t);
+  const blocked = execFileSync("flock", ["-x",f.locks[3],process.execPath,"-e",
+    `let r=require("child_process").spawnSync("/bin/sh",${JSON.stringify([f.file])});process.stdout.write(String(r.status));`],
+    {env:{...f.env,TARKOVSTATS_NATIVE_JOB_ROLE:"index-seasonal"},encoding:"utf8",timeout:7000});
+  assert.equal(blocked,"75");
+  assert.deepEqual(f.calls(),[]);
+});
+
+test("an earlier native container fences a different role after cleanup failure", { skip: process.platform !== "linux" }, t => {
+  const f = fixture(t);
+  const result = f.run({TEST_MODE:"another-native-role",TARKOVSTATS_NATIVE_JOB_ROLE:"rank-all"});
+  assert.equal(result.status,75,result.stderr);
+  assert.match(result.stderr,/earlier native writer remains/);
+  assert.ok(!f.calls().some(args=>["create","start","stop","rm"].includes(args[0])));
 });
