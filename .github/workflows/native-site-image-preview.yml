@@ -90,3 +90,20 @@ jobs:
         run: node --experimental-sqlite scripts/smoke-native-ocr-image.mjs tarkovstats-native-site-preview:ci
       - name: Rehearse the pinned split AXIS update, backup, rollback and Caddy restart
         run: bash scripts/smoke-native-compose-rollback.sh tarkovstats-native-site-preview:ci
+      - name: Exercise the production-shaped native origin on an internal network
+        run: python3 scripts/smoke-compose-rust-site-target.py
+      - name: Record the exact tested OCI archive on this runner only
+        run: |
+          set -euo pipefail
+          image=tarkovstats-native-site-preview:ci
+          proof_dir=$(mktemp -d "$RUNNER_TEMP/native-tested-oci.XXXXXXXX")
+          trap 'rm -rf -- "$proof_dir"' EXIT
+          archive="$proof_dir/web-tested-oci.tar.gz"
+          id=$(docker image inspect --format '{{.Id}}' "$image")
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+          test "$revision" = "$GITHUB_SHA"
+          docker image save "$image" | gzip -n -3 > "$archive"
+          printf 'tested source: %s\nrunner OCI ID: %s\n' "$revision" "$id"
+          sha256sum "$archive"
+          stat --format='local archive bytes: %s' "$archive"
+          # No artifact upload or registry login on the staging branch.

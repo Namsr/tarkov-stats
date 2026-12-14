@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Exercise the production-shaped Compose target on a private hosted runner."""
+import base64
+import hashlib
+import hmac
+import http.client
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = 'Namsr/tarkov-stats'
+STAGING = 'refs/heads/dot/rust-site-image-preview'
+IMAGE_TAG = 'tarkovstats-native-site-preview:ci'
+CADDY = 'caddy@sha256:040e9f7480b80b6d4a7e5013a21159b950a63dcbdb956e38abe2387fb28d9ec0'
+DOCKER = ['docker','--host','unix:///var/run/docker.sock']
+APP = ['site-native','profile-admission-native']
+expected = {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted',
+            'GITHUB_REPOSITORY':REPO,'GITHUB_EVENT_NAME':'push','GITHUB_REF':STAGING}
+sha = os.environ.get('GITHUB_SHA','')
+if any(os.environ.get(k) != v for k,v in expected.items()) or not re.fullmatch('[a-f0-9]{40}',sha):
+    sys.exit('This fixture runs only on the dedicated GitHub-hosted preview branch.')
+
+
+def docker(*args, env=None, check=True, timeout=70):
+    r = subprocess.run(DOCKER+list(args), env=env, capture_output=True, timeout=timeout)
+    if check and r.returncode:
+        raise RuntimeError(f'{args[0]} failed: {r.stderr[-3500:].decode(errors="replace")}')
+    return r
+
+
+def docker_text(*args):
+    return docker(*args).stdout.decode().strip()
+
+
+def fixture(root):
+    data = root/'sqlite'
+    data.mkdir(mode=0o777)
+    data.chmod(0o777)
+    for name in ('players','progression','bans','admin-analytics','community-reports','average-publications',
+                 'leaderboards','system-metrics'):
+        file = data/(name+'.db')
+        with sqlite3.connect(file) as db:
+            db.execute('CREATE TABLE fixture(marker TEXT)')
+            if name == 'admin-analytics':
+                db.executescript("""
+                    CREATE TABLE axis_archive_state(id INTEGER PRIMARY KEY, updated_at INTEGER, complete INTEGER);
+                    INSERT INTO axis_archive_state VALUES(1,1797240000000,1);
+                    CREATE TABLE axis_league_snapshot(id INTEGER PRIMARY KEY,payload TEXT);
+                    CREATE TABLE axis_archive_seasons(id INTEGER PRIMARY KEY,payload TEXT);
+                    INSERT INTO axis_archive_seasons VALUES(1,'[{"id":"current","startsAt":0}]');
+                    CREATE TABLE axis_archive_matches(number INTEGER PRIMARY KEY,payload TEXT);
+                    CREATE TABLE axis_match_kda(match_number INTEGER,discord_id TEXT,kills INTEGER,deaths INTEGER,assists INTEGER);
+                """)
+                value = {'number':1,'time':1797240000000,'queueId':'1343726040421367842','winner':0,
+                         'teams':[{'players':[{'id':'synthetic-a','name':'Synthetic A'}]},
+                                  {'players':[{'id':'synthetic-b','name':'Synthetic B'}]}]}
+                db.execute('INSERT INTO axis_archive_matches VALUES(1,?)',(json.dumps(value),))
+        file.chmod(0o666)
+    return data
+
+
+def write_env(path, values):
+    path.write_text(''.join(f'{k}={v}\n' for k,v in values.items()))
+    path.chmod(0o600)
+    return str(path)
+
+
+class SocketBytes:
+    def __init__(self, value):
+        self.value = value
+    def makefile(self, *_):
+        return io.BytesIO(self.value)
+
+
+with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNER_TEMP']) as tmp:
+    root = Path(tmp)
+    name = 'tk-site-'+secrets.token_hex(6)
+    network, volume, caddy = name+'-net', name+'-db', name+'-caddy'
+    fixture_image = name+':exact'
+    trusted, direct = name+'-trusted', name+'-direct'
+    alias = 'origin-preview'
+    compose_file = str(Path('ops/docker-compose.rust-site-target.yml').resolve())
+    image = docker_text('image','inspect','--format','{{.Id}}',IMAGE_TAG)
+    assert re.fullmatch('sha256:[a-f0-9]{64}',image)
+    assert docker_text('image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',image)==sha
+    site_env = write_env(root/'site.env', {
+        'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
+        'AUTH_SECRET':secrets.token_hex(48), 'ADMIN_GOOGLE_SUB':'999',
+        'RUST_SUPPORT_GITHUB_URL':'https://github.com/example-fixture/project',
+        'RUST_SUPPORT_DISCORD_URL':'https://discord.gg/example-fixture',
+    })
+    proxy_key = secrets.token_bytes(32)
+    admission_env = write_env(root/'admission.env', {
+        'PROFILE_ADMISSION_PROXY_KEY':proxy_key.hex(), 'PROFILE_CHALLENGE_SIGNING_KEY':secrets.token_hex(32),
+        'TURNSTILE_SITE_KEY':'synthetic-site-key-only', 'TURNSTILE_SECRET_KEY':'synthetic-secret-key-only',
+    })
+    tag = base64.urlsafe_b64encode(hmac.digest(proxy_key,b'tarkovstats-profile-admission-proxy-v1',hashlib.sha256)).rstrip(b'=').decode()
+    caddy_env = write_env(root/'caddy.env', {'PROFILE_ADMISSION_PROXY_TAG':tag,'GOMEMLIMIT':'128MiB'})
+    env = {**os.environ,'TARKOVSTATS_NATIVE_IMAGE':fixture_image,'TARKOVSTATS_NATIVE_SITE_ENV':site_env,
+           'TARKOVSTATS_NATIVE_ADMISSION_ENV':admission_env,'TARKOVSTATS_NATIVE_NETWORK':network,
+           'TARKOVSTATS_NATIVE_VOLUME':volume}
+    def compose(*args, check=True, timeout=100):
+        return docker('compose','--project-name',name,'--file',compose_file,*args,env=env,check=check,timeout=timeout)
+    def request(probe, host, path, *, user_agent='synthetic-origin-check', spoof=False):
+        result = docker('exec',probe,'/bin/bash','-ec',
+            'exec 3<>/dev/tcp/' + alias + '/8080; printf "GET %s HTTP/1.1\r\nHost: %s\r\n'
+            'User-Agent: %s\r\nCF-Connecting-IP: %s\r\nX-Profile-Proxy-Auth: fixture-untrusted\r\n'
+            'Connection: close\r\n\r\n" "$1" "$2" "$3" "$4" >&3; head -c 1048577 <&3',
+            'request',path,host,user_agent,str(trusted_ip if spoof else '192.0.2.10'),timeout=6)
+        assert len(result.stdout)<=1048576
+        response = http.client.HTTPResponse(SocketBytes(result.stdout))
+        response.begin()
+        return response.status,response.read()
+    def expect(result, code):
+        global hits
+        assert result[0]==code,(result[0],code,result[1][:250])
+        hits+=1
+        return result[1]
+    hits = 0
+    data = fixture(root)
+    try:
+        # Docker Hub supplies only the exact pinned Caddy package. It runs with
+        # --pull never afterwards; no service has egress or a host port.
+        docker('pull','--platform','linux/amd64',CADDY)
+        docker('tag',image,fixture_image)
+        docker('network','create','--internal',network)
+        assert docker_text('network','inspect','--format','{{.Internal}}',network) == 'true'
+        common = ['run','-d','--pull','never','--network',network,'--read-only','--cap-drop','ALL',
+                  '--security-opt','no-new-privileges','--pids-limit','128']
+        for probe in (trusted,direct):
+            docker(*common,'--name',probe,'--entrypoint','/bin/sleep',image,'infinity')
+        # Docker can assign a subnet automatically, but then may refuse --ip
+        # on join. Read the actual isolated peer and trust just that address.
+        def peer(probe):
+            spec = json.loads(docker_text('inspect',probe))[0]
+            attached = spec['NetworkSettings']['Networks']
+            assert set(attached)=={network}
+            return ipaddress.IPv4Address(attached[network]['IPAddress'])
+        trusted_ip = peer(trusted)
+        assert trusted_ip != peer(direct)
+        docker('volume','create','--driver','local','--opt','type=none','--opt','o=bind','--opt',f'device={data}',volume)
+        raw = Path('ops/Caddyfile.rust-site-target').read_text()
+        source = re.search(r'trusted_proxies static (.+)$',raw,re.M)
+        denial = re.search(r'@directOnline not remote_ip (.+)$',raw,re.M)
+        assert source and denial and source[1]==denial[1] and raw.count(source[1])==2
+        tuned = raw.replace(source[1],f'{trusted_ip}/32')
+        tuned = tuned.replace('{','{\n admin off\n persist_config off\n auto_https off\n',1)
+        tuned = re.sub(r'^tarkovstats\.(ru|online), www\.tarkovstats\.\1 \{',
+            lambda m:f'http://tarkovstats.{m[1]}:8080, http://www.tarkovstats.{m[1]}:8080 {{',tuned,flags=re.M)
+        assert tuned.count(':8080')==4
+        startup = root/'Caddyfile'
+        startup.write_text(tuned)
+        normalized = json.loads(compose('config','--format','json').stdout)
+        assert set(normalized['services'])==set(APP)
+        for spec in normalized['services'].values():
+            assert spec['image']==fixture_image and spec['pull_policy']=='never' and spec['read_only'] and not spec.get('ports')
+        compose('up','-d','--wait','--wait-timeout','45',*APP)
+        for svc in APP:
+            instance = compose('ps','-q',svc).stdout.decode().strip()
+            deployed = docker_text('inspect','--format','{{.Image}}',instance)
+            assert docker_text('image','inspect','--format','{{.Id}}',deployed)==image
+            compose('exec','-T',svc,'/bin/bash','-ec','test "$(id -u)" = 1001; ! command -v node')
+        log = compose('logs','site-native')
+        assert b'native_worker_contract' in log.stdout+log.stderr
+        command = ['exec','-T','site-native','/app/tarkov-backend']
+        backup = json.loads(compose(*command,'archive-sqlite-backup-set','--cutover-inventory',
+                            '/data','/tmp/backup-preview','0').stdout)
+        assert backup['inventoryVersion']==3 and backup['absent']==['achievement-tempo']
+        restored = json.loads(compose(*command,'restore-sqlite-backup-set',
+                              '/tmp/backup-preview','/tmp/restore-preview','0').stdout)
+        assert restored['inventoryVersion']==3 and restored['absent']==['achievement-tempo']
+        assert len(restored['databases'])==8 and 'system-metrics' in restored['databases']
+        compose('exec','-T','site-native','/bin/bash','-ec',
+                'test -s /tmp/restore-preview/system-metrics.db; test ! -e /tmp/restore-preview/achievement-tempo.db')
+        print('Published v3 synthetic inventory to scratch, restored eight native DBs; tempo explicitly absent',flush=True)
+        docker(*common,'--name',caddy,'--network-alias',alias,'--cap-add','NET_BIND_SERVICE',
+               '--tmpfs','/tmp','--tmpfs','/config','--tmpfs','/data',
+               '--volume',f'{startup}:/etc/caddy/Caddyfile:ro','--env-file',caddy_env,
+               '--entrypoint','caddy',CADDY,'run','--config','/etc/caddy/Caddyfile','--adapter','caddyfile')
+        def ready():
+            for _ in range(40):
+                try:
+                    if request(trusted,'tarkovstats.online','/healthz')[0]==200:
+                        return
+                except (RuntimeError, subprocess.TimeoutExpired, http.client.HTTPException):
+                    pass
+                time.sleep(.2)
+            raise RuntimeError('private Caddy fixture did not reach native serving')
+        ready()
+        for host in ('tarkovstats.ru','www.tarkovstats.ru','tarkovstats.online','www.tarkovstats.online'):
+            assert b'/_next/' not in expect(request(trusted,host,'/about'),200)
+            axis = json.loads(expect(request(trusted,host,'/api/axis-league/statistics?season=current'),200))
+            assert axis['totals']['matches']==1 and axis['totals']['players']==2
+            expect(request(trusted,host,'/.env'),404)
+            expect(request(trusted,host,'/__health'),404)
+            expect(request(trusted,host,'/internal/profile-admission'),404)
+            # /player has no subject in this fixture; 404 HTML proves native
+            # serving got past admission, not a 404 returned by admission.
+            assert b'<html' in expect(request(trusted,host,'/player'),404)
+            expect(request(trusted,host,'/player',user_agent='Firefox/123.0 synthetic'),403)
+            if host.endswith('.online'):
+                expect(request(direct,host,'/player',spoof=True),403)
+        compose('stop','profile-admission-native')
+        expect(request(trusted,'tarkovstats.online','/player'),502)
+        expect(request(direct,'tarkovstats.online','/player'),403)
+        expect(request(trusted,'tarkovstats.online','/api/axis-league/statistics'),200)
+        compose('stop','site-native')
+        expect(request(trusted,'tarkovstats.online','/api/axis-league/statistics'),502)
+        compose('up','-d','--wait','--wait-timeout','45',*APP)
+        docker('restart',caddy)
+        ready()
+        expect(request(trusted,'tarkovstats.online','/api/axis-league/statistics'),200)
+        print(f'{hits} production-shaped synthetic assertions passed at {sha}; local tested OCI ID {image}',flush=True)
+    except (Exception, KeyboardInterrupt):
+        # Only logs from this random isolated project and synthetic env.
+        for diagnostic in (
+            lambda:compose('ps','--all',check=False,timeout=12),
+            lambda:compose('logs','--no-color','--tail','50',*APP,check=False,timeout=12),
+            lambda:docker('logs','--tail','50',caddy,check=False,timeout=12),
+        ):
+            try:
+                result = diagnostic()
+                print((result.stdout+result.stderr)[-7000:].decode(errors='replace'),flush=True)
+            except subprocess.TimeoutExpired:
+                print('fixture diagnostics timed out',flush=True)
+        raise
+    finally:
+        for cname in (trusted,direct,caddy):
+            docker('rm','-f',cname,check=False)
+        compose('down','--timeout','5',check=False)
+        docker('volume','rm',volume,check=False)
+        docker('network','rm',network,check=False)
+        docker('image','rm',fixture_image,check=False)

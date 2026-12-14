@@ -123,3 +123,22 @@ scripts/check-rust-site-target.py against local Caddy 2.11.4 and native
 runtime using that synthetic Compose JSON. It rewrites only hostname binding,
 backend addresses and peer trust for loopback. This is not a live Cloudflare,
 provider, Docker/external-volume, systemd or host resource test.
+
+## Hosted proof and a later private transfer
+
+The branch-gated preview test adds an internal-only Compose network, synthetic
+admission/provider credentials, the actual native site and admission roles,
+and a separate Caddy with the exact packaged v2.11.4 binary. Its production Caddy
+source is adapted only for HTTP and synthetic peer IP on that network.
+It tests the #810 v3 eight-file restore in scratch with tempo explicitly absent,
+and tests 502 with healthy unrelated routes plus a persistent Caddy restart.
+
+After those checks, the hosted job exports the same tested image locally long
+enough to log its source revision, image ID, compressed archive SHA-256 and
+length. This preview deletes that local archive at exit (no registry or artifact
+upload). It therefore does not yet produce transferable release bytes. For
+approved promotion, arrange an authorized private recipient/workflow step
+first, verify that those exact exported bytes reach the controlled host,
+re-inspect the loaded image ID and source label, and run the host gate.
+Never substitute a separately rebuilt binary solely because the source SHA
+matches and never promote an arbitrary current-main GitHub release.
