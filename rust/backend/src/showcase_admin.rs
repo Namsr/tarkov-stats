@@ -6,7 +6,10 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        HeaderMap, HeaderValue, Method, StatusCode,
+        header::{HOST, ORIGIN},
+    },
     response::Response,
     routing::{any, get},
 };
@@ -350,7 +353,7 @@ pub(crate) fn normalized_origin(raw: &str) -> Option<Origin> {
 }
 pub(crate) fn allowed_origin(headers: &HeaderMap, configured: Option<&Origin>) -> bool {
     let origin = headers
-        .get("origin")
+        .get(ORIGIN)
         .and_then(|value| value.to_str().ok())
         .and_then(normalized_origin);
     let Some(origin) = origin else {
@@ -359,9 +362,34 @@ pub(crate) fn allowed_origin(headers: &HeaderMap, configured: Option<&Origin>) -
     if configured == Some(&origin) {
         return true;
     }
-    // Trust the known public origins, not arbitrary forwarded host headers.
-    matches!(&origin, Origin::Tuple(scheme,host,443)
-        if scheme=="https" && matches!(host.to_string().as_str(),"tarkovstats.online"|"tarkovstats.ru"))
+    // Preserve the existing configured origin and apex rules. The two
+    // public www aliases are also served by Caddy; accept each new alias only
+    // for a same-host browser mutation, never from forwarded headers.
+    let Origin::Tuple(scheme, host, 443) = origin else {
+        return false;
+    };
+    if scheme != "https" {
+        return false;
+    }
+    let host = host.to_string();
+    match host.as_str() {
+        "tarkovstats.online" | "tarkovstats.ru" => true,
+        "www.tarkovstats.online" | "www.tarkovstats.ru" => {
+            let mut authorities = headers.get_all(HOST).iter();
+            headers.get_all(ORIGIN).iter().count() == 1
+                && authorities
+                    .next()
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|authority| {
+                        authority
+                            .strip_suffix(":443")
+                            .unwrap_or(authority)
+                            .eq_ignore_ascii_case(&host)
+                    })
+                && authorities.next().is_none()
+        }
+        _ => false,
+    }
 }
 pub(crate) fn private(status: StatusCode, data: Value) -> Response {
     let mut res = admin_access::respond(status, data);
@@ -524,4 +552,52 @@ pub(crate) fn router() -> Router {
             pending: Arc::new(Semaphore::new(4)),
         }))
         .merge(crate::site_support_admin::router())
+}
+
+#[cfg(test)]
+mod mutation_origins {
+    use super::*;
+
+    #[test]
+    fn www_mutations_need_the_exact_same_public_host() {
+        let mut headers = HeaderMap::new();
+        for host in ["www.tarkovstats.online", "www.tarkovstats.ru"] {
+            headers.insert(ORIGIN, format!("https://{host}").parse().unwrap());
+            headers.insert(HOST, format!("{host}:443").parse().unwrap());
+            assert!(allowed_origin(&headers, None));
+            headers.insert("x-forwarded-host", HeaderValue::from_str(host).unwrap());
+            headers.insert(HOST, HeaderValue::from_static("localhost"));
+            assert!(!allowed_origin(&headers, None));
+            headers.remove(HOST);
+            assert!(!allowed_origin(&headers, None));
+            headers.insert(HOST, host.parse().unwrap());
+            headers.append(HOST, host.parse().unwrap());
+            assert!(!allowed_origin(&headers, None));
+            headers.insert(HOST, host.parse().unwrap());
+            headers.append(ORIGIN, HeaderValue::from_static("https://example.invalid"));
+            assert!(!allowed_origin(&headers, None));
+        }
+    }
+
+    #[test]
+    fn configured_and_apex_policy_are_unchanged() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("localhost"));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://tarkovstats.ru"));
+        assert!(allowed_origin(&headers, None));
+        let configured = normalized_origin("http://127.0.0.1:3080").unwrap();
+        headers.insert(ORIGIN, HeaderValue::from_static("http://127.0.0.1:3080"));
+        assert!(allowed_origin(&headers, Some(&configured)));
+        assert!(!allowed_origin(&headers, None));
+        for other in [
+            "https://foo.tarkovstats.ru",
+            "http://www.tarkovstats.ru",
+            "https://www.tarkovstats.ru:444",
+            "https://www.tarkovstats.ru/?not-an-origin=1",
+        ] {
+            headers.insert(HOST, HeaderValue::from_static("www.tarkovstats.ru"));
+            headers.insert(ORIGIN, other.parse().unwrap());
+            assert!(!allowed_origin(&headers, None));
+        }
+    }
 }
