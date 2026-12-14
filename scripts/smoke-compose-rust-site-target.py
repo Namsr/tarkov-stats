@@ -96,6 +96,25 @@ def seed_timeline(db):
                    (aid,aid,observed,json.dumps([{'id':'synthetic-season-rare','unlockedAt':timestamp}])))
 
 
+def seed_saved_regular_profile(db):
+    # Distinct persistent synthetic profile; keep Timeline's Seasonal rows
+    # untouched. This is the index/shape the real native worker queries.
+    db.executescript("""
+        ALTER TABLE progression_snapshots ADD COLUMN captured_at INTEGER;
+        ALTER TABLE progression_snapshots ADD COLUMN upstream_updated_at INTEGER;
+        CREATE INDEX idx_progression_snapshots_identity_time
+            ON progression_snapshots(mode,cycle_id,aid,profile_updated_at DESC);
+    """)
+    now=int(time.time()*1000)
+    stats={'nickname':'NativeSiteFixture','level':25,'experience':10000,'pmcRaids':30,
+           'hoursPlayed':100,'pmcKdRatio':2,'pmcSurvivalRate':0.5,
+           'pvpStatsKnown':True,'pvpStatsVersion':1,'pvpStatsParserVersion':1000}
+    db.execute("""INSERT INTO progression_snapshots
+        (id,mode,cycle_id,aid,profile_updated_at,captured_at,upstream_updated_at,series_id,achievements,stats_json)
+        VALUES(2100,'regular','persistent',2100,?,?,?,1,'[]',?)""",
+        (now,now,now,json.dumps(stats)))
+
+
 def verify_timeline(request, expect):
     for aid,early in ((1,True),(2,True),(3,True),(4,False)):
         path=f'/api/progression/timeline?mode=seasonal&cycle=timeline-fixture&aid={aid}'
@@ -116,6 +135,7 @@ def fixture(root):
             db.execute('CREATE TABLE fixture(marker TEXT)')
             if name == 'progression':
                 seed_timeline(db)
+                seed_saved_regular_profile(db)
             elif name == 'admin-analytics':
                 db.executescript("""
                     CREATE TABLE axis_archive_state(id INTEGER PRIMARY KEY, updated_at INTEGER, complete INTEGER);
@@ -308,6 +328,82 @@ def verify_oauth_canonical(request, expect):
         assert headers.get('Location')==wanted
 
 
+def verify_site_documents(request, expect, secret):
+    # Family-specific module paths distinguish a real native document from
+    # a shared shell or another page returning the same HTTP status.
+    public_docs=(
+        ('/','home'),('/about','arena'),('/community','community'),('/leaderboard','leaderboard'),
+        ('/compare','compare'),('/population','population'),('/population/regular','population'),
+        ('/population/pve','population'),('/population/arena','arena'),('/population/pvp-season','population'),
+        ('/player/2100','player'),('/player/regular/2100','player'),('/player/pve/2100','player'),
+        ('/player/arena/2100','player'),('/player/pvp-season/2100?cycle=timeline-fixture','player'),
+        ('/profile','account'),('/support','support'),
+    )
+    assets=set()
+    pattern=rb'(?:src|href)="(/_rust/(?:arena|client/[a-z]+)/[a-f0-9]{64}/[a-zA-Z0-9_.-]+[.](?:js|css|wasm|webp))"'
+    auth=axis_cookie(secret,admin=True)
+    other=axis_cookie(secret,admin=False)
+    admin_asset=None
+
+    def document(host,path,lang,family,cookie=None):
+        status,body,headers=request(host,path,lang=lang,cookie=cookie)
+        expect((status,body),200)
+        assert headers.get('Content-Type','').startswith('text/html')
+        assert b'<html lang="'+lang.encode()+b'"' in body and b'/_next/' not in body,(host,path)
+        paths={value.decode() for value in re.findall(pattern,body)}
+        prefix='/_rust/arena/' if family=='arena' else f'/_rust/client/{family}/'
+        assert any(p.startswith(prefix) and p.endswith('.js') for p in paths),(host,path,'wrong native page')
+        return paths,headers
+
+    for host,lang in (('tarkovstats.ru','ru'),('tarkovstats.online','en')):
+        for path,family in public_docs:
+            found,headers=document(host,path,lang,family)
+            assert all('/_rust/client/admin/' not in p for p in found)
+            assets.update(found)
+            if path=='/profile':
+                assert headers.get('Cache-Control')=='private, no-store'
+        found,headers=document(host,'/admin?tab=showcase',lang,'admin',auth)
+        assert headers.get('Cache-Control')=='private, no-store'
+        assert headers.get('X-Robots-Tag')=='noindex, nofollow'
+        selected,={p for p in found if p.startswith('/_rust/client/admin/')}
+        assert admin_asset is None or admin_asset==selected
+        admin_asset=selected
+        assets.update(found-{selected})
+    assert admin_asset and 10<=len(assets)<=32
+    # Fetch real bytes once per distinct generated path, including the shared
+    # Wasm (bounded at the native package's compiled size limit plus headers).
+    for path in sorted(assets):
+        status,body,headers=request('tarkovstats.ru',path,limit=9*1024*1024 if path.endswith('.wasm') else 1052672)
+        expect((status,body),200)
+        assert body and headers.get('ETag')=='"'+hashlib.sha256(body).hexdigest()+'"',path
+        assert headers.get('Cache-Control')=='public, max-age=31536000, immutable',path
+        if path.endswith('.wasm'):
+            assert headers.get('Content-Type')=='application/wasm' and body.startswith(b'\x00asm')
+    assert any(p.endswith('.wasm') for p in assets)
+
+    status,body,headers=request('tarkovstats.ru',admin_asset,cookie=auth)
+    expect((status,body),200)
+    assert body and headers.get('Cache-Control')=='private, no-store'
+    assert headers.get('ETag')=='"'+hashlib.sha256(body).hexdigest()+'"'
+    for cookie in (None,other):
+        for path in ('/admin',admin_asset):
+            status,body,headers=request('tarkovstats.ru',path,cookie=cookie)
+            expect((status,body),404)
+            assert headers.get('Cache-Control')=='private, no-store' and b'/_rust/client/admin/' not in body
+
+    # Admission and the real data endpoint must serve a matching stored
+    # synthetic player, independently of whether SSR's 150ms overview fits.
+    path='/api/player/profile?mode=regular&aid=2100'
+    status,body,headers=request('tarkovstats.ru',path,accept='application/json')
+    saved=json.loads(expect((status,body),200))
+    assert saved['identity']['aid']==2100 and saved['capture']['status']=='stored'
+    assert saved['stats']['nickname']=='NativeSiteFixture'
+    status,body,headers=request('tarkovstats.online','/average?mode=pve&x=1&x=2')
+    expect((status,body),308)
+    assert headers.get('Location')=='/population?mode=pve&x=1&x=2'
+    print(f'Production-shaped complete native documents: {len(public_docs)} per language, protected admin, {len(assets)} immutable actual assets, stored profile and URL parity.',flush=True)
+
+
 with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     root = Path(tmp)
     if private:
@@ -330,6 +426,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     site_env = write_env(root/'site.env', {
         'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
         'AUTH_SECRET':axis_secret, 'ADMIN_GOOGLE_SUB':'999',
+        'COMMUNITY_REVIEW_ENABLED':'true', 'COMMUNITY_HELPER_ENABLED':'false',
+        'HELPER_COOKIE_SECRET':secrets.token_hex(32),
         'PUBLIC_BASE_URL':'https://tarkovstats.ru', 'GOOGLE_CLIENT_ID':'synthetic-client-only',
         'SEASONAL_ENABLED':'true', 'SEASONAL_CYCLE_ID':'timeline-fixture', 'SEASONAL_STARTS_AT':'2020-01-01',
         'SEASONAL_COLLECTION_SOURCE':'operator', 'SEASONAL_UPSTREAM_CONTRACT':'direct_profile',
@@ -363,16 +461,29 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         response.begin()
         data=response.read()
         return (response.status,data,response.headers) if with_headers else (response.status,data)
-    def private_mutation(wire):
-        # The synthetic cookie is sent as stdin, never an argument or log.
-        result = docker('exec','-i',trusted,'/bin/bash','-ec',
-            'exec 3<>/dev/tcp/' + alias + '/8080; cat >&3; head -c 8193 <&3',
-            data=wire,timeout=6)
-        assert len(result.stdout)<=8192
-        response = http.client.HTTPResponse(SocketBytes(result.stdout))
+    def scoped_request(wire, limit):
+        # Cookie-bearing synthetic requests use stdin, never arguments or logs.
+        assert 8192<=limit<=9*1024*1024
+        result=docker('exec','-i',trusted,'/bin/bash','-ec',
+            'exec 3<>/dev/tcp/' + alias + '/8080; cat >&3; head -c "$1" <&3',
+            'request',str(limit+1),data=wire,timeout=10)
+        assert len(result.stdout)<=limit
+        response=http.client.HTTPResponse(SocketBytes(result.stdout))
         response.begin()
-        assert response.getheader('Cache-Control')=='no-store'
-        return response.status,response.read()
+        return response.status,response.read(),response.headers
+    def private_mutation(wire):
+        status,body,headers=scoped_request(wire,8192)
+        assert headers.get('Cache-Control')=='no-store'
+        return status,body
+    def site_document(host,path,*,lang='ru',cookie=None,accept='text/html',limit=524288):
+        assert host in SITE_HOSTS and lang in ('ru','en')
+        assert accept in ('text/html','application/json')
+        assert re.fullmatch(r'/[a-zA-Z0-9/_.?=&-]*',path) and len(path)<=256
+        assert cookie is None or re.fullmatch(r'session=[A-Za-z0-9._-]+',cookie)
+        cookie_header=f'Cookie: lang={lang}' + ('; '+cookie if cookie else '')
+        return scoped_request((f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'
+            'User-Agent: synthetic-origin-check\r\nCF-Connecting-IP: 192.0.2.10\r\n'
+            f'Accept: {accept}\r\n{cookie_header}\r\nConnection: close\r\n\r\n').encode(),limit)
     def expect(result, code):
         global hits
         assert result[0]==code,(result[0],code,result[1][:250])
@@ -480,6 +591,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         verify_axis_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
         verify_admin_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
         verify_oauth_canonical(lambda host,path:request(trusted,host,path,with_headers=True),expect)
+        verify_site_documents(site_document,expect,axis_secret)
         verify_timeline(lambda path:request(trusted,'tarkovstats.online',path,accept='application/json'),expect)
         compose('stop','profile-admission-native')
         expect(request(trusted,'tarkovstats.online','/player'),502)
