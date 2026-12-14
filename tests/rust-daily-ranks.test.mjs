@@ -48,19 +48,21 @@ test("the native rank batch writes 13 generations, preserves failed-scope last-g
     TARKOVSTATS_NATIVE_ARENA_ARP_SEASON:"initial", TARKOVSTATS_NATIVE_ARENA_ARP_CONFIRMED:"true",
     TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY:"enabled", TARKOVSTATS_NATIVE_SEASONAL_RANK_MIN_SAMPLE:"6",
   };
-  function run(progression, extra = {}) {
-    if (!imageId) return spawnSync(rustBackendBinary(),
-      ["run-native-ranks",join(source, "players.db"),join(source, progression),output],
+  function native(args, extra = {}) {
+    if (!imageId) return spawnSync(rustBackendBinary(),args,
       {env:{...env,...extra},encoding:"utf8",timeout:20_000});
     assert.ok(!source.includes(","),"invalid synthetic fixture mount");
+    const mounted=args.map(arg=>arg.startsWith(source+"/")?"/data/"+arg.slice(source.length+1):arg);
     return spawnSync("docker",[...dockerHost,"run","--rm","--pull","never",
       "--network","none","--read-only","--cap-drop","ALL","--security-opt","no-new-privileges",
       "--memory","512m","--memory-swap","768m","--cpus","0.5","--pids-limit","128",
       "--user","1001:1001","--tmpfs","/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
       "--mount",`type=bind,source=${source},target=/data`,"--entrypoint","/app/tarkov-backend",
       ...Object.entries({...env,...extra,PATH:"/usr/bin:/bin"}).flatMap(([key,value])=>["--env",`${key}=${value}`]),
-      imageId,"run-native-ranks","/data/players.db",`/data/${progression}`,"/data/rank-published.db"],
-      {encoding:"utf8",timeout:20_000});
+      imageId,...mounted],{encoding:"utf8",timeout:20_000});
+  }
+  function run(progression, extra = {}) {
+    return native(["run-native-ranks",join(source,"players.db"),join(source,progression),output],extra);
   }
   function storage() {
     const db = new DatabaseSync(output, {readOnly:true});
@@ -106,5 +108,68 @@ test("the native rank batch writes 13 generations, preserves failed-scope last-g
   assert.equal(after.find(row=>row.scope==="seasonal:"+SEASONAL_TEST_CYCLE).generation,
     priorByScope.get("seasonal:"+SEASONAL_TEST_CYCLE));
   assert.ok(after.filter(row=>!row.scope.startsWith("seasonal:")).every(row=>row.generation>priorByScope.get(row.scope)));
-  if (imageId) console.log(`Exact OCI ${imageId}: 13 persisted native rank scopes; policy/deadline/partial-failure gates passed.`);
+  await t.test("Arena reactivation catches the two stale BlastGang scopes up to the shared cursor",()=>{
+    const file=join(source,"arp-synthetic.db"), target=join(source,"arp-publications.db");
+    const players=new DatabaseSync(file), out=new DatabaseSync(target);
+    try {
+      const fields="aid INTEGER,nickname TEXT,profile_updated_at INTEGER,fetched_at INTEGER,pmc_killed_pmc INTEGER,"+
+        "pmc_raids INTEGER,pmc_deaths INTEGER,hours REAL,last_played_at INTEGER,pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER";
+      players.exec(`
+        CREATE TABLE players(${fields},PRIMARY KEY(aid));
+        CREATE TABLE mode_players(mode TEXT,${fields},stats_json TEXT,PRIMARY KEY(mode,aid));
+        CREATE TABLE arena_mode_stats(aid INTEGER NOT NULL,arena_mode TEXT NOT NULL,upstream_version INTEGER,
+          parser_version INTEGER,fetched_at INTEGER,gameplay_activity_at INTEGER,games_count INTEGER,kills INTEGER,
+          deaths INTEGER,hours REAL,best_arp REAL,current_arp REAL,raw_json TEXT,PRIMARY KEY(aid,arena_mode));
+        CREATE TABLE arena_mode_stats_history AS SELECT * FROM arena_mode_stats WHERE 0;
+        CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+      `);
+      const install=native(["install-leaderboard-profile-journal",file]);
+      assert.equal(install.status,0,install.stderr);
+      const putProfile=players.prepare("INSERT INTO mode_players(mode,aid,nickname,profile_updated_at,fetched_at) VALUES('arena',?,?,?,?)");
+      const current=players.prepare("INSERT INTO arena_mode_stats VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      const historical=players.prepare("INSERT INTO arena_mode_stats_history VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      const cutoff=1_796_904_000_000;
+      for(let aid=1;aid<=38;aid++) {
+        putProfile.run(aid,"Synthetic Arena "+aid,13000+aid,cutoff+100);
+        for(const [index,mode] of ARENA_TEST_MODES.entries()) {
+          current.run(aid,mode,4,6,cutoff+100,12000,aid*3,aid*2+index,aid%10,aid*2.5,1600+aid,1400+aid,"{}");
+          historical.run(aid,mode,2,5,cutoff-100,12000,aid*2,aid*3+index,aid%8,aid*2,1200+aid,null,"{}");
+        }
+      }
+      const refresh=(season="initial",confirmed="false")=>{
+        const reply=native(["refresh-leaderboard-arena",file,target,"9000","6","20",season,confirmed]);
+        assert.equal(reply.status,0,reply.stderr);
+        const result=JSON.parse(reply.stdout);
+        assert.equal(result.scopes.length,10);
+        return result.scopes;
+      };
+      const cursor=()=>out.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='arena'").get().change_id;
+      const read=scope=>out.prepare("SELECT c.generation,m.nickname,json_extract(g.params_json,'$.nativeArenaSourceCursor') AS observed FROM leaderboard_current c"+
+        " JOIN leaderboard_generations g USING(scope,generation) JOIN leaderboard_members m USING(scope,generation) WHERE scope=? AND m.aid=2").get(scope);
+      const scopes=["arena:blastGang:initial","arena:blastGang:initial:after-pve"];
+      assert.ok(refresh().every(row=>row.kind==="full"));
+      const previous=scopes.map(read);
+      assert.ok(previous.every(row=>row.nickname==="Synthetic Arena 2"));
+      const before=cursor();
+      assert.equal(refresh("later","true").filter(row=>row.kind==="full").length,2);
+      players.exec("UPDATE mode_players SET fetched_at=fetched_at+1,nickname='Synthetic Arena current' WHERE mode='arena' AND aid=2;");
+      assert.equal(refresh("later","true").filter(row=>row.scope.startsWith("arena:blastGang:later")&&row.changedMembers===1).length,2);
+      const consumed=cursor();
+      assert.ok(consumed>before,"the alternate season must consume the newer shared source change");
+      assert.deepEqual(scopes.map(read),previous,"inactive persisted seasons must not silently change");
+      const activated=refresh();
+      assert.deepEqual(activated.filter(row=>row.kind==="full").map(row=>[row.scope,row.fullReason]),
+        scopes.map(scope=>[scope,"scope_cursor_drift"]));
+      assert.equal(activated.filter(row=>row.kind==="incremental"&&row.changedMembers===0).length,8);
+      for(const [index,scope] of scopes.entries()){
+        const row=read(scope);
+        assert.equal(row.nickname,"Synthetic Arena current",scope);
+        assert.equal(row.observed,consumed,scope);
+        assert.ok(row.generation>previous[index].generation,scope);
+      }
+      assert.equal(cursor(),consumed,"reactivation repairs each stale scope without rolling the shared cursor backward");
+      assert.ok(refresh().every(row=>row.kind==="incremental"&&row.changedMembers===0));
+    } finally { out.close(); players.close(); }
+  });
+  if (imageId) console.log(`Exact OCI ${imageId}: 13 persisted native rank scopes; policy/deadline/partial-failure and Arena switchback gates passed.`);
 });
