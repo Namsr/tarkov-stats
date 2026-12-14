@@ -1,0 +1,27 @@
+query AdminTraffic($accountTag: string!, $filter: AccountRumPageloadEventsAdaptiveGroupsFilter_InputObject!) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+      domains: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 100, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost }
+      }
+      series: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 10000, orderBy: [datetimeHour_ASC]) {
+        count avg { sampleInterval } sum { visits } dimensions { datetimeHour requestHost requestPath }
+      }
+      pages: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 10000, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost requestPath }
+      }
+      referrers: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 1000, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost refererHost }
+      }
+      countries: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 1000, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost countryName }
+      }
+      devices: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 100, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost deviceType }
+      }
+      browsers: rumPageloadEventsAdaptiveGroups(filter: $filter, limit: 1000, orderBy: [count_DESC]) {
+        count avg { sampleInterval } sum { visits } dimensions { requestHost userAgentBrowser }
+      }
+    }
+  }
+}
