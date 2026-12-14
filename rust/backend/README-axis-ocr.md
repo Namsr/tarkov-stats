@@ -44,3 +44,37 @@ with PNG, JPEG and WebP; photo revisions, decoded pixels and recognized text
 and counts matched, while CPU-vs-WASM confidence differences of up to
 0.000207 were seen on one counter. Real screenshot replay remains required
 before wiring writes or routing this as a replacement.
+
+The browser submission handler `POST /api/axis-league/match-submission` is
+mounted only in a build with both native features and explicit
+`RUST_AXIS_SUBMISSION_API_ENABLED=true`. Set `AXIS_NATIVE_VIPS_LIBRARY`,
+`AXIS_NATIVE_ONNX_LIBRARY` and `AXIS_NATIVE_OCR_ASSETS` to the verified local
+library/asset locations. The public route is not switched by this feature.
+When the native handler is selected, missing libraries or model failures
+return a service-unavailable response instead of invoking Node.
+The endpoint limits concurrent input and uses one cached native OCR model.
+Before switching Caddy, replay real screenshots and verify the configured
+origin, runtime codec versions and the target memory/latency limits.
+
+The photo-only operation `tarkov-backend capture-axis-upload <prepared-db>
+(--dry-run|--apply) <now-ms> <absolute-libvips-path>` runs with `axis-ocr-vips`
+alone. It detects a scoreboard on a non-enlarged 1600×1000 preview but stores
+the full normalized PNG. It reads a JSON packet with matchNumber, a trusted
+local actor and photoData, and rejects actor/roster changes before saving.
+It deliberately does not run ONNX, credit stats, or change existing forecasts.
+
+The existing Discord bot can retain its current protocol and configuration.
+The native server handler mounts only with both OCR features and the separate
+explicit `RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED=true`. It shares the browser
+handler's single OCR engine and uses a separate capture admission limit.
+The existing `AXIS_DISCORD_SECRET`, `AXIS_DISCORD_GUILD_ID` and
+`AXIS_DISCORD_CHANNEL_IDS` settings still define the allowed intake scope.
+Never place the bearer value into repository files or example logs.
+Shared proxy and bot code are not changed by this option.
+
+The separate `RUST_AXIS_MATCH_STATS_API_ENABLED=true` flag mounts
+`POST /api/admin/axis-league/match-stats` on a build with both native OCR
+features. This handler requires a league moderator; OCR evidence is retained
+when requested and does not override the manual match statistics. Replacing
+a photo checks the current photo revision and the roster again in the same
+SQLite transaction that saves the reviewed photo, statistics and audit.

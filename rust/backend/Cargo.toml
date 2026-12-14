@@ -7,9 +7,10 @@ publish = false
 
 [features]
 axis-ocr-onnx = ["dep:ort"]
-axis-ocr-vips = ["dep:libloading"]
+axis-ocr-vips = ["dep:libloading", "dep:http-body-util"]
 
 [dependencies]
+http-body-util = { version = "0.1.3", optional = true }
 libloading = { version = "=0.9.1", optional = true }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-21"], optional = true }
 axis-probability = { path = "../axis-probability" }

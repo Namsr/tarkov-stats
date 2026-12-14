@@ -341,6 +341,8 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/axis-league/"
             | "/api/axis-league/history/"
             | "/api/axis-league/player/"
+            | "/api/axis-league/match-submission/"
+            | "/api/integrations/discord/axis-submission/"
             | "/api/axis-league/profiles/"
             | "/api/admin/axis-league/"
             | "/api/admin/axis-league/editors/"

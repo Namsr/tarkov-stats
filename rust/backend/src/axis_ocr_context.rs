@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod review;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) use review::uploaded_review;
 
 const MAX_MATCH: i64 = 1024 * 1024;
 struct ContextState {
@@ -179,6 +181,44 @@ fn linked_aids(db: &Connection, roster: &[Participant]) -> rusqlite::Result<Hash
     )?
     .collect()
 }
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) enum UploadRoster {
+    Missing,
+    Unsupported,
+    Found(Value),
+}
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+pub(crate) fn for_upload(
+    path: &Path,
+    players: &Path,
+    number: i64,
+) -> Result<UploadRoster, Box<dyn std::error::Error>> {
+    let mut db = open(path)?;
+    let tx = db.transaction()?;
+    let raw:Option<String>=tx.query_row(
+        "SELECT CASE WHEN length(CAST(payload AS BLOB))<=?2 THEN payload END FROM axis_archive_matches WHERE number=?1",
+        [number,MAX_MATCH],|r|r.get(0),
+    ).optional()?;
+    let Some(raw) = raw else {
+        return Ok(UploadRoster::Missing);
+    };
+    let json: Value = serde_json::from_str(&raw)?;
+    if json["number"].as_i64() != Some(number) {
+        return Ok(UploadRoster::Missing);
+    }
+    let Some(mut found) = roster(&json, number) else {
+        return Ok(UploadRoster::Unsupported);
+    };
+    let links = linked_aids(&tx, &found)?;
+    tx.commit()?;
+    if !links.is_empty()
+        && let Ok(db) = open(players)
+    {
+        let _ = names(&db, &links, &mut found);
+    }
+    Ok(UploadRoster::Found(serde_json::to_value(found)?))
+}
+
 fn requested(raw: &str) -> Option<i64> {
     let mut matches = url::form_urlencoded::parse(raw.as_bytes()).filter(|(k, _)| k == "match");
     let (_, n) = matches.next()?;
