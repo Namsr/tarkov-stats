@@ -207,13 +207,100 @@ const FULL_MARKER: &str = ".complete-v2";
 const FULL_FORMAT: &[u8] = b"tarkovstats-sqlite-backup-v2\n";
 
 #[cfg(target_os = "linux")]
-fn database_names(with_publications: bool) -> impl Iterator<Item = &'static str> {
-    let extra = if with_publications {
-        PUBLICATION_DATABASES
-    } else {
-        &[]
-    };
-    BACKUP_DATABASES.iter().chain(extra).copied()
+const CUTOVER_MARKER: &str = ".complete-v3";
+#[cfg(target_os = "linux")]
+const CUTOVER_WITH_TEMPO: &[u8] = b"tarkovstats-sqlite-backup-v3\nachievement-tempo=present\n";
+#[cfg(target_os = "linux")]
+const CUTOVER_WITHOUT_TEMPO: &[u8] = b"tarkovstats-sqlite-backup-v3\nachievement-tempo=absent\n";
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Core,
+    Publications,
+    Cutover { tempo: bool },
+}
+
+#[cfg(target_os = "linux")]
+impl Layout {
+    fn database_names(self) -> impl Iterator<Item = &'static str> {
+        let extra: &[&str] = match self {
+            Self::Core => &[],
+            Self::Publications => PUBLICATION_DATABASES,
+            Self::Cutover { tempo: false } => {
+                &["leaderboards", "average-publications", "system-metrics"]
+            }
+            Self::Cutover { tempo: true } => &[
+                "leaderboards",
+                "average-publications",
+                "system-metrics",
+                "achievement-tempo",
+            ],
+        };
+        BACKUP_DATABASES.iter().chain(extra).copied()
+    }
+
+    fn marker(self) -> (&'static str, &'static [u8]) {
+        match self {
+            Self::Core => (".complete", b""),
+            Self::Publications => (FULL_MARKER, FULL_FORMAT),
+            Self::Cutover { tempo: false } => (CUTOVER_MARKER, CUTOVER_WITHOUT_TEMPO),
+            Self::Cutover { tempo: true } => (CUTOVER_MARKER, CUTOVER_WITH_TEMPO),
+        }
+    }
+
+    fn describe(self, mut response: Value) -> Value {
+        if let Self::Cutover { tempo } = self {
+            response["inventoryVersion"] = json!(3);
+            response["absent"] = if tempo {
+                json!([])
+            } else {
+                json!(["achievement-tempo"])
+            };
+        }
+        response
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exists_without_following(path: &Path) -> Result<bool, Failure> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cutover_has_tempo(source: &Path) -> Result<bool, Failure> {
+    match source.join("achievement-tempo.db").symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() >= 100 => Ok(true),
+        Ok(meta) if meta.is_file() => {
+            Err("backup source achievement-tempo does not have a complete SQLite header".into())
+        }
+        Ok(_) => Err("backup source achievement-tempo must be a regular SQLite file".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // An orphaned journal may be a damaged or incomplete copy, not a
+            // database that was intentionally never initialized.
+            for name in [
+                "achievement-tempo.db-wal",
+                "achievement-tempo.db-shm",
+                "achievement-tempo.db-journal",
+            ] {
+                if exists_without_following(&source.join(name))? {
+                    return Err(
+                        "backup source achievement-tempo has an orphaned SQLite sidecar".into(),
+                    );
+                }
+            }
+            Ok(false)
+        }
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("backup source achievement-tempo: {error}"),
+        )
+        .into()),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -227,33 +314,52 @@ fn marker_exists(path: &Path) -> Result<bool, Failure> {
 }
 
 #[cfg(target_os = "linux")]
-fn completed_layout(source: &Path) -> Result<bool, Failure> {
+fn completed_layout(source: &Path) -> Result<Layout, Failure> {
     use std::io::Read;
     if !source.symlink_metadata()?.is_dir() {
         return Err("restore requires a completed regular backup directory".into());
     }
     let full = source.join(FULL_MARKER);
+    let cutover = source.join(CUTOVER_MARKER);
+    let read = |file: PathBuf, max: usize| -> Result<Vec<u8>, Failure> {
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(file)?;
+        let mut format = Vec::new();
+        input.take(max as u64 + 1).read_to_end(&mut format)?;
+        Ok(format)
+    };
     match (
         marker_exists(&source.join(".complete"))?,
         marker_exists(&full)?,
+        marker_exists(&cutover)?,
     ) {
-        (true, false) => Ok(false),
-        (false, true) => {
-            let input = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(full)?;
-            let mut format = Vec::new();
-            input
-                .take(FULL_FORMAT.len() as u64 + 1)
-                .read_to_end(&mut format)?;
-            if format != FULL_FORMAT {
+        (true, false, false) => Ok(Layout::Core),
+        (false, true, false) => {
+            if read(full, FULL_FORMAT.len())? != FULL_FORMAT {
                 return Err("unknown or invalid SQLite backup format".into());
             }
-            Ok(true)
+            Ok(Layout::Publications)
         }
-        (true, true) => Err("ambiguous SQLite backup completion markers".into()),
-        (false, false) => Err("restore requires a SQLite backup completion marker".into()),
+        (false, false, true) => {
+            let marker = read(
+                cutover,
+                CUTOVER_WITH_TEMPO.len().max(CUTOVER_WITHOUT_TEMPO.len()),
+            )?;
+            if marker == CUTOVER_WITH_TEMPO {
+                Ok(Layout::Cutover { tempo: true })
+            } else if marker == CUTOVER_WITHOUT_TEMPO {
+                if exists_without_following(&source.join("achievement-tempo.db.gz"))? {
+                    return Err("achievement-tempo archive contradicts declared absence".into());
+                }
+                Ok(Layout::Cutover { tempo: false })
+            } else {
+                Err("unknown or invalid SQLite cutover backup format".into())
+            }
+        }
+        (false, false, false) => Err("restore requires a SQLite backup completion marker".into()),
+        _ => Err("ambiguous SQLite backup completion markers".into()),
     }
 }
 
@@ -287,7 +393,7 @@ fn archive_set(
     source: &Path,
     output: &Path,
     reserve: u64,
-    with_publications: bool,
+    mut layout: Layout,
 ) -> Result<Value, Failure> {
     let name = output
         .file_name()
@@ -307,7 +413,12 @@ fn archive_set(
     if !parent.is_dir() {
         return Err("backup destination parent does not exist".into());
     }
-    for name in database_names(with_publications) {
+    if let Layout::Cutover { .. } = layout {
+        layout = Layout::Cutover {
+            tempo: cutover_has_tempo(source)?,
+        };
+    }
+    for name in layout.database_names() {
         let metadata =
             fs::symlink_metadata(source.join(format!("{name}.db"))).map_err(|error| {
                 io::Error::new(error.kind(), format!("backup source {name}: {error}"))
@@ -315,13 +426,20 @@ fn archive_set(
         if !metadata.is_file() {
             return Err(format!("backup source {name} must be a regular SQLite file").into());
         }
+        // A zero-byte file can be opened by SQLite as an empty database.
+        // Cutover must preserve actual data/absence, not bless a placeholder.
+        if matches!(layout, Layout::Cutover { .. }) && metadata.len() < 100 {
+            return Err(
+                format!("backup source {name} does not have a complete SQLite header").into(),
+            );
+        }
     }
 
     let work = Stage::new(parent)?;
     let staged = work.0.join("set");
     DirBuilder::new().mode(0o700).create(&staged)?;
     let mut results = serde_json::Map::new();
-    for name in database_names(with_publications) {
+    for name in layout.database_names() {
         let verified = archive(
             &source.join(format!("{name}.db")),
             &staged.join(format!("{name}.db.gz")),
@@ -329,29 +447,31 @@ fn archive_set(
         )?;
         results.insert(name.into(), verified);
     }
+    // The operator must quiesce all writers first. Still refuse to publish if
+    // the file appeared or vanished while the other databases were archived.
+    if let Layout::Cutover { tempo } = layout
+        && cutover_has_tempo(source)? != tempo
+    {
+        return Err("achievement-tempo presence changed during the cutover backup".into());
+    }
+    let (marker_name, contents) = layout.marker();
     let mut marker = OpenOptions::new()
         .mode(0o600)
         .create_new(true)
         .write(true)
-        .open(staged.join(if with_publications {
-            FULL_MARKER
-        } else {
-            ".complete"
-        }))?;
-    if with_publications {
-        marker.write_all(FULL_FORMAT)?;
-    }
+        .open(staged.join(marker_name))?;
+    marker.write_all(contents)?;
     marker.sync_all()?;
     File::open(&staged)?.sync_all()?;
     File::open(&work.0)?.sync_all()?;
     publish_directory(&staged, output)?;
     File::open(parent)?.sync_all()?;
-    Ok(json!({"archives": results, "complete": true}))
+    Ok(layout.describe(json!({"archives": results, "complete": true})))
 }
 
 #[cfg(target_os = "linux")]
 fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Failure> {
-    let with_publications = completed_layout(source)?;
+    let layout = completed_layout(source)?;
     no_existing_output(output)?;
     let parent = output
         .parent()
@@ -360,7 +480,7 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     if !parent.is_dir() {
         return Err("restore destination parent does not exist".into());
     }
-    for name in database_names(with_publications) {
+    for name in layout.database_names() {
         let metadata = source.join(format!("{name}.db.gz")).symlink_metadata()?;
         if !metadata.is_file() || metadata.len() == 0 {
             return Err(format!("restore source {name} must be a nonempty regular archive").into());
@@ -371,7 +491,7 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     let staged = work.0.join("restore");
     DirBuilder::new().mode(0o700).create(&staged)?;
     let mut results = serde_json::Map::new();
-    for name in database_names(with_publications) {
+    for name in layout.database_names() {
         let archived = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -405,13 +525,13 @@ fn restore_set(source: &Path, output: &Path, reserve: u64) -> Result<Value, Fail
     File::open(&work.0)?.sync_all()?;
     publish_directory(&staged, output)?;
     File::open(parent)?.sync_all()?;
-    Ok(json!({"databases": results, "verified": true}))
+    Ok(layout.describe(json!({"databases": results, "verified": true})))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run_set() -> i32 {
     run_set_operation(
-        "archive-sqlite-backup-set [--with-publications] EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]",
+        "archive-sqlite-backup-set [--with-publications|--cutover-inventory] EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]",
         "SQLite backup set",
         true,
         archive_set,
@@ -432,16 +552,19 @@ pub(crate) fn run_restore() -> i32 {
 fn run_set_operation(
     usage: &str,
     name: &str,
-    allow_publications: bool,
-    run: impl FnOnce(&Path, &Path, u64, bool) -> Result<Value, Failure>,
+    allow_inventory: bool,
+    run: impl FnOnce(&Path, &Path, u64, Layout) -> Result<Value, Failure>,
 ) -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
-    let (with_publications, args) =
-        if allow_publications && args.first().is_some_and(|s| s == "--with-publications") {
-            (true, &args[1..])
-        } else {
-            (false, &args[..])
-        };
+    let (layout, args) = if allow_inventory {
+        match args.first().and_then(|v| v.to_str()) {
+            Some("--with-publications") => (Layout::Publications, &args[1..]),
+            Some("--cutover-inventory") => (Layout::Cutover { tempo: false }, &args[1..]),
+            _ => (Layout::Core, &args[..]),
+        }
+    } else {
+        (Layout::Core, &args[..])
+    };
     let (source, output, reserve) = match args {
         [source, output] => (source, output, DEFAULT_RESERVE),
         [source, output, reserve] => match reserve.to_str().and_then(|s| s.parse().ok()) {
@@ -456,12 +579,7 @@ fn run_set_operation(
             return 2;
         }
     };
-    match run(
-        Path::new(source),
-        Path::new(output),
-        reserve,
-        with_publications,
-    ) {
+    match run(Path::new(source), Path::new(output), reserve, layout) {
         Ok(result) => {
             println!("{result}");
             0
