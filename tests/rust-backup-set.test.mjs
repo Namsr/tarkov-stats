@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
 const names = ["players", "bans", "progression", "community-reports", "admin-analytics"];
@@ -18,7 +19,7 @@ const run = (binary, source, output, reserve="0") =>
 
 test("Rust atomically publishes five verified WAL backups without Node or clobbering older sets", {
   skip: process.platform !== "linux", timeout: 30_000,
-}, async () => {
+}, async t => {
   const binary = rustBackendBinary();
   const root = mkdtempSync(join(tmpdir(), "rust-backup-set-"));
   const source = join(root, "data"), output = join(root, "backups"), restore = join(root, "restore");
@@ -72,13 +73,13 @@ test("Rust atomically publishes five verified WAL backups without Node or clobbe
     assert.ok(lstatSync(join(concurrent, ".complete")).isFile());
   } finally {
     for (const db of files) db.close();
-    rmSync(root, { recursive: true, force: true });
+    removeClosedFixture(t, root);
   }
 });
 
 test("native restore verifies the full set before any scratch directory is visible", {
   skip: process.platform !== "linux", timeout: 30_000,
-}, async () => {
+}, async t => {
   const binary = rustBackendBinary();
   const root = mkdtempSync(join(tmpdir(), "rust-backup-restore-"));
   const source = join(root, "backup-fixture"), output = join(root, "scratch"), bad = join(root, "broken");
@@ -90,9 +91,10 @@ test("native restore verifies the full set before any scratch directory is visib
     for (const [i, name] of names.entries()) {
       const file = join(root, name + ".fixture");
       const db = new DatabaseSync(file);
-      db.exec("CREATE TABLE fixture (value INTEGER NOT NULL)");
-      db.prepare("INSERT INTO fixture VALUES (?)").run(i + 1);
-      db.close();
+      try {
+        db.exec("CREATE TABLE fixture (value INTEGER NOT NULL)");
+        db.prepare("INSERT INTO fixture VALUES (?)").run(i + 1);
+      } finally { db.close(); }
       writeFileSync(join(source, name + ".db.gz"), gzipSync(readFileSync(file)));
       rmSync(file);
     }
@@ -126,7 +128,7 @@ test("native restore verifies the full set before any scratch directory is visib
     const attempts = await Promise.allSettled([restore(concurrent), restore(concurrent)]);
     assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
     assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch", "scratch-race"]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { removeClosedFixture(t, root); }
 });
 
 test("the opt-in v2 set restores all eight databases while incomplete or ambiguous sets stay unpublished", {
@@ -194,7 +196,7 @@ test("the opt-in v2 set restores all eight databases while incomplete or ambiguo
 
 test("the v3 cutover inventory preserves system metrics and explicitly present or absent tempo", {
   skip: process.platform !== "linux", timeout: 30_000,
-}, async () => {
+}, async t => {
   const binary = rustBackendBinary();
   const root = mkdtempSync(join(tmpdir(), "rust-backup-cutover-"));
   const source = join(root, "data");
@@ -309,6 +311,6 @@ test("the v3 cutover inventory preserves system metrics and explicitly present o
     assert.equal(actual.prepare("SELECT COUNT(*) AS n FROM fixture").get().n, 2, "backup must not change source transactions");
   } finally {
     for (const db of files) db.close();
-    rmSync(root, { force: true, recursive: true });
+    removeClosedFixture(t, root);
   }
 });

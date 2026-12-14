@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const image = "sha256:" + "a".repeat(64), revision = "b".repeat(40), id = "c".repeat(64);
 const fakeDocker = `#!${process.execPath}
@@ -51,8 +52,12 @@ switch(args[0]+":"+args[1]){
 function fixture(t) {
   const root=mkdtempSync(join(tmpdir(),"native-publications-launcher-"));
   const bin=join(root,"bin"), file=join(root,"launcher"), log=join(root,"calls"), owner=join(root,"owner");
+  let stopOwnedChild;
+  t.after(async()=>{
+    await stopOwnedChild?.();
+    removeClosedFixture(t,root);
+  });
   mkdirSync(bin);
-  t.after(()=>rmSync(root,{recursive:true,force:true}));
   writeFileSync(join(bin,"docker"),fakeDocker,{mode:0o700});
   writeFileSync(join(bin,"systemctl"),`#!/bin/sh
 case "$*" in
@@ -95,6 +100,7 @@ if [ "$1" = "+%s" ]; then echo 1800000000; else echo "\${TEST_NIGHT_END:-1800007
     TARKOVSTATS_NATIVE_PUBLICATIONS_IMAGE_ID:image,TARKOVSTATS_NATIVE_PUBLICATIONS_REVISION:revision,
     TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS:"2",};
   return {file,env,log,authority,locks:pair.map(([,local])=>local),
+    beforeCleanup:(stop)=>{stopOwnedChild=stop;},
     calls:()=>existsSync(log)?readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line)):[],
     run:(extra={})=>spawnSync("/bin/sh",[file],{env:{...env,...extra},encoding:"utf8",timeout:12000})};
 }
@@ -153,8 +159,11 @@ test("error, timeout, cancellation and ownership cleanup are bounded", {skip:pro
   }
   const f=fixture(t);
   const child=spawn("/bin/sh",[f.file],{env:{...f.env,TEST_MODE:"signal",TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS:"10"},stdio:"ignore"});
-  const exit=once(child,"exit");
-  t.after(()=>child.kill());
+  const exit=once(child,"exit",{signal:AbortSignal.timeout(15000)});
+  f.beforeCleanup(async()=>{
+    if(child.exitCode===null&&child.signalCode===null)child.kill();
+    await exit;
+  });
   for(let n=0;n<100&&!f.calls().some(args=>args[0]==="start");n++)await delay(20);
   assert.ok(f.calls().some(args=>args[0]==="start"),"attach must have started before cancellation");
   child.kill("SIGTERM");
