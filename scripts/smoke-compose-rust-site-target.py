@@ -243,6 +243,36 @@ def verify_axis_www(request, expect, database, secret):
         assert db.execute('SELECT count(*) FROM axis_kda_editors').fetchone()==(0,)
 
 
+def verify_admin_www(request, expect, database, secret):
+    admin, other = axis_cookie(secret,admin=True), axis_cookie(secret,admin=False)
+    def notice_wire(host, origin, cookie, title):
+        assert host in SITE_HOSTS and origin in {'https://'+name for name in SITE_HOSTS} | {'https://unrelated.example.invalid'}
+        assert cookie is None or re.fullmatch(r'session=[A-Za-z0-9._-]+',cookie)
+        assert re.fullmatch(r'native-www-notice-[0-6]', title)
+        body=json.dumps({'action':'create_notification','title':title,'body':'Synthetic only',
+                         'href':'/about','language':'en','level':'info'},separators=(',',':')).encode()
+        return ('POST /api/admin/support HTTP/1.1\r\n'
+                f'Host: {host}\r\nOrigin: {origin}\r\n'
+                'User-Agent: synthetic-origin-check\r\nCF-Connecting-IP: 192.0.2.10\r\n'
+                'Accept: application/json\r\nContent-Type: application/json\r\n'
+                + (f'Cookie: {cookie}\r\n' if cookie else '')
+                + f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode()+body
+    for i, host in enumerate(SITE_HOSTS):
+        title=f'native-www-notice-{i}'
+        answer=json.loads(expect(request(notice_wire(host,'https://'+host,admin,title)),200))
+        assert any(row.get('title')==title and row.get('body')=='Synthetic only' for row in answer['notifications'])
+    host='www.tarkovstats.online'
+    for i,(origin,cookie,status,reason) in enumerate((
+        ('https://'+host,None,401,'Unauthorized'),('https://'+host,other,403,'Forbidden'),
+        ('https://www.tarkovstats.ru',admin,403,'Invalid origin'),
+    ),4):
+        answer=json.loads(expect(request(notice_wire(host,origin,cookie,f'native-www-notice-{i}')),status))
+        assert answer=={'error':reason}
+    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        observed=db.execute('SELECT title,body FROM support_notifications ORDER BY title').fetchall()
+        assert observed==[(f'native-www-notice-{i}','Synthetic only') for i in range(4)]
+
+
 with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     root = Path(tmp)
     if private:
@@ -295,7 +325,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         response = http.client.HTTPResponse(SocketBytes(result.stdout))
         response.begin()
         return response.status,response.read()
-    def axis_request(wire):
+    def private_mutation(wire):
         # The synthetic cookie is sent as stdin, never an argument or log.
         result = docker('exec','-i',trusted,'/bin/bash','-ec',
             'exec 3<>/dev/tcp/' + alias + '/8080; cat >&3; head -c 8193 <&3',
@@ -409,7 +439,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
             expect(request(trusted,host,'/player',user_agent='Firefox/123.0 synthetic'),403)
             if host.endswith('.online'):
                 expect(request(direct,host,'/player',spoof=True),403)
-        verify_axis_www(axis_request,expect,data/'admin-analytics.db',axis_secret)
+        verify_axis_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
+        verify_admin_www(private_mutation,expect,data/'admin-analytics.db',axis_secret)
         verify_timeline(lambda path:request(trusted,'tarkovstats.online',path,accept='application/json'),expect)
         compose('stop','profile-admission-native')
         expect(request(trusted,'tarkovstats.online','/player'),502)
