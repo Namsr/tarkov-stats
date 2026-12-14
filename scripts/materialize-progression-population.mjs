@@ -136,7 +136,11 @@ function materializeAchievementBaselines(reason) {
     }
     const result = materializeDueAchievementBaselines(db, {
       publish: process.env.ACHIEVEMENT_PUBLICATION_BACKEND === "rust"
-        ? (db, mode, now) => materializeAchievementBaseline(db, mode, now, nativeAchievementEstimate(mode))
+        ? (db, mode, now) => {
+          const estimate = nativeAchievementEstimate(mode);
+          if (!estimate) throw new Error("Rust achievement estimate unavailable; previous publication retained");
+          return materializeAchievementBaseline(db, mode, now, estimate);
+        }
         : undefined,
     });
     const published = result.published.map(({ mode, generation, generatedAt, total, achievements }) => ({

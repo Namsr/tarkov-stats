@@ -15,6 +15,7 @@ function sandboxDeployScript(source, dir, mock) {
   const target = dir.replaceAll('\\', '/');
   const script = source.replace('APP=/opt/tarkovstats-auto', () => `APP='${target}'\n${mock}`)
     .replaceAll('exec 9>/run/tarkovstats-data-sync.lock', 'exec 9>"$APP/data-sync.lock"')
+    .replaceAll('< ops/Caddyfile', '< "$APP/Caddyfile"')
     .replace('state=/var/lib/tarkovstats-deploy', 'state="$APP/state"');
   for (const [applied, rewritten] of [
     [`APP='${target}'`, 'sets APP=/opt/tarkovstats-auto'],
@@ -38,7 +39,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     'the admission script must be healed after the checkout is written');
   const { createHash } = await import('node:crypto');
   const checksum = createHash('sha256').update('fixture').digest('hex');
-  const scenarios = ['routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'native-candidate-incompatible', 'native-upgrade', 'current-rust', 'current-rust-sick', 'current', 'current-sick', 'current-redirect', 'current-no-ip',
+  const scenarios = ['routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'native-candidate-incompatible', 'native-upgrade', 'current-rust', 'current-rust-sick', 'current-rust-mismatch', 'current', 'current-sick', 'current-redirect', 'current-no-ip',
     'current-unreachable', 'current-sync-busy', 'current-isolated-sync-busy', 'current-restart-fail', 'checkout-ahead',
     'tag-fail', 'sync-busy', 'image-missing', 'download-fail', 'checksum-fail',
     'invalid-checksum', 'multiline-checksum', 'load-fail', 'revision-mismatch', 'tag-target-fail', 'merge-fail',
@@ -63,6 +64,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
   for (const { scenario, selector } of routingCases) {
     const dir = await mkdtemp(join(tmpdir(), 'deploy-behavior-'));
     try {
+      await writeFile(join(dir, 'Caddyfile'), '# fixture only\n');
       const mock = `
       git() {
         echo "git $*" >> "$APP/calls"
@@ -76,10 +78,13 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
         echo "docker $*" >> "$APP/calls"
         case "$*" in
           *'ps -q web') echo web;;
+          *'ps -q caddy') echo fixture-caddy;;
           *'ps -q profile-challenge') case "$SCENARIO" in admission-healthy|admission-missing) echo admission;; esac;;
           *'config --services') case "$SCENARIO" in admission-healthy|admission-missing) echo profile-challenge;; esac;;
           *'config --environment')
-            if [ "$SELECTOR" != AXIS_STATISTICS_API_UPSTREAM ]; then echo AXIS_STATISTICS_API_UPSTREAM=web:3000; fi
+            if [ "$SELECTOR" != AXIS_STATISTICS_API_UPSTREAM ]; then echo AXIS_STATISTICS_API_UPSTREAM=web:3000; else
+              case "$SCENARIO" in *native*|current-rust*|unsupported-rollback|routing-*) ;; current) ;; *) echo AXIS_STATISTICS_API_UPSTREAM=web:3000;; esac
+            fi
             case "$SCENARIO" in
               current) echo "$SELECTOR=web:3000";;
               routing-invalid) echo "$SELECTOR=invalid";;
@@ -100,8 +105,11 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
               *'.Image'*) echo old-image;;
               *'.Config.Env'*)
                 case "$SCENARIO" in
-                  unsupported-rollback|native-*|current-rust*) case "$*" in *"$SELECTOR=web:3001"*) echo rust;; esac;;
-                  current-isolated-sync-busy) echo WEB_BACKGROUND_WORKERS=false;;
+                  unsupported-rollback|native-*|current-rust*)
+                    if [ "$SELECTOR" != AXIS_STATISTICS_API_UPSTREAM ]; then echo AXIS_STATISTICS_API_UPSTREAM=web:3000; fi
+                    case "$*" in *fixture-caddy*) if [ "$SCENARIO" = current-rust-mismatch ]; then echo "$SELECTOR=web:3000"; else echo "$SELECTOR=web:3001"; fi;; *) echo "$SELECTOR=web:3001";; esac;;
+                  current-isolated-sync-busy) echo AXIS_STATISTICS_API_UPSTREAM=web:3000; echo WEB_BACKGROUND_WORKERS=false;;
+                  *) echo AXIS_STATISTICS_API_UPSTREAM=web:3000;;
                 esac;;
               *) case "$SCENARIO" in current*) echo remote;; *) if [ -f "$APP/started" ]; then echo remote; else echo old; fi;; esac;;
             esac;;
@@ -137,7 +145,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
           /dev/null)
             case "$SCENARIO" in
               current-redirect) echo 308;; current-unreachable) return 7;;
-              current-rust|current-rust-sick) echo 200;;
+              current-rust|current-rust-sick|current-rust-mismatch) echo 200;;
               current-*|health-fail) echo 503;; *) echo 200;;
             esac;;
           *) return 90;;
@@ -161,7 +169,7 @@ native_target() {
       const result = run();
       assert.ifError(result.error);
       const calls = await readFile(join(dir, 'calls'), 'utf8');
-      if (['routing-to-rust', 'routing-invalid', 'unsupported-rollback'].includes(scenario)) {
+      if (['routing-to-rust', 'routing-invalid', 'unsupported-rollback', 'current-rust-mismatch'].includes(scenario)) {
         assert.equal(result.status, 75, `${scenario}: ${result.stderr}\n${calls}`);
         assert.doesNotMatch(calls, /releases\/download|git reset --hard|git merge|up -d/);
         assert.match(calls, /deploy deferred:/);
@@ -176,7 +184,7 @@ native_target() {
       assert.doesNotMatch(calls, /compose .*build --|buildx|docker pull|exec -T web node/);
       if (scenario === 'admission-healthy') {
         assert.match(calls, /up -d --no-recreate profile-challenge/);
-        assert.match(calls, /exec -T caddy caddy reload --config \/etc\/caddy\/Caddyfile/);
+        assert.match(calls, /exec -T caddy caddy reload --config - --adapter caddyfile/);
       }
       if (scenario === 'admission-missing') {
         assert.match(calls, /up -d --no-recreate profile-challenge/);

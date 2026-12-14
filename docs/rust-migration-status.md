@@ -73,3 +73,20 @@ implementation, staged tests, a merge, deployment, and actual traffic/job use.
 
 Update this ledger on every integration wave. Keep the old implementation and
 data intact before verified rollback and agreed final cutover.
+
+
+### First rollout and rollback gate
+
+Do not rely on merging the code to replace the systemd-installed deploy
+wrapper. Updating that wrapper and recreating Caddy from the reviewed checkout
+need a separate coordinated operation. The existing main image does not carry
+the AXIS capability label. With native AXIS selected, the wrapper must defer
+rather than assume that image is a compatible fallback.
+
+Before enabling automatic deploys again, stage and verify a separately retained
+rollback image and matching Caddy configuration. In an isolated Compose rehearsal,
+check both AXIS URL forms on both domains; stop the chosen Rust peer and require
+502 with no Next traffic; restore the known-good image and proxy config and
+check both again. Confirm Caddy starts with the same config after recreation.
+The web-only wrapper intentionally defers a split rollout instead of trying to
+roll back a service it does not own.
