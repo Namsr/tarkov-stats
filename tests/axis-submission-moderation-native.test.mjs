@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_CHANNEL_ID } from "../lib/axis-league.ts";
@@ -22,7 +23,10 @@ async function cookie(sub) {
 async function fixture(t, enabled = true) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-moderation-")), path = join(dir, "axis.db");
   let db, server;
-  t.after(async () => { db?.close(); await server?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await server?.stop(); }
+    finally { try { db?.close(); } finally { removeClosedFixture(t, dir); } }
+  });
   server = await startRustBackend({
     PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: path, SQLITE_PATH: join(dir, "players.db"),
     PROGRESSION_SQLITE_PATH: join(dir, "progression.db"), NODE_ENV: "production",
@@ -63,7 +67,7 @@ test("native AXIS moderator route keeps manually selected K/D/A separate from ph
   const trailing = await fetch(f.url + "/?check=1", { method: "POST", redirect: "manual" });
   assert.equal(trailing.status, 308);
   assert.equal(trailing.headers.get("location"), "/api/admin/axis-league/match-stats?check=1");
-  const saved = await f.send(proposal, moderator);
+  const saved = await f.send(proposal, moderator, { origin: "https://www.tarkovstats.ru" });
   assert.equal(saved.status, 200);
   assert.equal(saved.headers.get("cache-control"), "no-store");
   assert.equal(saved.headers.get("x-robots-tag"), "noindex");

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 test("the AXIS preflight advertises the actual methods without touching data",{
@@ -15,7 +16,7 @@ test("the AXIS preflight advertises the actual methods without touching data",{
     RUST_AXIS_SUBMISSION_API_ENABLED:"true",RUST_AXIS_DISCORD_SUBMISSION_API_ENABLED:"true",
     RUST_AXIS_MATCH_STATS_API_ENABLED:"true",
   });
-  t.after(async()=>{await app.stop();rmSync(dir,{recursive:true,force:true});});
+  t.after(async()=>{try { await app.stop(); } finally { removeClosedFixture(t,dir); }});
   for(const [path,allow] of [
     ["/api/admin/axis-league/editors","GET, HEAD, OPTIONS, POST"],
     ["/api/admin/axis-league/match-stats","OPTIONS, POST"],

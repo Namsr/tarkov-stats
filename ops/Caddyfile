@@ -339,6 +339,10 @@
 		import response_headers
 		@refused expression `{err.status_code} == 502 && {err.message}.matches('^dial tcp .*: (connect: connection refused|connectex: .*actively refused it.*)$')`
 		handle @refused {
+			# AXIS must never enter the generic Next retry when its selected upstream is down.
+			handle @axisStatistics {
+				respond "" {err.status_code}
+			}
 			@retrySeasonal path /api/seasonal/cohort /api/seasonal/cohort/
 			handle @retrySeasonal {
 				# A refused Rust dial retries Rust; it never falls back to Next.

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 import { AXIS_CHANNEL_ID } from "../lib/axis-league.ts";
 import { AXIS_CURRENT_SEASON_START } from "../lib/axis-seasons.ts";
@@ -19,7 +20,10 @@ const player = id => ({ id, name: "Name " + id, mmr: 1000 + Number(id), change: 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "native-axis-stats-")), path = join(dir, "axis.db");
   let db, oracle;
-  t.after(() => { db?.close(); oracle?.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => {
+    try { db?.close(); }
+    finally { try { oracle?.close(); } finally { removeClosedFixture(t, dir); } }
+  });
   const catalogs = () => (db ??= new DatabaseSync(path));
   const reference = () => (oracle ??= new DatabaseSync(":memory:"));
   const invoke = (edit, mode = "--apply", who = actor) => {

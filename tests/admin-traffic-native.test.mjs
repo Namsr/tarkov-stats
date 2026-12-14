@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
 import { parseCloudflareTraffic, CLOUDFLARE_TRAFFIC_QUERY } from "../lib/admin/cloudflare-analytics.ts";
@@ -70,11 +71,14 @@ async function fixture(t, configured = true) {
     else res.end(JSON.stringify({ data: { viewer: { accounts: [behavior === "invalid_groups" ? { domains: {} } : data] } } }));
   });
   t.after(async () => {
-    db?.close();
-    await app?.stop();
-    mock.closeAllConnections();
-    await new Promise((resolve) => mock.close(resolve));
-    rmSync(dir, { recursive: true, force: true });
+    try { await app?.stop(); } finally {
+      try {
+        mock.closeAllConnections();
+        await new Promise((resolve) => mock.close(resolve));
+      } finally {
+        try { db?.close(); } finally { removeClosedFixture(t, dir); }
+      }
+    }
   });
   await new Promise((resolve, reject) => {
     mock.once("error", reject);

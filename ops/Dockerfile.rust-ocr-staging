@@ -6,6 +6,7 @@ RUN test "$TARGETARCH" = amd64
 WORKDIR /build
 COPY rust/ ./rust/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml \
     --features axis-ocr-onnx,axis-ocr-vips --bin tarkov-backend \
  && cargo build --release --locked --manifest-path rust/cohort-worker/Cargo.toml --bin tarkov-cohort-worker

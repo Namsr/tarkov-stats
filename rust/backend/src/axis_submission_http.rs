@@ -1,7 +1,7 @@
 use crate::{
     auth_callback::{User, cookie, signing_key},
     auth_me::verify,
-    axis_access::can_submit,
+    axis_access::{allowed_mutation_origin, can_submit},
     axis_ocr_context::{self, UploadRoster},
     axis_ocr_onnx::Recognizer,
     axis_ocr_photo::PhotoError,
@@ -9,7 +9,7 @@ use crate::{
     axis_submission_write::{self, Outcome},
     config::trim,
     http,
-    showcase_admin::{allowed_origin, configured_origin, private},
+    showcase_admin::{configured_origin, private},
 };
 use axum::{
     Router,
@@ -232,7 +232,7 @@ async fn route(State(state): State<Arc<Submit>>, request: Request) -> Response {
             "Content-Type must be application/json",
         ));
     }
-    if !allowed_origin(request.headers(), state.origin.as_ref()) {
+    if !allowed_mutation_origin(request.headers(), state.origin.as_ref()) {
         return response(deny(StatusCode::FORBIDDEN, "Invalid origin"));
     }
     let bytes = match read_bounded(request).await {

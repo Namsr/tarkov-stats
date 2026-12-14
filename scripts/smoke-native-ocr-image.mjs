@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { axisScoreboardFrame } from "../tests/fixtures/axis-ocr-scoreboard.mjs";
 
-const [image] = process.argv.slice(2);
-assert.match(image ?? "", /^[a-z0-9][a-z0-9.-]*:[a-z0-9][a-z0-9.-]*$/u,
+const [tag] = process.argv.slice(2);
+assert.match(tag ?? "", /^[a-z0-9][a-z0-9.-]*:[a-z0-9][a-z0-9.-]*$/u,
   "expected a local image name and tag");
-const restrictions = ["--rm", "--network=none", "--read-only", "--memory=768m", "--cpus=1",
+// Resolve once without a registry contact; both probes exercise the same
+// local immutable image even if an unrelated process moves the tag.
+const inspection = spawnSync("docker", ["image", "inspect", "--format={{.Id}}", tag], {
+  encoding: "utf8", timeout: 5_000, maxBuffer: 1024,
+});
+assert.equal(inspection.status, 0, "local OCR image inspection failed");
+const image = inspection.stdout.trim();
+assert.match(image, /^sha256:[0-9a-f]{64}$/u, "expected a verified local immutable image ID");
+const restrictions = ["--rm", "--pull=never", "--network=none", "--read-only", "--memory=768m", "--cpus=1",
   "--cap-drop=ALL", "--security-opt=no-new-privileges"];
 function docker(args, input) {
   const cmd = spawnSync("docker", ["run", ...restrictions, ...args], {

@@ -27,18 +27,27 @@ registerHooks({
 const { GET } = await import("../app/api/support/route.ts");
 const { createSupportStore } = await import("../lib/admin/support-db.ts");
 
-function tempDb(t, seed) {
+function removeTemp(t, directory) {
+  try { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); }
+  catch (error) {
+    // The legacy in-process store may still own a SQLite handle on Windows.
+    if (process.platform !== "win32" || !["EPERM", "EBUSY"].includes(error.code)) throw error;
+    t.diagnostic("Windows still holds the support fixture: " + error.code);
+  }
+}
+
+function tempDb(t, seed, beforeRemove) {
   const directory = mkdtempSync(join(tmpdir(), "support-api-"));
   const path = join(directory, "nested", "support.db");
+  t.after(async () => {
+    try { await beforeRemove?.(); } finally { removeTemp(t, directory); }
+  });
   mkdirSync(join(directory, "nested"), { recursive: true });
   const db = new DatabaseSync(path);
-  db.exec("PRAGMA busy_timeout = 5000;");
-  seed(createSupportStore(db));
-  db.close();
-  // Best-effort cleanup: Windows may keep the WAL/SHM handles for a moment.
-  t.after(() => {
-    try { rmSync(directory, { recursive: true, force: true }); } catch { /* ignore */ }
-  });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    seed(createSupportStore(db));
+  } finally { db.close(); }
   return path;
 }
 
@@ -146,6 +155,7 @@ test("support content is empty when nothing is live, so the block draws nothing"
 
 test("Axum serves the same public support projection from SQLite, without writing or reading payments", async t => {
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  let sql, server;
   const file = tempDb(t, store => {
     store.createNotification({ title: "RU", body: "Russian", href: "/about?lang=ru", language: "ru", level: "danger" });
     store.createNotification({ title: "EN", body: "English", language: "en", level: "warn" });
@@ -153,11 +163,12 @@ test("Axum serves the same public support projection from SQLite, without writin
     const hidden = store.createNotification({ title: "Unpublished", body: "Do not show this" });
     store.setNotificationActive(hidden.id, false);
     store.createGoal({ collectedRub: 42, goalRub: 100, usdRate: 95.25 });
+  }, async () => {
+    try { await server?.stop(); } finally { sql?.close(); }
   });
-  const sql = new DatabaseSync(file);
+  sql = new DatabaseSync(file);
   sql.exec("INSERT INTO support_settings VALUES('admin_only','do not read',1)");
-  const server = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
-  t.after(async () => { await server.stop(); sql.close(); });
+  server = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
   withEnv(t, { ADMIN_ANALYTICS_SQLITE_PATH: file });
   const { get: httpGet } = await import("node:http");
   // Fetch supplies Accept-Language: * on its own; direct HTTP tests true absence.
@@ -199,12 +210,17 @@ test("Axum exposes legacy notices in both languages and keeps unavailable config
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const root = mkdtempSync(join(tmpdir(), "support-rust-legacy-"));
   const file = join(root, "legacy.sqlite");
-  const db = new DatabaseSync(file);
+  let db, native;
+  t.after(async () => {
+    try { await native?.stop(); } finally {
+      try { db?.close(); } finally { removeTemp(t, root); }
+    }
+  });
+  db = new DatabaseSync(file);
   db.exec(`CREATE TABLE support_notifications(id INTEGER PRIMARY KEY,title TEXT,body TEXT,href TEXT,level TEXT,is_active INTEGER,created_at INTEGER,updated_at INTEGER);
      INSERT INTO support_notifications VALUES (1,'Legacy','Legacy',NULL,'warn',1,10,20);
      CREATE TABLE support_fundraising_goals(id INTEGER PRIMARY KEY,collected_rub INTEGER,goal_rub INTEGER,usd_rate REAL,is_active INTEGER,updated_at INTEGER)`);
-  const native = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
-  t.after(async () => { await native.stop(); db.close(); rmSync(root, { recursive: true, force: true }); });
+  native = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
   const legacy = await fetch(native.base + "/api/support", { headers: { "Accept-Language": "en" } });
   assertPublicCachePolicy(legacy);
   assert.equal((await legacy.json()).notifications[0].language, "both");
@@ -320,5 +336,9 @@ test("native support editor keeps content atomic and does not touch payment setu
     runtime = await startRustBackend({...env,ADMIN_ANALYTICS_SQLITE_PATH:missing});
     assert.deepEqual(await check(await send(),200),{notifications:[],goals:[],available:false});
     assert.equal(existsSync(missing),false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir,{recursive:true,force:true}); }
+  } finally {
+    try { await runtime?.stop(); } finally {
+      try { db.close(); } finally { removeTemp(t, dir); }
+    }
+  }
 });
