@@ -111,7 +111,7 @@ fn pve_decision(seen: Option<f64>) -> Value {
     };
     json!({"state":state,"lastSkillAccess":seen})
 }
-fn level(xp: &Value, levels: &[Level]) -> u32 {
+pub(crate) fn level(xp: &Value, levels: &[Level]) -> u32 {
     let Some(xp) = number(xp) else {
         return 0;
     };
@@ -128,7 +128,7 @@ fn level(xp: &Value, levels: &[Level]) -> u32 {
     }
     winner
 }
-fn mastery(value: &Value) -> Vec<Value> {
+pub(crate) fn mastery(value: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     value
         .as_array()

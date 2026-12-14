@@ -351,6 +351,126 @@ backlog and last-run metadata for the existing operator dashboards. The
 index-only option avoids a feed request, not the fresh individual profile
 requests for queued accounts. No schedule or routing is switched.
 
+**parse-seasonal-profile** reads a bounded JSON envelope containing
+`profile` and explicit cycle/contract `options`. It validates Seasonal
+timing and exact counters using the confirmed profile format and exposes
+the storage-only portrait fields as ordinary JSON for native callers.
+An omitted achievement list remains different from a known-empty one.
+This decoder does not contact the network, write SQLite, or enable any route.
+
+**capture-seasonal-profile PROGRESSION** accepts the confirmed Seasonal
+profile envelope on stdin plus an account and exact expected version. It
+uses the installed Seasonal SQLite schema and existing cycle only, and
+commits the profile, nickname index, snapshot and interval together.
+The standalone command does not fetch, notify scanner/average workers, or
+enable scheduling and HTTP routes.
+
+**record-seasonal-capture PROGRESSION PLAYERS CYCLE AID inserted|duplicate
+[OBSERVED_AT]** records a captured account in the Seasonal candidate and
+longitudinal panel tables, with trusted public playtime and current
+eligibility. It reads the public players DB without modifying it and does
+not claim scanner tasks or make network requests. The current Seasonal
+SQLite schema and its cycle must already exist.
+
+The standalone Axum **POST /api/operator/seasonal/profile-sync** route
+runs a confirmed, active Seasonal feed capture. It checks the existing
+operator bearer, resolves the configured public source without forwarding
+that token, and writes SQLite capture and lifecycle results together.
+Average publication is marked after commit, only for a new snapshot.
+The Caddy default and any live route selection remain unchanged.
+
+**drain-seasonal-profile-queue PROGRESSION [PLAYERS]** drains an already
+populated active Seasonal JSON-sync queue, with versioned rows, fresh/debt
+selection, exact snapshot short-circuit and public-only fetches. The
+existing cycle lease is checked in the capture transaction. There is no
+call to an HTTP operator, no Node fallback, no feed polling and no timer
+activation.
+
+**poll-seasonal-profile-feed PROGRESSION [--from-stdin]** reconciles the
+confirmed Seasonal feed with the cycle's existing nickname index. It
+accepts delayed updates for tracked players and older-index backfill
+without admitting stale unknown accounts from the feed. Network failure,
+truncation or transaction failure cannot replace prior poll validators.
+It only populates the queue; there is no timer or routing activation.
+
+**sync-seasonal-profiles PROGRESSION [PLAYERS]** reconciles the confirmed
+feed and drains the versioned queue with one deadline and one cycle lease,
+using the already loaded Seasonal index. It records the same coverage,
+freshness, backlog and materialization keys as the old collector. It reports
+whether the optional cohort covering index exists rather than building the
+index during collection. It does not schedule itself or switch production.
+
+Standalone Axum also handles **POST /api/operator/seasonal/ban**. Existing
+operator authorization, evidence, active lease, account, mode and cycle checks
+apply. A confirmed Seasonal record and panel membership change atomically; the
+route does not globally ban an account or remove its history. Production route
+selection is unchanged.
+
+**prepare-seasonal-scanner PROGRESSION PLAYERS CYCLE [OBSERVED_AT]** prepares
+the optional manual Seasonal scanner without Node. It starts one batch of
+daily requeues per Moscow day and discovers a bounded deterministic page
+from the existing public player index. Candidate/task changes and cursor
+advance are atomic for each page. This does not automatically claim work,
+switch the JSON collector, or schedule the manual scanner.
+
+Standalone Axum **POST /api/operator/seasonal/run** handles authenticated
+manual scanner claims and outcomes. It leaves the confirmed JSON feed in
+sole control when that mode is enabled. Atomic lease checks protect active
+runs, stop a run after five systemic errors and preserve the existing
+linked-PvP/profile follow-up queue. No route selection or timer changes.
+
+**associate-seasonal-pvp PROGRESSION PLAYERS CYCLE AID [OBSERVED_AT]**
+applies an already stored public Regular PvP snapshot's playtime and
+achievement IDs to the Seasonal enrichment fields. The Regular database is
+read-only; the version-monotonic link, candidate and panel update are one
+transaction. Seasonal combat history and other cycles stay unchanged.
+
+Standalone Axum handles **POST /api/operator/seasonal/profile** for the
+optional manual scanner, independently of the JSON collector route. Both a
+submitted Seasonal payload and a linked Regular PvP lookup require a
+matching live task lease, checked again in SQLite before writing. The linked
+public projection may commit before the Seasonal transaction because they
+live in separate database files; a versioned retry is safe. No production
+route selection or scanner configuration changes.
+
+**manage-seasonal-refresh PROGRESSION** accepts a bounded JSON job on stdin
+with explicit cycle, owner and action (claim, restart, release, lease or
+outcome). It operates the existing targeted refresh candidate queue with
+version order, exclusion filtering and exact lease fencing. It does not
+fetch profiles or enable the HTTP refresh route by itself.
+
+Standalone Axum **POST /api/operator/seasonal/refresh** handles explicit
+progression refreshes. It honors candidate ownership and validates the
+confirmed upstream profile. New history and queue completion share a
+transaction; an already saved eligible Seasonal profile can satisfy the
+same job when the source fails. No Node or production routing change.
+
+**read-seasonal-profile PROGRESSION CYCLE AID** reads one durable Seasonal
+profile and its exact matching snapshot from SQLite, without contacting
+the upstream or producing data for another cycle. Current and historical
+portrait fields preserve the distinction between unknown and empty, and
+an unmatched older snapshot does not add stale skills or achievement data.
+No public profile endpoint or routing changes in this command.
+
+**render-seasonal-profile PROGRESSION CYCLE AID** assembles the existing
+Seasonal base portrait and comparison metrics from the read-only native
+profile. It preserves current UI labels, nullable versus zero counters, and
+the overview/comparison K/D distinction. No external reference lookups,
+live risk evaluation, HTTP route or frontend changes.
+
+**render-seasonal-enriched PROGRESSION REFERENCES CYCLE AID** adds the
+already published Seasonal achievement sample and the cached achievement
+labels/images and weapon mastery thresholds to the native portrait.
+It reads only the explicitly selected local files, preserves the 30-player
+display floor and refuses untrusted image hosts. It makes no network
+request and does not overwrite the reference cache.
+
+**sync-weapon-mastery REFERENCES [--force|--from-stdin]** validates and
+atomically replaces the versioned mastery reference from the official
+handbook, or from a supplied local JSON fixture. It keeps the last known
+good cache on upstream failure and skips the network while the cache is
+fresh. It does not enable scheduling or a production route.
+
 ### Review the physical native Caddy target before a deployment
 
 The existing Caddy selectors are logical `web:3000` or `web:3001`.
