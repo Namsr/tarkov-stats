@@ -7,6 +7,7 @@ mod axis_stats;
 mod baseline;
 mod browser_beacon;
 mod cache;
+mod caddy_topology;
 mod compute;
 mod config;
 mod home_coverage;
@@ -48,6 +49,10 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
+    {
+        std::process::exit(caddy_topology::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
     {
