@@ -17,21 +17,34 @@ import sys
 import tempfile
 import time
 
+from private_fixture_context import (CADDY, DOCKER, IMAGE_TAG, LABEL, Rejected,
+                                     docker_environment, empty_project, inspect_owned, private_context)
+
 REPO = 'Namsr/tarkov-stats'
 STAGING = 'refs/heads/dot/rust-site-image-preview'
-IMAGE_TAG = 'tarkovstats-native-site-preview:ci'
-CADDY = 'caddy@sha256:040e9f7480b80b6d4a7e5013a21159b950a63dcbdb956e38abe2387fb28d9ec0'
-DOCKER = ['docker','--host','unix:///var/run/docker.sock']
 APP = ['site-native','profile-admission-native']
 expected = {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted',
             'GITHUB_REPOSITORY':REPO,'GITHUB_EVENT_NAME':'push','GITHUB_REF':STAGING}
 sha = os.environ.get('GITHUB_SHA','')
-if any(os.environ.get(k) != v for k,v in expected.items()) or not re.fullmatch('[a-f0-9]{40}',sha):
-    sys.exit('This fixture runs only on the dedicated GitHub-hosted preview branch.')
+private = sys.argv[1:] == ['--private-attested']
+ctx = None
+if not __debug__:
+    sys.exit('This fixture requires active test assertions.')
+if private:
+    try:
+        ctx = private_context()
+    except (Rejected,OSError,ValueError,TypeError):
+        sys.exit('Private fixture context did not match a reviewed local engine.')
+    sha, scratch = ctx['source'], ctx['scratch']
+elif len(sys.argv)==1 and all(os.environ.get(k)==v for k,v in expected.items()) and re.fullmatch('[a-f0-9]{40}',sha):
+    scratch = os.environ['RUNNER_TEMP']
+else:
+    sys.exit('Use the dedicated hosted preview or explicit attested private fixture mode.')
+sandbox_env = None
 
 
 def docker(*args, env=None, check=True, timeout=70):
-    r = subprocess.run(DOCKER+list(args), env=env, capture_output=True, timeout=timeout)
+    r = subprocess.run(DOCKER+list(args), env=env if env is not None else sandbox_env, capture_output=True, timeout=timeout)
     if check and r.returncode:
         raise RuntimeError(f'{args[0]} failed: {r.stderr[-3500:].decode(errors="replace")}')
     return r
@@ -81,17 +94,24 @@ class SocketBytes:
         return io.BytesIO(self.value)
 
 
-with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNER_TEMP']) as tmp:
+with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
     root = Path(tmp)
+    if private:
+        sandbox_env = docker_environment(root)
     name = 'tk-site-'+secrets.token_hex(6)
     network, volume, caddy = name+'-net', name+'-db', name+'-caddy'
     fixture_image = name+':exact'
     trusted, direct = name+'-trusted', name+'-direct'
     alias = 'origin-preview'
     compose_file = str(Path('ops/docker-compose.rust-site-target.yml').resolve())
+    empty_project(docker,name)
     image = docker_text('image','inspect','--format','{{.Id}}',IMAGE_TAG)
     assert re.fullmatch('sha256:[a-f0-9]{64}',image)
     assert docker_text('image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',image)==sha
+    if private:
+        fixture_image=image  # never retag or remove a preloaded private image
+    if private and image != ctx['image']:
+        raise Rejected('private fixture tag changed during preparation')
     site_env = write_env(root/'site.env', {
         'RUST_ABOUT_CONTACT_ADDRESS':'help@example.invalid', 'SECURITY_TXT_CONTACT':'security@example.invalid',
         'AUTH_SECRET':secrets.token_hex(48), 'ADMIN_GOOGLE_SUB':'999',
@@ -105,11 +125,13 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
     })
     tag = base64.urlsafe_b64encode(hmac.digest(proxy_key,b'tarkovstats-profile-admission-proxy-v1',hashlib.sha256)).rstrip(b'=').decode()
     caddy_env = write_env(root/'caddy.env', {'PROFILE_ADMISSION_PROXY_TAG':tag,'GOMEMLIMIT':'128MiB'})
-    env = {**os.environ,'TARKOVSTATS_NATIVE_IMAGE':fixture_image,'TARKOVSTATS_NATIVE_SITE_ENV':site_env,
+    overlay = root/'scope.json'
+    overlay.write_text(json.dumps({'services':{svc:{'labels':{LABEL:name}} for svc in APP}}))
+    env = {**(sandbox_env if private else os.environ),'TARKOVSTATS_NATIVE_IMAGE':fixture_image,'TARKOVSTATS_NATIVE_SITE_ENV':site_env,
            'TARKOVSTATS_NATIVE_ADMISSION_ENV':admission_env,'TARKOVSTATS_NATIVE_NETWORK':network,
            'TARKOVSTATS_NATIVE_VOLUME':volume}
     def compose(*args, check=True, timeout=100):
-        return docker('compose','--project-name',name,'--file',compose_file,*args,env=env,check=check,timeout=timeout)
+        return docker('compose','--project-name',name,'--file',compose_file,'--file',str(overlay),*args,env=env,check=check,timeout=timeout)
     def request(probe, host, path, *, accept='text/html', user_agent='synthetic-origin-check', spoof=False):
         result = docker('exec',probe,'/bin/bash','-ec',
             'exec 3<>/dev/tcp/' + alias + '/8080; printf "GET %s HTTP/1.1\r\nHost: %s\r\n'
@@ -127,14 +149,22 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
         return result[1]
     hits = 0
     data = fixture(root)
+    tagged = False
     try:
         # Docker Hub supplies only the exact pinned Caddy package. It runs with
         # --pull never afterwards; no service has egress or a host port.
-        docker('pull','--platform','linux/amd64',CADDY)
-        docker('tag',image,fixture_image)
-        docker('network','create','--internal',network)
+        if private:
+            docker('image','inspect',CADDY)
+        else:
+            docker('pull','--platform','linux/amd64',CADDY)
+        if not private:
+            assert docker('image','inspect',fixture_image,check=False).returncode != 0
+            docker('tag',image,fixture_image)
+            tagged = True
+        docker('network','create','--internal','--label',f'{LABEL}={name}',network)
+        assert inspect_owned(docker,'network',network,name)
         assert docker_text('network','inspect','--format','{{.Internal}}',network) == 'true'
-        common = ['run','-d','--pull','never','--network',network,'--read-only','--cap-drop','ALL',
+        common = ['run','-d','--pull','never','--network',network,'--label',f'{LABEL}={name}','--read-only','--cap-drop','ALL',
                   '--security-opt','no-new-privileges','--pids-limit','128']
         for probe in (trusted,direct):
             docker(*common,'--name',probe,'--entrypoint','/bin/sleep',image,'infinity')
@@ -147,7 +177,8 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
             return ipaddress.IPv4Address(attached[network]['IPAddress'])
         trusted_ip = peer(trusted)
         assert trusted_ip != peer(direct)
-        docker('volume','create','--driver','local','--opt','type=none','--opt','o=bind','--opt',f'device={data}',volume)
+        docker('volume','create','--label',f'{LABEL}={name}','--driver','local','--opt','type=none','--opt','o=bind','--opt',f'device={data}',volume)
+        assert inspect_owned(docker,'volume',volume,name)
         raw = Path('ops/Caddyfile.rust-site-target').read_text()
         source = re.search(r'trusted_proxies static (.+)$',raw,re.M)
         denial = re.search(r'@directOnline not remote_ip (.+)$',raw,re.M)
@@ -228,18 +259,27 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=os.environ['RUNNE
         for diagnostic in (
             lambda:compose('ps','--all',check=False,timeout=12),
             lambda:compose('logs','--no-color','--tail','50',*APP,check=False,timeout=12),
-            lambda:docker('logs','--tail','50',caddy,check=False,timeout=12),
+            lambda:docker('logs','--tail','50',caddy,check=False,timeout=12) if inspect_owned(docker,'container',caddy,name) else None,
         ):
             try:
                 result = diagnostic()
+                if result is None:
+                    continue
                 print((result.stdout+result.stderr)[-7000:].decode(errors='replace'),flush=True)
             except subprocess.TimeoutExpired:
                 print('fixture diagnostics timed out',flush=True)
         raise
     finally:
         for cname in (trusted,direct,caddy):
-            docker('rm','-f',cname,check=False)
+            if inspect_owned(docker,'container',cname,name):
+                docker('container','rm','-f',cname,check=False)
+        # Compose only addresses resources with our new random project label.
         compose('down','--timeout','5',check=False)
-        docker('volume','rm',volume,check=False)
-        docker('network','rm',network,check=False)
-        docker('image','rm',fixture_image,check=False)
+        if inspect_owned(docker,'volume',volume,name):
+            docker('volume','rm',volume,check=False)
+        if inspect_owned(docker,'network',network,name):
+            docker('network','rm',network,check=False)
+        if tagged:
+            still=docker('image','inspect','--format','{{.Id}}',fixture_image,check=False)
+            if still.returncode==0 and still.stdout.decode().strip()==image:
+                docker('image','rm',fixture_image,check=False)

@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
 """Synthetic split rollback on a private GitHub-hosted Docker runner."""
-import argparse,fcntl,hashlib,json,os,pathlib,re,sqlite3,subprocess,tempfile,time
+import argparse,contextlib,fcntl,hashlib,json,os,pathlib,re,sqlite3,subprocess,tempfile,time
+from private_fixture_context import (DOCKER, LABEL, Rejected, docker_environment, empty_project, private_context)
 P=argparse.ArgumentParser()
 for n in ('current-id','rollback-id','candidate-id','caddy-id'):P.add_argument('--'+n,required=True)
 P.add_argument('--current-config-id')
 P.add_argument('--rollback-config-id')
 P.add_argument('--caddyfile',type=pathlib.Path,required=True)
 P.add_argument('--native-candidate',action='store_true',help='require no Node, matched worker, and v2 backup restore')
+P.add_argument('--private-attested',action='store_true',help='explicit reviewed local synthetic fixture only')
 P.add_argument('--render-only',action='store_true',help='emit synthetic compose/Caddy inputs without Docker')
 A=P.parse_args()
 for n in ('current_id','rollback_id','candidate_id','caddy_id','current_config_id','rollback_config_id'):
  value=getattr(A,n)
  if value is not None and not re.fullmatch(r'sha256:[a-f0-9]{64}',value):P.error(n+' must be an immutable SHA256')
-if not A.render_only and (os.environ.get('GITHUB_ACTIONS')!='true' or os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted'):
- P.error('execution is restricted to a GitHub-hosted runner; --render-only is safe locally')
-D=['docker','--host','unix:///var/run/docker.sock']
+ctx=None
+sandbox_env=None
+if not __debug__:
+ P.error('fixture assertions must not be disabled')
+if A.private_attested:
+ if A.render_only: P.error('render-only needs no private fixture authority')
+ try:ctx=private_context()
+ except (Rejected,OSError,ValueError,TypeError):P.error('private fixture context did not match a reviewed local engine')
+ if A.candidate_id!=ctx['image']: P.error('candidate ID differs from the private receipt')
+ if A.caddyfile.resolve()!=pathlib.Path('ops/Caddyfile').resolve(): P.error('use only the reviewed checkout legacy Caddyfile')
+elif not A.render_only and (os.environ.get('GITHUB_ACTIONS')!='true' or os.environ.get('RUNNER_ENVIRONMENT')!='github-hosted'):
+ P.error('use a hosted runner or explicit reviewed private fixture; --render-only is safe locally')
+D=DOCKER
 def sh(args,*,env=None,check=True):
- r=subprocess.run(args,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=140)
+ r=subprocess.run(args,env=env if env is not None else sandbox_env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=140)
  if check and r.returncode:raise RuntimeError(f'{args[0]} returned {r.returncode}: {r.stderr[-4000:]}')
  return r
 def prepare_fixture(path):
@@ -41,14 +53,14 @@ def prepare_fixture(path):
     c.execute('INSERT INTO axis_archive_matches VALUES(1,?)',(json.dumps(game),))
   f.chmod(0o666)
  return names
-def make_files(root,tags):
+def make_files(root,tags,project):
  src=A.caddyfile.read_text()
  tuned=src.replace('{','{\n admin off\n persist_config off\n auto_https off\n',1)
  tuned=re.sub(r'^tarkovstats\.(ru|online), www\.tarkovstats\.\1 \{',lambda m:f'http://tarkovstats.{m[1]}:8080 {{',tuned,flags=re.M)
  assert src!=tuned and 'http://tarkovstats.ru:8080' in tuned and 'http://tarkovstats.online:8080' in tuned
  c=root/'Caddyfile';c.write_text(tuned);c.chmod(0o644)
  web='const h=require("node:http"); h.createServer((q,s)=>s.end("legacy-next-marker")).listen(3000,"0.0.0.0");'
- h={'read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'pids_limit':128}
+ h={'labels':{LABEL:project},'read_only':True,'cap_drop':['ALL'],'security_opt':['no-new-privileges:true'],'pids_limit':128}
  api_env={'RUST_API_BIND':'0.0.0.0:3001','NODE_ENV':'production','ARENA_UI_UPSTREAM':'web:3000','RUST_REQUIRE_COHORT_CONTRACT':'${GATE_WORKER_CONTRACT}','RUST_COHORT_BIN':'${GATE_WORKER}',
   'SQLITE_PATH':'/data/players.db','PROGRESSION_SQLITE_PATH':'/data/progression.db','BANS_SQLITE_PATH':'/data/bans.db','ADMIN_ANALYTICS_SQLITE_PATH':'/data/admin-analytics.db','AVERAGE_PUBLICATION_SQLITE_PATH':'/data/average-publications.db','LEADERBOARD_SQLITE_PATH':'/data/leaderboards.db','ACHIEVEMENT_TEMPO_SQLITE_PATH':'/data/achievement-tempo.db'}
  compose={'networks':{'default':{'internal':True}},'services':{
@@ -60,20 +72,29 @@ def make_files(root,tags):
  }}
  f=root/'compose.json';f.write_text(json.dumps(compose,indent=2))
  return f
-with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-') as name:
+with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-',dir=ctx['scratch'] if ctx else None) as name, contextlib.ExitStack() as cleanup:
  root=pathlib.Path(name); root.chmod(0o755)
+ if ctx:sandbox_env=docker_environment(root)
  init=root/'fixture'; names=prepare_fixture(init)
  backup=root/'staged';backup.mkdir(mode=0o777);backup.chmod(0o777)
  project='tk-axis-'+hashlib.sha256(name.encode()).hexdigest()[:12]
  tags={n:f'{project}-{n}:local' for n in ('current','candidate','rollback','caddy')}
- f=make_files(root,tags)
- env={**os.environ,'GATE_DATA':str(init)}
- contexts={k:(tags[k], '/app/tarkov-backend' if new else '/app/rust/backend/target/release/tarkov-backend','/app/tarkov-cohort-worker' if new else '/app/rust/cohort-worker/target/release/tarkov-cohort-worker',str(new).lower()) for k,new in [('current',False),('candidate',A.native_candidate),('rollback',False)]}
+ f=make_files(root,tags,project)
+ env={**(sandbox_env if ctx else os.environ),'GATE_DATA':str(init)}
  def phase(key):
-  env.update(zip(('GATE_IMAGE','GATE_BIN','GATE_WORKER','GATE_WORKER_CONTRACT'),contexts[key]))
+  new=key=='candidate' and A.native_candidate
+  values=(tags[key],'/app/tarkov-backend' if new else '/app/rust/backend/target/release/tarkov-backend',
+          '/app/tarkov-cohort-worker' if new else '/app/rust/cohort-worker/target/release/tarkov-cohort-worker',str(new).lower())
+  env.update(zip(('GATE_IMAGE','GATE_BIN','GATE_WORKER','GATE_WORKER_CONTRACT'),values))
  phase('current')
  if A.render_only:
   print(f.read_text());raise SystemExit(0)
+ def local_docker(*args,check=True):return sh(D+list(args),check=check)
+ empty_project(local_docker,project)
+ def cleanup_tag(tag, identity):
+  seen=sh(D+['image','inspect','--format','{{.Id}}',tag],check=False)
+  if seen.returncode==0 and seen.stdout.strip()==identity:
+   sh(D+['image','rm',tag],check=False)
  for k in ('current','candidate','rollback','caddy'):
   identity=getattr(A,k+'_id')
   fallback=getattr(A,k+'_config_id',None)
@@ -82,7 +103,17 @@ with tempfile.TemporaryDirectory(prefix='tarkov-compose-axis-') as name:
    assert fallback,('expected image is not loaded',k,identity)
    assert sh(D+['image','inspect','--format','{{.Id}}',fallback]).stdout.strip()==fallback
    target=fallback
-  sh(D+['tag',target,tags[k]])
+  identity=sh(D+['image','inspect','--format','{{.Id}}',target]).stdout.strip()
+  assert re.fullmatch(r'sha256:[a-f0-9]{64}',identity)
+  if ctx:
+   tags[k]=identity  # preloaded private images never need a tag or image rm
+  else:
+   assert sh(D+['image','inspect',tags[k]],check=False).returncode
+   sh(D+['tag',identity,tags[k]])
+   cleanup.callback(cleanup_tag,tags[k],identity)
+ if ctx:
+  f=make_files(root,tags,project)
+  phase('current')
  def compose(*args,check=True):
   return sh(D+['compose','--project-name',project,'--file',str(f)]+list(args),env=env,check=check)
  # The legacy fixture image already includes Node. Use a typed status from
