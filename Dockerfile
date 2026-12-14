@@ -34,6 +34,7 @@ RUN set -eu; case "$TARGETARCH" in \
 FROM rust-builder AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
+COPY rust/axis-probability/ ./rust/axis-probability/
 COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json

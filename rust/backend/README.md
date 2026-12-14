@@ -494,3 +494,9 @@ the query. The server verifies the UI manifest before announcing readiness.
 No live Caddy rule, environment default, or automatic rollout is changed.
 The shell still expects same-origin auth, telemetry and static assets; this
 is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Native AXIS worker
+
+`tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
+
+The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
