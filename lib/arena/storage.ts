@@ -122,7 +122,7 @@ export const ARENA_COUNTER_COLUMNS: Record<keyof ArenaCounters, string> = {
   max_loss_streak: "max_loss_streak",
 };
 
-const ARENA_COLUMNS = [
+export const ARENA_COLUMNS = [
   "aid", "arena_mode", "hours", ...Object.values(ARENA_COUNTER_COLUMNS),
   "kd_ratio", "win_rate", "headshot_rate", "kills_per_match", "damage_per_match",
   "best_arp",

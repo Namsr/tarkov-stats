@@ -23,7 +23,7 @@ import {
   type ArenaStoredMode,
 } from "@/types/arena";
 import type { PlayerProfile } from "@/types/tarkov";
-import { ARENA_PARSER_VERSION, ARENA_RISK_UPSERT_SQL, arenaRiskValues, isArenaMode } from "@/lib/arena/storage";
+import { ARENA_COLUMNS, ARENA_PARSER_VERSION, ARENA_RISK_UPSERT_SQL, arenaRiskValues, isArenaMode } from "@/lib/arena/storage";
 import { decodeStorageJson } from "@/lib/storage-json";
 import { markAveragePublicationDirty, standardArenaVariant } from "@/lib/average-publication";
 import { STANDARD_AVERAGE_STATISTICS } from "@/lib/average-publication-variants";
@@ -532,12 +532,16 @@ function sourceFrom(row: Row): ArenaOverallStats["source"] {
   }
 }
 
+const ARENA_PROFILE_COLUMNS = ARENA_COLUMNS.filter((column) => column !== "raw_json")
+  .map((column) => `arena_mode_stats.${column}`).join(", ");
+
 /** Reads only the normalized Arena snapshot. Legacy four-mode `stats_json` never fills it. */
 export async function getArenaProfile(aid: number): Promise<ArenaProfile | null> {
   if (!Number.isSafeInteger(aid) || aid <= 0) throw new Error("invalid arena account id");
   const backend = await getArenaBackend();
   if (!backend) return null;
-  const rows = await all(backend, `SELECT arena_mode_stats.*, mode_players.nickname
+  const rows = await all(backend, `SELECT ${ARENA_PROFILE_COLUMNS}, mode_players.nickname,
+    CASE WHEN arena_mode_stats.arena_mode = 'overall' THEN arena_mode_stats.raw_json END AS raw_json
     FROM arena_mode_stats LEFT JOIN mode_players ON mode_players.mode = 'arena' AND mode_players.aid = arena_mode_stats.aid
     WHERE arena_mode_stats.aid = ?
       AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = arena_mode_stats.aid)`, [aid]);

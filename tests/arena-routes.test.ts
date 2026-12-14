@@ -524,6 +524,7 @@ test("Arena profile returns a normalized stored snapshot without an upstream req
     const body = await response.json();
     assert.equal(body.profile, null);
     assert.equal(body.arena.nickname, "Stored Arena");
+    assert.equal(body.arena.overall.source, "upstream");
     assert.equal(body.capture.status, "stored");
     assert.equal(body.tsRating.version, "0.1");
     assert.equal(body.tsRating.referenceVersion, "arena-median-2026-09-16");
