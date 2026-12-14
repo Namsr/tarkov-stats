@@ -22,18 +22,22 @@ case "$budget" in ''|*[!0-9]*) fail 'invalid native publications timeout';; esac
 
 slice=tarkovstats-background.slice
 ctl() { timeout --kill-after=3s 10s "$@"; }
-[ "$(ctl docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{json .Config.Entrypoint}}' "$image")" = "$image $revision [\"/app/tarkov-backend\"]" ] ||
-  fail 'local OCI image is not the pinned native role and revision'
-[ "$(ctl docker --host unix:///var/run/docker.sock volume inspect --format '{{.Name}}' "$volume")" = "$volume" ] ||
-  fail 'native data volume is unavailable'
-systemctl is-active --quiet "$slice"
-[ "$(systemctl show --property=MemoryMax --value "$slice")" = 536870912 ]
-[ "$(systemctl show --property=MemorySwapMax --value "$slice")" = 268435456 ]
-
 exec 9>/run/tarkovstats-data-sync.lock
 flock -w 7200 -E 75 9
 exec 8>/run/tarkovstats-background-job.lock
 flock -n -E 75 8
+
+# Do not validate mutable host resources before a potentially two-hour wait.
+[ "$(ctl docker --host unix:///var/run/docker.sock image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{json .Config.Entrypoint}}' "$image")" = "$image $revision [\"/app/tarkov-backend\"]" ] ||
+  fail 'local OCI image is not the pinned native role and revision'
+volume_signature() {
+  ctl docker --host unix:///var/run/docker.sock volume inspect --format '{{.Name}}|{{.Driver}}|{{.Mountpoint}}|{{.CreatedAt}}' "$volume"
+}
+volume_stamp=$(volume_signature) || fail 'native data volume is unavailable'
+case "$volume_stamp" in "$volume|local|/"*) :;; *) fail 'expected an existing local data volume';; esac
+systemctl is-active --quiet "$slice"
+[ "$(systemctl show --property=MemoryMax --value "$slice")" = 536870912 ]
+[ "$(systemctl show --property=MemorySwapMax --value "$slice")" = 268435456 ]
 
 # An existing container with this private role name is never stopped unless
 # this invocation created it. This also fences retries after a Docker failure.
@@ -86,6 +90,12 @@ container=$(ctl docker --host unix:///var/run/docker.sock create --name "$job" -
   --entrypoint /app/tarkov-backend "$image" run-native-publications --without-tempo \
   /data/players.db /data/progression.db /data/average-publications.db /app/tarkov-cohort-worker)
 [ "${#container}" -eq 64 ] && printf '%s\n' "$container" | grep -Eq '^[0-9a-f]{64}$' || { container=; fail 'invalid native publication container identity'; }
+# Docker create can provision a missing named volume even with pull disabled.
+# Verify the resolved /data mount and re-read the original volume identity
+# before allowing a writer to start.
+mount=$(ctl docker --host unix:///var/run/docker.sock container inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}} {{.Name}} {{.RW}}{{end}}{{end}}' "$container")
+[ "$mount" = "volume $volume true" ] && [ "$(volume_signature)" = "$volume_stamp" ] ||
+  fail 'native publication data volume changed during container preparation'
 timeout --kill-after=5s "${budget}s" docker --host unix:///var/run/docker.sock start --attach "$container" &
 attached=$!
 status=0

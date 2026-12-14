@@ -16,13 +16,15 @@ fs.appendFileSync(process.env.TEST_LOG,JSON.stringify(args)+"\\n");
 const mode=process.env.TEST_MODE;
 switch(args[0]+":"+args[1]){
  case "image:inspect": console.log(process.env.TEST_IMAGE+" "+(mode==="mismatch"?"wrong":process.env.TEST_REV)+" [\\"/app/tarkov-backend\\"]"); break;
- case "volume:inspect": console.log("scratch-fixture"); break;
+ case "volume:inspect":
+  console.log("scratch-fixture|local|/scratch-fixture|"+(mode==="replaced"&&fs.existsSync(process.env.TEST_OWNER)?"new":"original")); break;
  case "create:--name":
   if(mode==="foreign"){process.exitCode=125;break}
   fs.writeFileSync(process.env.TEST_OWNER,args[args.indexOf("--label")+1].split("=")[1]);
   console.log(process.env.TEST_ID); break;
  case "container:inspect":
   if(args[3].includes(".State"))console.log(mode==="running"?"true 0":"false 0");
+  else if(args[3].includes(".Mounts"))console.log(mode==="mismount"?"volume wrong-volume true":"volume scratch-fixture true");
   else console.log(process.env.TEST_ID+" foreign-owner");
   break;
  case "start:--attach":
@@ -107,13 +109,16 @@ test("existing data and background lock owners prevent a second native container
     {env:f.env,encoding:"utf8",timeout:7000});
     assert.equal(wrapped,"75");
   }
-  assert.ok(!f.calls().some(args=>args[0]==="create"));
+  assert.deepEqual(f.calls(),[],"resource inspection must occur under both locks");
 });
 
 test("error, timeout, cancellation and ownership cleanup are bounded", {skip:process.platform!=="linux",timeout:30_000}, async t=>{
-  for(const [mode,status] of [["child-error",75],["timeout",124],["running",1],["rm-fail",1],["foreign",125]]){
+  for(const [mode,status] of [["child-error",75],["timeout",124],["running",1],["rm-fail",1],["foreign",125],["replaced",64],["mismount",64]]){
     const f=fixture(t), result=f.run({TEST_MODE:mode,TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS:"1"});
     assert.equal(result.status,status,mode+": "+result.stderr);
+    if(mode==="replaced"||mode==="mismount"){
+      assert.ok(!f.calls().some(args=>args[0]==="start"),"never start on a changed data volume");
+    }
     if(mode==="foreign"){
       assert.ok(!f.calls().some(args=>["stop","rm"].includes(args[0])));
     }else{
