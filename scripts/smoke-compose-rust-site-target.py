@@ -218,6 +218,7 @@ with tempfile.TemporaryDirectory(prefix='tk-site-target-', dir=scratch) as tmp:
         'AUTH_SECRET':axis_secret, 'ADMIN_GOOGLE_SUB':'999',
         'SEASONAL_ENABLED':'true', 'SEASONAL_CYCLE_ID':'timeline-fixture', 'SEASONAL_STARTS_AT':'2020-01-01',
         'SEASONAL_COLLECTION_SOURCE':'operator', 'SEASONAL_UPSTREAM_CONTRACT':'direct_profile',
+        'SEASONAL_PROFILE_URL_TEMPLATE':'https://players.tarkov.dev/pvp-season/{aid}.json',
         'RUST_SUPPORT_GITHUB_URL':'https://github.com/example-fixture/project',
         'RUST_SUPPORT_DISCORD_URL':'https://discord.gg/example-fixture',
     })
