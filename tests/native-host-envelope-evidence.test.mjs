@@ -105,9 +105,12 @@ test("pressure is diagnostic; changed ownership, restarted process and new OOM f
 });
 
 test("overlap requires actual growth inside both a successful read bracket and the live writer", () => {
-  const reads = [{ start: 5, end: 9, status: 200 }, { start: 8, end: 12, status: 200 }];
+  const path = "/api/leaderboard?mode=regular&limit=500";
+  const reads = [{ path, start: 5, end: 9, status: 200 }, { path, start: 8, end: 12, status: 200 }];
   const witness = { before: 6, after: 8, bytesBefore: 0, bytesAfter: 8192 };
   assert.equal(countBracketedReads(reads, [witness, witness], { start: 4, end: 20 }), 1);
+  assert.throws(() => countBracketedReads([{ ...reads[0], path: "/healthz" }], [witness], { start: 4, end: 20 }),
+    /UNPROVEN: no successful leaderboard read/);
   assert.throws(() => countBracketedReads(reads, [witness], { start: 7, end: 20 }), /UNPROVEN/);
   assert.throws(() => countBracketedReads(reads, [{ ...witness, after: 10 }], { start: 4, end: 20 }), /UNPROVEN/);
   assert.throws(() => countBracketedReads(reads, [{ ...witness, bytesAfter: 0 }], { start: 4, end: 20 }), /positive WAL/);

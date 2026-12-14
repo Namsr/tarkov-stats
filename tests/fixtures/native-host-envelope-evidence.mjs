@@ -152,6 +152,7 @@ export function countBracketedReads(reads, growth, writer) {
   for (const read of reads) {
     assert.ok(Number.isFinite(read.start) && Number.isFinite(read.end) && read.end > read.start,
       "invalid observed read window");
+    assert.match(read.path, /^\/(?:healthz|api\/leaderboard\?[A-Za-z0-9%._~+&=:-]{1,512})$/);
     assert.ok(read.status === 200, "unexpected response during a due publication");
   }
   for (const change of growth) {
@@ -164,10 +165,11 @@ export function countBracketedReads(reads, growth, writer) {
     // change outside the request shows that these operations shared the CPU.
     if (writer.start > change.before || writer.end < change.after) continue;
     for (const [index, read] of reads.entries()) {
-      if (read.start <= change.before && change.after <= read.end) seen.add(index);
+      if (read.path.startsWith("/api/leaderboard?")
+        && read.start <= change.before && change.after <= read.end) seen.add(index);
     }
   }
-  assert.ok(seen.size > 0, "UNPROVEN: no successful request bracketing owned WAL growth");
+  assert.ok(seen.size > 0, "UNPROVEN: no successful leaderboard read bracketing owned WAL growth");
   return seen.size;
 }
 

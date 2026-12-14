@@ -23,7 +23,9 @@ export async function rehearseEnvelopeBurst({ request, launchWriter, measureWal,
   let running;
   const readiness = performance.now() + 4000;
   while (end === undefined && performance.now() < readiness) {
-    running = await captureWriter();
+    const detected = await captureWriter();
+    if (performance.now() >= readiness || end !== undefined) break;
+    running = detected;
     if (running) break;
     await delay(25);
   }
@@ -54,7 +56,7 @@ export async function rehearseEnvelopeBurst({ request, launchWriter, measureWal,
         const from = performance.now();
         const response = await request(path, { timeout: 5000 });
         const to = performance.now();
-        window.push({ start: from, end: to, status: response.status });
+        window.push({ path, start: from, end: to, status: response.status });
         assert.ok(to - from <= 5500, "internal request missed its deadline");
         assert.equal(response.status, 200, path + " unexpected response");
         if (path === "/healthz") assert.equal(response.body?.service, "rust-api");

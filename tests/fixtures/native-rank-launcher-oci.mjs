@@ -373,7 +373,11 @@ try {
     renameSync(staged, target);
     assert.deepEqual(inode(lstatSync(target)), [...stagedIdentity, 1001]);
     assert.ok(!existsSync(join(mount, "achievement-tempo.db")));
-    const getContainer = id => JSON.parse(docker("container", "inspect", id))[0];
+    function writerObservation(...args) {
+      const result = run("docker", ["--host", "unix:///var/run/docker.sock", ...args], 750);
+      assert.equal(result.status, 0, "bounded Docker writer observation failed");
+      return result.stdout.trim();
+    }
     const withBudgetPeers = work => withRankThroughHostedCaddy({ docker, image, volume, nonce, scratch,
       cycle: SEASONAL_TEST_CYCLE, cliEnv: env, envelope: true }, work);
     const round = (name, role, walName) => withBudgetPeers(async ({
@@ -399,10 +403,11 @@ try {
         },
         captureSteady,
         captureWriter: () => {
-          const id = nativeContainers();
+          const id = writerObservation("container", "ls", "--all", "--filter",
+            "label=org.tarkovstats.native-job-owner", "--format", "{{.ID}}");
           if (!id) return null;
           assert.match(id, /^[0-9a-f]{12,64}$/);
-          const spec = getContainer(id);
+          const spec = JSON.parse(writerObservation("container", "inspect", id))[0];
           if (!spec.State.Running) return null;
           assert.equal(spec.Name, "/tarkovstats-native-" + role + "-job");
           assert.match(spec.Config.Labels["org.tarkovstats.native-job-owner"], /^[a-zA-Z0-9.-]+$/);
