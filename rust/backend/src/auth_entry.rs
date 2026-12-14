@@ -109,6 +109,33 @@ fn secure_state() -> Option<String> {
     }
     Some(out)
 }
+fn public_site_host(authority: &str) -> Option<&'static str> {
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    [
+        "tarkovstats.online",
+        "tarkovstats.ru",
+        "www.tarkovstats.online",
+        "www.tarkovstats.ru",
+    ]
+    .into_iter()
+    .find(|name| host.eq_ignore_ascii_case(name))
+}
+
+fn canonical_login_start(base: &str, headers: &HeaderMap) -> Option<Url> {
+    let mut hosts = headers.get_all("host").iter();
+    let request_host = public_site_host(hosts.next()?.to_str().ok()?)?;
+    let configured = Url::parse(base).ok()?;
+    let canonical_host = public_site_host(configured.host_str()?)?;
+    if hosts.next().is_some()
+        || request_host == canonical_host
+        || configured.scheme() != "https"
+        || configured.port_or_known_default() != Some(443)
+    {
+        return None;
+    }
+    Url::parse(&format!("{base}/api/auth/google")).ok()
+}
+
 async fn google(State(config): State<EntryAuth>, headers: HeaderMap) -> Response {
     let Some(base) = config.base(&headers) else {
         return unavailable();
@@ -120,6 +147,15 @@ async fn google(State(config): State<EntryAuth>, headers: HeaderMap) -> Response
             .and_then(make_redirect)
             .unwrap_or_else(unavailable);
     };
+    // A cookie minted on one public alias cannot accompany a callback on
+    // the configured canonical host. Move just the entry request first, so
+    // the existing host-only state cookie is minted by the callback's host.
+    // Forwarded host headers never decide where OAuth starts or returns.
+    if config.production
+        && let Some(location) = canonical_login_start(&base, &headers)
+    {
+        return make_redirect(location).unwrap_or_else(unavailable);
+    }
     let Some(state) = secure_state() else {
         return unavailable();
     };
@@ -193,4 +229,54 @@ pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
         .with_state(config.clone())
         .merge(crate::auth_callback::router(config)?)
         .merge(crate::favorites::router()))
+}
+
+#[cfg(test)]
+mod oauth_alias {
+    use super::*;
+
+    #[test]
+    fn only_a_known_noncanonical_site_host_redirects_to_the_pinned_https_entry() {
+        let canonical = "https://tarkovstats.online";
+        let mut headers = HeaderMap::new();
+        for alias in [
+            "tarkovstats.ru",
+            "www.tarkovstats.ru",
+            "www.tarkovstats.online",
+            "www.tarkovstats.online:443",
+        ] {
+            headers.insert("host", alias.parse().unwrap());
+            headers.insert(
+                "x-forwarded-host",
+                HeaderValue::from_static("external.invalid"),
+            );
+            assert_eq!(
+                canonical_login_start(canonical, &headers).unwrap().as_str(),
+                "https://tarkovstats.online/api/auth/google"
+            );
+        }
+        for other in [
+            "tarkovstats.online",
+            "localhost",
+            "www.tarkovstats.online:444",
+            "external.invalid",
+        ] {
+            headers.insert("host", other.parse().unwrap());
+            headers.insert(
+                "x-forwarded-host",
+                HeaderValue::from_static("www.tarkovstats.ru"),
+            );
+            assert!(canonical_login_start(canonical, &headers).is_none());
+        }
+        headers.insert("host", HeaderValue::from_static("www.tarkovstats.ru"));
+        for base in [
+            "http://tarkovstats.online",
+            "https://tarkovstats.online:8443",
+            "https://external.invalid",
+        ] {
+            assert!(canonical_login_start(base, &headers).is_none());
+        }
+        headers.append("host", HeaderValue::from_static("www.tarkovstats.ru"));
+        assert!(canonical_login_start(canonical, &headers).is_none());
+    }
 }
