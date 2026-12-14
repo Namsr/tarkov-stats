@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { countBracketedReads, quota, sampleEnvelopeAncestors, sampleEnvelopeRole, verifyEnvelopeDelta } from "./native-host-envelope-evidence.mjs";
+
+const MiB = 1024 * 1024;
+const prefix = "/sys/fs/cgroup";
+const parent = "/tarkovstats.slice";
+const http = parent + "/tarkovstats-http.slice";
+const bg = parent + "/tarkovstats-background.slice";
+const id = "a".repeat(64);
+const image = "sha256:" + "b".repeat(64);
+const site = http + "/docker-" + id + ".scope";
+const writer = bg + "/docker-" + id + ".scope";
+const pid = "/proc/567";
+const inode = () => [11, 22];
+
+function group(cpu, ram, swap, extra = {}) {
+  return {
+    "cpu.max": cpu, "cpu.stat": "usage_usec 1234\nnr_throttled 2\nthrottled_usec 8",
+    "cpu.weight": "100", "cpuset.cpus.effective": "0-3",
+    "memory.max": ram === null ? "max" : String(ram * MiB),
+    "memory.swap.max": swap === null ? "max" : String(swap * MiB),
+    "memory.current": "1234", "memory.peak": "4321", "memory.swap.current": "0",
+    "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0",
+    "memory.events.local": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0",
+    ...extra,
+  };
+}
+
+function fixture() {
+  const values = new Map([
+    [pid + "/cgroup", "0::" + site], [pid + "/oom_score_adj", "-500"],
+  ]);
+  const input = {
+    [parent]: group("100000 100000", null, null),
+    [http]: group("max 100000", 896, 256),
+    [bg]: group("max 100000", 512, 256, { "io.weight": "default 10" }),
+    [site]: group("max 100000", 768, 256),
+    [writer]: group("50000 100000", 512, 256),
+  };
+  for (const [dir, data] of Object.entries(input)) {
+    for (const [key, value] of Object.entries(data)) values.set(prefix + dir + "/" + key, value);
+  }
+  return {
+    values,
+    read(path) { assert.ok(values.has(path), "fixture lacks " + path); return values.get(path); },
+    container: {
+      Id: id, Image: image, RestartCount: 0, State: { Running: true, Pid: 567 },
+      HostConfig: { OomScoreAdj: -500, Privileged: false, ReadonlyRootfs: true, PortBindings: {},
+        CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges:true"] },
+      Config: { User: "1001:1001" },
+    },
+  };
+}
+
+test("actual cpu.max needs a quota; multiple allowed CPUs are not evidence of a shared one-CPU limit", () => {
+  assert.deepEqual(quota("100000 100000", 1), { budget: 100000, period: 100000 });
+  assert.throws(() => quota("max 100000", 1), /unexpected cgroup CPU quota/);
+  assert.throws(() => quota("0 100000", 1), /format/);
+  assert.throws(() => quota("9999999999999999999999 100000", 1), /unrepresentable/);
+  const proof = fixture();
+  assert.equal(sampleEnvelopeAncestors(proof.read, inode).writer.weight, "default 10");
+  proof.values.set(prefix + bg + "/io.weight", "default 100");
+  assert.throws(() => sampleEnvelopeAncestors(proof.read, inode), /weight not applied/);
+});
+
+test("site PID, image, ports, budget and permissions must match observed kernel and Docker state", () => {
+  const { values, read, container } = fixture();
+  const verified = sampleEnvelopeRole("site", container, image, read, inode);
+  assert.equal(verified.path, site);
+  assert.equal(verified.peak, 4321);
+  assert.throws(() => sampleEnvelopeRole("site", { ...container, RestartCount: 1 }, image, read, inode));
+  assert.throws(() => sampleEnvelopeRole("site", { ...container, Image: "sha256:" + "f".repeat(64) }, image, read, inode),
+    /reviewed image/);
+  assert.throws(() => sampleEnvelopeRole("site", { ...container,
+    HostConfig: { ...container.HostConfig, PortBindings: { "3001/tcp": [{}] } } }, image, read, inode));
+  values.set(pid + "/cgroup", "0::/" + id);
+  assert.throws(() => sampleEnvelopeRole("site", container, image, read, inode), /not in the reviewed cgroup/);
+});
+
+test("writer must be network-none and observed at one half CPU", () => {
+  const { values, read, container } = fixture();
+  values.set(pid + "/cgroup", "0::" + writer);
+  values.set(pid + "/oom_score_adj", "0");
+  container.HostConfig.OomScoreAdj = 0;
+  container.HostConfig.NetworkMode = "none";
+  assert.equal(sampleEnvelopeRole("writer", container, image, read, inode).cpuQuota.budget, 50000);
+  container.HostConfig.NetworkMode = "bridge";
+  assert.throws(() => sampleEnvelopeRole("writer", container, image, read, inode));
+});
+
+test("pressure is diagnostic; changed ownership, restarted process and new OOM fail", () => {
+  const { values, read } = fixture();
+  const before = sampleEnvelopeAncestors(read, inode).main;
+  values.set(prefix + parent + "/cpu.stat", "usage_usec 1500\nnr_throttled 5\nthrottled_usec 50");
+  values.set(prefix + parent + "/memory.events", "high 1\nmax 0\noom 0\noom_kill 0");
+  const after = sampleEnvelopeAncestors(read, inode).main;
+  const delta = verifyEnvelopeDelta(before, after);
+  assert.equal(delta.cpuUsec, 266);
+  assert.equal(delta.throttledUsec, 42);
+  assert.equal(delta.high, 1);
+  assert.throws(() => verifyEnvelopeDelta(before, { ...after, id: [4, 5] }), /changed cgroup identity/);
+  assert.throws(() => verifyEnvelopeDelta(before, { ...after, events: { ...after.events, oom_kill: 1 } }), /OOM observed/);
+  assert.throws(() => verifyEnvelopeDelta(before, { ...after, usage: { ...after.usage, throttled_usec: 2 } }), /counter reset/);
+});
+
+test("overlap requires actual growth inside both a successful read bracket and the live writer", () => {
+  const reads = [{ start: 5, end: 9, status: 200 }, { start: 8, end: 12, status: 200 }];
+  const witness = { before: 6, after: 8, bytesBefore: 0, bytesAfter: 8192 };
+  assert.equal(countBracketedReads(reads, [witness, witness], { start: 4, end: 20 }), 1);
+  assert.throws(() => countBracketedReads(reads, [witness], { start: 7, end: 20 }), /UNPROVEN/);
+  assert.throws(() => countBracketedReads(reads, [{ ...witness, after: 10 }], { start: 4, end: 20 }), /UNPROVEN/);
+  assert.throws(() => countBracketedReads(reads, [{ ...witness, bytesAfter: 0 }], { start: 4, end: 20 }), /positive WAL/);
+  assert.throws(() => countBracketedReads([{ ...reads[0], status: 503 }], [witness], { start: 4, end: 20 }), /unexpected response/);
+});
