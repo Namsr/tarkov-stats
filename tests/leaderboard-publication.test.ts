@@ -362,6 +362,70 @@ test("rank swaps, ties, insertions and removals preserve other generations, scop
   assertOrdinalIndexEnforces();
 });
 
+test("PvP ordinal intervals match full ordering, with a fallback for wide shifts", () => {
+  const local = new DatabaseSync(":memory:");
+  publication.initializeLeaderboardSchema(local);
+  const initial = generation(Array.from({ length: 400 }, (_, i) => source(i + 1, (i + 1) * 10)));
+  const metadata = { formulaVersion: 2, params: { ...config, formula }, meta: {} };
+  publication.publishLeaderboardScope(local, "regular", metadata, initial.members, initial.orders, 90, 100);
+  let fullPasses = 0;
+  let intervals = 0;
+  const wrapped = new Proxy(local, {
+    get(target, property) {
+      if (property === "prepare") return (sql: string) => {
+        if (sql.includes("SELECT rowid,ROW_NUMBER()")) fullPasses++;
+        if (sql.includes("SELECT rowid,ordinal+?")) intervals++;
+        return target.prepare(sql);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const candidate = (aid: number, kills: number) => ({
+    aid, ...materializeCandidate({ ...source(aid, kills), sourceUpdatedAt: 2 }, { config, formula }),
+  });
+  const remove = (aid: number) => ({ aid, member: null, orders: [] });
+  const assertFullParity = () => {
+    const difference = local.prepare(`SELECT 1 FROM (
+      SELECT ordinal,ROW_NUMBER() OVER (PARTITION BY sort ORDER BY k1 DESC,k2 DESC,k3 DESC,k4 DESC,k5 DESC,stable_key DESC) expected
+      FROM leaderboard_order WHERE scope='regular' AND generation=100
+    ) WHERE ordinal IS NOT expected LIMIT 1`).get();
+    assert.equal(difference, undefined);
+  };
+  try {
+    // Removed originals create gaps; two new keys land at the same predecessor,
+    // with an exact metric tie, while a different key crosses both removals.
+    publication.updateLeaderboardScope(wrapped, "regular", 100, metadata, [
+      // Reusing the removed ids for replacements keeps the independent hours rank stable.
+      candidate(99, 996), candidate(101, 996), candidate(102, 994),
+    ]);
+    assertFullParity();
+    assert.ok(intervals > 0);
+    assert.equal(fullPasses, 0);
+
+    // Remove the previous tail and add two players at the very low end.
+    publication.updateLeaderboardScope(wrapped, "regular", 100, metadata, [
+      remove(1), candidate(401, 1), candidate(402, 1),
+    ]);
+    assertFullParity();
+
+    // A wide shift (tail to head) should not use the bounded interval pass.
+    fullPasses = 0;
+    publication.updateLeaderboardScope(wrapped, "regular", 100, metadata, [candidate(402, 100_000)]);
+    assertFullParity();
+    assert.ok(fullPasses > 0);
+
+    // A key written twice in a transaction has no saved ordinal on the second
+    // write. Exercise fallback plus normal incremental processing semantics.
+    fullPasses = 0;
+    publication.updateLeaderboardScope(wrapped, "regular", 100, metadata, [
+      candidate(150, 1510), candidate(150, 1501),
+    ]);
+    assertFullParity();
+    assert.ok(fullPasses > 0);
+  } finally { local.close(); }
+});
+
 test("concurrent readers never observe intermediate NULL ranks", () => {
   const directory = mkdtempSync(join(tmpdir(), "leaderboard-rank-reader-"));
   const path = join(directory, "publication.db");
