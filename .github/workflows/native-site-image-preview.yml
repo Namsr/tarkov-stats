@@ -106,6 +106,17 @@ jobs:
             GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
             GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
             "$(command -v node)" --experimental-strip-types --experimental-sqlite tests/fixtures/native-rank-launcher-oci.mjs
+      - name: Rehearse native rank and publication in an isolated one-CPU cgroup
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --experimental-sqlite --test tests/native-host-envelope-evidence.test.mjs
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR="$RUNNER_TEMP" \
+            RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
+            "$(command -v node)" --experimental-strip-types --experimental-sqlite tests/fixtures/native-rank-launcher-oci.mjs --host-envelope
       - name: Record the exact tested OCI archive on this runner only
         run: |
           set -euo pipefail
