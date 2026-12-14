@@ -53,22 +53,28 @@ mod http;
 mod language;
 mod leaderboard;
 mod mastery_reference;
+mod nonregular_risk;
 mod operator_profile_sync;
 mod persistent;
+mod persistent_profile_view;
 mod player_risk;
+mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
 mod progression_timeline;
 mod pve_collector;
 mod pve_feed;
 mod pve_queue;
+mod pve_risk_sql;
 mod pve_seed;
 pub mod reference;
+mod regular_profile_http;
+mod regular_risk;
+mod regular_risk_sql;
 mod search;
 mod seasonal_ban;
 mod seasonal_capture;
 mod seasonal_collector;
-mod seasonal_enrichment;
 mod seasonal_feed;
 mod seasonal_helper;
 mod seasonal_lifecycle;
@@ -128,6 +134,21 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-pve-risk")) {
+        std::process::exit(pve_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-nonregular-risk")) {
+        std::process::exit(nonregular_risk::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-regular-risk")) {
+        std::process::exit(regular_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-regular-risk")) {
+        std::process::exit(regular_risk::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-persistent-profile")) {
+        std::process::exit(persistent_profile_view::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
     {
         std::process::exit(caddy_topology::run());
@@ -319,7 +340,7 @@ fn main() {
         std::process::exit(mastery_reference::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
-        std::process::exit(seasonal_enrichment::run());
+        std::process::exit(profile_enrichment::run_seasonal());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-profile")) {
         std::process::exit(seasonal_portrait::run());
@@ -509,7 +530,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let cache = cache::Cache::new(storage.clone(), worker.clone());
     let reference = reference::Reference::new(storage.clone()).map_err(std::io::Error::other)?;
     let achievements =
-        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference);
+        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference.clone());
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
@@ -659,8 +680,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true") {
-        app.merge(arena_profile_http::router(state.clone()))
+    let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile || pve_profile {
+        let regular = (regular_profile || pve_profile)
+            .then(|| regular_profile_http::Service::new(state.clone(), worker.clone(), reference));
+        app.merge(arena_profile_http::router(
+            state.clone(),
+            arena_profile,
+            regular_profile,
+            pve_profile,
+            regular,
+        ))
     } else {
         app
     };

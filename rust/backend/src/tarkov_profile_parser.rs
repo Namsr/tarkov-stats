@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Read;
 
-const PARSER: u8 = 2;
+pub(crate) const PARSER: u8 = 2;
 const PVE_SKILL_CUTOFF: f64 = 1_763_154_000.0;
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;

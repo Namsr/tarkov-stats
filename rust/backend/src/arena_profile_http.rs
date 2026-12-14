@@ -35,6 +35,10 @@ type Flights = HashMap<(i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
 type RiskFlights = HashMap<(i64, i64), watch::Receiver<Option<Arc<Value>>>>;
 struct Service {
     app: Arc<App>,
+    arena_enabled: bool,
+    regular_enabled: bool,
+    pve_enabled: bool,
+    regular: Option<Arc<crate::regular_profile_http::Service>>,
     db: PathBuf,
     source: Option<Source>,
     trusted: String,
@@ -62,11 +66,11 @@ enum Upstream {
     Loaded { raw: Value, saved: Stored },
     Unavailable,
 }
-struct Reply {
-    status: StatusCode,
-    data: Value,
-    public: bool,
-    source: &'static str,
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) data: Value,
+    pub(crate) public: bool,
+    pub(crate) source: &'static str,
 }
 impl Reply {
     fn error(status: StatusCode, message: &str) -> Self {
@@ -77,7 +81,7 @@ impl Reply {
             source: "",
         }
     }
-    fn success(data: Value, public: bool, source: &'static str) -> Self {
+    pub(crate) fn success(data: Value, public: bool, source: &'static str) -> Self {
         Self {
             status: StatusCode::OK,
             data,
@@ -86,7 +90,13 @@ impl Reply {
         }
     }
 }
-pub(crate) fn router(app: Arc<App>) -> Router {
+pub(crate) fn router(
+    app: Arc<App>,
+    arena_enabled: bool,
+    regular_enabled: bool,
+    pve_enabled: bool,
+    regular: Option<Arc<crate::regular_profile_http::Service>>,
+) -> Router {
     Router::new()
         .route(
             PATH,
@@ -97,6 +107,10 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/api/player/profile/", any(http::trailing))
         .with_state(Arc::new(Service {
             app,
+            arena_enabled,
+            regular_enabled,
+            pve_enabled,
+            regular,
             db: configured_path(&["SQLITE_PATH"], "/data/players.db"),
             source: Source::connect(),
             trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
@@ -393,9 +407,9 @@ fn unavailable(aid: i64) -> Reply {
     }
 }
 #[derive(Default)]
-struct Phases {
-    store: Option<u64>,
-    profile: Option<u64>,
+pub(crate) struct Phases {
+    pub(crate) store: Option<u64>,
+    pub(crate) profile: Option<u64>,
     risk: Option<u64>,
 }
 fn elapsed(started: Instant) -> u64 {
@@ -507,16 +521,45 @@ async fn respond(
         )
     } else if !matches!(mode, "regular" | "pve" | "arena" | "seasonal") {
         Reply::error(StatusCode::BAD_REQUEST, "Invalid game mode")
-    } else if mode != "arena" {
-        Reply::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Native profile mode unavailable",
-        )
     } else if let Some(aid) = aid.filter(|_| {
         matches!(get("cycle"), None | Some(""))
             || get("cycle").map(config::trim) == Some("persistent")
     }) {
-        profile(&state, aid, force, get("wait") == Some("1"), &mut phases).await
+        let wait = get("wait") == Some("1");
+        match mode {
+            "arena" if state.arena_enabled => profile(&state, aid, force, wait, &mut phases).await,
+            "regular" if state.regular_enabled && state.regular.is_some() => {
+                state
+                    .regular
+                    .as_ref()
+                    .unwrap()
+                    .profile(aid, force, wait, &mut phases)
+                    .await
+            }
+            "pve" if state.pve_enabled && state.regular.is_some() => {
+                state
+                    .regular
+                    .as_ref()
+                    .unwrap()
+                    .pve_profile(
+                        aid,
+                        force,
+                        wait,
+                        get("allowStaleRisk") == Some("1"),
+                        &mut phases,
+                    )
+                    .await
+            }
+            _ => Reply::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Native profile mode unavailable",
+            ),
+        }
+    } else if mode == "seasonal" {
+        Reply::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Native profile mode unavailable",
+        )
     } else {
         Reply::error(StatusCode::BAD_REQUEST, "Invalid or missing cycle")
     };

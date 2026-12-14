@@ -115,8 +115,45 @@ fn check_snapshot(aid: i64, updated: i64, parser: i64) -> rusqlite::Result<Optio
 }
 
 pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict {
+    read_with_fence(aid, mode, cycle, profile_ms, None, None).map(|result| result.0)
+}
+pub(crate) fn read_regular_profile(aid: i64, updated: i64, parser: i64) -> Verdict {
+    read_with_fence(
+        aid,
+        "regular",
+        "persistent",
+        &mut 0,
+        Some((updated, parser)),
+        None,
+    )
+    .map(|result| result.0)
+}
+pub(crate) fn read_pve_profile(
+    aid: i64,
+    updated: i64,
+    allow_stale: bool,
+) -> Result<(Value, bool), &'static str> {
+    read_with_fence(
+        aid,
+        "pve",
+        "persistent",
+        &mut 0,
+        None,
+        Some((updated, allow_stale)),
+    )
+}
+fn read_with_fence(
+    aid: i64,
+    mode: &str,
+    cycle: &str,
+    profile_ms: &mut u64,
+    regular_fence: Option<(i64, i64)>,
+    pve: Option<(i64, bool)>,
+) -> Result<(Value, bool), &'static str> {
     if mode == "arena" {
-        return arena_risk(aid).ok_or("missing");
+        return arena_risk(aid)
+            .map(|result| (result, true))
+            .ok_or("missing");
     }
     let path = path("ADMIN_ANALYTICS_SQLITE_PATH", "/data/admin-analytics.db");
     if Path::new(&path)
@@ -151,7 +188,8 @@ pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict 
     let integer = |name: &str| row.get::<_, i64>(name).map_err(|_| "read_error");
     let optional = |name: &str| row.get::<_, Option<i64>>(name).ok().flatten();
     let version = if mode == "regular" { 4 } else { 2 };
-    if integer("score_version")? != version {
+    let current_version = integer("score_version")? == version;
+    if !current_version && !pve.is_some_and(|(_, allow)| allow) {
         return Err("version_stale");
     }
     let evaluated = integer("evaluated_at")?;
@@ -175,6 +213,14 @@ pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict 
             return Err("expired");
         }
         let parser = optional("profile_parser_version").unwrap_or_default();
+        if let Some((updated_at, parser_version)) = regular_fence {
+            if updated < updated_at {
+                return Err("profile_stale");
+            }
+            if parser < parser_version {
+                return Err("parser_stale");
+            }
+        }
         drop(rows);
         drop(statement);
         drop(db);
@@ -185,7 +231,10 @@ pub fn read(aid: i64, mode: &str, cycle: &str, profile_ms: &mut u64) -> Verdict 
             return Err(status);
         }
     }
-    Ok(risk)
+    let fresh = pve.is_none_or(|(profile, _)| {
+        current_version && updated >= profile && crate::now_ms().saturating_sub(evaluated) < TTL
+    });
+    Ok((risk, fresh))
 }
 
 fn arena_risk(aid: i64) -> Option<Value> {

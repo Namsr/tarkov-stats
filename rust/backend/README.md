@@ -563,3 +563,67 @@ admin and ban databases must use durable rollback journals. Their authority
 and audit commit first; the players/progression WAL mirrors are repaired
 separately after the write and on backend startup. No journal mode is changed
 and no profile history is deleted. This opt-in does not switch site routing.
+
+### Persistent player profile projection
+
+`tarkov-backend render-persistent-profile` reads a bounded JSON object on stdin
+and emits the shared, public PvP/PvE `comparisonStats` and `viewModel` DTOs.
+The input carries `aid`, `mode`, `cycleId`, normalized `stats`, and optionally
+an upstream `profile`, ordered `achievementIds` for stats-only saved rows,
+`capturedAt`, and a previously sanitized public `risk` projection. It performs
+no fetches or writes. It preserves unknown vs. zero counters, the existing
+Regular/PvE survival visibility differences and achievement/skill order.
+Publication enrichment and routing remain separate; this does not enable PvP
+or PvE on the optional native player-profile endpoint.
+
+Pass `--enrich-local` to join the existing mode-specific SQLite achievement
+publication and the shared regular reference files. The command keeps owner
+counts separate by mode, omits sample percentages below 30 eligible players,
+uses the regular-language metadata and never downloads reference files. It
+keeps the existing Seasonal projection/enrichment CLI behavior.
+
+### Regular PvP statistical risk
+
+The offline `tarkov-backend score-regular-risk` command reads bounded JSON
+`{ stats, baseline?, achievements?, peers?, center?, excludeAid? }` from stdin
+and emits the exact Regular model's baseline and score. Provided peers are
+capped at 2,000; a matched baseline can also be supplied. The model preserves
+invalid/unknown evidence, independent cohort windows, the Kappa family, and
+existing statistical weights. It has no production routing, moderation
+write, ban action, or database dependency.
+
+Use `tarkov-backend refresh-regular-risk AID [EVALUATED_AT]` for a dry run from
+an already captured Regular profile, bounded matched neighbors, and indexed
+achievement owners. Add `--publish` to update only the existing Regular risk
+evaluation when no newer profile or evaluation has won. The command never
+creates the database, initializes schemas, changes reviews/bans, or enables
+automatic refreshes. Missing schemas and invalid snapshots fail explicitly.
+
+Set `RUST_REGULAR_PROFILE_API_ENABLED=true` to opt into the complete Regular
+branch of `GET /api/player/profile`. It serves stored history or the canonical
+public source, persists new captures after the response, and refreshes the
+same Regular statistical risk from native code. Force without `wait=1`
+returns the retained snapshot; explicit waiting can use it when the source
+fails. It shares the profile ingress with the separate Arena flag; disabled
+modes are not executed or delegated to Node. No default proxy or deployment
+settings are changed.
+
+`tarkov-backend score-nonregular-risk` compares the PvE and Seasonal scoring
+paths offline with input `{ mode, stats, baseline?, achievements? }`.
+It preserves the PvE usable-cohort gate, Seasonal validity and its separate
+achievement clock, event exclusions and factor ordering. This command neither
+reads/writes databases nor enables any new scoring or route in a deployment.
+
+`tarkov-backend refresh-pve-risk AID [EVALUATED_AT] [--publish]` computes
+the PvE estimate from the last trusted `mode_players` snapshot, its own
+PvE cohort, and the published PvE achievement sample. Dry-run is default;
+`--publish` updates only the version-fenced PvE risk row. Nothing is made
+public, scheduled, or migrated by this command.
+
+Set `RUST_PVE_PROFILE_API_ENABLED=true` to opt into the PvE branch of the
+same endpoint, independently of Arena and Regular. It uses the PvE-only
+snapshot/risk and preserves the cold profile's skill cutoff and mode not found
+summary. Stale results never invoke Next. Supported newly captured snapshots
+refresh risk in Rust; profiles that do not meet the capture contract are
+shown from the public upstream without publishing a new evaluation. Proxy,
+default flags and production are unchanged.
