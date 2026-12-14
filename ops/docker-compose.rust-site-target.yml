@@ -1,0 +1,123 @@
+# Proposed native serving roles for review. Does not launch Caddy or any scheduled
+# writer, build/pull an image, or publish a port. Use a disposable network/volume
+# in rehearsal. Production cutover needs a separately reviewed explicit promotion.
+x-image: &native-image
+  image: "${TARKOVSTATS_NATIVE_IMAGE:?choose a verified local digest-bound image tag}"
+  pull_policy: never
+  user: "1001:1001"
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  read_only: true
+  restart: unless-stopped
+
+services:
+  site-native:
+    <<: *native-image
+    env_file: ["${TARKOVSTATS_NATIVE_SITE_ENV:?review a private site env file}"]
+    environment:
+      NODE_ENV: production
+      RUST_API_BIND: "0.0.0.0:3001"
+      RUST_COHORT_BIN: /app/tarkov-cohort-worker
+      RUST_REQUIRE_COHORT_CONTRACT: "true"
+      RUST_SITE_ENTRY_ENABLED: "true"
+      RUST_ABOUT_SSR_ENABLED: "true"
+      RUST_COMMUNITY_SSR_ENABLED: "true"
+      RUST_LEADERBOARD_SSR_ENABLED: "true"
+      RUST_COMPARE_SSR_ENABLED: "true"
+      RUST_HOME_SSR_ENABLED: "true"
+      RUST_PLAYER_SSR_ENABLED: "true"
+      RUST_POPULATION_SSR_ENABLED: "true"
+      RUST_ACCOUNT_SSR_ENABLED: "true"
+      RUST_SUPPORT_SSR_ENABLED: "true"
+      RUST_ADMIN_SSR_ENABLED: "true"
+      RUST_ADMIN_BANS_API_ENABLED: "true"
+      RUST_FAVORITE_STATS_API_ENABLED: "true"
+      RUST_AXIS_MATCH_STATS_API_ENABLED: "true"
+      RUST_AXIS_SUBMISSION_API_ENABLED: "true"
+      RUST_ARENA_PROFILE_API_ENABLED: "true"
+      RUST_REGULAR_PROFILE_API_ENABLED: "true"
+      RUST_PVE_PROFILE_API_ENABLED: "true"
+      RUST_SEASONAL_PROFILE_API_ENABLED: "true"
+      RUST_PERSISTENT_COHORT_API_ENABLED: "true"
+      RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED: "true"
+      RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED: "true"
+      RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED: "true"
+      RUST_PROGRESSION_TIMELINE_ENABLED: "true"
+      # Legacy names/values below are booleans in main.rs, *not* addresses used
+      # by Caddy or by this Rust server to contact another runtime.
+      ARENA_UI_UPSTREAM: "web:3001"
+      ARENA_COHORT_API_UPSTREAM: "web:3001"
+      ARENA_BATCH_API_UPSTREAM: "web:3001"
+      BASELINE_API_UPSTREAM: "web:3001"
+      PLAYER_RISK_API_UPSTREAM: "web:3001"
+      HOME_COVERAGE_API_UPSTREAM: "web:3001"
+      # This target includes the browser moderation handlers required by Admin
+      # SSR. It must not be routed against unverified data. Discord submission
+      # is still an explicit under-test setting in the site role env.
+      SQLITE_PATH: /data/players.db
+      PROGRESSION_SQLITE_PATH: /data/progression.db
+      BANS_SQLITE_PATH: /data/bans.db
+      ADMIN_ANALYTICS_SQLITE_PATH: /data/admin-analytics.db
+      REPORTS_SQLITE_PATH: /data/community-reports.db
+      AVERAGE_PUBLICATION_SQLITE_PATH: /data/average-publications.db
+      LEADERBOARD_SQLITE_PATH: /data/leaderboards.db
+      ACHIEVEMENT_TEMPO_SQLITE_PATH: /data/achievement-tempo.db
+      SYSTEM_METRICS_SQLITE_PATH: /data/system-metrics.db
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/3001
+          printf 'GET /healthz HTTP/1.1\r\nHost: tarkovstats.online\r\nConnection: close\r\n\r\n' >&3
+          head -n 1 <&3 | grep -q "^HTTP/1.1 200 "
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec"]
+    mem_limit: 768m
+    mem_reservation: 384m
+    cpus: 1
+    pids_limit: 192
+    volumes:
+      - type: volume
+        source: site-data
+        target: /data
+    networks: [site-proxy]
+
+  profile-admission-native:
+    <<: *native-image
+    command: [serve-profile-admission]
+    env_file: ["${TARKOVSTATS_NATIVE_ADMISSION_ENV:?review a private admission env file}"]
+    environment:
+      PROFILE_ADMISSION_BIND: "0.0.0.0:3119"
+      PROFILE_CHALLENGE_HOSTS: "tarkovstats.online,tarkovstats.ru,www.tarkovstats.online,www.tarkovstats.ru"
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/3119
+          printf 'GET /__health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          head -n 1 <&3 | grep -q "^HTTP/1.1 200 "
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    tmpfs: ["/tmp:size=8m,mode=1777,noexec"]
+    mem_limit: 96m
+    pids_limit: 64
+    networks: [site-proxy]
+
+networks:
+  site-proxy:
+    external: true
+    name: "${TARKOVSTATS_NATIVE_NETWORK:?choose the existing proxy network or isolated fixture}"
+
+volumes:
+  site-data:
+    external: true
+    name: "${TARKOVSTATS_NATIVE_VOLUME:?choose a verified restored fixture or explicitly approved site volume}"

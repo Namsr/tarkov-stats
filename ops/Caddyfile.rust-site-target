@@ -1,0 +1,264 @@
+# Proposed native-only origin for review. Not a deployment script.
+# Derive production settings from the checked live Caddy rather than installing this blindly.
+{
+	servers {
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		trusted_proxies_strict
+		client_ip_headers CF-Connecting-IP
+		timeouts {
+			read_body 10s
+			read_header 5s
+			write 30s
+			idle 120s
+		}
+		max_header_size 16kb
+	}
+}
+
+(native_upstream) {
+	# Shared across both sites because they use the same upstream address.
+	# Reject excess requests with 503 instead of retaining an unbounded queue.
+	unhealthy_request_count {args[0]}
+	# One upstream: do not quarantine both sites after one failed request.
+	fail_duration 0
+	transport http {
+		# Keep the known bounded upstream pooling policy.
+		keepalive 4s
+		response_header_timeout 20s
+		read_timeout 25s
+	}
+	# Only trusted proxies may supply the original client address.
+	header_up X-Real-IP {client_ip}
+	header_up X-Request-ID {http.request.uuid}
+}
+
+(profile_challenge) {
+	# Adaptive admission for profile reads. A per-client token bucket answers
+	# 429 before the native app, and a Turnstile challenge replaces the old blanket 503
+	# once the global page rate crosses its limit.
+	@profileCheckEndpoint path /__profile-check
+	@profileAdmission {
+		method GET HEAD
+		path /player /player/* /api/player/profile
+		not {
+			expression {profile_fetch_state} == "missing"
+		}
+	}
+	request_body @profileCheckEndpoint {
+		max_size 8KB
+	}
+	reverse_proxy @profileCheckEndpoint profile-admission-native:3119 {
+		header_up X-Profile-Client-IP {client_ip}
+		header_up X-Profile-Proxy-Auth {env.PROFILE_ADMISSION_PROXY_TAG}
+		transport http {
+			dial_timeout 500ms
+			response_header_timeout 5s
+		}
+	}
+	forward_auth @profileAdmission profile-admission-native:3119 {
+		uri /internal/profile-admission
+		header_up X-Profile-Client-IP {client_ip}
+		header_up X-Profile-Proxy-Auth {env.PROFILE_ADMISSION_PROXY_TAG}
+		transport http {
+			dial_timeout 250ms
+			response_header_timeout 750ms
+		}
+	}
+}
+
+(response_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+		-Via
+	}
+}
+
+(profile_logging) {
+	# Profile access logs include proxy failures and early rejections. Keep only
+	# allowlisted identity fields; never log cookies, arbitrary queries or URLs.
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>uri delete
+				resp_headers delete
+			}
+		}
+	}
+}
+
+(hardening) {
+	# Incident 2026-11-05/06: scraper ranges that ignore robots.txt and keep
+	# opening profiles from rotating addresses inside the same allocation.
+	@observedScrapers client_ip 57.141.20.0/24 43.172.194.0/24 43.172.195.0/24 43.172.196.0/24 43.172.197.0/24 43.172.198.0/24 43.173.173.0/24 43.173.174.0/24 43.173.175.0/24 43.173.176.0/24 43.173.177.0/24 43.173.178.0/24 43.173.179.0/24 43.173.180.0/24 43.173.181.0/24 43.173.182.0/24
+	# Desktop Chrome, Chromium, Edge, Opera and Firefox always send all three
+	# Fetch Metadata headers. A copy of their User-Agent without those headers
+	# is a scraper. Mobile WebViews stay exempt: older versions omit them.
+	map {header.User-Agent} {profile_client_family} {
+		~(?i)(bot|crawler|spider|slurp|facebookexternalhit) bot
+		~(?i)(headless|playwright|puppeteer|selenium) headless
+		~(?i)(android|iphone|ipad|mobile) mobile
+		~(?i)(edg(?:e|a|ios)?/|opr/|opera|chromium/|chrome/|firefox/) browser
+		default other
+	}
+	map "{profile_client_family}|{header.Sec-Fetch-Site}|{header.Sec-Fetch-Mode}|{header.Sec-Fetch-User}" {profile_fetch_state} {
+		~^(browser|headless)[|][|][|]$ missing
+		default present
+	}
+	# This route runs before proxying so denied requests never reach Rust.
+	route {
+		respond @observedScrapers 403
+		@profileScraper {
+			method GET HEAD
+			path /player /player/* /api/player/profile
+			expression {profile_fetch_state} == "missing"
+		}
+		respond @profileScraper 403
+	}
+	# Opt-in observation on .online only. Keep existing profile API logs on both sites.
+	@skipAccess `!path('/api/player/profile') && !('{$PROFILE_BOT_SHADOW:false}' == 'true' && host('tarkovstats.online', 'www.tarkovstats.online') && method('GET') && path('/player', '/player/*') && !header({'RSC':'1', 'Next-Router-Prefetch':'1'}))`
+	log_skip @skipAccess
+	@profileBotShadow `'{$PROFILE_BOT_SHADOW:false}' == 'true' && host('tarkovstats.online', 'www.tarkovstats.online') && method('GET') && path('/player', '/player/*', '/api/player/profile') && !header({'RSC':'1', 'Next-Router-Prefetch':'1'})`
+	map {header.User-Agent} {profile_shadow_agent} {
+		~(?i)(bot|crawler|spider|slurp|facebookexternalhit) other
+		~(?i)(headless|playwright|puppeteer|selenium) headless
+		~(?i)(android|iphone|ipad) other
+		~Chrome/(10[3-9]|1[12][0-9]|13[0-3])[.] sampled_chrome
+		default other
+	}
+	map "{profile_shadow_agent}|{header.Sec-Fetch-Site}|{header.Sec-Fetch-Mode}|{header.Sec-Fetch-User}" {profile_shadow_result} {
+		~^headless[|] headless
+		"sampled_chrome|||" missing_fetch_metadata
+		default no_match
+	}
+	map {path} {profile_shadow_route} {
+		~(?i)^/api/player/profile$ profile_api
+		default player_page
+	}
+	log_append @profileBotShadow profile_bot_shadow_v1 {profile_shadow_result}
+	log_append @profileBotShadow profile_bot_shadow_route {profile_shadow_route}
+	# Query placeholders JOIN repeated values. Capture the first raw value for
+	# rejection, so aid=123&aid= stays valid and aid=&aid=123 is rejected.
+	map {http.request.uri.query} {profile_first_aid} {
+		~(^|&)(a|%61)(i|%69)(d|%64)(=([^&]*))?(&|$) "${6}"
+		default ""
+	}
+	map {query.aid} {profile_aid} {profile_aid_state} {
+		"" none empty_or_missing
+		~^[[:space:]]*([0-9]{1,15})[[:space:]]*$ "${1}" numeric
+		~(?i)^[^,]*players/(regular|pve|arena|pvp-season)/([0-9]{1,15})([/?#][^,]*)?$ "${2}" profile_url
+		default none unparsed
+	}
+	# An unescaped numeric first value remains checkable even with duplicates.
+	map {profile_first_aid} {profile_logged_aid} {
+		~^([0-9]{1,15})$ "${1}"
+		"" none
+		default {profile_aid}
+	}
+	map {query.mode} {profile_mode} {
+		"" regular
+		regular regular
+		pve pve
+		arena arena
+		seasonal seasonal
+		default invalid
+	}
+	map {query.cycle} {profile_cycle} {
+		~^[a-zA-Z0-9-]{1,64}$ "${0}"
+		default none
+	}
+	@profile path /api/player/profile
+	log_append @profile event profile_access_v1
+	log_append @profile request_id {http.request.uuid}
+	log_append @profile aid {profile_logged_aid}
+	log_append @profile aid_state {profile_aid_state}
+	log_append @profile mode {profile_mode}
+	log_append @profile cycle {profile_cycle}
+	# Only obviously empty/absent input is rejected here; Rust retains complete
+	# account validation, including encoded values and supported profile URLs.
+	@emptyProfile {
+		method GET HEAD
+		path /api/player/profile
+		expression {profile_first_aid} == ""
+	}
+	header @emptyProfile {
+		Content-Type application/json
+		Cache-Control no-store
+	}
+	respond @emptyProfile `{"error":"Invalid account ID. Paste a numeric id or a tarkov.dev profile link."}` 400
+	import response_headers
+	# Photo JSON includes base64; all other mutations retain their small body cap.
+	@matchPhoto {
+		method POST
+		path /api/admin/axis-league/match-stats /api/axis-league/match-submission /api/integrations/discord/axis-submission
+	}
+	request_body @matchPhoto {
+		max_size 14MB
+	}
+	@smallBody {
+		not {
+			method POST
+			path /api/admin/axis-league/match-stats /api/axis-league/match-submission /api/integrations/discord/axis-submission
+		}
+	}
+	request_body @smallBody {
+		max_size 256KB
+	}
+	# These files are never public application routes. Reject scans before Rust.
+	# Match path segments, including decoded escapes, without blocking .well-known.
+	@privateFiles path_regexp privateFiles (?i)(^|/)(\.env([./_-]|$)|\.(git|svn|hg|aws|ssh|terraform)(/|$)|wp-config\.php($|[./])|terraform\.tfstate($|[./])|docker-compose[^/]*\.ya?ml$)
+	respond @privateFiles 404
+	# Only the profile challenge endpoint is public, never the upstream admin
+	# interface. Put this in front of the generic native proxy.
+	@privateAdmission path /internal/profile-admission /internal/profile-admission/* /__health /__health/*
+	respond @privateAdmission 404
+}
+
+(native_site) {
+	@playerPages {
+		method GET HEAD
+		path /player /player/*
+	}
+	reverse_proxy @playerPages site-native:3001 {
+		import native_upstream 16
+	}
+	reverse_proxy site-native:3001 {
+		import native_upstream 32
+	}
+}
+
+(native_errors) {
+	# Fail closed on unavailable native services; no other origin or replay.
+	handle_errors {
+		import response_headers
+		respond "" {err.status_code}
+	}
+}
+
+tarkovstats.ru, www.tarkovstats.ru {
+	import profile_logging
+	import native_errors
+	route {
+		encode gzip
+		import hardening
+		import profile_challenge
+		import native_site
+	}
+}
+
+tarkovstats.online, www.tarkovstats.online {
+	import profile_logging
+	import native_errors
+	route {
+		# This zone rejects direct origin access; use peer IP, not a header.
+		@directOnline not remote_ip 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		error @directOnline 403
+		encode gzip
+		import hardening
+		import profile_challenge
+		import native_site
+	}
+}
