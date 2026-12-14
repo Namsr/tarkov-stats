@@ -1,4 +1,4 @@
-import { BANK_CARD, CRYPTO_METHODS, DONATION_LINKS } from "./support.ts";
+import paymentDefaults from "../rust/shared/support-payment-defaults.json" with { type: "json" };
 
 export interface DonationService {
   id: number;
@@ -67,19 +67,4 @@ export const SUPPORT_QR_INPUT_TYPES = ["image/png", "image/jpeg", "image/webp"] 
  * seeds these rows, the database is the source of truth and deleting a default
  * payment method does not bring it back.
  */
-export const DEFAULT_SUPPORT_PAYMENT: SupportPaymentConfig = {
-  donations: DONATION_LINKS.map((item, index) => ({
-    id: index + 1,
-    name: item.name,
-    href: item.href,
-  })),
-  bank: { ...BANK_CARD },
-  crypto: CRYPTO_METHODS.map((item, index) => ({
-    id: index + 1,
-    asset: item.asset,
-    network: item.network,
-    address: item.address,
-    qrSrc: item.qrSrc,
-  })),
-  sections: { donations: true, bank: true, crypto: true },
-};
+export const DEFAULT_SUPPORT_PAYMENT: SupportPaymentConfig = paymentDefaults;

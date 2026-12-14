@@ -110,6 +110,25 @@ existing null fallbacks and 60-second public cache policy. Switching the selecto
 requires coordinated recreation of web and Caddy. Both the current and rollback
 images must support capability label `org.tarkovstats.rust-home-coverage=v1`.
 
+### Native homepage coverage sampler
+
+The native background process uses the same published metadata as the Axum
+homepage coverage route, and writes the existing `home_coverage_daily` and
+`home_coverage_counter_state` tables. It does not read player payloads, change
+the nickname indexes, or collect bans.
+
+- `tarkov-backend sample-home-coverage --once` samples once. It prints the
+  committed window or exits nonzero without replacing it.
+- `tarkov-backend sample-home-coverage` samples immediately and once per
+  minute; use a single scheduled instance. Failed samples leave the last
+  committed data in place and the next tick retries naturally.
+- The progression database must already exist. For parity tests on scratch
+  SQLite files, `--once --at-ms <millis>` supplies a deterministic timestamp.
+
+Paths remain `SQLITE_PATH` and `PROGRESSION_SQLITE_PATH` (with the existing
+`PROGRESSION_DB_PATH` fallback). This change does not switch the supervisor,
+Docker or production timer to the native command.
+
 ## Player progression timeline
 
 `PROGRESSION_TIMELINE_API_UPSTREAM=web:3001` selects the Rust reader for
