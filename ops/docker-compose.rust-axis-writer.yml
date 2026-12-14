@@ -1,0 +1,33 @@
+# Additive to docker-compose.rust-site-target.yml; never install by default.
+services:
+  axis-league-native:
+    profiles: [native-axis-write]
+    image: "${TARKOVSTATS_NATIVE_IMAGE:?choose the existing verified local native image}"
+    command: [run-axis-worker]
+    pull_policy: never
+    restart: "no"
+    user: "1001:1001"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    cgroup_parent: tarkovstats-background.slice
+    mem_limit: 512m
+    memswap_limit: 768m
+    cpus: 0.5
+    pids_limit: 128
+    stop_grace_period: 60s
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    environment:
+      ADMIN_ANALYTICS_SQLITE_PATH: /data/admin-analytics.db
+    volumes:
+      - type: volume
+        source: site-data
+        target: /data
+        volume:
+          nocopy: true
+    networks: [axis-egress]
+
+networks:
+  axis-egress:
+    external: true
+    name: "${TARKOVSTATS_NATIVE_COLLECTION_NETWORK:?use a separately reviewed AXIS egress bridge}"
