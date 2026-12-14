@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import type { PlayerProfile } from "../types/tarkov.ts";
 import * as tested from "../lib/tarkov-api.ts";
 
@@ -449,4 +450,132 @@ test("native XP reference is identical to the existing fallback and validates ne
   }
   assert.equal(run("--from-stdin","bad upstream JSON").status,1);
   assert.equal(run("--other").status,2);
+});
+
+test("native Arena raw parser preserves whole public and legacy DTOs plus per-mode raw groups", async () => {
+  const { existsSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { ARENA_RAW_COUNTERS } = await import("../types/arena.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test Arena raw profiles");
+  const modes=["UnrankedTeamFight","UnrankedLastHero","UnrankedCheckPoint","UnrankedBlastGang","UnrankedShootOutDuo"];
+  const complete=(n=1)=>({
+    GamesCount:n,ArenaWins:n,ArenaLoses:0,Kills:n*5,Deaths:n*3,Assists:n,Headshots:n*2,
+    DamageDealt:n*15+.75,RoundMvpCount:n,MatchMvpCount:n,MaxKillsWithoutDeaths:3,
+    LongestWinStreak:2,LongestLoseStreak:1,KillsWithoutDeaths:1,LoseStreak:0,WinStreak:1,BestArp:1234,
+  });
+  const fixtures=[
+    {aid:1,updated:"1720000000",nickname:"Legacy",stat:{arenaOverAllCounters:{}}},
+    {aid:2,updated:1720000000000,info:{nickname:"Unknown time",side:"Usec"},stat:{totalInGameTime:-1,
+      arenaOverAllCounters:{UnrankedLastHero:{Counters:{Items:[{Key:["Kills"],Value:4},{Key:"Deaths",Value:0},{Key:"Kills",Value:99}]}}}}},
+    {aid:3,updated:1720000000000,info:{nickname:"Sparse overall",side:"Usec",experience:1600},stat:{totalInGameTime:1,
+      arenaOverAllCounters:{UnrankedOverall:{Counters:{GamesCount:1}},
+        UnrankedTeamFight:{Counters:complete(5)},UnrankedLastHero:{Counters:complete(3)}}}},
+    {aid:4,info:{nickname:"Bad values"},stat:{totalInGameTime:"42",arenaOverAllCounters:{UnrankedTeamFight:{
+      Counters:{GamesCount:3,ArenaWins:2,ArenaLoses:"0",Kills:3.3,DamageDealt:17.5,Deaths:-1,LongestWinStreak:Number.MAX_SAFE_INTEGER+1}}}}},
+    {aid:5,info:{nickname:"No played modes"},stat:{totalInGameTime:0,arenaOverAllCounters:{
+      UnrankedTeamFight:{Counters:{DamageDealt:0}}, UnrankedOverall:{Counters:{BestArp:0}}}}},
+  ];
+  for (let seed=1;seed<=45;seed++) {
+    const groups={};
+    for (const [i,key] of modes.entries()) {
+      if ((seed+i)%8===0) continue;
+      const stats=complete(1+(seed+i)%7);
+      if ((seed+i)%4===0) delete stats.ArenaLoses;
+      if ((seed+i)%5===0) stats.Headshots=stats.Kills+1;
+      if ((seed+i)%9===0) stats.GamesCount=-1;
+      const items=Object.entries(stats).map(([key,value],item)=>({Key:item%2?[key]:key,Value:value}));
+      groups[key]={Counters:i%3===0?stats:i%3===1?items:{Items:items}};
+    }
+    if (seed%2===0) groups.UnrankedOverall={Counters:seed%4===0?complete(seed):{GamesCount:seed,Kills:seed+1,BestArp:2000}};
+    fixtures.push({aid:20+seed,updated:1720000000000+seed,info:{nickname:"Arena "+seed,side:"Bear",prestigeLevel:1,
+      experience:seed*230,registrationDate:1600000000,lastActiveDate:1700000000},
+      stat:{totalInGameTime:seed*379,arenaOverAllCounters:groups}});
+  }
+  for(const sample of fixtures) {
+    const actual=spawnSync(binary,["parse-arena-profile"],{input:JSON.stringify(sample),encoding:"utf8",env:{...process.env,PATH:""},timeout:8000});
+    assert.equal(actual.status,0,actual.stderr);
+    const ts=parseArenaProfileStats(sample);
+    const observed=JSON.parse(actual.stdout);
+    assert.deepEqual(observed.stats,JSON.parse(JSON.stringify(ts)),"Arena DTO "+sample.aid);
+    assert.deepEqual(observed.rawCounters,ts.arenaProfile[ARENA_RAW_COUNTERS],"Arena raw groups "+sample.aid);
+  }
+  const rejected=spawnSync(binary,["parse-arena-profile"],{input:"[]",encoding:"utf8",env:{...process.env,PATH:""},timeout:8000});
+  assert.equal(rejected.status,1);
+  assert.equal(rejected.stdout,"");
+  assert.match(rejected.stderr,/Arena profile must be an object/);
+});
+
+test("normalized Arena Rust writer matches SQLite history, version ordering and lease fencing", async t => {
+  const { existsSync, mkdtempSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { initializeArenaSchema, upsertArenaSqlite } = await import("../lib/arena/storage.ts");
+  const { decodeStorageJson } = await import("../lib/storage-json.ts");
+  const binary=rustBackendBinary();
+  assert.ok(existsSync(binary),"build the native backend to test Arena storage");
+  const dir=mkdtempSync(join(tmpdir(),"native-arena-writer-"));
+  const file=join(dir,"rust.db"), missing=join(dir,"missing.db"), live=new DatabaseSync(file);
+  const old=new DatabaseSync(":memory:");
+  const version=Date.parse("2026-07-14T11:00:00Z");
+  const raw=(aid,updated,kills)=>({aid,updated,info:{nickname:"Arena Example",side:"Usec"},
+    stat:{totalInGameTime:42000,arenaOverAllCounters:{
+      UnrankedOverall:{Counters:{GamesCount:13,Deaths:11,BestArp:2100,LongestWinStreak:3}},
+      UnrankedTeamFight:{Counters:{GamesCount:9,ArenaWins:6,Kills:kills,Deaths:11,DamageDealt:413.2},
+        sampleExtra:"long source attribute persisted in raw counters ".repeat(120)},
+      UnrankedLastHero:{Counters:{Items:[{Key:["GamesCount"],Value:4},{Key:"Kills",Value:12},
+        {Key:"Deaths",Value:0},{Key:"Headshots",Value:4},{Key:"RoundMvpCount",Value:2}]}},
+    }}});
+  const exec=(profile,at,extras=[],dbPath=file)=>spawnSync(binary,
+    ["store-arena-normalized",dbPath,"--captured-at",String(at),...extras],{
+      input:JSON.stringify(profile),encoding:"utf8",timeout:8000,env:{...process.env,PATH:"",STORAGE_JSON_COMPRESSION:"true"},
+    });
+  const image=db=>Object.fromEntries(["arena_mode_stats","arena_mode_stats_history"].map(table=>[table,db.prepare(
+    "SELECT * FROM "+table+" ORDER BY aid,arena_mode,upstream_version,parser_version").all()
+    .map(row=>({...row,raw_json:decodeStorageJson(row.raw_json)}))]));
+  try {
+    for(const db of [old,live]) {
+      db.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+      db.exec("CREATE TABLE arena_profile_sync_lease(id INTEGER PRIMARY KEY,owner TEXT NOT NULL,heartbeat_at INTEGER NOT NULL)");
+      initializeArenaSchema(db);
+    }
+    const compare=(profile,at,expected)=>{
+      const result=exec(profile,at);
+      assert.equal(result.status,0,result.stderr);
+      const output=JSON.parse(result.stdout);
+      assert.deepEqual([output.currentRows,output.historyRows,output.excluded],expected);
+      upsertArenaSqlite(old,parseArenaProfileStats(profile).arenaProfile,at);
+      assert.deepEqual(image(live),image(old));
+    };
+    compare(raw(171,version+2000,44),version+5000,[6,6,false]);
+    compare(raw(171,version,35),version+10000,[0,6,false]);
+    compare(raw(171,version+2000,51),version+20000,[6,0,false]);
+    assert.equal(live.prepare("SELECT kills FROM arena_mode_stats WHERE aid=171 AND arena_mode='teamFight'").get().kills,51);
+    assert.equal(live.prepare("SELECT kills FROM arena_mode_stats_history WHERE aid=171 AND arena_mode='teamFight' AND upstream_version=?").get(version+2000).kills,44);
+    const rawStorage=live.prepare("SELECT raw_json FROM arena_mode_stats WHERE aid=171 AND arena_mode='teamFight'").get().raw_json;
+    assert.ok(Object.hasOwn(JSON.parse(rawStorage),"__tarkovstats_storage"));
+    for(const db of [old,live]) db.exec("INSERT INTO excluded_players(aid) VALUES(172)");
+    compare(raw(172,version,42),version+5000,[0,0,true]);
+
+    const before=image(live);
+    live.prepare("INSERT INTO arena_profile_sync_lease VALUES(1,'current-run',?)").run(Date.now());
+    const bad=exec(raw(173,version,40),version+5000,["--lease-owner","old-run"]);
+    assert.equal(bad.status,1);
+    assert.match(bad.stderr,/Arena profile sync lease was lost/);
+    assert.deepEqual(image(live),before);
+    live.exec("CREATE TRIGGER reject_arena_history BEFORE INSERT ON arena_mode_stats_history WHEN NEW.arena_mode='checkpoint' BEGIN SELECT RAISE(ABORT,'forced normalized rollback'); END");
+    const error=exec(raw(173,version,40),version+5000,["--lease-owner","current-run"]);
+    assert.equal(error.status,1);
+    assert.match(error.stderr,/forced normalized rollback/);
+    assert.deepEqual(image(live),before);
+    live.exec("DROP TRIGGER reject_arena_history");
+    assert.equal(exec(raw(173,version,40),version+5000,["--lease-owner","current-run"]).status,0);
+    const none=exec(raw(174,version,40),version+5000,[],missing);
+    assert.equal(none.status,1);
+    assert.equal(existsSync(missing),false);
+  } finally { old.close();live.close();removeClosedFixture(t, dir); }
 });

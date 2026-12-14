@@ -47,9 +47,30 @@ pub(crate) fn url(mode: Mode, aid: i64) -> String {
     };
     format!("https://players.tarkov.dev/{path}/{aid}.json")
 }
+/// Match the old forced profile request: the public CDN can cache the
+/// canonical object for a day, while the feed version is only a lower bound.
+fn fresh_nonce() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let at = crate::now_ms();
+    let next = |previous: i64| at.max(previous.saturating_add(1));
+    let before = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+            Some(next(previous))
+        })
+        .expect("an unconditional cache version update succeeds");
+    next(before)
+}
 pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
+    let mut url = url::Url::parse(source).map_err(|_| "invalid public profile source")?;
+    url.query_pairs_mut()
+        .append_pair("v", &fresh_nonce().to_string());
     let mut response = client
-        .get(source)
+        .get(url)
+        .header(
+            reqwest::header::CACHE_CONTROL,
+            "no-cache, no-store, max-age=0",
+        )
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -81,7 +102,7 @@ pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Prof
         .map_err(|_| "public profile returned invalid JSON")?;
     Ok(Profile::Found(raw))
 }
-fn mark_dirty(path: &Path, mode: Mode, now: i64) -> rusqlite::Result<()> {
+fn mark_dirty(path: &Path, scope: &str, now: i64) -> rusqlite::Result<()> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -89,7 +110,7 @@ fn mark_dirty(path: &Path, mode: Mode, now: i64) -> rusqlite::Result<()> {
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute("INSERT INTO average_publication_state(scope,dirty_at) VALUES(?1,?2)
         ON CONFLICT(scope) DO UPDATE SET dirty_at=MAX(COALESCE(average_publication_state.dirty_at,0),excluded.dirty_at)",
-        params![mode.as_str(),now])?;
+        params![scope,now])?;
     Ok(())
 }
 fn publication_path() -> Option<PathBuf> {
@@ -104,6 +125,18 @@ fn publication_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/average-publications.db")),
     )
+}
+pub(crate) fn mark_average_dirty(scope: &str, at: i64) -> bool {
+    if let Some(path) = publication_path()
+        && let Err(error) = mark_dirty(&path, scope, at)
+    {
+        eprintln!(
+            "average publication dirty marker failed: {:?}",
+            error.sqlite_error_code()
+        );
+        return false;
+    }
+    true
 }
 pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
     let mut result = sync_with_receipt(job, source)?;
@@ -149,14 +182,8 @@ pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<d
     let is_new = saved["inserted"] == true;
     let published =
         stored_profile_publication::write(&players, job.mode, &snapshot, snapshot.captured_at);
-    if is_new
-        && let Some(path) = publication_path()
-        && let Err(error) = mark_dirty(&path, job.mode, snapshot.captured_at)
-    {
-        eprintln!(
-            "average publication dirty marker failed: {:?}",
-            error.sqlite_error_code()
-        );
+    if is_new {
+        mark_average_dirty(job.mode.as_str(), snapshot.captured_at);
     }
     let published = published?;
     let state = if is_new {
@@ -277,13 +304,76 @@ mod tests {
             let mut request = [0; 4096];
             let got = stream.read(&mut request).await.unwrap();
             assert!(
-                String::from_utf8_lossy(&request[..got])
-                    .starts_with("GET /profile/91.json HTTP/1.1")
+                String::from_utf8_lossy(&request[..got]).starts_with("GET /profile/91.json?v=")
             );
             let _ = stream.write_all(response.as_bytes()).await;
         });
         (format!("http://{addr}/profile/91.json"), handle)
     }
+    #[tokio::test]
+    async fn forced_profile_reads_do_not_reuse_the_same_cdn_cache_key() {
+        use std::collections::HashMap;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/profile/91.json", listener.local_addr().unwrap());
+        let stub = tokio::spawn(async move {
+            let mut cached = HashMap::new();
+            for observed in [123, 456] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() <= 4096);
+                }
+                let request = std::str::from_utf8(&request).unwrap();
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("cache-control: no-cache, no-store, max-age=0")
+                );
+                let key = request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_owned();
+                assert!(
+                    key.strip_prefix("/profile/91.json?v=")
+                        .unwrap()
+                        .parse::<i64>()
+                        .is_ok()
+                );
+                let version = cached.entry(key).or_insert(observed);
+                let body = serde_json::json!({"updated":*version}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert_eq!(cached.len(), 2);
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for expected in [123, 456] {
+            let Profile::Found(raw) = fetch(&client, &source).await.unwrap() else {
+                panic!("profile missing");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(raw.get()).unwrap()["updated"],
+                expected
+            );
+        }
+        stub.await.unwrap();
+    }
+
     #[tokio::test]
     async fn public_profile_http_distinguishes_absence_and_bad_source_without_reading_large_body() {
         let _ = rustls::crypto::ring::default_provider().install_default();
