@@ -554,3 +554,12 @@ return the saved profile while a bounded re-fetch runs in the background.
 Other modes intentionally return unavailable on this opt-in service.
 Do not globally switch the site's player profile route while these modes
 still need a separate native handler. Existing production routing is unchanged.
+
+### Manual admin bans
+
+`RUST_ADMIN_BANS_API_ENABLED=true` enables the native manual ban and restore
+routes for the existing verified administrator and allowed site origins. The
+admin and ban databases must use durable rollback journals. Their authority
+and audit commit first; the players/progression WAL mirrors are repaired
+separately after the write and on backend startup. No journal mode is changed
+and no profile history is deleted. This opt-in does not switch site routing.
