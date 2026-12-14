@@ -187,6 +187,38 @@ test("traffic scheduler reports finite pressure evidence only after a real brack
   await assert.rejects(rehearseEnvelopeBurst(make({ good: false })), /Caddy request failed/);
 });
 
+test("publication launch pins bind the exact dedicated wrapper inputs and reject unpinned roles", async () => {
+  const { syntheticPublicationPins } = await import("./fixtures/native-host-envelope-traffic.mjs");
+  const rev = "c".repeat(40);
+  const volume = "synthetic-envelope-volume";
+  assert.deepEqual(syntheticPublicationPins({ image, rev, volume }), {
+    TARKOVSTATS_NATIVE_PUBLICATIONS_IMAGE_ID: image,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_REVISION: rev,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_VOLUME: volume,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS: "35",
+  });
+  assert.throws(() => syntheticPublicationPins({ image: "mutable:latest", rev, volume }));
+  assert.throws(() => syntheticPublicationPins({ image, rev: "main", volume }));
+  assert.throws(() => syntheticPublicationPins({ image, rev, volume: "/data" }));
+});
+
+test("an early wrapper refusal reports its status without mistaking it for a missed writer witness", async () => {
+  const { rehearseEnvelopeBurst } = await import("./fixtures/native-host-envelope-traffic.mjs");
+  const fixture = {
+    captureSteady: () => ({}), captureWriter: async () => null,
+    request: () => assert.fail("must not start traffic without a witnessed writer"),
+    measureWal: () => assert.fail("must not sample WAL without a witnessed writer"),
+    writerStillOwned: () => assert.fail("must not certify an unwitnessed writer"),
+  };
+  await assert.rejects(rehearseEnvelopeBurst({
+    ...fixture,
+    launchWriter: async () => { throw Object.assign(new Error("not emitted fixture subprocess details"), { code: 64 }); },
+  }), { message: "synthetic writer failed before cgroup sampling (exit 64)" });
+  await assert.rejects(rehearseEnvelopeBurst({
+    ...fixture, launchWriter: async () => ({ stdout: "successful-but-not-observed" }),
+  }), /UNPROVEN: no stable running writer cgroup witnessed/);
+});
+
 test("admission wire health requires exact plain response and cannot replace JSON", async () => {
   const { decodeRankHttp, rankCaddyfile } = await import("./fixtures/native-rank-caddy-proof.mjs");
   const env = { PATH: "/usr/bin:/bin", LANG: "C" };

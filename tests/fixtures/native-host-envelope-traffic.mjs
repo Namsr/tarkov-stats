@@ -9,6 +9,19 @@ const routes = Object.freeze([
   "/api/leaderboard?mode=arena&arenaMode=teamFight&arenaPeriod=before-pve&limit=500",
 ]);
 
+// The opt-in publications entrypoint does not accept the generic writer pins.
+export function syntheticPublicationPins({ image, rev, volume }) {
+  assert.match(image, /^sha256:[a-f0-9]{64}$/);
+  assert.match(rev, /^[a-f0-9]{40}$/);
+  assert.match(volume, /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/);
+  return {
+    TARKOVSTATS_NATIVE_PUBLICATIONS_IMAGE_ID: image,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_REVISION: rev,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_VOLUME: volume,
+    TARKOVSTATS_NATIVE_PUBLICATIONS_TIMEOUT_SECONDS: "35",
+  };
+}
+
 // The caller owns the systemd unit, Docker peers and synthetic WAL. A rejected
 // observation must not implicitly stop/unlink those processes or their fences.
 export async function rehearseEnvelopeBurst({ request, launchWriter, measureWal, captureSteady, captureWriter, writerStillOwned }) {
@@ -28,6 +41,16 @@ export async function rehearseEnvelopeBurst({ request, launchWriter, measureWal,
     running = detected;
     if (running) break;
     await delay(25);
+  }
+  if (!running && end !== undefined) {
+    const final = await completed;
+    if (final.error) {
+      // Do not print command arguments, environment or output; allowlisted
+      // exit statuses distinguish wrapper refusal from an unwitnessed success.
+      const raw = final.error.code;
+      const code = Number.isInteger(raw) && raw >= 0 && raw <= 255 ? String(raw) : "unknown";
+      throw new Error("synthetic writer failed before cgroup sampling (exit " + code + ")");
+    }
   }
   assert.ok(running, "UNPROVEN: no stable running writer cgroup witnessed");
   const start = performance.now();

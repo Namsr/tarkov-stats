@@ -13,7 +13,7 @@ import { createSeasonalPopulationFixture, seasonalPopulationRows, SEASONAL_TEST_
 import { assertRankThroughHostedCaddy, withRankThroughHostedCaddy } from "./native-rank-caddy-proof.mjs";
 import { assertRankReadback } from "./rust-rank-readback.mjs";
 import { makeSyntheticWal, sampleEnvelopeAncestors, sampleEnvelopeRole } from "./native-host-envelope-evidence.mjs";
-import { rehearseEnvelopeBurst } from "./native-host-envelope-traffic.mjs";
+import { rehearseEnvelopeBurst, syntheticPublicationPins } from "./native-host-envelope-traffic.mjs";
 
 const envelope = process.argv[2] === "--host-envelope";
 assert.deepEqual(process.argv.slice(2), envelope ? ["--host-envelope"] : []);
@@ -389,7 +389,10 @@ try {
         caddy: sampleEnvelopeRole("caddy", inspectPeer(caddy, "caddy"), caddyImage) });
       return rehearseEnvelopeBurst({
         request: path => request("8080", path),
-        launchWriter: () => launch(name, { TARKOVSTATS_NATIVE_JOB_ROLE: role }, true),
+        launchWriter: () => launch(name, {
+          TARKOVSTATS_NATIVE_JOB_ROLE: role,
+          ...(role === "averages-progression" ? syntheticPublicationPins({ image, rev, volume }) : {}),
+        }, true),
         measureWal: () => {
           const wal = join(mount, walName);
           try {
