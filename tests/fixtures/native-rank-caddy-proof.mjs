@@ -56,6 +56,18 @@ export function rankCaddyfile(envelope = false) {
     + (envelope ? "" : "http://rank-fixture.invalid:8081 {\n header X-Tarkov-Rank-Fixture native\n reverse_proxy /healthz rank-mismatch:3001\n reverse_proxy /api/leaderboard rank-mismatch:3001\n}\n");
 }
 
+// The private resource fixture still starts the real admission binary. Match
+// its key validation and known-host constraints without needing credentials
+// or a provider. The fixture alias is used only for the public-health check.
+export function syntheticEnvelopeAdmissionSettings() {
+  return {
+    PROFILE_ADMISSION_BIND: "0.0.0.0:3119", PROFILE_CHALLENGE_HOSTS: "tarkovstats.ru",
+    PROFILE_ADMISSION_PROXY_KEY: randomBytes(32).toString("hex"),
+    PROFILE_CHALLENGE_SIGNING_KEY: randomBytes(32).toString("hex"),
+    TURNSTILE_SITE_KEY: "synthetic-site-key-only", TURNSTILE_SECRET_KEY: "synthetic-secret-key-only",
+  };
+}
+
 export async function assertRankThroughHostedCaddy({ docker, image, volume, nonce, scratch, cycle, receipt, cliEnv }) {
   return withRankThroughHostedCaddy({ docker, image, volume, nonce, scratch, cycle, cliEnv }, async ({ request }) => {
     assert.equal(await assertRankReadback(path => request("8080", path), receipt, { cycle, arpSeason: "initial" }), 13);
@@ -144,12 +156,9 @@ export async function withRankThroughHostedCaddy({ docker, image, volume, nonce,
       ? ["--cgroup-parent", "tarkovstats-http.slice", "--memory", "768m", "--memory-swap", "1024m", "--oom-score-adj", "-500", "--cpus", "1"] : []);
     let admission;
     if (envelope) {
-      const proxyKey = randomBytes(32);
       admission = launch("admission", image, ["--network-alias", "rank-admission", "--user", "1001:1001",
         "--cgroup-parent", "tarkovstats.slice", "--memory", "96m", "--memory-swap", "128m",
-        ...settings({ PROFILE_ADMISSION_BIND: "0.0.0.0:3119", PROFILE_CHALLENGE_HOSTS: "rank-fixture.invalid",
-          PROFILE_ADMISSION_PROXY_KEY: proxyKey.toString("hex"), PROFILE_CHALLENGE_SIGNING_KEY: randomBytes(32).toString("hex"),
-          TURNSTILE_SITE_KEY: "synthetic-only", TURNSTILE_SECRET_KEY: "synthetic-only" })], ["serve-profile-admission"]);
+        ...settings(syntheticEnvelopeAdmissionSettings())], ["serve-profile-admission"]);
     } else reader("mismatch", { ...readers, LEADERBOARD_ACTIVITY_CUTOFF_MS: "1" });
     const probe = launch("probe", image, ["--user", "1001:1001", "--entrypoint", "/bin/sleep",
       ...(envelope ? ["--memory", "64m", "--memory-swap", "64m", "--pids-limit", "64"] : [])], ["infinity"]);

@@ -230,3 +230,16 @@ test("owned synthetic rollback-journal source becomes WAL without losing journal
     } finally { check.close(); }
   } finally { rmSync(root, { recursive: true }); }
 });
+
+test("the private resource admission fixture uses valid fake inputs accepted by native startup", async () => {
+  const { syntheticEnvelopeAdmissionSettings } = await import("./fixtures/native-rank-caddy-proof.mjs");
+  const config = syntheticEnvelopeAdmissionSettings();
+  assert.equal(config.PROFILE_ADMISSION_BIND, "0.0.0.0:3119");
+  assert.match(config.PROFILE_CHALLENGE_HOSTS,
+    /^(?:www[.])?tarkovstats[.](?:ru|online)$/);
+  assert.match(config.TURNSTILE_SITE_KEY, /^[A-Za-z0-9_-]{16,100}$/);
+  assert.match(config.TURNSTILE_SECRET_KEY, /^[A-Za-z0-9_-]{16,120}$/);
+  assert.match(config.PROFILE_ADMISSION_PROXY_KEY, /^[a-f0-9]{64}$/);
+  assert.match(config.PROFILE_CHALLENGE_SIGNING_KEY, /^[a-f0-9]{64}$/);
+  assert.notEqual(config.PROFILE_ADMISSION_PROXY_KEY, config.PROFILE_CHALLENGE_SIGNING_KEY);
+});
