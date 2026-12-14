@@ -143,6 +143,77 @@ with a 150 ms interval showed lower Rust p95 in every tested mode and view. In
 both [back-to-back Linux rounds](https://github.com/Namsr/tarkov-stats/actions/runs/47016617789)
 at 0.5 CPU, the full Regular view had higher Rust p95 on cache hits and misses.
 
+## Persistent snapshot normalization
+
+`tarkov-backend normalize-persistent-progression PATH regular|pve AID`
+normalizes one stored PvP or PvE profile inside a single SQLite transaction.
+It maintains the Moscow calendar date, interval/reset status, current profile,
+ban/exclusion flags and personal normalization revision, without fetching or
+replacing raw profiles. The schema must already exist. A missing identity is
+a no-op; a held write lock yields the retryable exit status 75. This command
+does not publish population averages or switch any existing service.
+
+The same native normalizer also runs inside
+`tarkov-backend capture-persistent-snapshot PATH regular|pve < snapshot.json`.
+This takes one already-normalized snapshot (`aid`, `upstreamUpdatedAt`,
+`capturedAt`, `achievementIds`, `stats`) up to 8 MiB on stdin. The native
+writer records or repairs it and refreshes only the corresponding personal
+history, atomically. It honors the existing `STORAGE_JSON_COMPRESSION` opt-in.
+It does not fetch upstream data, write the separate cross-section database
+or invalidate publication jobs. No CI, supervisor or HTTP route selects it
+automatically yet.
+
+## Local Persistent profile parser
+
+`tarkov-backend parse-persistent-profile < source.json` accepts a raw public
+profile and an optional supplied experience table as `{profile, levels}`.
+It produces the existing stored `stats` DTO and the separate PvE cutoff
+decision. The parser does not fetch references or profiles, write SQLite or
+switch any routes. Missing exact PMC counters stay distinct from zero.
+
+`tarkov-backend capture-public-profile PATH regular|pve AID EXPECTED_VERSION < source.json`
+connects that parser and the persistent snapshot writer. It accepts the same
+raw profile and optional level table, plus optional `capturedAt`, from stdin.
+It verifies the requested identity and observed feed version before opening
+SQLite, preserves the one-second timestamp tolerance and PvE activity gate,
+and records only the requested persistent scope. This command does not fetch
+the source, update the separate players database or switch the HTTP provider.
+
+`tarkov-backend publish-public-profile PLAYERS_PATH regular|pve AID EXPECTED_VERSION < source.json`
+writes the separate cross-section of current player data. It composes the same
+verified raw payload, respects local exclusions, source versions and
+`MAX_PLAYERS`, and updates the nickname directory and Regular achievement
+ownership in a single transaction. It requires the existing players schema.
+For the current write order, record personal history with
+`capture-public-profile` before publishing the latest view. A failed
+publication can safely be retried after that existing history commit.
+Neither command changes an active service or proxy selection.
+
+`tarkov-backend profile-levels` is the native reader for the public XP
+reference. It validates a complete bounded version and uses the same bundled
+2026-07-22 table as the legacy parser when the source is unavailable. Use
+`--offline` to print the bundled version without the network or
+`--from-stdin` to validate an already downloaded reference. It does not update
+any profile or start a scheduler.
+
+`tarkov-backend sync-persistent-profile PROGRESSION_DB PLAYERS_DB regular|pve AID EXPECTED_VERSION`
+runs the native single-profile tracked update from the static public source,
+including existing history-first writes, the current profile publication and
+the existing best-effort average-publication dirty marker when enabled.
+It reads the bundled XP reference by default; `--live-levels` explicitly
+requests the live reference for a standalone run. For caller-cached levels
+and fixture replay, `--from-stdin` uses a supplied `{profile, levels, capturedAt}`
+envelope and never contacts the network. The history/current DB transactions
+are separate, so a failed current write can be retried after history commits.
+None of these commands switches the web service or scheduled worker.
+
+The internal Axum `POST /api/operator/pve/profile-sync` runs the same native
+pipeline with the existing operator Bearer and fixed public PvE source,
+using the bundled (versioned) level table just as the current PvE operator
+does. Existing response states and capture receipt remain compatible; a
+tracking version conflict does not touch either database. This path does not
+change Caddy routing or enable the Rust handler on production by itself.
+
 ## Scheduled progression aggregates
 
 Set `RUST_PROGRESSION_AGGREGATES_ENABLED=true` in the daily publications service
@@ -158,6 +229,60 @@ Omit `BUCKET` for a full scope refresh. The command prints interval and aggregat
 counts and the resulting materialization generation. Exit 75 signals a
 retryable SQLite lock. The exact SQLite comparison runs as part of
 `tests/progression-materialization.test.mjs` when the release binary is built.
+
+The separate one-shot command **reconcile-pve-profile-feed PLAYERS PROGRESSION**
+fetches the fixed public PvE updated feed and updates the existing lease, queue and
+feed validators without Node. It checks the raw feed before obtaining the queue
+write lock, attaches progression read-only, and honors the same queue lease as
+the old collector. With **--from-stdin** it reads a local fixture instead of using
+the network, clears prior HTTP validators and does not create missing database
+files. This command handles queue reconciliation only; it does not fetch player
+profiles, seed a new history DB, drain the queue, or change the current schedule.
+
+**drain-pve-profile-queue PLAYERS PROGRESSION** processes that SQLite queue
+with the same lease and 4:1 fresh/debt ordering. It uses the public PvE
+profile source and Rust snapshot writer directly, with no operator bearer or
+HTTP to the site's backend. It respects the existing PvE request rate,
+retry and run budget variables (including **PROFILE_QUEUE_DEADLINE_MS**).
+This is an executable migration slice, not an enabled scheduler; fresh-DB
+baseline bootstrap is still separate.
+
+**seed-pve-progression-baselines PLAYERS PROGRESSION** bootstraps the existing
+PvE history schema from stored player profiles. It refuses to create missing
+database files, does not replace existing histories or invent intervals for a
+single baseline, and commits new snapshots, normalizations and the refreshed
+population aggregates together. The current players database is read-only.
+
+**sync-pve-profiles PLAYERS PROGRESSION** runs all three native phases under
+one existing PvE queue lease: optional first-run seed, conditional feed
+reconciliation, then paced profile capture. It updates the legacy operational
+summary in SQLite only after an accepted feed. Feed and profile requests share
+the run deadline; a bootstrap still performs one atomic local rebuild, so plan
+a separate scratch rehearsal on large restored data before the first live run.
+The Docker/systemd schedule and existing Next routes are not changed here.
+
+**drain-regular-profile-queue PLAYERS PROGRESSION** processes the existing
+Regular PvP SQLite queue under its own legacy lease and **REGULAR_PROFILE_SYNC_\***
+settings. It loads the live XP reference at most once per invocation (with
+the bundled reference available offline on error), fetches public profiles
+directly, and stores the upstream version for an expired conflicting target
+so the next drain does not retry it until feed reconciliation changes the row.
+This command does not switch the old mixed operator HTTP route, poll the
+Regular feed, or enable any schedule.
+
+**reconcile-regular-profile-feed PLAYERS PROGRESSION [--from-stdin]** is
+the corresponding Regular PvP queue producer. Preserves tracked old
+versions and first-snapshot candidates, excludes blocked IDs, and retries
+deferred stale versions at most once per Moscow calendar day unless the feed
+or stored snapshot advances the version. HTTP validators and queue changes
+are committed together. Existing PvE history and schedules are unaffected.
+
+**sync-regular-profiles PLAYERS PROGRESSION** runs the complete Regular PvP
+collection under a single existing queue lease: conditional feed poll, paced
+direct profile capture, and the existing SQLite coverage/deferred summary.
+The queue feed and profile requests share a deadline. Unlike the PvE variant,
+Regular has no baseline import from its current player rows: the first history
+snapshot comes from the source profile. Deployment and schedules are unchanged.
 
 ### Review the physical native Caddy target before a deployment
 

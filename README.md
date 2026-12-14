@@ -183,3 +183,25 @@ immutable UI assets. See the [Arena implementation and validation](docs/rust-are
 and the [full UI migration plan](docs/rust-ui-migration.md). Remaining pages,
 auth/support/telemetry endpoints and background tasks still require migration;
 this first interface does not complete the all-Rust goal.
+
+### Native nickname-index sync
+
+From the same background job/container and under the existing data-sync lock,
+`tarkov-backend sync-nickname-index regular|pve|arena [--force] [--dry-run]` downloads
+and publishes that mode's player nickname directory without Node. It uses
+`SQLITE_PATH` and `PLAYER_INDEX_URL`, `PVE_PLAYER_INDEX_URL` or `ARENA_PLAYER_INDEX_URL` and the
+existing SQLite tables. Only the selected index is replaced. The existing
+systemd schedule has not switched; do not run both writers concurrently.
+
+Regular and Seasonal use a temporary spool in `SQLITE_TMPDIR` or beside the database.
+Allow space for up to 512 MiB of download and the usual SQLite rotation/WAL.
+Network I/O finishes before the SQLite writer lock is acquired; an interrupted
+or rejected download does not replace the live index.
+
+Use `tarkov-backend sync-nickname-index seasonal [--force] [--dry-run]` for
+a collector-ready Seasonal JSON feed (confirmed contract and active collection
+window). It uses the initialized progression database (`PROGRESSION_SQLITE_PATH`
+or `PROGRESSION_DB_PATH`), not `SQLITE_PATH`. This replaces just the configured
+cycle's active index and its previous snapshot; archives and captured profiles
+are preserved. This command does not download individual player profiles or
+change when collection runs.

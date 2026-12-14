@@ -361,3 +361,92 @@ test("independently cancellable profile reads do not cancel another caller", asy
   requests[1].resolve(Response.json({ ...base, aid }));
   assert.equal((await independent).profile.aid, aid);
 });
+
+test("native raw persistent profile parser matches the full normalized TypeScript DTO", async () => {
+  const { existsSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test raw profiles");
+  const run = input => spawnSync(bin,["parse-persistent-profile"],{
+    input:JSON.stringify(input),encoding:"utf8",timeout:4000,env:{...process.env,PATH:""},stdio:"pipe",
+  });
+  const fixtures = [];
+  const counter=(Key,Value)=>({Key,Value});
+  const branch=(Items,totalInGameTime=null)=>({eft:{overAllCounters:{Items},totalInGameTime}});
+  const levels=[{level:3,exp:80},{level:1,exp:0},{level:2,exp:20}];
+  fixtures.push({}, {...base,updated:1_700_000_000}, {...base,updated:"1700000000000",skills:{Common:[]}});
+  for(let i=0;i<64;i++){
+    const testCutoff=[PVE_SKILL_CUTOFF_SECONDS-1,PVE_SKILL_CUTOFF_SECONDS,PVE_SKILL_CUTOFF_SECONDS+1][i%3];
+    const raids=i%12, hits=i%7, deaths=i%5, survives=i%8;
+    const profile={ ...base, info:{ ...base.info, experience:i*35,prestigeLevel:i%5,registrationDate:1,lastActiveDate:2 },
+      updated:i%2?1_700_000_000+i:`${1_700_000_000_000+i}`,
+      pmcStats:branch([
+        counter(["Sessions","Pmc"],i%5===0?String(raids):raids),
+        counter(["Sessions","Pmc"],9999),
+        counter(["Deaths"],i%9===1?String(deaths):deaths),
+        counter(["KilledPmc"],i%7===1?null:i%7===2?hits/2:i%7===3?-1:hits),
+        counter(["KilledPmc","head"],777),
+        counter(["Kills"],i%12===1?2_000_000_001:i%6===0?"6":hits+3),
+        counter(["ExitStatus","Survived","Pmc"],survives),
+        counter(["ExitStatus","Runner","Pmc"],1),
+        counter(["ExitStatus","Killed","Pmc"],3),
+        counter(["ExitStatus","Left","Pmc"],2),
+        counter(["ExitStatus","Transit","Pmc"],"4"),
+        counter(["ExitStatus","MissingInAction","Pmc"],0),
+        counter(["LongestWinStreak","Pmc"],i%10),
+      ],i%4===0?null:i%4===1?0:4567+i),
+      scavStats:branch([
+        counter(["Sessions","Scav"],"6"),counter(["ExitStatus","Survived","Scav"],"4"),
+        counter(["Kills"],2),counter(["Deaths"],1),counter(["KilledPmc"],1),
+      ],21_631),
+      skills:{ Common:[{Id:"one",Progress:i%9===0?0:"2",LastAccess:String(testCutoff)},
+        {Id:"ignored",Progress:0,LastAccess:9_999_999_996},{Id:"invalid",Progress:"1",LastAccess:"not-a-date"}],
+        Mastering:[{Id:" hello ",Progress:"12.5"},{id:"hello",progress:5},{id:"empty",progress:0},
+          {id:"bad",progress:-1},{Id:"null",progress:null}] },
+      achievements:{"good":testCutoff,"bad":-1,"unknown":"string"," ":2,"goodStr":String(testCutoff),"bool":true},
+    };
+    fixtures.push(profile);
+  }
+  for(const [index,profile] of fixtures.entries()){
+    const table=index%3===0?[]:index%3===1?levels:[...tested.PLAYER_LEVELS_V2026_07_22].reverse();
+    const expected={stats:parseProfileStats(profile,table),pveDecision:pveProfileDecision(profile)};
+    const reply=run({profile,levels:table});
+    assert.equal(reply.status,0,reply.stderr);
+    assert.deepEqual(JSON.parse(reply.stdout),JSON.parse(JSON.stringify(expected)),`raw fixture ${index}`);
+  }
+  for(const profile of [null,[],{skills:{Common:{}}},{pmcStats:{eft:{overAllCounters:{Items:[{Value:1}]}}}}]){
+    assert.equal(run({profile}).status,1);
+  }
+});
+
+test("native XP reference is identical to the existing fallback and validates new publications", async () => {
+  const { existsSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const bin=rustBackendBinary();
+  assert.ok(existsSync(bin), "build the native backend to test XP references");
+  const run=(mode,input="")=>spawnSync(bin,["profile-levels",mode],{
+    input,encoding:"utf8",timeout:4000,env:{...process.env,PATH:""},stdio:"pipe",
+  });
+  const offline=run("--offline");
+  assert.equal(offline.status,0,offline.stderr);
+  assert.deepEqual(JSON.parse(offline.stdout),tested.PLAYER_LEVELS_V2026_07_22);
+  const versions=[
+    {data:{playerLevels:[{level:90,exp:0},{level:1,exp:0},{level:3,exp:1000.75}]}},
+    {data:{playerLevels:[...tested.PLAYER_LEVELS_V2026_07_22].reverse()}},
+  ];
+  for (const payload of versions) {
+    const fresh=run("--from-stdin",JSON.stringify(payload));
+    assert.equal(fresh.status,0,fresh.stderr);
+    assert.deepEqual(JSON.parse(fresh.stdout),tested.parsePlayerLevels(payload));
+  }
+  const exact=run("--from-stdin",'{"data":{"playerLevels":[{"level":2.0,"exp":0}]}}');
+  assert.equal(exact.status,0,exact.stderr);
+  for (const rows of [[],[{level:1,exp:0},{level:1,exp:10}],[{level:1,exp:-10}],
+    [{level:0,exp:0}],[{level:2.1,exp:0}],[{level:2,exp:"20"}]]) {
+    assert.equal(run("--from-stdin",JSON.stringify({data:{playerLevels:rows}})).status,1);
+  }
+  assert.equal(run("--from-stdin","bad upstream JSON").status,1);
+  assert.equal(run("--other").status,2);
+});
