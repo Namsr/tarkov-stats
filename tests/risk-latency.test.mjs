@@ -28,6 +28,7 @@ const { persistRegularProfileSnapshot } = await import("../lib/regular-profile-c
 const { makePlayerSnapshot } = await import("../lib/ban-db.ts");
 const { EVENT_ACHIEVEMENT_IDS } = await import("../lib/cheater-score.ts");
 const { GET } = await import("../app/api/player/risk/route.ts");
+const { captureSnapshot, getProgressionStore } = await import("../lib/progression-db.ts");
 const { NextRequest } = await import("next/server");
 
 function input(updated = 1_800_000_000_000, parser = 2) {
@@ -89,6 +90,42 @@ test("risk endpoint diagnoses absence, storage errors and every freshness reject
     assert.equal((await request()).headers.get("X-Risk-Status"), "read_error");
     db.exec((await import("../lib/admin/moderation-db.ts")).MODERATION_SCHEMA);
   } finally { db.close(); }
+});
+
+test("repeated risk polls reuse the PvP store and read past a corrupt newest snapshot", async () => {
+  const aid = 43;
+  const { stats, achievementIds } = input();
+  const at = stats.profileUpdatedAt;
+  await captureSnapshot(makePlayerSnapshot(aid, stats, achievementIds, at));
+  await captureSnapshot(makePlayerSnapshot(aid, { ...stats, profileUpdatedAt: at + 1 }, achievementIds, at + 1));
+  await saveRiskEvaluation({ aid, mode: "regular", cycleId: "persistent", score: 50, tier: "high", factors: [],
+    scoreVersion: riskScoreVersion("regular", "persistent"), profileUpdatedAt: at, profileParserVersion: 2, evaluatedAt: Date.now() });
+  const db = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  try {
+    db.prepare("UPDATE progression_snapshots SET stats_json=? WHERE aid=? AND profile_updated_at=?")
+      .run("{bad json", aid, at + 1);
+  } finally { db.close(); }
+
+  const [first, second, pve] = await Promise.all([
+    getProgressionStore("regular"), getProgressionStore("regular"), getProgressionStore("pve"),
+  ]);
+  assert.ok(first);
+  assert.strictEqual(first, second);
+  assert.notStrictEqual(first, pve);
+  const exec = DatabaseSync.prototype.exec;
+  let wrapperInitializations = 0;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === "PRAGMA busy_timeout = 250") wrapperInitializations++;
+    return exec.call(this, sql);
+  };
+  try {
+    for (let i = 0; i < 3; i++) {
+      const response = await GET(new NextRequest(`http://localhost/api/player/risk?aid=${aid}&mode=regular`));
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("X-Risk-Status"), "ready");
+    }
+    assert.equal(wrapperInitializations, 0);
+  } finally { DatabaseSync.prototype.exec = exec; }
 });
 
 test("regular worker stores the same evidence as direct scoring and cannot overwrite a newer profile", async (t) => {
