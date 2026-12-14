@@ -287,3 +287,26 @@ test("Rust achievement calculation publishes the same result through the one-sho
     assert.ok(expected[1].achievements.every(row => row.ach_id !== "hidden"));
   } finally { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
 });
+
+test("explicit Rust progression does not fall back to TypeScript on an unsupported worker response", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "rust-population-no-fallback-"));
+  const previous = process.env.RUST_API_BIN;
+  const cwd = process.cwd();
+  const { nativePopulationPublisher } = await import("../scripts/materialize-progression-population.mjs");
+  try {
+    // Node treats the first CLI argument as a script. Keep the fixture portable.
+    writeFileSync(join(directory, "materialize-progression-population"), 'console.log(JSON.stringify({ fallback: true }));');
+    process.chdir(directory);
+    process.env.RUST_API_BIN = process.execPath;
+    const publish = nativePopulationPublisher(join(directory, "unused.db"));
+    const forbidden = new Proxy({}, { get: () => assert.fail("Rust publication attempted a TypeScript SQLite fallback") });
+    await assert.rejects(publish(forbidden, "regular", "persistent", 30_000_000),
+      /Rust progression population declined the source; previous publication retained/);
+    assert.equal(existsSync(join(directory, "unused.db")), false);
+  } finally {
+    process.chdir(cwd);
+    if (previous === undefined) delete process.env.RUST_API_BIN;
+    else process.env.RUST_API_BIN = previous;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

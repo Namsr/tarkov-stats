@@ -52,6 +52,8 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_UI_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'LEADERBOARD_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PROGRESSION_TIMELINE_API_UPSTREAM' })),
+    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'AXIS_STATISTICS_API_UPSTREAM' })),
+    ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PROGRESSION_TIMELINE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'BASELINE_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'PLAYER_RISK_API_UPSTREAM' })),
     ...showcaseScenarios.map((scenario) => ({ scenario, selector: 'ARENA_COHORT_API_UPSTREAM' })),
@@ -77,6 +79,7 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
           *'ps -q profile-challenge') case "$SCENARIO" in admission-healthy|admission-missing) echo admission;; esac;;
           *'config --services') case "$SCENARIO" in admission-healthy|admission-missing) echo profile-challenge;; esac;;
           *'config --environment')
+            if [ "$SELECTOR" != AXIS_STATISTICS_API_UPSTREAM ]; then echo AXIS_STATISTICS_API_UPSTREAM=web:3000; fi
             case "$SCENARIO" in
               current) echo "$SELECTOR=web:3000";;
               routing-invalid) echo "$SELECTOR=invalid";;
@@ -84,9 +87,9 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
             esac;;
           'image inspect '*)
             case "$*" in
-              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-leaderboard-reads*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*)
+              *org.tarkovstats.rust-http*|*org.tarkovstats.rust-leaderboard-reads*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*|*org.tarkovstats.rust-axis-statistics*)
                 if [ "$SCENARIO" != unsupported-rollback ]; then
-                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-leaderboard-reads*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*) echo v1;; *) echo seasonal-v1;; esac;; esac
+                  case "$SCENARIO:$*" in native-candidate-incompatible:*tarkovstats-web:remote) ;; *) case "$*" in *org.tarkovstats.rust-leaderboard-reads*|*org.tarkovstats.rust-player-search*|*org.tarkovstats.rust-home-showcase*|*org.tarkovstats.rust-home-coverage*|*org.tarkovstats.rust-arena-ui*|*org.tarkovstats.rust-arena-cohort-api*|*org.tarkovstats.rust-arena-batch-api*|*org.tarkovstats.rust-player-risk-api*|*org.tarkovstats.rust-baseline-api*|*org.tarkovstats.rust-population-api*|*org.tarkovstats.rust-seasonal-population-api*|*org.tarkovstats.rust-progression-timeline*|*org.tarkovstats.rust-axis-statistics*) echo v1;; *) echo seasonal-v1;; esac;; esac
                 fi;;
               *) if [ "$SCENARIO" = revision-mismatch ]; then echo wrong; else echo remote; fi;;
             esac;;
@@ -144,7 +147,12 @@ test('deploy consumes verified CI images and preserves recovery and rollback', a
       flock() { echo "flock $*" >> "$APP/calls"; [ "$SCENARIO" != sync-busy ] && [ "$SCENARIO" != current-sync-busy ] && [ "$SCENARIO" != current-isolated-sync-busy ]; }
       sleep() { :; }
       `;
-      const script = sandboxDeployScript(source, dir, mock);
+      // The proxy adapter contract is exercised separately against the real parser below.
+      const script = sandboxDeployScript(source, dir, mock).replace('# Never discard operator edits.', `
+native_target() {
+  case "$SCENARIO" in unsupported-rollback|native-*|current-rust*) echo web;; *) echo none;; esac
+}
+# Never discard operator edits.`);
       const file = join(dir, 'deploy.sh');
       await writeFile(file, script.replaceAll('\r\n', '\n'));
       const run = (value = scenario) => spawnSync(shell, [file], {
@@ -255,4 +263,49 @@ test('deploy sandbox rewrite refuses to spawn the production paths', async () =>
   assert.ok(script.includes(`APP='${dir}'`));
   for (const production of ['/opt/tarkovstats-auto', '/run/tarkovstats-data-sync.lock', '/var/lib/tarkovstats-deploy'])
     assert.ok(!script.includes(production), `sandbox rewrite left the production path ${production} in the spawned script`);
+});
+
+test('health follows active Caddy routes and refuses ambiguous topology', async () => {
+  const script = (await readFile('ops/deploy.sh', 'utf8')).replaceAll('\r\n', '\n');
+  assert.match(script, /^for selector in .* AXIS_STATISTICS_API_UPSTREAM; do$/m);
+  assert.match(script, /if \[ "\$selector" = AXIS_STATISTICS_API_UPSTREAM \]; then\s+desired_api=\$\{desired_api:-web:3001\}/);
+  const block = script.match(/^native_target\(\) \{[\s\S]*?^healthy\(\) \{[\s\S]*?^\}$/m)?.[0];
+  assert.ok(block && !block.includes('git '));
+  const servers = (...targets) => JSON.stringify({ site: { routes: targets.map(dial => ({
+    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial }] }],
+  })) } });
+  const expected = servers('web:3000', 'web:3001', 'web:3001');
+  const split = servers('web:3000', 'rust-api:3001', 'rust-api:3001');
+  const mock = `
+    set -eu
+    container() { echo web; }
+    docker() { case "$*" in *NetworkSettings*) echo 192.0.2.1;; *Config.Env*) echo rust;; *) exit 99;; esac; }
+    curl() { for url do :; done; echo "$url" >&2; case "$url" in *:3000/*) echo 200;; *:3001/*) echo "$WEB";; *) exit 99;; esac; }
+    compose() {
+      case "$*" in
+        *'caddy adapt'*) echo "$ADAPTED";;
+        *'/config/apps/http/servers/'*) echo "$LIVE";;
+        *'http://rust-api:3001/healthz') echo 'HTTP/1.1 '"$SPLIT";;
+        *) exit 99;;
+      esac
+    }
+    ${process.platform === 'win32' ? 'python3() { python "$@"; }' : ''}
+  `;
+  for (const [live, web, external, status] of [
+    [split, 200, 503, 2], [split, 503, 200, 0], [split, 200, 302, 2],
+    [expected, 200, 503, 0], [expected, 503, 200, 1],
+    [servers('web:3000', 'rust-api:3001', 'web:3001'), 200, 200, 2],
+    [servers('web:3000'), 200, 200, 2], ['bad', 200, 200, 2],
+    [servers('web:3000', 'other:3001', 'other:3001'), 200, 200, 2],
+    [JSON.stringify({site: {...JSON.parse(split).site, errors: JSON.parse(expected).site}}), 200, 200, 2],
+  ]) {
+    const result = spawnSync(shell, ['-s'], {
+      env: { ...process.env, WEB: String(web), SPLIT: String(external), LIVE: live,
+        ADAPTED: JSON.stringify({ apps: { http: { servers: JSON.parse(expected) } } }) },
+      input: mock + '\n' + block + '\nhealthy\n', encoding: 'utf8', timeout: 10000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, status, result.stderr);
+    assert.equal(result.stderr.includes('192.0.2.1:3001/healthz'), live === expected);
+  }
 });

@@ -86,6 +86,12 @@ fn main() {
         }
         return;
     }
+    // Only the argument-free container entrypoint is allowed to start HTTP.
+    // Unknown or unavailable worker commands must not start a second listener.
+    if env::args_os().nth(1).is_some() {
+        eprintln!("Unknown tarkov-backend command; start HTTP with no arguments");
+        std::process::exit(2);
+    }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)

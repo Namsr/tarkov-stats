@@ -161,12 +161,16 @@ export function nativePopulationPublisher(databasePath, { signal } = {}) {
   const executable = rustBackendExecutable();
   return async (db, mode, cycleId, now) => {
     signal?.throwIfAborted();
-    if (!compatibleAchievementOrder) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    if (!compatibleAchievementOrder) {
+      throw new Error("Rust progression population does not support the configured achievement locale");
+    }
     const stdout = await runRustProgressionCommand(executable, [
       "materialize-progression-population", databasePath, mode, cycleId, String(now),
     ], signal);
     const result = JSON.parse(stdout);
-    if (result?.fallback === true) return materializeSqlitePopulationSnapshot(db, mode, cycleId, now);
+    if (result?.fallback === true) {
+      throw new Error("Rust progression population declined the source; previous publication retained");
+    }
     if (!Number.isSafeInteger(result?.generation) || !Number.isSafeInteger(result?.generatedAt)) {
       throw new Error("Rust progression population returned an invalid generation");
     }

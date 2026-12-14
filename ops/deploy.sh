@@ -21,8 +21,54 @@ wait_admission() {
   done
   return 1
 }
+# Compare active routes with the mounted Caddyfile, allowing only the
+# all-native dial substitution. Never log the proxy configuration.
+native_target() {
+  (
+    compose exec -T caddy caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null || exit 1
+    compose exec -T caddy wget -Y off -q -T 5 -O - http://127.0.0.1:2019/config/apps/http/servers/ || exit 1
+    printf '\nOK\n'
+  ) | python3 -c '
+import json, sys
+try:
+    raw = sys.stdin.read(16777217).strip()
+    if len(raw) >= 16777216 or not raw.endswith("\nOK"):
+        sys.exit(1)
+    expected, end = json.JSONDecoder().raw_decode(raw)
+    active = json.loads(raw[end:-3])
+    def routes(servers):
+        return {key: {k: server.get(k) for k in ("listen", "routes", "errors")}
+                for key, server in servers.items()}
+    wanted = routes(expected["apps"]["http"]["servers"])
+    live = routes(active)
+    targets = set()
+    def visit(node):
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+        elif isinstance(node, dict):
+            if node.get("handler") == "reverse_proxy":
+                upstream, = node["upstreams"]
+                dial = upstream["dial"]
+                if dial not in ("web:3000", "web:3001", "profile-challenge:3119"):
+                    sys.exit(1)
+                targets.add(dial)
+                if dial == "web:3001":
+                    upstream["dial"] = "rust-api:3001"
+            for value in node.values():
+                visit(value)
+    same = wanted == live
+    visit(wanted)
+    if "web:3000" not in targets or (not same and wanted != live):
+        sys.exit(1)
+    print("none" if "web:3001" not in targets else "web" if same else "split")
+except Exception:
+    sys.exit(1)'
+}
+
 healthy() {
-  health_cid=$(container)
+  health_target=$(native_target) || return 2
+  health_cid=$(container) || return 1
   [ -n "$health_cid" ] || return 1
   health_ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$health_cid" | awk 'NF { print; exit }')
   [ -n "$health_ip" ] || return 1
@@ -30,14 +76,21 @@ healthy() {
     --header 'Host: tarkovstats.ru' --output /dev/null --write-out '%{http_code}' \
     "http://$health_ip:3000/healthz") || return 1
   [ "$health_status" = 200 ] || return 1
-  # Inspect the actual container, including rollback images, rather than the
-  # checkout's desired environment. Next alone cannot prove an opted-in API ready.
+  # The web-only layout also needs a matching native listener in the running image.
   health_native=$(docker inspect --format '{{range .Config.Env}}{{if or (eq . "SEASONAL_API_UPSTREAM=web:3001") (eq . "LEADERBOARD_API_UPSTREAM=web:3001") (eq . "PLAYER_SEARCH_API_UPSTREAM=web:3001") (eq . "HOME_SHOWCASE_API_UPSTREAM=web:3001") (eq . "HOME_COVERAGE_API_UPSTREAM=web:3001") (eq . "ARENA_UI_UPSTREAM=web:3001") (eq . "ARENA_COHORT_API_UPSTREAM=web:3001") (eq . "ARENA_BATCH_API_UPSTREAM=web:3001") (eq . "PLAYER_RISK_API_UPSTREAM=web:3001") (eq . "BASELINE_API_UPSTREAM=web:3001") (eq . "PERSISTENT_POPULATION_API_UPSTREAM=web:3001") (eq . "SEASONAL_POPULATION_API_UPSTREAM=web:3001") (eq . "PROGRESSION_TIMELINE_API_UPSTREAM=web:3001") (eq . "AXIS_STATISTICS_API_UPSTREAM=web:3001")}}rust{{end}}{{end}}' "$health_cid") || return 1
-  if [ -n "$health_native" ]; then
+  if [ "$health_target" = split ]; then
+    # Probe from the actual proxy network. Ignore the unused web:3001 port.
+    split_headers=$(compose exec -T caddy wget -Y off -T 5 -S -O /dev/null \
+      --header "Host: tarkovstats.ru" http://rust-api:3001/healthz 2>&1) || return 2
+    [ "$(printf '%s\n' "$split_headers" | awk '$1 ~ /^HTTP\// {print $2}')" = 200 ] || return 2
+  elif [ -n "$health_native" ]; then
+    [ "$health_target" = web ] || return 2
     health_rust_status=$(curl --silent --show-error --noproxy '*' --connect-timeout 2 --max-time 5 \
       --header 'Host: tarkovstats.ru' --output /dev/null --write-out '%{http_code}' \
       "http://$health_ip:3001/healthz") || return 1
     [ "$health_rust_status" = 200 ] || return 1
+  else
+    [ "$health_target" = none ] || return 2
   fi
 }
 
@@ -77,10 +130,16 @@ desired_player_risk=false
 desired_baseline=false
 desired_population=false
 desired_timeline=false
+desired_axis=false
+desired_rust=false
 desired_seasonal_population=false
-for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM PLAYER_SEARCH_API_UPSTREAM LEADERBOARD_API_UPSTREAM HOME_COVERAGE_API_UPSTREAM ARENA_UI_UPSTREAM ARENA_COHORT_API_UPSTREAM ARENA_BATCH_API_UPSTREAM PLAYER_RISK_API_UPSTREAM BASELINE_API_UPSTREAM PERSISTENT_POPULATION_API_UPSTREAM SEASONAL_POPULATION_API_UPSTREAM PROGRESSION_TIMELINE_API_UPSTREAM; do
+for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM PLAYER_SEARCH_API_UPSTREAM LEADERBOARD_API_UPSTREAM HOME_COVERAGE_API_UPSTREAM ARENA_UI_UPSTREAM ARENA_COHORT_API_UPSTREAM ARENA_BATCH_API_UPSTREAM PLAYER_RISK_API_UPSTREAM BASELINE_API_UPSTREAM PERSISTENT_POPULATION_API_UPSTREAM SEASONAL_POPULATION_API_UPSTREAM PROGRESSION_TIMELINE_API_UPSTREAM AXIS_STATISTICS_API_UPSTREAM; do
   desired_api=$(printf '%s\n' "$interpolation" | sed -n "s/^$selector=//p")
-  desired_api=${desired_api:-web:3000}
+  if [ "$selector" = AXIS_STATISTICS_API_UPSTREAM ]; then
+    desired_api=${desired_api:-web:3001}
+  else
+    desired_api=${desired_api:-web:3000}
+  fi
   case "$desired_api" in
     web:3000|web:3001) ;;
     *) logger -t tarkovstats-deploy "deploy deferred: invalid $selector selector"; exit 75 ;;
@@ -95,7 +154,8 @@ for selector in SEASONAL_API_UPSTREAM HOME_SHOWCASE_API_UPSTREAM PLAYER_SEARCH_A
     fi
   fi
   if [ "$desired_api" = web:3001 ]; then
-    case "$selector" in PLAYER_SEARCH_API_UPSTREAM) desired_search=true;; LEADERBOARD_API_UPSTREAM) desired_leaderboard=true;; SEASONAL_API_UPSTREAM) desired_native=true;; HOME_SHOWCASE_API_UPSTREAM) desired_showcase=true;; HOME_COVERAGE_API_UPSTREAM) desired_home_coverage=true;; ARENA_UI_UPSTREAM) desired_ui=true;; ARENA_COHORT_API_UPSTREAM) desired_arena_cohort=true;; ARENA_BATCH_API_UPSTREAM) desired_arena_batch=true;; PLAYER_RISK_API_UPSTREAM) desired_player_risk=true;; BASELINE_API_UPSTREAM) desired_baseline=true;; PERSISTENT_POPULATION_API_UPSTREAM) desired_population=true;; SEASONAL_POPULATION_API_UPSTREAM) desired_seasonal_population=true;; PROGRESSION_TIMELINE_API_UPSTREAM) desired_timeline=true;; esac
+    desired_rust=true
+    case "$selector" in AXIS_STATISTICS_API_UPSTREAM) desired_axis=true;; PLAYER_SEARCH_API_UPSTREAM) desired_search=true;; LEADERBOARD_API_UPSTREAM) desired_leaderboard=true;; SEASONAL_API_UPSTREAM) desired_native=true;; HOME_SHOWCASE_API_UPSTREAM) desired_showcase=true;; HOME_COVERAGE_API_UPSTREAM) desired_home_coverage=true;; ARENA_UI_UPSTREAM) desired_ui=true;; ARENA_COHORT_API_UPSTREAM) desired_arena_cohort=true;; ARENA_BATCH_API_UPSTREAM) desired_arena_batch=true;; PLAYER_RISK_API_UPSTREAM) desired_player_risk=true;; BASELINE_API_UPSTREAM) desired_baseline=true;; PERSISTENT_POPULATION_API_UPSTREAM) desired_population=true;; SEASONAL_POPULATION_API_UPSTREAM) desired_seasonal_population=true;; PROGRESSION_TIMELINE_API_UPSTREAM) desired_timeline=true;; esac
   fi
 done
 unset interpolation
@@ -136,18 +196,14 @@ image_supports_routing() {
   if [ "$desired_seasonal_population" = true ]; then
     [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "$1")" = v1 ] || return 1
   fi
+  if [ "$desired_axis" = true ]; then
+    [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-axis-statistics"}}' "$1")" = v1 ] || return 1
+  fi
   if [ "$desired_timeline" = true ]; then
     [ "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-progression-timeline"}}' "$1")" = v1 ] || return 1
   fi
   return 0
 }
-if [ "$desired_search" = true ] || [ "$desired_leaderboard" = true ] || [ "$desired_native" = true ] || [ "$desired_showcase" = true ] || [ "$desired_home_coverage" = true ] || [ "$desired_ui" = true ] || [ "$desired_arena_cohort" = true ] || [ "$desired_arena_batch" = true ] || [ "$desired_player_risk" = true ] || [ "$desired_baseline" = true ] || [ "$desired_population" = true ] || [ "$desired_seasonal_population" = true ] || [ "$desired_timeline" = true ]; then
-  # All requested listeners/routes must remain usable after an image rollback.
-  if [ -z "$previous_image" ] || ! image_supports_routing "$previous_image"; then
-    logger -t tarkovstats-deploy "deploy deferred: Rust routing requires a compatible running rollback image"
-    exit 75
-  fi
-fi
 state=/var/lib/tarkovstats-deploy
 mkdir -p "$state"
 chmod 700 "$state"
@@ -157,6 +213,9 @@ if [ "$deployed" = "$remote" ]; then
   if healthy; then
     rm -f "$state/unhealthy"
     exit 0
+  elif [ "$?" -eq 2 ]; then
+    logger -t tarkovstats-deploy "proxy configuration or external listener unhealthy; web restart deferred"
+    exit 75
   fi
   # Confirm persistent application failure independently of Caddy. Restart the
   # existing image at most once per 15 minutes; never rebuild unchanged code.
@@ -200,6 +259,20 @@ if [ "$deployed" = "$remote" ]; then
   logger -t tarkovstats-deploy "health probe failed $misses times on deployed $remote; restarting existing image"
   compose restart -t 10 web
   exit 0
+fi
+# This updater can only roll back web. Do not overwrite a split configuration
+# with the unmodified Caddyfile or change a container it does not own.
+proxy_target=$(native_target) || proxy_target=unknown
+case "$proxy_target:$desired_rust" in
+  web:true|none:false) ;;
+  *) logger -t tarkovstats-deploy "deploy deferred: split or unverified proxy requires coordinated rollout"; exit 75 ;;
+esac
+if [ "$desired_rust" = true ]; then
+  # All requested listeners/routes must remain usable after an image rollback.
+  if [ -z "$previous_image" ] || ! image_supports_routing "$previous_image"; then
+    logger -t tarkovstats-deploy "deploy deferred: Rust routing requires a compatible running rollback image"
+    exit 75
+  fi
 fi
 exec 9>/run/tarkovstats-data-sync.lock
 if ! flock -n 9; then
