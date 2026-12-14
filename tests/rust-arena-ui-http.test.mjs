@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { createUiFixture, readBuiltAssets, raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
-import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 const messages = JSON.parse(readFileSync("lib/i18n/messages.json", "utf8"));
 const htmlDecode = (value) => value.replace(/&quot;/g, '"').replace(/&#x27;|&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 const text = (value) => htmlDecode(value.replace(/<[^>]*>/g, ""));
@@ -221,4 +222,76 @@ test("real Rust Arena SSR and built assets preserve useful HTML, locale, queries
       assert.match(await startRejectedUi({ ...fixture.configured, RUST_UI_ASSETS: root }), /Rust API failed/i);
     }
   });
+});
+
+test("opt-in Rust About serves the existing localized body and shared shell without Next SSR", async (t) => {
+  const links = JSON.parse(readFileSync("lib/project-links.json", "utf8"));
+  const { PROJECT_LINKS } = await import("../lib/support.ts");
+  for (const [channel, link] of Object.entries(links)) assert.equal(link, PROJECT_LINKS[channel]);
+  const contact = "help@example.invalid";
+  const assets = readBuiltAssets();
+  // About needs no player data; do not use the legacy memoized SQLite
+  // fixture a second time in one Node process.
+  const directory = mkdtempSync(join(tmpdir(), "rust-about-ui-"));
+  const configured = {
+    NODE_ENV: "test", ARENA_UI_UPSTREAM: "web:3000", RUST_UI_ASSETS: assets.root, RUST_ABOUT_CONTACT_ADDRESS: contact,
+    SQLITE_PATH: join(directory, "players.db"), BANS_SQLITE_PATH: join(directory, "bans.db"),
+    PROGRESSION_SQLITE_PATH: join(directory, "progression.db"),
+    ADMIN_ANALYTICS_SQLITE_PATH: join(directory, "analytics.db"),
+  };
+  const servers = [];
+  t.after(async () => {
+    for (const server of servers) await server.stop();
+    try { rmSync(directory, { recursive: true, force: true }); } catch { }
+  });
+  const start = async extra => {
+    const server = await startRustBackend({ ...configured, ...extra });
+    servers.push(server);
+    return server;
+  };
+  const disabled = await start({ RUST_ABOUT_SSR_ENABLED: "false", RUST_UI_ASSETS: join(directory, "not-installed") });
+  assert.equal((await raw(disabled.base, "/about")).status, 404);
+  const server = await start({ RUST_ABOUT_SSR_ENABLED: "true" });
+  assert.equal((await raw(server.base, "/population/arena")).status, 404, "About is independently selectable");
+  for (const [headers, lang] of [
+    [{ host: "tarkovstats.online", "accept-language": "ru" }, "en"],
+    [{ host: "tarkovstats.online", cookie: "lang=ru" }, "ru"],
+    [{ host: "tarkovstats.ru", cookie: "lang=en" }, "en"],
+  ]) {
+    const response = await raw(server.base, "/about?src=fixture", { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["content-type"], "text/html; charset=utf-8");
+    assert.equal(response.headers["cache-control"], "no-store");
+    assert.equal(response.headers.vary, "Cookie, Accept-Language");
+    const html = response.body.toString("utf8");
+    assert.match(html, new RegExp(`<html[^>]*lang="${lang}"`));
+    const page = html.match(/<main class="page-frame project-page">([\s\S]*?)<\/main>/)?.[1];
+    assert.ok(page);
+    for (const key of ["title", "intro", "mission", "source", "openSource", "independence", "supportCta", "communityCta"]) {
+      assert.ok(text(page).includes(messages[lang][`about.${key}`]), key);
+    }
+    for (const url of Object.values(links)) assert.ok(page.includes(`href="${url}"`), url);
+    const email = page.match(/<a\b[^>]+href="mailto:[^"]+"[^>]*>/)?.[0];
+    assert.ok(email); assert.doesNotMatch(email, /\b(?:target|rel)=/);
+    assert.ok(email.includes(`mailto:${contact}`));
+    assert.ok(!html.includes(PROJECT_LINKS.email.slice("mailto:".length)), "legacy address is not serialized");
+    assert.match(page, /target="_blank" rel="noopener noreferrer"/);
+    assert.match(html, /href="#main-content"/);
+    assert.ok(html.includes("returnTo=%2Fabout%3Fsrc%3Dfixture"));
+    assert.ok(html.includes(`/_rust/arena/${assets.manifest.hash}/tarkov_ui.js`));
+    assert.ok(!html.includes("/_next/"));
+  }
+  const head = await raw(server.base, "/about", { method: "HEAD" });
+  assert.equal(head.status, 200); assert.equal(head.body.length, 0);
+  assert.equal(head.headers["cache-control"], "no-store");
+  const slash = await raw(server.base, "/about/?src=fixture");
+  assert.equal(slash.status, 308); assert.equal(slash.headers.location, "/about?src=fixture");
+  const css = await raw(server.base, `/_rust/arena/${assets.manifest.hash}/tarkov_ui.css`);
+  assert.equal(css.status, 200); assert.deepEqual(css.body, assets.bodies.get("tarkov_ui.css"));
+  assert.equal(server.logs().includes('"kind":"arena_population"'), false);
+  assert.match(await startRejectedUi({ ...configured, RUST_ABOUT_SSR_ENABLED: "true", RUST_UI_ASSETS: join(directory, "not-installed") }), /manifest unavailable/i);
+  for (const contact of ["", "owner@example.invalid?subject=wrong", "owner@example.invalid\nheader"]) {
+    assert.match(await startRejectedUi({ ...configured, RUST_ABOUT_SSR_ENABLED: "true", RUST_ABOUT_CONTACT_ADDRESS: contact }),
+      /requires an explicitly configured public contact address/);
+  }
 });
