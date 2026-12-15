@@ -1,6 +1,9 @@
 //! Native due pass for progression aggregates and population snapshots.
 use crate::{
-    config, progression_aggregates, progression_pending, progression_timeline::population,
+    config,
+    progression_aggregates::{self, AggregatePublication},
+    progression_pending,
+    progression_timeline::population::{self, Publication},
     snapshot_normalization::Mode,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -98,20 +101,41 @@ fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
                 }
             }
         }
-        if progression_aggregates::refresh_scope(path, mode, &cycle).is_err() {
-            failed = true;
-            outcomes
-                .push(json!({"mode":mode,"cycleId":cycle,"status":"failed","phase":"aggregates"}));
-            continue;
+        match progression_aggregates::refresh_scope(path, mode, &cycle) {
+            Ok(AggregatePublication::Published(_)) => {}
+            Ok(AggregatePublication::Superseded(_)) => {
+                deferred = true;
+                outcomes
+                    .push(json!({"mode":mode,"cycleId":cycle,"status":"aggregates_superseded"}));
+                continue;
+            }
+            Err(_) => {
+                failed = true;
+                outcomes.push(
+                    json!({"mode":mode,"cycleId":cycle,"status":"failed","phase":"aggregates"}),
+                );
+                continue;
+            }
         }
-        let result = population::run(&[label.into(), mode.into(), cycle.clone(), now.to_string()]);
+        let result = population::run_with_receipt(&[
+            label.into(),
+            mode.into(),
+            cycle.clone(),
+            now.to_string(),
+        ]);
         match result {
-            Ok(v) if v["generation"].is_i64() && v["generatedAt"].is_i64() => {
+            Ok(Publication::Published(v)) => {
                 outcomes.push(
                     json!({"mode":mode,"cycleId":cycle,"status":"published","publication":v}),
                 );
             }
-            _ => {
+            Ok(Publication::Superseded(v)) => {
+                deferred = true;
+                outcomes.push(json!({
+                    "mode": mode, "cycleId": cycle, "status": "population_superseded", "current": v,
+                }));
+            }
+            Err(_) => {
                 failed = true;
                 outcomes.push(
                     json!({"mode":mode,"cycleId":cycle,"status":"failed","phase":"publication"}),

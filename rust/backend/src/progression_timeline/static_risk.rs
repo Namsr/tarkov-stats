@@ -36,14 +36,36 @@ const EVENTS: &[&str] = &[
     "6a04f93d7a6a2b325906bb5c",
 ];
 
-pub(super) fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
-    unlocks_by(rows, |timestamp| coerced(Some(timestamp)))
+// Only positive finite numbers are accepted by the legacy timestamp contract.
+fn legacy_timestamp_number(value: &Value) -> Option<f64> {
+    fn parse(value: &Value, inside_array: bool) -> Option<f64> {
+        match value {
+            Value::Number(number) => number.as_f64(),
+            Value::Bool(true) if !inside_array => Some(1.0),
+            Value::Array(values) if values.len() == 1 => parse(&values[0], true),
+            Value::String(raw) => {
+                let raw = crate::config::trim(raw);
+                let radix = match raw.as_bytes().get(..2) {
+                    Some(b"0x" | b"0X") => 16,
+                    Some(b"0o" | b"0O") => 8,
+                    Some(b"0b" | b"0B") => 2,
+                    _ => return raw.parse().ok(),
+                };
+                let digits = raw.get(2..)?;
+                if digits.is_empty() {
+                    return None;
+                }
+                digits.chars().try_fold(0_f64, |acc, digit| {
+                    Some(acc * f64::from(radix) + f64::from(digit.to_digit(radix)?))
+                })
+            }
+            _ => None,
+        }
+    }
+    parse(value, false).filter(|number| number.is_finite())
 }
 
-pub(super) fn unlocks_by(
-    rows: &[Value],
-    timestamp_number: impl Fn(&Value) -> Option<f64>,
-) -> Option<HashMap<&str, Option<f64>>> {
+pub(super) fn unlocks(rows: &[Value]) -> Option<HashMap<&str, Option<f64>>> {
     let mut result = HashMap::new();
     for row in rows {
         let (id, time) = if let Some(id) = row.as_str() {
@@ -52,7 +74,11 @@ pub(super) fn unlocks_by(
             let id = row.get("id")?.as_str()?;
             let time = match row.get("unlockedAt") {
                 None | Some(Value::Null) => None,
-                Some(timestamp) => Some(timestamp_number(timestamp).filter(|n| *n > 0.0)?.trunc()),
+                Some(timestamp) => Some(
+                    legacy_timestamp_number(timestamp)
+                        .filter(|n| *n > 0.0)?
+                        .trunc(),
+                ),
             };
             (id, time)
         };

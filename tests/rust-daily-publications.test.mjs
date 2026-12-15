@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -11,9 +12,10 @@ import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
 const exec=promisify(execFile);
 
-test("native daily job publishes all three families and isolates an average-worker outage", {timeout:45_000},async()=>{
+test("native daily job publishes all three families and isolates an average-worker outage", {timeout:90_000},async(t)=>{
   const worker=rustCohortBinary();
   const fixture=await createSeasonalPopulationFixture("rust-daily-publications-");
+  t.after(()=>fixture.cleanup());
   const players=process.env.SQLITE_PATH,progression=process.env.PROGRESSION_SQLITE_PATH;
   const average=join(fixture.directory,"published-averages.db"),tempo=join(fixture.directory,"published-tempo.db");
   const avg=new DatabaseSync(average);
@@ -50,5 +52,14 @@ test("native daily job publishes all three families and isolates an average-work
     assert.deepEqual(avg.prepare("SELECT * FROM average_publication_payloads WHERE scope='regular' ORDER BY generation,variant").all(),previous);
     await assert.rejects(run(worker,{},progression),/database paths must be distinct/);
     await assert.rejects(run(worker,{PUBLICATION_DEADLINE_MS:String(now-1000)}),error=>error.code===75&&JSON.parse(error.stdout).reason==="deadline");
-  }finally{tempoDb?.close();avg.close();await fixture.cleanup();}
+    const omitted=join(fixture.directory,"omitted-tempo.db");
+    const {stdout}=await exec(rustBackendBinary(), [
+      "run-native-publications","--without-tempo",players,progression,average,worker,
+    ],{env:{...settings,ACHIEVEMENT_TEMPO_SQLITE_PATH:omitted},encoding:"utf8",timeout:20_000});
+    const report=JSON.parse(stdout);
+    assert.deepEqual(report.omitted,["achievementTempo"]);
+    assert.deepEqual(report.phases.map(phase=>phase.phase),["averages","progression"]);
+    assert.equal(existsSync(omitted),false);
+
+  }finally{try{tempoDb?.close();}finally{avg.close();}}
 });

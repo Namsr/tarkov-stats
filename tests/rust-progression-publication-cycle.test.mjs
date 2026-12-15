@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import "./fixtures/rust-cohort-data.mjs";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { materializePersistentProgression } from "../lib/regular-progression.ts";
 import { upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
 
@@ -21,8 +22,9 @@ const ready=(file,settings={})=>exec(rustBackendBinary(),[
 const latest=(db,mode)=>db.prepare("SELECT c.generation,c.generated_at,g.payload FROM progression_population_current c "+
   "JOIN progression_population_generations g USING(mode,cycle_id,generation) WHERE c.mode=?").get(mode);
 
-test("due progression runs native normalization, aggregate refresh and saved population publication", {timeout:45_000},async()=>{
+test("due progression runs native normalization, aggregate refresh and saved population publication", {timeout:90_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-progression-due-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
   try{
     createSqliteProgressionStore(db);
@@ -62,5 +64,57 @@ test("due progression runs native normalization, aggregate refresh and saved pop
     assert.deepEqual(recovered.scopes.map(item=>[item.mode,item.status]),
       [["regular","published"],["pve","skipped"],["seasonal","skipped"]]);
     assert.deepEqual(latest(db,"pve"),savedPve);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+
+    const expire = db.prepare("UPDATE progression_population_current SET generated_at=? WHERE mode=?");
+    expire.run(Date.now()-7*60*60_000,"regular");
+    expire.run(Date.now()-7*60*60_000,"pve");
+    const retained = latest(db,"regular"), beforePve = latest(db,"pve");
+    const regularAggregates = () => db.prepare("SELECT * FROM daily_aggregates WHERE mode='regular' ORDER BY cycle_id,local_date,kind,dimension,bucket_min").all();
+    const regularGenerations = () => db.prepare("SELECT * FROM progression_population_generations WHERE mode='regular' ORDER BY cycle_id,generation").all();
+    const beforeAggregates = regularAggregates(), beforeGenerations = regularGenerations();
+    assert.ok(beforeAggregates.length>0);
+    // Force a zero-row CAS result on a valid existing generation without depending
+    // on scheduling two SQLite writers at a particular instant.
+    db.exec("CREATE TRIGGER supersede_aggregates BEFORE UPDATE ON progression_materializations WHEN NEW.mode='regular' " +
+      "BEGIN SELECT RAISE(IGNORE); END;");
+    await assert.rejects(ready(file),error=>{
+      assert.equal(error.code,75);
+      assert.deepEqual(JSON.parse(error.stdout).scopes.map(({mode,cycleId,status})=>[mode,cycleId,status]),
+        [["regular","persistent","aggregates_superseded"],["pve","persistent","published"],["seasonal","season-1","skipped"]]);
+      return true;
+    });
+    assert.deepEqual(latest(db,"regular"),retained);
+    assert.deepEqual(regularAggregates(),beforeAggregates);
+    assert.deepEqual(regularGenerations(),beforeGenerations);
+    assert.ok(latest(db,"pve").generation>beforePve.generation);
+    db.exec("DROP TRIGGER supersede_aggregates;");
+    const resumed=await ready(file);
+    assert.deepEqual(resumed.scopes.map(item=>[item.mode,item.status]),
+      [["regular","published"],["pve","skipped"],["seasonal","skipped"]]);
+    assert.ok(latest(db,"regular").generation>retained.generation);
+
+    expire.run(Date.now()-7*60*60_000,"regular");
+    expire.run(Date.now()-7*60*60_000,"pve");
+    const populationBefore=latest(db,"regular"), pveBefore=latest(db,"pve");
+    const aggregateCheckpoint=() => db.prepare("SELECT generation FROM progression_materializations WHERE mode='regular' AND cycle_id='persistent'").get().generation;
+    const aggregateBefore=aggregateCheckpoint();
+    db.exec("CREATE TRIGGER supersede_population BEFORE UPDATE ON progression_population_current WHEN NEW.mode='regular' " +
+      "BEGIN SELECT RAISE(IGNORE); END;");
+    await assert.rejects(ready(file),error=>{
+      assert.equal(error.code,75);
+      const { scopes }=JSON.parse(error.stdout);
+      assert.deepEqual(scopes.map(({mode,cycleId,status})=>[mode,cycleId,status]),
+        [["regular","persistent","population_superseded"],["pve","persistent","published"],["seasonal","season-1","skipped"]]);
+      assert.equal(scopes[0].publication,undefined);
+      assert.equal(scopes[0].current.generation,populationBefore.generation);
+      return true;
+    });
+    assert.ok(aggregateCheckpoint()>aggregateBefore,"the aggregate was accepted before rejecting the population promotion");
+    assert.deepEqual(latest(db,"regular"),populationBefore);
+    assert.ok(latest(db,"pve").generation>pveBefore.generation);
+    db.exec("DROP TRIGGER supersede_population;");
+    assert.deepEqual((await ready(file)).scopes.map(item=>[item.mode,item.status]),
+      [["regular","published"],["pve","skipped"],["seasonal","skipped"]]);
+    assert.ok(latest(db,"regular").generation>populationBefore.generation);
+  }finally{db.close();}
 });

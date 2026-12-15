@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +9,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({resolve(specifier,context,nextResolve) {
   if(specifier.startsWith("@/"))return {shortCircuit:true,url:pathToFileURL(resolve(specifier.slice(2)+".ts")).href};
@@ -19,10 +20,11 @@ registerHooks({resolve(specifier,context,nextResolve) {
   }
 }});
 
-test("native Seasonal legacy cumulative/tempo/form keep stored scores, history resets and expanding playtime cohorts", {timeout:45_000},async()=>{
+test("native Seasonal legacy cumulative/tempo/form keep stored scores, history resets and expanding playtime cohorts", {timeout:45_000},async(t)=>{
   const {queryProgressionSeries}=await import("../lib/seasonal/progression.ts");
   const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-series-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"progression.db");
   const db=new DatabaseSync(file);
   const exec=promisify(execFile);
@@ -67,5 +69,5 @@ test("native Seasonal legacy cumulative/tempo/form keep stored scores, history r
       }
     }
     assert.equal(db.prepare("PRAGMA data_version").get().data_version,version);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();}
 });

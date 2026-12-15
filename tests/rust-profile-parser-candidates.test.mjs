@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join,resolve } from "node:path";
@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -17,11 +18,14 @@ registerHooks({
 });
 const { selectWarmupCandidates }=await import("../scripts/warmup-leaderboard-profiles.mjs");
 
-test("actual Rust parser-debt CLI matches the old scan, with read-only bounded continuations",()=>{
+test("actual Rust parser-debt CLI matches the old scan, with read-only bounded continuations",(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-parser-scan-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"players ? db"),history=join(dir,"progression # db"),input=join(dir,"options.json");
-  const players=new DatabaseSync(file), progression=new DatabaseSync(history);
+  const players=new DatabaseSync(file);
+  let progression;
   try{
+    progression=new DatabaseSync(history);
     players.exec(`
       CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER);
       CREATE TABLE mode_players(mode TEXT,aid INTEGER,profile_updated_at INTEGER,stats_json TEXT,PRIMARY KEY(mode,aid));
@@ -85,5 +89,5 @@ test("actual Rust parser-debt CLI matches the old scan, with read-only bounded c
     assert.throws(()=>run("pvp-season","../bad"),/invalid parser scan cycle/);
     assert.throws(()=>run("regular","-",{cursor:{pivot:10,after:2,wrapped:false}}),/invalid bounded scan cursor/);
     assert.deepEqual([players.prepare("PRAGMA data_version").get(),progression.prepare("PRAGMA data_version").get()],before);
-  }finally{players.close();progression.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{try{progression?.close();}finally{players.close();}}
 });

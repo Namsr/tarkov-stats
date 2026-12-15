@@ -1,6 +1,7 @@
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile, readdir } from "node:fs/promises";
+import { mkdtemp, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { registerHooks } from "node:module";
@@ -107,7 +108,7 @@ test("persistent portrait CLI rejects invalid input and supports null profile an
   assert.deepEqual(await render(input), JSON.parse(JSON.stringify(expected)));
 });
 
-test("persistent enrichment reads mode-specific publications with shared references, without writes or Node", async () => {
+test("persistent enrichment reads mode-specific publications with shared references, without writes or Node", async t => {
   const directory = await mkdtemp(join(tmpdir(), "persistent-enrichment-"));
   const file = join(directory, "players.db");
   const environment = { SQLITE_PATH: file, ACHIEVEMENTS_CACHE_DIR: directory };
@@ -181,5 +182,5 @@ test("persistent enrichment reads mode-specific publications with shared referen
       ]);
       assert.ok(!(await readdir(directory)).includes("missing.db"));
     } finally { db.close(); }
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  } finally { removeClosedFixture(t, directory); }
 });

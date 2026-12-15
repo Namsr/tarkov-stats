@@ -27,6 +27,11 @@ pub fn cycle(value: &str) -> Option<String> {
     .then(|| value.into())
 }
 
+/// Accept a persisted/explicit scope ID only when no normalization is needed.
+pub(crate) fn canonical_cycle(value: &str) -> Option<String> {
+    cycle(value).filter(|normalized| normalized.as_str() == value)
+}
+
 pub fn timestamp(value: &str) -> Option<i64> {
     if value.is_empty() {
         return None;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import "./fixtures/rust-cohort-data.mjs";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { materializePersistentProgression } from "../lib/regular-progression.ts";
 import { encodeStorageJson } from "../lib/storage-json.ts";
 
@@ -33,10 +34,13 @@ function seed(db,mode,cycle,aid){
   }
 }
 
-test("native pending normalization processes only the outdated persistent identities",async()=>{
+test("native pending normalization processes only the outdated persistent identities",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-normalize-pending-"));
-  const file=join(dir,"profiles.db"),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  t.after(()=>removeClosedFixture(t,dir));
+  const file=join(dir,"profiles.db"),native=new DatabaseSync(file);
+  let legacy;
   try{
+    legacy=new DatabaseSync(":memory:");
     for(const db of [native,legacy]){
       createSqliteProgressionStore(db);
       for(const aid of [1,2,3])seed(db,"regular","persistent",aid);
@@ -63,11 +67,12 @@ test("native pending normalization processes only the outdated persistent identi
     const missing=join(dir,"missing.db");await assert.rejects(ready(missing,"regular"),/existing progression SQLite/);
     await assert.rejects(ready(file,"regular",0),/invalid pending normalization limit/);
     assert.equal(existsSync(missing),false);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{try{legacy?.close();}finally{native.close();}}
 });
 
-test("interrupted pending normalization preserves already committed players and is retryable",async()=>{
+test("interrupted pending normalization preserves already committed players and is retryable",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-normalize-pending-rollbacks-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
   try{
     createSqliteProgressionStore(db);
@@ -80,5 +85,5 @@ test("interrupted pending normalization preserves already committed players and 
     db.exec("DROP TRIGGER stop_batch;");
     assert.deepEqual(await ready(file,"regular"),{mode:"regular",attempted:2,normalized:2,remaining:false});
     assert.deepEqual(db.prepare("SELECT aid FROM progression_normalizations ORDER BY aid").all().map(row=>row.aid),[11,12,13]);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db.close();}
 });

@@ -1,5 +1,5 @@
 use super::{
-    super::{details, series::number, static_risk::unlocks_by},
+    super::{details, series::number, static_risk::unlocks},
     Scope, each,
     metric::{band, hours_band, interpolated},
     population_sql,
@@ -109,35 +109,6 @@ fn p20(sorted: &[f64]) -> Option<f64> {
         .copied()
 }
 
-// Only positive finite numbers are accepted by the legacy timestamp contract.
-fn timestamp_number(value: &Value) -> Option<f64> {
-    fn parse(value: &Value, inside_array: bool) -> Option<f64> {
-        match value {
-            Value::Number(number) => number.as_f64(),
-            Value::Bool(true) if !inside_array => Some(1.0),
-            Value::Array(values) if values.len() == 1 => parse(&values[0], true),
-            Value::String(raw) => {
-                let raw = crate::config::trim(raw);
-                let radix = match raw.as_bytes().get(..2) {
-                    Some(b"0x" | b"0X") => 16,
-                    Some(b"0o" | b"0O") => 8,
-                    Some(b"0b" | b"0B") => 2,
-                    _ => return raw.parse().ok(),
-                };
-                let digits = raw.get(2..)?;
-                if digits.is_empty() {
-                    return None;
-                }
-                digits.chars().try_fold(0_f64, |acc, digit| {
-                    Some(acc * f64::from(radix) + f64::from(digit.to_digit(radix)?))
-                })
-            }
-            _ => None,
-        }
-    }
-    parse(value, false).filter(|number| number.is_finite())
-}
-
 pub fn achievements(db: &Connection, scope: Scope<'_>, starts_at: Option<f64>) -> Result<Value> {
     let sql = format!(
         "SELECT p.aid, p.lifetime_pvp_hours, s.achievements {LATEST_PROFILE}
@@ -160,7 +131,7 @@ pub fn achievements(db: &Connection, scope: Scope<'_>, starts_at: Option<f64>) -
             else {
                 return Ok(());
             };
-            let Some(mut deduplicated) = unlocks_by(&items, timestamp_number) else {
+            let Some(mut deduplicated) = unlocks(&items) else {
                 return Ok(());
             };
             // JS Map keeps the first insertion position even after adding a

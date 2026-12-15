@@ -32,20 +32,25 @@ impl Kind {
 }
 async fn publish(
     bin: &Path,
-    paths: &[&OsStr; 5],
+    paths: &[&OsStr; 4],
+    tempo: Option<&OsStr>,
     deadline: i64,
     stop: watch::Receiver<bool>,
 ) -> Result<(Value, i32), Failure> {
-    let [players, progression, averages, tempo, worker] = paths;
+    let [players, progression, averages, worker] = paths;
     let mut reports = Vec::new();
     let mut failed = false;
     let mut deferred = false;
-    for kind in [Kind::Averages, Kind::Progression, Kind::Tempo] {
-        let no_vars = [];
-        let tempo_vars = [
+    let tempo_vars = tempo.map(|tempo| {
+        [
             (OsStr::new("PROGRESSION_SQLITE_PATH"), *progression),
-            (OsStr::new("ACHIEVEMENT_TEMPO_SQLITE_PATH"), *tempo),
-        ];
+            (OsStr::new("ACHIEVEMENT_TEMPO_SQLITE_PATH"), tempo),
+        ]
+    });
+    for kind in [Kind::Averages, Kind::Progression]
+        .into_iter()
+        .chain(tempo.map(|_| Kind::Tempo))
+    {
         let args = match kind {
             Kind::Averages => vec![
                 OsStr::new("materialize-average-due"),
@@ -57,10 +62,9 @@ async fn publish(
             Kind::Progression => vec![OsStr::new("materialize-progression-due"), progression],
             Kind::Tempo => vec![OsStr::new("materialize-achievement-tempo")],
         };
-        let vars = if matches!(kind, Kind::Tempo) {
-            tempo_vars.as_slice()
-        } else {
-            no_vars.as_slice()
+        let vars = match (kind, tempo_vars.as_ref()) {
+            (Kind::Tempo, Some(vars)) => vars.as_slice(),
+            _ => &[],
         };
         let result = phase(bin, &args, deadline, vars, stop.clone()).await;
         let (status, report) = match result {
@@ -104,7 +108,7 @@ async fn publish(
         code,
     ))
 }
-fn validate_paths(paths: [&Path; 4]) -> Result<(), Failure> {
+fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), Failure> {
     let mut resolved = std::collections::HashSet::new();
     #[cfg(unix)]
     let mut identities = std::collections::HashSet::new();
@@ -143,14 +147,31 @@ fn validate_paths(paths: [&Path; 4]) -> Result<(), Failure> {
 }
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();
-    let [players, progression, averages, tempo, worker] = args.as_slice() else {
-        eprintln!(
-            "usage: tarkov-backend run-native-publications PLAYERS PROGRESSION AVERAGES TEMPO RUST_WORKER"
-        );
-        return 2;
+    let (players, progression, averages, tempo, worker) = match args.as_slice() {
+        [role, players, progression, averages, worker] if role == "--without-tempo" => {
+            (players, progression, averages, None, worker)
+        }
+        [players, progression, averages, tempo, worker] => (
+            players,
+            progression,
+            averages,
+            Some(tempo.as_os_str()),
+            worker,
+        ),
+        _ => {
+            eprintln!(
+                "usage: tarkov-backend run-native-publications PLAYERS PROGRESSION AVERAGES TEMPO WORKER\n       tarkov-backend run-native-publications --without-tempo PLAYERS PROGRESSION AVERAGES WORKER"
+            );
+            return 2;
+        }
     };
     let result = (|| -> Result<(Value, i32), Failure> {
-        validate_paths([players, progression, averages, tempo].map(Path::new))?;
+        validate_paths(
+            [players, progression, averages]
+                .map(Path::new)
+                .into_iter()
+                .chain(tempo.map(Path::new)),
+        )?;
         let limit = crate::now_ms().saturating_add(RUN_WINDOW_MS);
         let deadline = crate::pve_queue::numeric(
             "PUBLICATION_DEADLINE_MS",
@@ -172,7 +193,8 @@ pub(crate) fn run() -> i32 {
             });
             let result = publish(
                 &bin,
-                &[players, progression, averages, tempo, worker],
+                &[players, progression, averages, worker],
+                tempo,
                 deadline,
                 stop,
             )
@@ -182,7 +204,10 @@ pub(crate) fn run() -> i32 {
         })
     })();
     match result {
-        Ok((summary, code)) => {
+        Ok((mut summary, code)) => {
+            if tempo.is_none() {
+                summary["omitted"] = json!(["achievementTempo"]);
+            }
             crate::log_json(&summary);
             code
         }

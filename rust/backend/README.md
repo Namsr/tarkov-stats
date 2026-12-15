@@ -471,6 +471,58 @@ handbook, or from a supplied local JSON fixture. It keeps the last known
 good cache on upstream failure and skips the network while the cache is
 fresh. It does not enable scheduling or a production route.
 
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Native AXIS worker
+
+`tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
+
+The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Optional packaged AXIS OCR rehearsal
+
+`ops/Dockerfile.rust-ocr-staging` is an unpublished AMD64 Debian/glibc
+candidate on top of the native AXIS intake. The current Alpine/Next deployment,
+compose, runtime routes and scheduler do not reference it. It locks matching
+builder/runtime base image digests, verifies the two native upstream downloads
+and includes their license/source notices with the checked-in model. The shape
+and revision of a synthetic scoreboard are checked by the dedicated pull-request
+workflow inside the final image without network, under UID 1001 and with PATH
+empty for OCR, at one CPU and 768 MiB. GitHub does not push this image.
+
+To rehearse on an AMD64 Docker workbench (not the VPS):
+
+```sh
+docker build --platform linux/amd64 -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:local .
+node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:local
+```
+
+This gate tests packaging, not real screenshot acceptance, public routes or a
+production budget. The browser, Discord and moderator AXIS submission selectors
+remain off unless deliberately enabled through a separate rollout.
+
 ### Persistent player comparison HTTP
 
 `RUST_PERSISTENT_COHORT_API_ENABLED=true` opts the standalone backend into
@@ -502,6 +554,15 @@ return the saved profile while a bounded re-fetch runs in the background.
 Other modes intentionally return unavailable on this opt-in service.
 Do not globally switch the site's player profile route while these modes
 still need a separate native handler. Existing production routing is unchanged.
+
+### Manual admin bans
+
+`RUST_ADMIN_BANS_API_ENABLED=true` enables the native manual ban and restore
+routes for the existing verified administrator and allowed site origins. The
+admin and ban databases must use durable rollback journals. Their authority
+and audit commit first; the players/progression WAL mirrors are repaired
+separately after the write and on backend startup. No journal mode is changed
+and no profile history is deleted. This opt-in does not switch site routing.
 
 ### Persistent player profile projection
 
@@ -670,6 +731,105 @@ are left alone. Global/Seasonal exclusions and confirmed bans invalidate the
 current baseline; profile and prestige deltas otherwise reuse it. The
 progression and global exclusion databases are both read-only.
 
+`read-leaderboard-arena-source MODE_OR_TABS PERIOD PLAYERS_SQLITE SCAN_CUTOFF_MS
+[AID]` reads saved Arena candidates or tab counts from the existing authors'
+players database. The requested before/after era applies both to the selected
+mode and to the player's overall snapshot. An archived mode is ordered by
+upstream version, then parser version. This is read-only and preserves the
+existing handling of compressed historical ARP.
+
+`publish-leaderboard-arena PLAYERS_SQLITE PUBLICATION_SQLITE ACTIVITY_CUTOFF_MS
+MINIMUM_SAMPLE LAST_HERO_MIN ARP_SEASON_ID ARP_CONFIRMED` performs a manual full
+Arena recalibration. The five modes and two before/after eras plus the shared
+cursor publish in one transaction. Source snapshots stay read-only, and a
+failure late in any scope leaves all published scope pointers and the cursor
+unchanged. This does not yet auto-select incremental updates for Arena.
+
+`refresh-leaderboard-arena` accepts the same arguments as
+`publish-leaderboard-arena` but requires the installed profile journal and
+chooses full or incremental refresh for each scope. It reads a single source
+change window and never commits only part of the resulting ten-scope update.
+Configuration/exclusion changes, journal repairs and a newly available
+calibration require a full refresh for the affected scopes.
+
+`verify-sqlite-backup EXISTING_SQLITE` checks a staged database read-only with
+SQLite `quick_check` and verifies every Arena history entry's referenced gzip
+chunk and storage envelope. Ordinary legacy text is treated as opaque, as
+before. A damaged reference, envelope, or SQLite file fails without printing
+row contents. This does not create, retain or publish a backup.
+
+`archive-sqlite-backup SOURCE_SQLITE NEW_ARCHIVE_GZIP [RESERVE_BYTES]` creates a
+verified backup of one database on Unix. It snapshots committed WAL data,
+quick-checks SQLite and Arena history, then compresses and verifies gzip
+before exposing a new archive. Private staging and atomic no-clobber
+publication protect earlier archives. It defaults to a 1 GiB free-space
+reserve and rechecks during compression. It neither manages backup sets,
+removes prior backups, nor changes the existing backup service or timer.
+
+`archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]`
+creates and verifies the five known SQLite archives and publishes the completed
+Linux directory with a durable `.complete` marker. It uses no-clobber publication,
+leaves earlier sets alone, and does not change the backup service. The caller
+must hold the existing data-sync and leaderboard locks for the complete run; do
+not independently run both old and new schedulers or point at a live directory
+without those locks. The command keeps one temporary raw snapshot at a time
+and reserves 1 GiB by default.
+
+`restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]`
+validates gzip and SQLite for all five files, including Arena references, and
+publishes a new scratch directory only after every database passes. The old
+backup is read-only and an existing destination cannot be replaced. The command
+does not switch traffic, copy into a live data directory, or install a job.
+
+Pass `--with-publications` before the source directory to stage a v2
+`archive-sqlite-backup-set` that also requires `leaderboards.db`,
+`average-publications.db` and `achievement-tempo.db`. These can preserve
+the exact last serving results alongside the original five databases. Point
+the command at a verified inventory of the real filenames; a missing
+publication file fails rather than creating an empty replacement.
+
+The v2 set has a separate `.complete-v2` marker. The updated restore command
+recognizes both formats and verifies every archive in the declared format
+before the new scratch directory becomes visible. Older tooling must not
+treat v2 as a complete five-file set and cannot restore it. Existing v1 sets,
+the legacy backup timer and retention rules remain unchanged.
+
+This is opt-in, not scheduled. Run under the existing exclusive worker/backup
+locks when later authorized: the individual SQLite snapshots are consistent,
+but the operator locks are still needed to freeze a common publication point.
+Budget disk for all compressed archives and the largest temporary database
+during backup, and the complete uncompressed set plus the reserve on the
+verified restore target. Prefer a separate storage target for a near-full host.
+
+This v2 package is bounded to the core application SQLite set plus
+publications; it is not an inventory of every persisted file on a host.
+Account separately for operational history such as `system-metrics.db`
+(verify its independent SQLite archive) and retain the separate Discord
+bot's volume and `axis-discord.db` without starting another bot instance.
+Inventory any parser checkpoints and reference caches needed for recovery
+as well. Do not mix deployment credentials or service configuration into
+the SQLite archive set.
+
+For a quiesced Rust site cutover only, use the separate opt-in
+`archive-sqlite-backup-set --cutover-inventory EXISTING_DATA NEW_BACKUP_DIR`.
+It verifies the five core databases, `leaderboards.db`,
+`average-publications.db`, and `system-metrics.db`. The v3 completion
+marker records `achievement-tempo.db` as present and verified, or absent
+with no archive or restored placeholder. Missing required files, invalid
+optional files, or orphaned tempo SQLite journals fail the run rather than
+being treated as intentional absence. The source must have no active writers
+across the entire set: this is not a cross-database snapshot guarantee.
+Restore into a **new scratch directory** using the same Rust generation;
+older versions reject the v3 marker. The five-database and strict
+`--with-publications` layouts and older markers are unchanged.
+
+This is the app SQLite inventory, not a whole-host backup. Keep the separate
+Discord database/volume, feed cursors, queue/parser checkpoints and caches,
+and protected signing/provider configuration in the operator's separate
+state/secret plan. Treat any additional standalone databases discovered in a
+live inventory as out of scope until their snapshot or regeneration is
+explicitly verified. In particular, keep the same authorized signing keys and
+upstream credentials rather than substituting fixture values.
 `write-average-publication EXISTING_SQLITE BATCH_JSON` verifies and commits one
 complete calculated average generation for PvP, PvE, Arena, or one Seasonal
 cycle. Input carries `scope`, `startedAt`, `generatedAt`, indexed `payloads`
@@ -693,6 +853,42 @@ while the Arena profile-sync lease is active. Failed scopes leave the last
 publication available and cause a nonzero exit; other due scopes are still
 attempted. This does not install or activate a timer.
 
+`publish-pve-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER` publishes
+the PvE display baseline from the existing native worker. It keeps the old
+baseline after a worker/transaction failure and handles the legacy JSON1 shapes natively instead of running Node/TypeScript. It does not update the Regular
+risk-owner index or change any background job.
+
+`publish-regular-risk-owners EXISTING_PLAYERS_SQLITE` rebuilds the Regular
+achievement-owner comparison index in one SQLite transaction. Existing
+exclusions, reference total, revision triggers and invalidation semantics are
+preserved. This command does not change player data, the display achievement
+baseline, or the scheduler.
+
+`publish-regular-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER`
+calculates the Regular display baseline in the native read-only worker, then
+publishes it together with the Regular risk-owner index. It refuses to mix
+source versions if another connection changed the database during calculation
+and retains both current publications if either write fails.
+
+Both baseline commands report whether the native vector calculation or native
+SQLite compatibility path was used. Compatibility runs only when the Rust
+worker explicitly identifies an unsupported old payload; a missing worker,
+protocol failure, or invalid stored JSON does not replace existing data.
+
+`backfill-regular-risk-references EXISTING_PLAYERS_SQLITE EXISTING_PROGRESSION_SQLITE`
+repairs legacy Regular risk columns from their exact saved profile version.
+The progression file stays read-only; invalid, excluded, superseded or
+mismatched rows are not backfilled. Each bounded batch commits separately,
+with no upstream fetch or Node/TypeScript fallback.
+
+`materialize-achievement-baselines-due PLAYERS_SQLITE PROGRESSION_SQLITE
+RUST_WORKER` performs one native pass: backfill available Regular risk
+counters, restore a missing Regular owner index if its display is still
+fresh, and rebuild due or invalid Regular/PvE display generations. It
+preserves the six-hour interval, continues independent modes after a failure,
+and reports a nonzero exit if any requested step failed. No schedule is
+installed or activated.
+
 `normalize-pending-progression EXISTING_SQLITE MODE [LIMIT]` walks stale or
 missing normalization revisions for Regular/PvE persistent history.
 It normalizes each due identity in its own transaction and reports
@@ -705,8 +901,12 @@ first finishes pending history normalization; all due scopes refresh aggregate
 rows and publish a complete population generation. Legacy achievement IDs and
 coercible timestamps use native ICU/numeric handling; malformed rows stay
 unknown rather than counting as empty collections. The command expects
-an initialized progression schema and respects the existing six-hour cadence;
-it neither activates cycles nor installs a timer.
+an initialized progression schema and respects the existing six-hour cadence.
+If another writer has superseded a prepared aggregate generation or a guarded
+population promotion does not advance the current pointer, that scope retains
+its current population publication and defers with exit 75 unless another scope
+failed; unrelated due scopes are still attempted. The command neither
+activates cycles nor installs a timer.
 
 `drain-profile-queues EXISTING_PLAYERS EXISTING_PROGRESSION` supervises the four
 native profile collectors with one maximum five-hour window, five-minute
@@ -760,3 +960,15 @@ serving generation intact and does not suppress independent later phases.
 The CLI distinguishes deferred work, failure and signal; it has the existing
 three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
 fallback and does not change the live launcher, package, routes or timers.
+
+`run-native-publications --without-tempo PLAYERS PROGRESSION AVERAGES RUST_WORKER`
+runs only the first two phases; it explicitly reports omitted achievement
+Tempo, even if a tempo path exists in the process environment. Never create
+an empty tempo database to make a cutover pass.
+
+`run-native-ranks PLAYERS PROGRESSION LEADERBOARDS` checks the entire explicit
+rank policy before starting any child. The Arena ARP identifier and active
+Seasonal cycle must already be canonical, and disabling Seasonal ranks must
+not mask an enabled invalid Seasonal configuration. It runs only native
+children under the supplied deadline. See the separate, opt-in writer
+launcher docs; no units, production schedules or existing writers change.

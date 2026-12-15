@@ -275,6 +275,14 @@ fn drain_stage(
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         fence(&tx, &lease.owner, lease.age)?;
+        // A replay rewrites the normalized current/history rows without touching
+        // mode_players, so the existing profile trigger cannot journal it.
+        let has_leaderboard_journal = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name='leaderboard_profile_changes')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
         let mut accepted = 0;
         for (aid, version, rows, plan) in planned {
             result.candidates += 1;
@@ -315,6 +323,14 @@ fn drain_stage(
                             ..Default::default()
                         };
                         arena_normalized_writer::write_rows(&tx, &parsed, captured, &mut writes)?;
+                        if has_leaderboard_journal
+                            && (writes.current_rows > 0 || writes.history_rows > 0)
+                        {
+                            tx.prepare_cached("INSERT INTO leaderboard_profile_changes(mode,aid,revision,changed_at)
+                                VALUES ('arena',?1,1,?2) ON CONFLICT(mode,aid) DO UPDATE SET
+                                change_id=excluded.change_id,revision=leaderboard_profile_changes.revision+1,
+                                changed_at=excluded.changed_at")?.execute(params![aid,now_ms()])?;
+                        }
                         accepted += 1;
                         continue;
                     }
