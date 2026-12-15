@@ -338,23 +338,61 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         "/api/player/search/"
             | "/api/seasonal/cohort/"
             | "/api/home/showcase/"
+            | "/api/axis-league/"
+            | "/api/axis-league/history/"
+            | "/api/axis-league/player/"
+            | "/api/axis-league/match-submission/"
+            | "/api/integrations/discord/axis-submission/"
+            | "/api/axis-league/profiles/"
+            | "/api/admin/axis-league/"
+            | "/api/admin/axis-league/editors/"
+            | "/api/admin/axis-league/ocr-context/"
+            | "/api/admin/axis-league/match-review/"
             | "/api/home/coverage/"
             | "/api/language/"
             | "/api/average/"
+            | "/api/community-reports/"
             | "/api/average/cohort/"
             | "/api/average/cohort/batch/"
             | "/api/average/metrics/"
+            | "/api/support/"
+            | "/api/player/portrait/"
+            | "/api/axis-league/match-photo/"
             | "/api/progression/average/"
+            | "/api/support/payment/"
+            | "/api/support/qr/"
+            | "/api/pageview/"
+            | "/api/admin/showcase/"
+            | "/api/operator/pve/profile-sync/"
+            | "/api/operator/profile-refresh/sync/"
             | "/api/progression/timeline/"
+            | "/api/admin/archive/"
+            | "/api/admin/health-signal/"
+            | "/api/admin/system-metrics/"
             | "/api/average/achievements/"
             | "/api/performance/"
             | "/population/arena/"
             | "/average/arena/"
+            | "/.well-known/security.txt/"
+            | "/api/security-txt/"
+            | "/api/auth/google/callback/"
+            | "/api/admin/support/"
+            | "/api/auth/google/"
+            | "/api/auth/logout/"
+            | "/api/auth/me/"
+            | "/api/favorites/"
+    );
+    let operator_status = matches!(
+        request.uri().path(),
+        "/api/operator/seasonal/status"
+            | "/api/operator/seasonal/status/"
+            | "/api/operator/community-reviews"
+            | "/api/operator/community-reviews/"
     );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.
     // The public proxy still applies its existing HSTS policy.
-    if early_redirect && response.status() == StatusCode::PERMANENT_REDIRECT {
+    if (early_redirect || operator_status) && response.status() == StatusCode::PERMANENT_REDIRECT {
         return response;
     }
     let dev = std::env::var("NODE_ENV").as_deref() == Ok("development");
@@ -367,13 +405,30 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         ("content-security-policy", csp.as_str()),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "strict-origin-when-cross-origin"),
+        (
+            "referrer-policy",
+            if operator_status {
+                "no-referrer"
+            } else {
+                "strict-origin-when-cross-origin"
+            },
+        ),
         (
             "permissions-policy",
             "camera=(), microphone=(), geolocation=(), interest-cohort=()",
         ),
         ("x-dns-prefetch-control", "on"),
     ] {
+        // The global default may not relax an explicitly stricter
+        // policy chosen by a private route.
+        if key == "referrer-policy"
+            && response
+                .headers()
+                .get(key)
+                .is_some_and(|value| value == "no-referrer")
+        {
+            continue;
+        }
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static(key),
             HeaderValue::from_str(value).expect("static security header"),

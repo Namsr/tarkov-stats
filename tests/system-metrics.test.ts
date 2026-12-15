@@ -225,3 +225,88 @@ test("Linux collector reads aggregate counters and posts only with its bearer to
   assert.match(collector, /SYSTEM_METRICS_ENDPOINT/);
   assert.doesNotMatch(collector, /docker\.sock|ps aux|journalctl/);
 });
+
+test("Rust system metrics ingests collector samples and matches the current admin dashboard data", async () => {
+  const { existsSync } = await import("node:fs");
+  const { SignJWT } = await import("jose");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const dir=mkdtempSync(join(tmpdir(),"rust-system-metrics-"));
+  const path=join(dir,"metrics.db");
+  const key="system-metrics-session-0123456789-abcdefghijk";
+  const ingest="synthetic-ingest-token-0123456789-abcdefghijk";
+  const config={NODE_ENV:"production",AUTH_SECRET:key,ADMIN_GOOGLE_SUB:"site-operator",
+    SYSTEM_METRICS_SQLITE_PATH:path,SYSTEM_METRICS_INGEST_TOKEN:"  "+ingest+"  "};
+  const principal=(sub)=>new SignJWT({sub}).setProtectedHeader({alg:"HS256"}).setExpirationTime("10m")
+    .sign(new TextEncoder().encode(key));
+  const owner=await principal("site-operator");
+  const reader=await principal("site-reader");
+  const oldDb=new DatabaseSync(":memory:");
+  const old=createSystemMetricsStore(oldDb);
+  let runtime, shortened, db;
+  try {
+    runtime=await startRustBackend(config);
+    const endpoint=(r=runtime)=>r.base+"/api/admin/system-metrics";
+    const get=(token,query="?period=15m",r=runtime)=>fetch(endpoint(r)+query,
+      {headers:token?{cookie:"session="+token}:{},redirect:"manual"});
+    const post=(data,token,r=runtime)=>fetch(endpoint(r),{method:"POST",
+      headers:{authorization:"Bearer "+token,"content-type":"application/json"},
+      body:typeof data==="string"?data:JSON.stringify(data)});
+    const assertError=async(response,status,error)=>{
+      assert.equal(response.status,status);
+      assert.equal(response.headers.get("cache-control"),"no-store");
+      assert.deepEqual(await response.json(),{error});
+    };
+    await assertError(await get(null),401,"admin_access_denied");
+    await assertError(await get(reader),403,"admin_access_denied");
+    await assertError(await get(owner,"?period=bogus"),400,"invalid_query");
+    await assertError(await post(sample(),"not-a-collector"),401,"collector_access_denied");
+    await assertError(await post("{malformed",ingest),400,"invalid_json");
+    await assertError(await post(sample({memoryAvailableBytes:2000}),ingest),400,"invalid_sample");
+    assert.deepEqual(await (await get(owner)).json(),{available:false,configured:true,
+      reason:"storage_unavailable",latest:null,points:[]});
+    assert.equal(existsSync(path),false,"mere reads and rejected samples must not create storage");
+
+    const inputs=[sample(),sample({uptimeSeconds:160,cpuUser:45,cpuSystem:45,cpuIdle:110,
+      diskReadSectors:1120,diskWriteSectors:2240,networkRxBytes:16000,networkTxBytes:32000}),
+      sample({uptimeSeconds:10,cpuUser:1,cpuSystem:1,cpuIdle:2})];
+    for(const input of inputs){
+      await delay(20);
+      const accepted=await post(input,ingest);
+      assert.equal(accepted.status,204);
+      assert.equal(accepted.headers.get("x-robots-tag"),"noindex");
+      db??=new DatabaseSync(path);
+      const at=db.prepare("SELECT MAX(occurred_at) AS at FROM system_metric_samples").get().at;
+      old.record(input,at);
+      const latest=await(await get(owner)).json();
+      assert.deepEqual(latest,{available:true,configured:true,...old.range("15m",latest.to)});
+    }
+    const last=await(await get(owner)).json();
+    assert.equal(last.latest.cpuPercent,null,"a reboot leaves no rate across that boundary");
+    const columns=db.prepare("SELECT name FROM pragma_table_info('system_metric_samples')").all()
+      .map(row=>row.name).filter(name=>name!=="occurred_at").join(",");
+    db.prepare("INSERT INTO system_metric_samples(occurred_at,"+columns+") SELECT ?,"+columns+
+      " FROM system_metric_samples ORDER BY occurred_at DESC LIMIT 1").run(Date.now()-91*DAY);
+    db.exec("UPDATE system_metrics_meta SET value='0' WHERE key='last_cleanup_at'");
+    assert.equal((await post(sample({uptimeSeconds:200}),ingest)).status,204);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM system_metric_samples WHERE occurred_at<?").get(Date.now()-90*DAY).n,0);
+    db.exec("BEGIN IMMEDIATE");
+    try { await assertError(await post(sample(),ingest),503,"storage_unavailable"); }
+    finally { db.exec("ROLLBACK"); }
+    assert.equal((await post(sample(),ingest)).status,204);
+    const methods=await fetch(endpoint(),{method:"OPTIONS"});
+    assert.equal(methods.headers.get("allow"),"GET, HEAD, OPTIONS, POST");
+
+    shortened=await startRustBackend({...config,SYSTEM_METRICS_INGEST_TOKEN:"tiny"});
+    await assertError(await post(sample(),"tiny",shortened),503,"collector_not_configured");
+    const ready=await(await get(owner,"?period=7d",shortened)).json();
+    assert.equal(ready.available,true);
+    assert.equal(ready.configured,false);
+  } finally {
+    await shortened?.stop();
+    await runtime?.stop();
+    db?.close();
+    oldDb.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});

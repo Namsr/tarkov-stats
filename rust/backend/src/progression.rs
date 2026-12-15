@@ -89,7 +89,11 @@ pub fn read_achievement_baseline(cycle: &str, now: i64) -> Option<Value> {
     let db = open()?;
     read_achievement_baseline_from(&db, cycle, now)
 }
-fn read_achievement_baseline_from(db: &Connection, cycle: &str, now: i64) -> Option<Value> {
+pub(crate) fn read_achievement_baseline_from(
+    db: &Connection,
+    cycle: &str,
+    now: i64,
+) -> Option<Value> {
     db.prepare_cached(
         "SELECT g.generation, g.generated_at, g.payload
          FROM progression_population_current c JOIN progression_population_generations g

@@ -1156,3 +1156,210 @@ test("AXIS League section is hidden from the public site", async () => {
   assert.doesNotMatch(await readFile("components/ArenaPlayer.tsx", "utf8"), /axis\.profile\.tab/, "the AXIS profile tab must stay hidden");
   assert.equal(axisMatchHref(123), "/axis-league/history?match=123#axis-match-123");
 });
+
+test("Rust AXIS standings CLI publishes exactly the Node player DTO and protects the prior snapshot", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { createServer } = await import("node:http");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(), "rust-axis-standings-"));
+  const path = join(directory, "admin-analytics.db");
+  const absent = join(directory, "missing.db");
+  const db = new DatabaseSync(path);
+  createAxisLeagueStore(db);
+  const rows = Array.from({ length:501 }, (_, i) => row(String(10000+i), "Fixture " + i));
+  rows[0].avatar_url = "https://cdn.discordapp.com/avatars/10000/a_fixture.webp?size=512#suffix";
+  rows[1].avatar_url = "https://untrusted.example/avatars/10001/fixture.png";
+  rows[5].stats.peak_mmr = null;
+  rows[5].stats.peak_streak = null;
+  let changed = false;
+  let cut = false;
+  let loseLease = false;
+  const calls = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    calls.push(Object.fromEntries(url.searchParams));
+    if (cut) {
+      cut = false;
+      request.socket.destroy();
+      return;
+    }
+    const n = Number(url.searchParams.get("page"));
+    if (loseLease && n === 2) {
+      db.prepare("UPDATE axis_league_snapshot SET attempted_at=? WHERE id=1").run(Date.now()+60_000);
+    }
+    const body = page(rows.slice((n-1)*500, n*500), changed && n===2 ? rows.length+1 : rows.length, 2);
+    response.setHeader("content-type","application/json");
+    response.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => server.listen(0,"127.0.0.1",resolve));
+  const upstream = "http://127.0.0.1:" + server.address().port + "/snapshot";
+  const reference = () => fetchAxisPlayers((url, init) => fetch(upstream + new URL(url).search, init));
+  const run = async (target, ...args) => {
+    const { stdout } = await promisify(execFile)(rustBackendBinary(), ["sync-axis-standings","--url",upstream,...args],
+      { env:{...process.env,ADMIN_ANALYTICS_SQLITE_PATH:target} });
+    return JSON.parse(stdout);
+  };
+  const state = () => db.prepare("SELECT payload,updated_at,attempted_at,last_error FROM axis_league_snapshot WHERE id=1").get();
+  const expired = () => db.exec("UPDATE axis_league_snapshot SET attempted_at=0 WHERE id=1");
+  try {
+    const expected = await reference();
+    assert.equal(expected.length,501);
+    assert.deepEqual(await run(absent,"--dry-run"), { players:501,dryRun:true,retries:0 });
+    assert.equal(existsSync(absent),false);
+    await assert.rejects(run(absent));
+    assert.equal(existsSync(absent),false);
+    const length = calls.length;
+    const results = await Promise.all([run(path),run(path)]);
+    assert.deepEqual(results.map((result) => Boolean(result.unchanged)).sort(), [false,true]);
+    assert.equal(calls.length-length,2);
+    assert.deepEqual(JSON.parse(state().payload),expected);
+    assert.equal(state().last_error,0);
+    assert.ok(calls.every(({ display,month,page_size }) => display==="players" && month==="alltime" && page_size==="500"));
+
+    const saved = state();
+    expired();
+    changed = true;
+    await assert.rejects(run(path), /standings changed during pagination/);
+    assert.equal(state().payload,saved.payload);
+    assert.equal(state().updated_at,saved.updated_at);
+    assert.equal(state().last_error,1);
+
+    changed = false;
+    expired();
+    cut = true;
+    assert.deepEqual(await run(path), { players:501,dryRun:false,retries:1 });
+    assert.equal(state().last_error,0);
+    const recovered = state();
+    expired();
+    loseLease = true;
+    await assert.rejects(run(path), /lost its publication lease/);
+    assert.equal(state().payload,recovered.payload);
+    assert.equal(state().updated_at,recovered.updated_at);
+  } finally {
+    db.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(directory,{recursive:true,force:true});
+  }
+});
+
+test("Rust AXIS standings GET matches saved previews, refreshes natively and does not wait on a stale refresh", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { startRustBackend, waitForCondition } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(),"rust-axis-http-"));
+  const path = join(directory,"axis.db");
+  const coldPath = join(directory,"axis-cold.db");
+  const db = new DatabaseSync(path);
+  const old = createAxisLeagueStore(db);
+  const observedName = () => {
+    try { return old.read().players[0]?.name; }
+    catch (error) {
+      // The independent, zero-timeout Node observer can read during the
+      // Rust commit. Leave only transient SQLite lock states to the existing
+      // bounded poll; any other storage error still fails the test.
+      if (error.code === "ERR_SQLITE_ERROR" && Number.isInteger(error.errcode) && [5, 6].includes(error.errcode & 255)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+  const coldDb = new DatabaseSync(coldPath);
+  createAxisLeagueStore(coldDb);
+  const now = Date.now();
+  const first = row("1","Before");
+  const second = row("2","Other");
+  const saved = parseAxisPage(page([first,second])).players;
+  old.publish(saved,now-11*60_000);
+  old.setProfile("1",{aid:42,mode:"arena"});
+  const games = Array.from({length:8},(_,i) => ({
+    number:i+1,time:AXIS_CURRENT_SEASON_START+100*(i+1),queueId:AXIS_CHANNEL_ID,queue:"AXIS",maps:[],
+    winner:i===7 ? -2 : i%2,teams:[{name:null,players:[{id:"1",name:"Before",profile:null}]},
+      {name:null,players:[{id:"2",name:"Other",profile:null}]}],
+  }));
+  old.publishArchive({ page:1,pages:1,total:8,matches:games },now-30_000);
+  for(const match of games){
+    old.setMatchStats(match.number,[{discordId:"1",kda:{kills:3,deaths:1,assists:1},expected:null}]);
+  }
+  let waiting;
+  let hold=true;
+  const server=createServer((_req,res)=>{
+    const send=()=>{
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify(page([row("1","After"),second])));
+    };
+    if(hold) waiting=send;
+    else send();
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const fixture="http://127.0.0.1:"+server.address().port+"/standings";
+  const env=(p)=>({ADMIN_ANALYTICS_SQLITE_PATH:p,RUST_AXIS_STANDINGS_TEST_URL:fixture});
+  let runtime, cold;
+  try {
+    // Demonstrate the observer's real SQLite busy path without changing
+    // service behavior or the journal mode on this synthetic database.
+    const locker = new DatabaseSync(path);
+    try {
+      locker.exec("BEGIN EXCLUSIVE");
+      assert.equal(observedName(), undefined);
+      locker.exec("ROLLBACK");
+      assert.equal(observedName(), "Before");
+    } finally { locker.close(); }
+    runtime=await startRustBackend(env(path));
+    const endpoint=runtime.base+"/api/axis-league";
+    const oldBody=old.read(now);
+    const response=await fetch(endpoint);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("cache-control"),"no-store");
+    const content=await response.json();
+    assert.deepEqual(content,oldBody);
+    assert.equal(content.stale,true);
+    assert.equal(content.currentSeason.games,8);
+    assert.equal(content.players[0].profile.aid,42);
+    assert.equal(content.players[0].recentMatches.length,6);
+    assert.equal(content.players[0].recentMatches.at(-1).won,null);
+    assert.equal(content.averageKda,4);
+    await waitForCondition(()=>Boolean(waiting),"native refresh requested");
+    assert.equal(old.read().players[0].name,"Before","stale response must finish before the upstream sends any bytes");
+    hold=false;
+    waiting();
+    await waitForCondition(()=>observedName()==="After","native refresh published");
+    const fresh=await (await fetch(endpoint)).json();
+    assert.deepEqual(fresh,old.read());
+    assert.equal(fresh.stale,false);
+    const parallel=await Promise.all(Array.from({length:8},()=>fetch(endpoint)));
+    assert.ok(parallel.every(({status})=>status===200));
+    assert.ok((await Promise.all(parallel.map(res=>res.json()))).every(body=>body.players[0].name==="After"));
+
+    // Updating recorded K/D/A through the existing writer increments the
+    // preview revision. A cached Rust preview must see the edit immediately.
+    old.setMatchStats(8,[{discordId:"1",kda:{kills:11,deaths:0,assists:1},expected:{kills:3,deaths:1,assists:1}}]);
+    assert.deepEqual(await (await fetch(endpoint)).json(),old.read());
+    assert.equal((await (await fetch(endpoint)).json()).players[0].recentMatches.at(-1).kills,11);
+    const trailing=await fetch(endpoint+"/?x=1",{redirect:"manual"});
+    assert.equal(trailing.status,308);
+    assert.equal(trailing.headers.get("location"),"/api/axis-league?x=1");
+
+    cold=await startRustBackend(env(coldPath));
+    const firstEver=await fetch(cold.base+"/api/axis-league");
+    assert.equal(firstEver.status,200);
+    const published=await firstEver.json();
+    assert.equal(published.available,true);
+    assert.equal(published.players[0].name,"After");
+    assert.deepEqual(published,createAxisLeagueStore(coldDb).read());
+  } finally {
+    await cold?.stop();
+    await runtime?.stop();
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    coldDb.close();
+    db.close();
+    rmSync(directory,{recursive:true,force:true});
+  }
+});

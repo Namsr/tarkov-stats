@@ -6,9 +6,9 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 export async function buildPageClient(name, location) {
-  if (!["leaderboard", "compare", "home", "player", "population", "account", "support"].includes(name)) throw new Error("Unsupported Rust browser page");
-  const moduleOnly = name === "leaderboard" || name === "account" || name === "support";
-  const documentNavigation = name === "player" || name === "population";
+  if (!["leaderboard", "compare", "home", "player", "population", "account", "support", "admin"].includes(name)) throw new Error("Unsupported Rust browser page");
+  const moduleOnly = name === "leaderboard" || name === "account" || name === "support" || name === "admin";
+  const documentNavigation = name === "player" || name === "population" || name === "admin";
   const output = resolve(location ?? join(root, "public/_rust/client", name));
   const bundle = await build({
     absWorkingDir: root,
