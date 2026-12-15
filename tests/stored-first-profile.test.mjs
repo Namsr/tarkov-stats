@@ -163,12 +163,26 @@ registerHooks({
 
 test("stored PvP GET and SSR recover corrupt history and read large snapshots without a TS retry", async t => {
   const fixture = await createCohortFixture("rust-stored-pvp-");
-  const { ComputeWorker } = await import("../lib/compute-worker.ts");
+  const { ComputeUnavailableError, ComputeWorker } = await import("../lib/compute-worker.ts");
   const { getProgressionStore, readLatestRegularSnapshot } = await import("../lib/progression-db.ts");
   const { state } = await import("./fixtures/favorite-stats-shim.mjs");
   const { GET } = await import("../app/api/player/profile/route.ts");
   const { NextRequest } = await import("next/server");
-  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved");
+  const computeObserved = ComputeWorker.prototype.computeObserved;
+  const calls = t.mock.method(ComputeWorker.prototype, "computeObserved", async function (args, ...rest) {
+    if (args[0]?.kind !== "stored_pvp_snapshot_v2") return computeObserved.call(this, args, ...rest);
+    // This fixture checks the persisted data and route, not how quickly a new
+    // low-priority child is scheduled by the shared CI runner. Leave the live
+    // 180ms deadline intact; native-compute-worker.test.mjs tests real deadlines.
+    const options = this.options;
+    assert.equal(options.totalTimeoutMs, 180);
+    options.totalTimeoutMs = 3000;
+    try {
+      return await computeObserved.call(this, args, ...rest);
+    } finally {
+      options.totalTimeoutMs = 180;
+    }
+  });
   const fetch = t.mock.method(globalThis, "fetch", () => { throw Error("fixture denies all upstream fetch"); });
   t.after(() => {
     for (const worker of new Set(calls.mock.calls.map(call => call.this))) worker.stop();
@@ -203,9 +217,9 @@ test("stored PvP GET and SSR recover corrupt history and read large snapshots wi
     assert.equal(expected.capture.status, "stored");
     const count = calls.mock.callCount();
     assert.deepEqual(await read(aid, "rust"), expected);
-    const native = calls.mock.calls.slice(count).find(call => call.arguments[0][0].kind === "stored_pvp_snapshot_v2");
-    assert.ok(native);
-    assert.equal((await native.result)?.aid ?? null, aid);
+    const native = calls.mock.calls.slice(count).filter(call => call.arguments[0][0].kind === "stored_pvp_snapshot_v2");
+    assert.equal(native.length, 1, "read the real native worker once, without retry");
+    assert.equal((await native[0].result)?.aid ?? null, aid);
     assert.deepEqual((await readLatestRegularSnapshot(aid))?.stats, expected.stats);
   }
   // A true miss may use the normal upstream lifecycle. Corrupt-only rows,
@@ -220,9 +234,9 @@ test("stored PvP GET and SSR recover corrupt history and read large snapshots wi
   }
   progression.exec("UPDATE progression_snapshots SET achievements='[42]' WHERE aid=32");
   await unavailable(32);
-  calls.mock.mockImplementationOnce(async () => { throw new Error("worker timed out"); });
+  calls.mock.mockImplementationOnce(async () => { throw new ComputeUnavailableError("worker timed out", "deadline"); });
   await unavailable(31);
-  calls.mock.mockImplementationOnce(async () => { throw new Error("worker timed out"); });
+  calls.mock.mockImplementationOnce(async () => { throw new ComputeUnavailableError("worker timed out", "deadline"); });
   assert.equal(await readLatestRegularSnapshot(31), null);
   calls.mock.mockImplementationOnce(async () => ({ aid: 999, mode: "regular" }));
   await unavailable(31);

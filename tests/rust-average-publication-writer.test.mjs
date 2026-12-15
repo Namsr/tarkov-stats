@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { beginAveragePublication, markAveragePublicationDirty, publishAverageScope, resetAveragePublicationForTests } from "../lib/average-publication.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -45,17 +46,20 @@ function makeClient(dir,db){
   };
 }
 
-test("complete average scopes match TS commits, retention and dirty-during-calculation state",async()=>{
+test("complete average scopes match TS commits, retention and dirty-during-calculation state",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-average-generation-"));
+  t.after(() => removeClosedFixture(t, dir));
   const file=join(dir,"native.db"),legacy=join(dir,"legacy.db");
-  const native=new DatabaseSync(file),old=new DatabaseSync(legacy);
   const original=process.env.AVERAGE_PUBLICATION_SQLITE_PATH,enabled=process.env.AVERAGE_PUBLICATIONS_ENABLED,playersPath=process.env.SQLITE_PATH;
-  resetAveragePublicationForTests();
-  process.env.AVERAGE_PUBLICATION_SQLITE_PATH=legacy;
-  process.env.AVERAGE_PUBLICATIONS_ENABLED="true";
-  process.env.SQLITE_PATH=file;
   const run=makeClient(dir,file);
+  let native,old;
   try{
+    native=new DatabaseSync(file);
+    old=new DatabaseSync(legacy);
+    resetAveragePublicationForTests();
+    process.env.AVERAGE_PUBLICATION_SQLITE_PATH=legacy;
+    process.env.AVERAGE_PUBLICATIONS_ENABLED="true";
+    process.env.SQLITE_PATH=file;
     for(const scope of ["regular","pve","seasonal:fall-4","arena"]){
       let expectedCurrent=null;
       for(let attempt=1;attempt<=3;attempt++){
@@ -77,19 +81,23 @@ test("complete average scopes match TS commits, retention and dirty-during-calcu
     assert.equal(native.prepare("SELECT COUNT(*) AS n FROM average_publication_state WHERE dirty_at>0").get().n,4);
     assert.equal(native.prepare("SELECT COUNT(DISTINCT generation) AS n FROM average_publication_payloads WHERE scope='arena'").get().n,2);
   }finally{
-    resetAveragePublicationForTests();
-    if(original===undefined)delete process.env.AVERAGE_PUBLICATION_SQLITE_PATH;else process.env.AVERAGE_PUBLICATION_SQLITE_PATH=original;
-    if(enabled===undefined)delete process.env.AVERAGE_PUBLICATIONS_ENABLED;else process.env.AVERAGE_PUBLICATIONS_ENABLED=enabled;
-    if(playersPath===undefined)delete process.env.SQLITE_PATH;else process.env.SQLITE_PATH=playersPath;
-    native.close();old.close();rmSync(dir,{recursive:true,force:true});
+    try { resetAveragePublicationForTests(); } finally {
+      if(original===undefined)delete process.env.AVERAGE_PUBLICATION_SQLITE_PATH;else process.env.AVERAGE_PUBLICATION_SQLITE_PATH=original;
+      if(enabled===undefined)delete process.env.AVERAGE_PUBLICATIONS_ENABLED;else process.env.AVERAGE_PUBLICATIONS_ENABLED=enabled;
+      if(playersPath===undefined)delete process.env.SQLITE_PATH;else process.env.SQLITE_PATH=playersPath;
+      try { old?.close(); } finally { native?.close(); }
+    }
   }
 });
 
-test("incomplete, superseded or rejected average batches cannot replace serving data",async()=>{
+test("incomplete, superseded or rejected average batches cannot replace serving data",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-average-rejected-batch-"));
-  const file=join(dir,"native.db"),native=new DatabaseSync(file);
+  t.after(() => removeClosedFixture(t, dir));
+  const file=join(dir,"native.db");
   const run=makeClient(dir,file);
+  let native;
   try{
+    native=new DatabaseSync(file);
     const scope="seasonal:cycle-A",payloads=batches(scope,1);
     const first={scope,expectedCurrent:null,startedAt:1100,generatedAt:1250,payloads};
     const initial=await run(first),before=dump(native);
@@ -112,5 +120,5 @@ test("incomplete, superseded or rejected average batches cannot replace serving 
     const race=await Promise.allSettled([run(next),run(next)]);
     assert.equal(race.filter(row=>row.status==="fulfilled").length,1);
     assert.equal(race.filter(row=>row.status==="rejected").length,1);
-  }finally{native.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{native?.close();}
 });

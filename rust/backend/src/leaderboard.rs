@@ -282,7 +282,7 @@ fn read(
     limit: usize,
 ) -> Result<Option<Value>, ReadError> {
     let db = open(config).map_err(|_| ReadError::Runtime)?;
-    read_db(&db, config, sort, ascending, limit).map_err(|error| {
+    read_after_movement(|| read_db(&db, config, sort, ascending, limit)).map_err(|error| {
         eprintln!("leaderboard read failed: {error}");
         ReadError::Read
     })
@@ -552,19 +552,38 @@ fn normalize_stats(stats: &str) -> serde_json::Result<Value> {
     Ok(stats)
 }
 
+enum PageRead {
+    Ready(Value),
+    NotPublished,
+    Moved,
+}
+
+fn read_after_movement(
+    mut read: impl FnMut() -> Result<PageRead, DbError>,
+) -> Result<Option<Value>, DbError> {
+    for _ in 0..2 {
+        match read()? {
+            PageRead::Ready(value) => return Ok(Some(value)),
+            PageRead::NotPublished => return Ok(None),
+            PageRead::Moved => {} // One fresh transaction, never return the displaced snapshot.
+        }
+    }
+    Ok(None)
+}
+
 fn read_db(
     db: &Connection,
     config: &Scope,
     sort: &str,
     ascending: bool,
     limit: usize,
-) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<PageRead, DbError> {
     // Read the list, counts and ban ordinals from one SQLite snapshot. The
-    // generation check after commit still rejects concurrent publications.
+    // post-commit fence rejects this snapshot if another publication won.
     let tx = db.unchecked_transaction()?;
     let now = crate::now_ms();
     let Some((publication, _)) = snapshot(&tx, config)? else {
-        return Ok(None);
+        return Ok(PageRead::NotPublished);
     };
     let (generation, generated) = (publication.generation, publication.generated);
     let exclusions = exclusions(config);
@@ -640,9 +659,9 @@ fn read_db(
         }));
     }
     if !still_published(db, config, generation, generated)? {
-        return Ok(None);
+        return Ok(PageRead::Moved);
     }
-    Ok(Some(
+    Ok(PageRead::Ready(
         json!({"meta":meta,"top":top,"around":null,"subject":null}),
     ))
 }
@@ -708,8 +727,61 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
     })
 }
 
+pub(crate) mod arena_candidates;
+pub(crate) mod arena_publish;
 pub(crate) mod profile_journal;
 pub(crate) mod seasonal_source;
 pub(crate) mod standard_publish;
 pub(crate) use standard_publish::same_file as publication_same_file;
 pub(crate) mod standard_source;
+
+#[cfg(test)]
+mod public_page_read_movement_tests {
+    use super::{PageRead, read_after_movement};
+    use serde_json::json;
+
+    #[test]
+    fn one_movement_rereads_latest_generation() {
+        let mut attempts = [PageRead::Moved, PageRead::Ready(json!({"generation":2}))].into_iter();
+        let value = read_after_movement(|| Ok(attempts.next().expect("at most two reads")));
+        assert_eq!(value.unwrap(), Some(json!({"generation":2})));
+        assert!(attempts.next().is_none());
+    }
+
+    #[test]
+    fn ongoing_movement_is_bounded_and_stays_unavailable() {
+        let mut attempts = 0;
+        assert!(
+            read_after_movement(|| {
+                attempts += 1;
+                Ok(PageRead::Moved)
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn missing_publication_or_database_error_is_not_retried() {
+        let mut attempts = 0;
+        assert!(
+            read_after_movement(|| {
+                attempts += 1;
+                Ok(PageRead::NotPublished)
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(attempts, 1);
+        attempts = 0;
+        assert!(
+            read_after_movement(|| {
+                attempts += 1;
+                Err("database read failed".into())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+    }
+}

@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const execFileAsync = promisify(execFile);
 const cycleId = "index-test";
@@ -156,7 +157,7 @@ test("Seasonal index streams atomically, persists validators and preserves a non
   }
 });
 
-test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and admission", async () => {
+test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and admission", async (t) => {
   const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
   const directory = await mkdtemp(join(tmpdir(), "rust-seasonal-index-"));
   const oldDb = join(directory, "node.db");
@@ -265,6 +266,6 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    await rm(directory, { recursive: true, force: true });
+    removeClosedFixture(t, directory);
   }
 });

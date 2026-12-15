@@ -210,11 +210,25 @@ test("pageview intake keeps the rate-limit key on the shared fail-closed helper"
   assert.equal(/x-forwarded-for|cf-connecting-ip/.test(limitKey[1]), false);
 });
 
-test("Rust pageview intake matches Node storage and recovers after missing storage or a busy writer", async () => {
+test("Rust pageview intake matches Node storage and recovers after missing storage or a busy writer", async t => {
   const { rmSync, existsSync } = await import("node:fs");
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
-  const path = join(intake, "rust-analytics.db");
-  const runtime = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: path, TRUSTED_IP_HEADER: "x-real-ip" });
+  const directory = mkdtempSync(join(tmpdir(), "rust-pageview-intake-"));
+  const path = join(directory, "rust-analytics.db");
+  const fixture = { runtime: undefined, db: undefined, oldDb: undefined };
+  t.after(async () => {
+    try { await fixture.runtime?.stop(); } finally {
+      try { fixture.oldDb?.close(); } finally {
+        fixture.db?.close();
+        try { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); }
+        catch (error) {
+          if (process.platform !== "win32" || !["EPERM", "EBUSY"].includes(error.code)) throw error;
+          t.diagnostic("Windows still holds the closed Rust pageview fixture: " + error.code);
+        }
+      }
+    }
+  });
+  const runtime = fixture.runtime = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: path, TRUSTED_IP_HEADER: "x-real-ip" });
   const external = { path: "/player/regular/732?secret=synthetic", visitor: "tarkov-test-visitor", referrer: "https://Example.org/search?q=synthetic" };
   const views = (db, visitor) => db.prepare(
     "SELECT host,path,visitor_id,referrer_host FROM page_views WHERE visitor_id=? ORDER BY rowid",
@@ -228,62 +242,54 @@ test("Rust pageview intake matches Node storage and recovers after missing stora
     };
   }
   const receive = (data, headers = {}) => fetch(runtime.base + "/api/pageview", payload(data, headers));
-  let db, oldDb;
+  assert.equal((await receive(external)).status, 204);
+  assert.equal(existsSync(path), false, "intake must not create or migrate a database");
+  const db = fixture.db = new DatabaseSync(path);
+  createAnalyticsStore(db);
+  const outcome = await receive(external);
+  assert.equal(outcome.status, 204);
+  assert.equal(outcome.headers.get("cache-control"), "no-store");
+  assert.equal(outcome.headers.get("x-robots-tag"), "noindex");
+  const viaNode = await postPageview(new NextRequest("http://web:3000/api/pageview", payload(external)));
+  assert.equal(viaNode.status, 204);
+  const oldDb = fixture.oldDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
+  assert.deepEqual(views(db, external.visitor), views(oldDb, external.visitor));
+  assert.deepEqual(db.prepare("SELECT visitor_id,host,first_at FROM audience_visitors WHERE visitor_id=?").get(external.visitor),
+    db.prepare("SELECT visitor_id,host,occurred_at AS first_at FROM page_views WHERE visitor_id=?").get(external.visitor));
+
+  for (const [data, headers] of [
+    [external, { dnt: "1" }], [external, { "user-agent": "Googlebot" }],
+    [external, { "x-forwarded-host": "localhost" }], [{ ...external, path: "/admin/a" }],
+    [{ ...external, path: "//admin//a#details" }], ["{bad-json"],
+    [{ ...external, visitor: "bad!" }], [{ ...external, unused: "x".repeat(9000) }],
+  ]) assert.equal((await receive(data, headers)).status, 204);
+  assert.equal(views(db, external.visitor).length, 1);
+  const dupe = { ...external, path: "//player//pve/732#fragment", referrer: "https://WWW.tarkovstats.online/" };
+  assert.equal((await receive(dupe)).status, 204);
+  assert.equal(views(db, external.visitor)[1].path, "/player/:account");
+  assert.equal(views(db, external.visitor)[1].referrer_host, null);
+
+  db.exec("BEGIN IMMEDIATE");
   try {
     assert.equal((await receive(external)).status, 204);
-    assert.equal(existsSync(path), false, "intake must not create or migrate a database");
-    db = new DatabaseSync(path);
-    createAnalyticsStore(db);
-    const outcome = await receive(external);
-    assert.equal(outcome.status, 204);
-    assert.equal(outcome.headers.get("cache-control"), "no-store");
-    assert.equal(outcome.headers.get("x-robots-tag"), "noindex");
-    const viaNode = await postPageview(new NextRequest("http://web:3000/api/pageview", payload(external)));
-    assert.equal(viaNode.status, 204);
-    oldDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
-    assert.deepEqual(views(db, external.visitor), views(oldDb, external.visitor));
-    assert.deepEqual(db.prepare("SELECT visitor_id,host,first_at FROM audience_visitors WHERE visitor_id=?").get(external.visitor),
-      db.prepare("SELECT visitor_id,host,occurred_at AS first_at FROM page_views WHERE visitor_id=?").get(external.visitor));
+    assert.equal(views(db, external.visitor).length, 2);
+  } finally { db.exec("ROLLBACK"); }
+  assert.equal((await receive(external)).status, 204);
+  assert.equal(views(db, external.visitor).length, 3);
 
-    for (const [data, headers] of [
-      [external, { dnt: "1" }], [external, { "user-agent": "Googlebot" }],
-      [external, { "x-forwarded-host": "localhost" }], [{ ...external, path: "/admin/a" }],
-      [{ ...external, path: "//admin//a#details" }], ["{bad-json"],
-      [{ ...external, visitor: "bad!" }], [{ ...external, unused: "x".repeat(9000) }],
-    ]) assert.equal((await receive(data, headers)).status, 204);
-    assert.equal(views(db, external.visitor).length, 1);
-    const dupe = { ...external, path: "//player//pve/732#fragment", referrer: "https://WWW.tarkovstats.online/" };
-    assert.equal((await receive(dupe)).status, 204);
-    assert.equal(views(db, external.visitor)[1].path, "/player/:account");
-    assert.equal(views(db, external.visitor)[1].referrer_host, null);
-
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      assert.equal((await receive(external)).status, 204);
-      assert.equal(views(db, external.visitor).length, 2);
-    } finally { db.exec("ROLLBACK"); }
-    assert.equal((await receive(external)).status, 204);
-    assert.equal(views(db, external.visitor).length, 3);
-
-    const ignored = { ...external, path: "/admin" };
-    for (let i = 0; i <= 60; i++) {
-      const rate = await receive(ignored, {
-        "x-real-ip": "203.0.113.110", "x-forwarded-for": "192.0.2." + i,
-      });
-      assert.equal(rate.status, i === 60 ? 429 : 204);
-      if (i === 60) assert.deepEqual(await rate.json(), { error: "rate_limited" });
-    }
-    const options = await fetch(runtime.base + "/api/pageview", { method: "OPTIONS" });
-    assert.equal(options.status, 204);
-    assert.equal(options.headers.get("allow"), "OPTIONS, POST");
-    assert.equal((await fetch(runtime.base + "/api/pageview", { method: "GET" })).status, 405);
-    const trailing = await fetch(runtime.base + "/api/pageview/?request=beacon", { ...payload(ignored), redirect: "manual" });
-    assert.equal(trailing.status, 308);
-    assert.equal(trailing.headers.get("location"), "/api/pageview?request=beacon");
-  } finally {
-    await runtime.stop();
-    oldDb?.close();
-    db?.close();
-    rmSync(path, { force: true });
+  const ignored = { ...external, path: "/admin" };
+  for (let i = 0; i <= 60; i++) {
+    const rate = await receive(ignored, {
+      "x-real-ip": "203.0.113.110", "x-forwarded-for": "192.0.2." + i,
+    });
+    assert.equal(rate.status, i === 60 ? 429 : 204);
+    if (i === 60) assert.deepEqual(await rate.json(), { error: "rate_limited" });
   }
+  const options = await fetch(runtime.base + "/api/pageview", { method: "OPTIONS" });
+  assert.equal(options.status, 204);
+  assert.equal(options.headers.get("allow"), "OPTIONS, POST");
+  assert.equal((await fetch(runtime.base + "/api/pageview", { method: "GET" })).status, 405);
+  const trailing = await fetch(runtime.base + "/api/pageview/?request=beacon", { ...payload(ignored), redirect: "manual" });
+  assert.equal(trailing.status, 308);
+  assert.equal(trailing.headers.get("location"), "/api/pageview?request=beacon");
 });

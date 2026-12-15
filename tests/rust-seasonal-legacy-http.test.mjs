@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({resolve(specifier,context,nextResolve) {
   if(specifier==="server-only")return {shortCircuit:true,url:"data:text/javascript,export%20{}"};
@@ -20,6 +21,15 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 test("Axum provides the old Seasonal three-kind contract with full rollout, cache and exact details", {timeout:45_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-legacy-http-"));
+  const apps=[];
+  let db;
+  t.after(async()=>{
+    const stopped=await Promise.allSettled(apps.map(app=>app.stop()));
+    db?.close();
+    const failure=stopped.find(result=>result.status==="rejected");
+    if(failure)throw failure.reason;
+    removeClosedFixture(t,dir);
+  });
   function file(name){return join(dir,name+".db");}
   const cycleId="synthetic-winter",mode="seasonal",day=86_400_000;
   const start=Date.UTC(2026,1,1);
@@ -31,10 +41,7 @@ test("Axum provides the old Seasonal three-kind contract with full rollout, cach
     const previous=process.env[key];process.env[key]=value;
     t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
   }
-  const db=new DatabaseSync(file("progression"));
-  const apps=[];
-  t.after(async()=>{for(const app of apps)await app.stop();db.close();
-    try{rmSync(dir,{recursive:true,force:true});}catch{/* TS handles on Windows */}});
+  db=new DatabaseSync(file("progression"));
   const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
   const {getProgressionBundleQuery}=await import("../lib/seasonal/progression-db.ts");
   initializeSeasonalSchema(db);
