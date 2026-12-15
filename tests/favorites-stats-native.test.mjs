@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createArenaSeasonalFixture, ARENA_TEST_MODES } from "./fixtures/rust-arena-seasonal-data.mjs";
 import { seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
@@ -32,7 +33,12 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 async function fixture(t,tag) {
   const f=await createArenaSeasonalFixture("native-fav-"+tag+"-");
-  t.after(()=>{f.close();try{rmSync(f.directory,{force:true,recursive:true});}catch{/* Next can keep handles on Windows. */}});
+  const apps=[];
+  t.after(async()=>{
+    for (const app of apps.reverse()) await app.stop();
+    f.close();
+    removeClosedFixture(t,f.directory);
+  });
   const { getFavoritesStore }=await import("../lib/db.ts");
   const old=await getFavoritesStore();
   let stamp=Date.now()-40000;
@@ -47,7 +53,7 @@ async function fixture(t,tag) {
   async function start(extra={}) {
     const app=await startRustBackend({AUTH_SECRET:secret,NODE_ENV:"production",PATH:"",
       TRUSTED_IP_HEADER:"x-fixture-ip",RUST_FAVORITE_STATS_API_ENABLED:"true",...extra});
-    t.after(()=>app.stop());
+    apps.push(app);
     return app;
   }
   async function get(app,query="",headers={}) {
@@ -171,9 +177,10 @@ test("native favorite statistics router matches saved and refreshed behavior", {
   assert.equal(byAid[9113].stats,null);
   assert.equal(f.playersDb.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats WHERE aid=9111").get().n,6);
   assert.equal(f.seasonalDb.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE aid IN(9103,9110)").get().n,3);
-  const broken=join(mkdtempSync(join(tmpdir(),"native-fav-lock-")),"blocked");
+  const brokenRoot=mkdtempSync(join(tmpdir(),"native-fav-lock-"));
+  t.after(()=>removeClosedFixture(t,brokenRoot));
+  const broken=join(brokenRoot,"blocked");
   mkdirSync(broken);
-  t.after(()=>rmSync(join(broken,".."),{force:true,recursive:true}));
   // A store that cannot be opened is still the authenticated empty state.
   assert.deepEqual(await f.get(await f.start({SQLITE_PATH:broken})),[200,{favorites:[]}]);
   f.playersDb.exec("DELETE FROM favorites");

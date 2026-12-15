@@ -41,6 +41,7 @@ pub struct Ui {
     hash: String,
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
+    about_contact: Option<String>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -49,7 +50,22 @@ fn hash(value: &str) -> bool {
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
 }
 impl Ui {
-    pub fn start(service: ArenaService, config: &Config) -> Result<Self, String> {
+    pub fn start(
+        service: ArenaService,
+        config: &Config,
+        about_enabled: bool,
+    ) -> Result<Self, String> {
+        let about_contact = if about_enabled {
+            let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
+            if !valid_about_contact(&contact) {
+                return Err(
+                    "About SSR requires an explicitly configured public contact address".into(),
+                );
+            }
+            Some(contact)
+        } else {
+            None
+        };
         let root = PathBuf::from(
             std::env::var("RUST_UI_ASSETS").unwrap_or_else(|_| "public/_rust/arena".into()),
         );
@@ -122,8 +138,31 @@ impl Ui {
             hash: manifest.hash,
             assets,
             cycle: config.available_cycle.clone(),
+            about_contact,
         })
     }
+}
+fn valid_about_contact(value: &str) -> bool {
+    if value.len() > 254 {
+        return false;
+    }
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && local.len() <= 64
+            && local
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b".+_-".contains(&ch))
+            && domain.contains('.')
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+            })
+    })
 }
 pub fn language(headers: &HeaderMap) -> Lang {
     let mut cookie = None;
@@ -277,6 +316,48 @@ pub async fn page(State(ui): State<Ui>, request: Request<Body>) -> Response {
     );
     response
 }
+pub async fn about(State(ui): State<Ui>, request: Request<Body>) -> Response {
+    let Some(contact) = ui.about_contact else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let lang = language(request.headers());
+    let package = format!("_rust/arena/{}", ui.hash);
+    let return_to = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str())
+        .filter(|value| value.len() <= 2048)
+        .unwrap_or("/about")
+        .to_owned();
+    let mut response = if request.method() == Method::HEAD {
+        (
+            [("content-type", "text/html; charset=utf-8")],
+            Body::empty(),
+        )
+            .into_response()
+    } else {
+        let handler = leptos_axum::render_app_to_stream_with_context(
+            || {},
+            move || {
+                tarkov_ui::app::about_document(
+                    lang,
+                    package.clone(),
+                    return_to.clone(),
+                    contact.clone(),
+                )
+            },
+        );
+        handler(request).await
+    };
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("vary", HeaderValue::from_static("Cookie, Accept-Language"));
+    response
+}
+
 fn generated(headers: &HeaderMap) -> f64 {
     headers
         .get("x-statistics-generated-at")

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { materializeCandidate, referenceFormula } from "../lib/leaderboard/materialize.ts";
 import { beginLeaderboardPublication, initializeLeaderboardSchema, publishLeaderboardScope } from "../lib/leaderboard/publication.ts";
@@ -44,11 +45,14 @@ function approximate(actual,expected,path=[]){
   }else assert.deepEqual(actual,expected,path.join("."));
 }
 
-test("complete native Regular/PvE full publication recalibrates and matches TS staging and ranks", {timeout:60_000},async()=>{
+test("complete native Regular/PvE full publication recalibrates and matches TS staging and ranks", {timeout:60_000},async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-standard-publish-"));
   const sourcePath=join(dir,"profiles.db"),destPath=join(dir,"publication.db");
-  const source=new DatabaseSync(sourcePath),native=new DatabaseSync(destPath),legacy=new DatabaseSync(":memory:");
+  let source, native, legacy;
   try{
+    source = new DatabaseSync(sourcePath);
+    native = new DatabaseSync(destPath);
+    legacy = new DatabaseSync(":memory:");
     source.exec(sourceSchema+"INSERT INTO excluded_players VALUES (5),(70);");
     initializeLeaderboardSchema(legacy);
     for(let i=1;i<=240;i++){
@@ -98,14 +102,24 @@ test("complete native Regular/PvE full publication recalibrates and matches TS s
     assert.equal(source.prepare("PRAGMA data_version").get().data_version,sourceVersion);
     assert.equal(source.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='leaderboard_current'").get().n,0);
     assert.equal(native.prepare("PRAGMA quick_check").get().quick_check,"ok");
-  }finally{source.close();native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { source?.close(); } finally {
+      try { native?.close(); } finally {
+        try { legacy?.close(); } finally {
+          removeClosedFixture(t, dir);
+        }
+      }
+    }
+  }
 });
 
-test("native full run never advances or replaces a serving generation after an interrupted write or stale source",async()=>{
+test("native full run never advances or replaces a serving generation after an interrupted write or stale source",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-standard-rollback-"));
   const sourcePath=join(dir,"profiles.db"),destPath=join(dir,"publication.db");
-  const source=new DatabaseSync(sourcePath),dest=new DatabaseSync(destPath);
+  let source, dest;
   try{
+    source = new DatabaseSync(sourcePath);
+    dest = new DatabaseSync(destPath);
     source.exec(sourceSchema+`INSERT INTO players VALUES (1,'One',11000,8,50,45,1,86,12000,4,0);
       INSERT INTO leaderboard_profile_changes VALUES(11,'regular',1,1);`);
     await call("regular",sourcePath,destPath);
@@ -126,5 +140,11 @@ test("native full run never advances or replaces a serving generation after an i
     await assert.rejects(call("regular",sourcePath,join(dir,"missing.db")),/distinct existing/);
     assert.equal(existsSync(join(dir,"missing.db")),false);
     assert.deepEqual(inspect(dest),before);
-  }finally{source.close();dest.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { source?.close(); } finally {
+      try { dest?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

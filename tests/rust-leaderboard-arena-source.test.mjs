@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { leaderboardSourceRows, arenaTabCounts } from "../lib/leaderboard/source.ts";
 import { storeArenaHistoryPayloadGroup } from "../lib/arena/history-payloads.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec=promisify(execFile);
 const CUTOFF=1_796_904_000_000;
@@ -17,11 +18,14 @@ const cli=(file,mode,period,aid)=>exec(rustBackendBinary(),[
   "read-leaderboard-arena-source",mode,period,file,String(CUTOFF),...(aid===undefined?[]:[String(aid)]),
 ],{env:{PATH:""},encoding:"utf8",timeout:10_000}).then(({stdout})=>stdout.split("\n").filter(Boolean).map(s=>JSON.parse(s)));
 
-test("native Arena seeds and era tabs match TS across complete, partial, missing and compressed snapshots", {timeout:45_000},async()=>{
+test("native Arena seeds and era tabs match TS across complete, partial, missing and compressed snapshots", {timeout:45_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-arena-leaderboard-source-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const modernPath=join(dir,"current + #.db"),oldPath=join(dir,"old.db");
-  const schemas=[[modernPath,new DatabaseSync(modernPath),true],[oldPath,new DatabaseSync(oldPath),false]];
+  const schemas=[];
   try{
+    schemas.push([modernPath,new DatabaseSync(modernPath),true]);
+    schemas.push([oldPath,new DatabaseSync(oldPath),false]);
     for(const [path,db,modern] of schemas){
       const base="aid INTEGER,arena_mode TEXT,upstream_version INTEGER,parser_version INTEGER,fetched_at INTEGER,"+
         (modern?"gameplay_activity_at":"last_played_at")+" INTEGER,games_count INTEGER,kills INTEGER,deaths INTEGER,hours REAL,raw_json TEXT";
@@ -84,5 +88,5 @@ test("native Arena seeds and era tabs match TS across complete, partial, missing
     await assert.rejects(cli(modernPath,"overall","before-pve"),/invalid Arena leaderboard source selection/);
     await assert.rejects(cli(modernPath,"tabs","after-pve",1),/invalid Arena leaderboard source selection/);
     assert.equal(existsSync(absent),false);
-  }finally{for(const [,db] of schemas)db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{for(const [,db] of schemas)db.close();}
 });

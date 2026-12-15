@@ -8,6 +8,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const names = ["players", "bans", "progression", "community-reports", "admin-analytics"];
 const exec = promisify(execFile);
@@ -18,9 +19,10 @@ const run = (binary, source, output, reserve="0") =>
 
 test("Rust atomically publishes five verified WAL backups without Node or clobbering older sets", {
   skip: process.platform !== "linux", timeout: 30_000,
-}, async () => {
+}, async t => {
   const binary = rustBackendBinary();
   const root = mkdtempSync(join(tmpdir(), "rust-backup-set-"));
+  t.after(() => removeClosedFixture(t, root));
   const source = join(root, "data"), output = join(root, "backups"), restore = join(root, "restore");
   for (const dir of [source, output, restore]) mkdirSync(dir);
   const files = [];
@@ -72,27 +74,28 @@ test("Rust atomically publishes five verified WAL backups without Node or clobbe
     assert.ok(lstatSync(join(concurrent, ".complete")).isFile());
   } finally {
     for (const db of files) db.close();
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
 test("native restore verifies the full set before any scratch directory is visible", {
   skip: process.platform !== "linux", timeout: 30_000,
-}, async () => {
+}, async t => {
   const binary = rustBackendBinary();
   const root = mkdtempSync(join(tmpdir(), "rust-backup-restore-"));
+  t.after(() => removeClosedFixture(t, root));
   const source = join(root, "backup-fixture"), output = join(root, "scratch"), bad = join(root, "broken");
   const restore = (target, reserve="0") => exec(binary, ["restore-sqlite-backup-set", source, target, reserve],
     { env: { PATH: "" }, encoding: "utf8", timeout: 15_000 }).then(({ stdout }) => JSON.parse(stdout));
   mkdirSync(source);
-  try {
+  {
     const marker = join(source, ".complete");
     for (const [i, name] of names.entries()) {
       const file = join(root, name + ".fixture");
       const db = new DatabaseSync(file);
-      db.exec("CREATE TABLE fixture (value INTEGER NOT NULL)");
-      db.prepare("INSERT INTO fixture VALUES (?)").run(i + 1);
-      db.close();
+      try {
+        db.exec("CREATE TABLE fixture (value INTEGER NOT NULL)");
+        db.prepare("INSERT INTO fixture VALUES (?)").run(i + 1);
+      } finally { db.close(); }
       writeFileSync(join(source, name + ".db.gz"), gzipSync(readFileSync(file)));
       rmSync(file);
     }
@@ -126,5 +129,5 @@ test("native restore verifies the full set before any scratch directory is visib
     const attempts = await Promise.allSettled([restore(concurrent), restore(concurrent)]);
     assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
     assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch", "scratch-race"]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  }
 });
