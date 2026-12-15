@@ -18,7 +18,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 #[path = "../../../shared/leaderboard_score.rs"]
-mod score;
+pub(super) mod score;
 const METRIC_VERSION: f64 = 7.;
 const SCORE_VERSION: f64 = 1.;
 
