@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -14,14 +15,15 @@ const cli=(cycle,source,players,aid)=>exec(rustBackendBinary(),[
   "read-leaderboard-seasonal-source",cycle,source,players,...(aid===undefined?[]:[String(aid)]),
 ],{env:{PATH:""},encoding:"utf8",timeout:10_000}).then(({stdout})=>stdout.split("\n").filter(Boolean).map(s=>JSON.parse(s)));
 
-test("native Seasonal candidates match older and current source SQLite by cycle with global exclusions",async()=>{
+test("native Seasonal candidates match older and current source SQLite by cycle with global exclusions",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-leaderboard-source-"));
   function file(name){return join(dir,name);}
   const global=file("Global excludes # with spaces.sqlite");
-  const players=new DatabaseSync(global);
-  const old=new DatabaseSync(file("old.sqlite"));
-  const modern=new DatabaseSync(file("modern.sqlite"));
+  let players, old, modern;
   try{
+    players = new DatabaseSync(global);
+    old = new DatabaseSync(file("old.sqlite"));
+    modern = new DatabaseSync(file("modern.sqlite"));
     players.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);INSERT INTO excluded_players VALUES (5),(17);");
     const core="mode TEXT,cycle_id TEXT,aid INTEGER,nickname TEXT,profile_updated_at INTEGER,pmc_raids INTEGER,pmc_deaths INTEGER,lifetime_pvp_hours REAL,confirmed_banned INTEGER";
     const extra=",pmc_killed_pmc INTEGER,pvp_stats_version INTEGER,pvp_stats_parser_version INTEGER,leaderboard_activity_at INTEGER";
@@ -68,5 +70,13 @@ test("native Seasonal candidates match older and current source SQLite by cycle 
     await assert.rejects(cli("../current",file("modern.sqlite"),global),/read-leaderboard-seasonal-source/);
     await assert.rejects(cli("current",file("modern.sqlite"),global,0),/invalid Seasonal/);
     assert.equal(existsSync(file("not-found.sqlite")),false);
-  }finally{old.close();modern.close();players.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { old?.close(); } finally {
+      try { modern?.close(); } finally {
+        try { players?.close(); } finally {
+          removeClosedFixture(t, dir);
+        }
+      }
+    }
+  }
 });

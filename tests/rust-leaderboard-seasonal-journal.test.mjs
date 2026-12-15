@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { leaderboardChangeWindow } from "../lib/leaderboard/source.ts";
 import { initializeSeasonalLeaderboardChangeJournal } from "../lib/seasonal/storage.ts";
@@ -24,10 +25,13 @@ const schema=(db)=>db.prepare("SELECT name,sql FROM sqlite_schema WHERE name LIK
   "name='idx_leaderboard_seasonal_changes_cycle_change' ORDER BY name").all();
 const revisions=(db)=>db.prepare("SELECT change_id,cycle_id,aid,revision FROM leaderboard_seasonal_profile_changes ORDER BY change_id").all();
 
-test("native Seasonal journal is identical to TS across current and archived cycles and prestige writes",async()=>{
+test("native Seasonal journal is identical to TS across current and archived cycles and prestige writes",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-journal-"));
-  const file=join(dir,"profiles.db"),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  const file=join(dir,"profiles.db");
+  let native, legacy;
   try{
+    native = new DatabaseSync(file);
+    legacy = new DatabaseSync(":memory:");
     native.exec(sourceSchema);legacy.exec(sourceSchema);
     initializeSeasonalLeaderboardChangeJournal(legacy);
     const fresh=await cli(file);
@@ -61,13 +65,21 @@ test("native Seasonal journal is identical to TS across current and archived cyc
         leaderboardChangeWindow(native,"pvp-season",2,cycle),leaderboardChangeWindow(legacy,"pvp-season",2,cycle),cycle+":"+sql);
     }
     assert.deepEqual(revisions(native).map(row=>[row.cycle_id,row.revision]),[["current",3],["archive",4]]);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      try { legacy?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
 
-test("Seasonal repair increments only its own revision and is atomic if downstream SQLite fails",async()=>{
+test("Seasonal repair increments only its own revision and is atomic if downstream SQLite fails",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-journal-repair-"));
-  const file=join(dir,"profiles.db"),native=new DatabaseSync(file);
+  const file=join(dir,"profiles.db");
+  let native;
   try{
+    native = new DatabaseSync(file);
     native.exec(sourceSchema);
     assert.equal((await cli(file)).journalRevision,1);
     native.exec("INSERT INTO player_profiles VALUES ('seasonal','archive',2,'test',15,3,200,25,55,1,16,19,250,0,0);");
@@ -90,5 +102,9 @@ test("Seasonal repair increments only its own revision and is atomic if downstre
     assert.equal(revisions(native)[0].revision,2);
     const missing=join(dir,"absent.db");await assert.rejects(cli(missing),/requires an existing/);
     assert.equal(existsSync(missing),false);
-  }finally{native.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      removeClosedFixture(t, dir);
+    }
+  }
 });

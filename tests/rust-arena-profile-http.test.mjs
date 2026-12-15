@@ -1,5 +1,6 @@
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { registerHooks } from "node:module";
@@ -7,6 +8,17 @@ import test from "node:test";
 import { createArenaSeasonalFixture, ARENA_TEST_MODES } from "./fixtures/rust-arena-seasonal-data.mjs";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 import { startRustBackend, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+
+function observedAfterWriter(read) {
+  try { return read(); }
+  catch (error) {
+    // The Rust refresh can hold the SQLite lock during this bounded poll.
+    // Retry only transient SQLite lock results; all other errors still fail.
+    const primary = Number.isInteger(error?.errcode) ? error.errcode & 0xff : null;
+    if (error?.code === "ERR_SQLITE_ERROR" && (primary === 5 || primary === 6)) return false;
+    throw error;
+  }
+}
 
 registerHooks({resolve(specifier,context,nextResolve) {
   try {return nextResolve(specifier,context);}
@@ -18,7 +30,14 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 test("native Arena player profile preserves the public mode-specific contract", {timeout:30000}, async(t)=>{
   const f=await createArenaSeasonalFixture("native-arena-profile-");
-  t.after(()=>{ f.close();try{rmSync(f.directory,{force:true,recursive:true});}catch{/* Next can keep fixture handles on Windows. */} });
+  const apps=[];
+  t.after(async()=>{
+    try {
+      const results=await Promise.allSettled(apps.map(app=>app.stop()));
+      const failed=results.find(result=>result.status==="rejected");
+      if(failed)throw failed.reason;
+    }finally{f.close();removeClosedFixture(t,f.directory);}
+  });
   const { getArenaProfile, getArenaProfileRisk, getStoredArenaProfileRisk }=await import("../lib/arena/service.ts");
   const { rateArena }=await import("../lib/arena/ts-rating.ts");
   const { arenaTsReference }=await import("../lib/arena/ts-rating-reference.ts");
@@ -45,7 +64,7 @@ test("native Arena player profile preserves the public mode-specific contract", 
   async function start(extra={}) {
     const app=await startRustBackend({...notNode,RUST_COHORT_BIN:rustCohortBinary(),
       TRUSTED_IP_HEADER:"x-test-ip",RUST_ARENA_PROFILE_API_ENABLED:"true",NODE_ENV:"production",...extra});
-    t.after(()=>app.stop());
+    apps.push(app);
     return app;
   }
   let ip=20;
@@ -96,7 +115,7 @@ test("native Arena player profile preserves the public mode-specific contract", 
     f.playersDb.prepare("UPDATE arena_risk_evaluations SET risk_json=json_set(risk_json,'$.freshness.evaluatedAt',1) WHERE aid=?").run(savedAid);
     const stale=await get(native,query(savedAid));
     assert.equal(stale.data.risk,null);
-    await waitForCondition(()=>f.playersDb.prepare("SELECT json_extract(risk_json,\'$.freshness.evaluatedAt\') AS seen FROM arena_risk_evaluations WHERE aid=?").get(savedAid).seen>now,
+    await waitForCondition(()=>observedAfterWriter(()=>f.playersDb.prepare("SELECT json_extract(risk_json,\'$.freshness.evaluatedAt\') AS seen FROM arena_risk_evaluations WHERE aid=?").get(savedAid).seen>now),
       "stale Arena risk repaired by the native worker");
     assert.ok((await getStoredArenaProfileRisk(savedAid)).freshness.evaluatedAt>now);
   });

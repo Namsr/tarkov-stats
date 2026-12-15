@@ -154,6 +154,21 @@ fn publish(
                 None
             };
             let mut full = full_reason(refresh, prior.as_ref(), window.is_some(), &params)?;
+            if season.is_some()
+                && full.is_none()
+                && prior
+                    .as_ref()
+                    .and_then(|(_, saved)| saved["nativeArenaSourceCursor"].as_i64())
+                    != previous
+            {
+                // An inactive BlastGang season can miss changes consumed by another season.
+                // The selected BlastGang scopes must cover the shared cursor before any delta.
+                full = Some("scope_cursor_drift");
+            }
+            // This changes on each publication; don't compare it as part of stable policy.
+            if let (Some(_), Some(change_id)) = (season, cursor) {
+                params["nativeArenaSourceCursor"] = json!(change_id);
+            }
             let previous_formula = prior
                 .as_ref()
                 .map_or(Value::Null, |(_, v)| v["formula"].clone());

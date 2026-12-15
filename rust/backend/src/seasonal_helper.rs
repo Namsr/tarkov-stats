@@ -1,3 +1,6 @@
+mod claim;
+mod verify;
+
 use crate::{
     arena::Limiter,
     config::{self, Config},
@@ -33,10 +36,17 @@ struct Helper {
     key: Option<hmac::Key>,
     cycle: String,
     path: PathBuf,
+    players: PathBuf,
     trusted: String,
     secure: bool,
     session: Mutex<Limiter>,
     status: Mutex<Limiter>,
+    claim: Mutex<Limiter>,
+    verify: Mutex<Limiter>,
+    verify_source: Option<crate::tracked_pve_http::Source>,
+    verify_network: Arc<Semaphore>,
+    verify_levels: verify::LevelCache,
+    template: Option<String>,
     skip: Mutex<Limiter>,
     operations: Arc<Semaphore>,
 }
@@ -146,6 +156,23 @@ async fn session(State(state): State<Arc<Helper>>, headers: HeaderMap) -> Respon
     response
 }
 
+fn task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get(0)?,
+        mode: "seasonal",
+        cycle_id: row.get(1)?,
+        aid: row.get(2)?,
+        kind: row.get(3)?,
+        priority: row.get(4)?,
+        state: "leased",
+        previous_profile_updated_at: row.get(5)?,
+        lease_owner: row.get(6)?,
+        leased_until: row.get(7)?,
+        attempts: row.get(8)?,
+        available_at: row.get(9)?,
+    })
+}
+
 fn open_existing(path: &Path, flags: OpenFlags) -> rusqlite::Result<Option<Connection>> {
     match Connection::open_with_flags(path, flags) {
         Ok(db) => {
@@ -188,28 +215,7 @@ fn inspect(state: &Helper, sub: &str, now: i64) -> rusqlite::Result<Option<Value
         return Ok(None);
     };
     let tasks = if has_table(&tx, "scan_tasks")? {
-        let mut stmt = tx.prepare(
-            "SELECT id, cycle_id, aid, kind, priority, previous_profile_updated_at,
-            lease_owner, leased_until, attempts, available_at FROM scan_tasks WHERE mode='seasonal'
-            AND cycle_id=?1 AND lease_owner=?2 AND state='leased' AND leased_until>?3 ORDER BY id",
-        )?;
-        stmt.query_map(params![state.cycle, sub, now], |row| {
-            Ok(Task {
-                id: row.get(0)?,
-                mode: "seasonal",
-                cycle_id: row.get(1)?,
-                aid: row.get(2)?,
-                kind: row.get(3)?,
-                priority: row.get(4)?,
-                state: "leased",
-                previous_profile_updated_at: row.get(5)?,
-                lease_owner: row.get(6)?,
-                leased_until: row.get(7)?,
-                attempts: row.get(8)?,
-                available_at: row.get(9)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        claim::live_leases(&tx, &state.cycle, sub, now)?
     } else {
         Vec::new()
     };
@@ -343,10 +349,19 @@ pub(crate) fn router(config: &Config) -> Router {
             .find_map(|key| env::var_os(key).filter(|path| !path.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/progression.db")),
+        players: crate::tracked_pve_http::configured_path(&["SQLITE_PATH"], "/data/players.db"),
         trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
         secure: env::var("NODE_ENV").as_deref() == Ok("production"),
         session: Mutex::default(),
         status: Mutex::default(),
+        claim: Mutex::default(),
+        verify: Mutex::default(),
+        verify_source: enabled
+            .then(crate::tracked_pve_http::Source::connect)
+            .flatten(),
+        verify_network: Arc::new(Semaphore::new(4)),
+        verify_levels: verify::LevelCache::default(),
+        template: env::var("SEASONAL_PROFILE_URL_TEMPLATE").ok(),
         skip: Mutex::default(),
         operations: Arc::new(Semaphore::new(8)),
     });
@@ -365,6 +380,20 @@ pub(crate) fn router(config: &Config) -> Router {
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/status/", any(http::trailing))
+        .route(
+            "/api/seasonal/helper/claim",
+            post(claim::respond)
+                .options(session_options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/seasonal/helper/claim/", any(http::trailing))
+        .route(
+            "/api/seasonal/helper/verify",
+            post(verify::respond)
+                .options(session_options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/seasonal/helper/verify/", any(http::trailing))
         .route(
             "/api/seasonal/helper/skip",
             post(skip)
