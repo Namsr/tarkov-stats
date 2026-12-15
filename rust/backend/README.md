@@ -780,3 +780,53 @@ validates gzip and SQLite for all five files, including Arena references, and
 publishes a new scratch directory only after every database passes. The old
 backup is read-only and an existing destination cannot be replaced. The command
 does not switch traffic, copy into a live data directory, or install a job.
+
+Pass `--with-publications` before the source directory to stage a v2
+`archive-sqlite-backup-set` that also requires `leaderboards.db`,
+`average-publications.db` and `achievement-tempo.db`. These can preserve
+the exact last serving results alongside the original five databases. Point
+the command at a verified inventory of the real filenames; a missing
+publication file fails rather than creating an empty replacement.
+
+The v2 set has a separate `.complete-v2` marker. The updated restore command
+recognizes both formats and verifies every archive in the declared format
+before the new scratch directory becomes visible. Older tooling must not
+treat v2 as a complete five-file set and cannot restore it. Existing v1 sets,
+the legacy backup timer and retention rules remain unchanged.
+
+This is opt-in, not scheduled. Run under the existing exclusive worker/backup
+locks when later authorized: the individual SQLite snapshots are consistent,
+but the operator locks are still needed to freeze a common publication point.
+Budget disk for all compressed archives and the largest temporary database
+during backup, and the complete uncompressed set plus the reserve on the
+verified restore target. Prefer a separate storage target for a near-full host.
+
+This v2 package is bounded to the core application SQLite set plus
+publications; it is not an inventory of every persisted file on a host.
+Account separately for operational history such as `system-metrics.db`
+(verify its independent SQLite archive) and retain the separate Discord
+bot's volume and `axis-discord.db` without starting another bot instance.
+Inventory any parser checkpoints and reference caches needed for recovery
+as well. Do not mix deployment credentials or service configuration into
+the SQLite archive set.
+
+For a quiesced Rust site cutover only, use the separate opt-in
+`archive-sqlite-backup-set --cutover-inventory EXISTING_DATA NEW_BACKUP_DIR`.
+It verifies the five core databases, `leaderboards.db`,
+`average-publications.db`, and `system-metrics.db`. The v3 completion
+marker records `achievement-tempo.db` as present and verified, or absent
+with no archive or restored placeholder. Missing required files, invalid
+optional files, or orphaned tempo SQLite journals fail the run rather than
+being treated as intentional absence. The source must have no active writers
+across the entire set: this is not a cross-database snapshot guarantee.
+Restore into a **new scratch directory** using the same Rust generation;
+older versions reject the v3 marker. The five-database and strict
+`--with-publications` layouts and older markers are unchanged.
+
+This is the app SQLite inventory, not a whole-host backup. Keep the separate
+Discord database/volume, feed cursors, queue/parser checkpoints and caches,
+and protected signing/provider configuration in the operator's separate
+state/secret plan. Treat any additional standalone databases discovered in a
+live inventory as out of scope until their snapshot or regeneration is
+explicitly verified. In particular, keep the same authorized signing keys and
+upstream credentials rather than substituting fixture values.
