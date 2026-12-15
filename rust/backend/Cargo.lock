@@ -2556,6 +2556,7 @@ dependencies = [
  "icu_normalizer",
  "leptos",
  "leptos_axum",
+ "libc",
  "libloading",
  "libm",
  "ort",

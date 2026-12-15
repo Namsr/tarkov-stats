@@ -751,3 +751,32 @@ chooses full or incremental refresh for each scope. It reads a single source
 change window and never commits only part of the resulting ten-scope update.
 Configuration/exclusion changes, journal repairs and a newly available
 calibration require a full refresh for the affected scopes.
+
+`verify-sqlite-backup EXISTING_SQLITE` checks a staged database read-only with
+SQLite `quick_check` and verifies every Arena history entry's referenced gzip
+chunk and storage envelope. Ordinary legacy text is treated as opaque, as
+before. A damaged reference, envelope, or SQLite file fails without printing
+row contents. This does not create, retain or publish a backup.
+
+`archive-sqlite-backup SOURCE_SQLITE NEW_ARCHIVE_GZIP [RESERVE_BYTES]` creates a
+verified backup of one database on Unix. It snapshots committed WAL data,
+quick-checks SQLite and Arena history, then compresses and verifies gzip
+before exposing a new archive. Private staging and atomic no-clobber
+publication protect earlier archives. It defaults to a 1 GiB free-space
+reserve and rechecks during compression. It neither manages backup sets,
+removes prior backups, nor changes the existing backup service or timer.
+
+`archive-sqlite-backup-set EXISTING_SOURCE_DIR NEW_BACKUP_DIR [RESERVE_BYTES]`
+creates and verifies the five known SQLite archives and publishes the completed
+Linux directory with a durable `.complete` marker. It uses no-clobber publication,
+leaves earlier sets alone, and does not change the backup service. The caller
+must hold the existing data-sync and leaderboard locks for the complete run; do
+not independently run both old and new schedulers or point at a live directory
+without those locks. The command keeps one temporary raw snapshot at a time
+and reserves 1 GiB by default.
+
+`restore-sqlite-backup-set COMPLETED_BACKUP_DIR NEW_SCRATCH_DIR [RESERVE_BYTES]`
+validates gzip and SQLite for all five files, including Arena references, and
+publishes a new scratch directory only after every database passes. The old
+backup is read-only and an existing destination cannot be replaced. The command
+does not switch traffic, copy into a live data directory, or install a job.
