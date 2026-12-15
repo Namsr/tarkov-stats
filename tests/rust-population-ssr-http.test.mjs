@@ -91,4 +91,25 @@ test("Rust population documents retain the old paths, scoped Seasonal behavior, 
   }
   assert.match(await startRejectedUi({...settings,ARENA_UI_UPSTREAM:"web:3000"}),
     /Population SSR needs the existing native Arena document/);
+
+  await active.stop();
+  const integrated = await start({RUST_SITE_ENTRY_ENABLED:"true"});
+  for (const [method, path, location] of [
+    ["GET","/average?mode=pve&x=1&x=2","/population?mode=pve&x=1&x=2"],
+    ["GET","/average/pve?x=1&x=2","/population/pve?x=1&x=2"],
+    ["GET","/average/arena?x=one%20two&x=3","/population/arena?x=one%20two&x=3"],
+    ["HEAD","/average/arena?x=1&x=2","/population/arena?x=1&x=2"],
+    ["POST","/average/arena?x=1&x=2","/population/arena?x=1&x=2"],
+  ]) {
+    const response = await raw(integrated.base,path,{method});
+    assert.equal(response.status,308,`${method} ${path}`);
+    assert.equal(response.headers.location,location,path);
+    assert.equal(response.headers.refresh,`0;url=${location}`,path);
+    assert.equal(response.body.toString("utf8"),method==="HEAD"?"":location,path);
+  }
+  const slash = await raw(integrated.base,"/average/arena/?x=1&x=2");
+  assert.equal(slash.status,308);
+  assert.equal(slash.headers.location,"/average/arena?x=1&x=2");
+  assert.equal((await raw(integrated.base,"/population/arena")).status,200);
+  assert.equal((await raw(integrated.base,"/average/arena/extra")).status,404);
 });

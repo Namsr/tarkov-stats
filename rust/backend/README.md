@@ -1024,3 +1024,21 @@ favorites/profile/cohort APIs. The native comparison document remains off unless
 tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares private diagnostic series, status and slow requests with the legacy report. This read-only CLI does not mount a route. Do not expose its output publicly.
 
 POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.
+
+### Whole-site isolated rehearsal
+
+`ops/Caddyfile.rust-site-staging` is separate from the About pilot and from the
+production proxy. It is loopback-only, with explicit ports for the assembled
+native site and native profile-admission processes, no Next upstream and no
+direct access to the private admission endpoint. Use temporary Caddy state,
+scratch databases and a fresh staging-only proxy credential/tag from the
+native admission setup. Never reuse a production key or pass real browser
+cookies through the probe.
+
+Once the independently reviewed SSR, API and admission changes are assembled,
+run `sh scripts/smoke-rust-site-staging.sh PORT FIXTURE_PLAYER_ID`. This checks
+the actual ingress for both locales, a seeded saved-profile API, canonical
+redirects, hidden AXIS/admin pages, the challenge document, fixed assets and versioned same-origin Rust assets. The probe fetches the referenced asset bytes through the proxy and rejects Next.js markup and HTML masquerading as a script, stylesheet or image.
+It is intentionally not green on the About-only pilot. The probe does not run
+OCR, publish data, test production restores or alter an installed Caddy file.
+Adding this file does not configure or switch any production traffic.

@@ -39,6 +39,9 @@ COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 COPY lib/project-links.json ./lib/project-links.json
+# Fixed compile-time brand assets for the opt-in native document shell.
+COPY app/favicon.ico app/icon.svg ./app/
+COPY public/tarkovstats-logo.svg ./public/tarkovstats-logo.svg
 COPY public/support/qr/btc-bitcoin.png \
      public/support/qr/eth-ethereum-erc20.png \
      public/support/qr/usdt-ethereum-erc20.png \

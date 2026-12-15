@@ -726,6 +726,7 @@ fn main() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
+    let site_entry_enabled = env::var("RUST_SITE_ENTRY_ENABLED").as_deref() == Ok("true");
     let leaderboard_ui = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
     if leaderboard_ui && env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false") {
         return Err(
@@ -757,6 +758,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
     let community_reports = community_reports::router(config.clone());
     let site_ui = if ui_enabled
+        || site_entry_enabled
         || admin_enabled
         || support_enabled
         || account_enabled
@@ -982,6 +984,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = app.merge(security_contact::router());
     let app = app.merge(pageview::router());
+    let fallback_ui = site_ui.as_ref().filter(|_| site_entry_enabled).cloned();
     let app = if let Some(state) = site_ui {
         let mut router = Router::new().route(
             "/_rust/arena/{version}/{name}",
@@ -997,9 +1000,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 )
-                .route("/population/arena/", any(http::trailing))
-                .route("/average/arena", any(ui::alias))
-                .route("/average/arena/", any(http::trailing));
+                .route("/population/arena/", any(http::trailing));
+            // With site entry on, all /average aliases use the Next-compatible
+            // redirect below, including Arena (Axum prefers literal routes).
+            if !site_entry_enabled {
+                router = router
+                    .route("/average/arena", any(ui::alias))
+                    .route("/average/arena/", any(http::trailing));
+            }
         }
         if about_enabled {
             router = router
@@ -1114,11 +1122,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );
-            router = router
-                .route("/average", default_page)
-                .route("/average/", any(http::trailing))
-                .route("/average/{mode}", mode_page)
-                .route("/average/{mode}/", any(http::trailing));
+            if !site_entry_enabled {
+                router = router
+                    .route("/average", default_page)
+                    .route("/average/", any(http::trailing))
+                    .route("/average/{mode}", mode_page)
+                    .route("/average/{mode}/", any(http::trailing));
+            }
         }
         if account_enabled {
             router = router
@@ -1167,6 +1177,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 );
         }
+        if site_entry_enabled {
+            router = router
+                .route("/favicon.ico", get(ui::site_entry::brand_asset))
+                .route("/icon.svg", get(ui::site_entry::brand_asset))
+                .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset))
+                .route("/average", any(ui::site_entry::average_alias))
+                .route("/average/", any(http::trailing))
+                .route("/average/{mode}", any(ui::site_entry::average_alias))
+                .route("/average/{mode}/", any(http::trailing))
+                .route("/admin/", any(http::trailing));
+        }
         app.merge(router.with_state(state))
     } else {
         app
@@ -1190,6 +1211,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = app.merge(axis_ocr_context::router());
     #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
     let app = app.merge(axis_submission_http::router());
+    // Mount the document fallback only after all HTTP routes are merged.
+    let app = if let Some(ui) = fallback_ui {
+        app.fallback(move |request| ui::site_entry::missing(ui.clone(), request))
+    } else {
+        app
+    };
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
