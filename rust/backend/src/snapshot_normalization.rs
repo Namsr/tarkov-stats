@@ -57,9 +57,10 @@ IS NOT (excluded.nickname,excluded.profile_updated_at,excluded.last_access_at,ex
   excluded.experience,excluded.pmc_raids,excluded.scav_raids,excluded.pmc_survived,excluded.pmc_deaths,
   excluded.pmc_kills,excluded.killed_pmc,excluded.first_seen_at,excluded.last_seen_at,
   excluded.snapshot_count,excluded.progression_eligible,MAX(player_profiles.confirmed_banned,excluded.confirmed_banned))";
+pub(crate) const NORMALIZATION_VERSION: i64 = 1;
 const REVISION:&str="INSERT INTO progression_normalizations(mode,cycle_id,aid,revision,version)
   VALUES (?1,'persistent',?2,COALESCE((SELECT revision FROM progression_personal_revisions
-  WHERE mode=?1 AND cycle_id='persistent' AND aid=?2),0),1)
+  WHERE mode=?1 AND cycle_id='persistent' AND aid=?2),0),?3)
   ON CONFLICT(mode,cycle_id,aid) DO UPDATE SET revision=excluded.revision,version=excluded.version
   WHERE progression_normalizations.revision!=excluded.revision OR progression_normalizations.version!=excluded.version";
 
@@ -272,7 +273,7 @@ pub(crate) fn normalize_one(db: &Connection, mode: Mode, aid: i64) -> rusqlite::
             ],
         )?;
     }
-    db.execute(REVISION, params![mode, aid])?;
+    db.execute(REVISION, params![mode, aid, NORMALIZATION_VERSION])?;
     Ok(summary)
 }
 fn cli(path: &Path, mode: Mode, aid: i64) -> rusqlite::Result<Summary> {

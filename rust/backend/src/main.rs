@@ -61,6 +61,8 @@ mod player_risk;
 mod profile_enrichment;
 mod progression;
 mod progression_aggregates;
+mod progression_pending;
+mod progression_publication_cycle;
 mod progression_timeline;
 mod pve_collector;
 mod pve_feed;
@@ -144,6 +146,11 @@ mod average_writer;
 mod backup_archive;
 mod backup_snapshot;
 
+mod achievement_baseline_cycle;
+mod pve_achievement_baseline;
+mod regular_risk_owner_publish;
+mod regular_risk_reference_backfill;
+
 fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("restore-sqlite-backup-set")) {
         #[cfg(target_os = "linux")]
@@ -174,6 +181,41 @@ fn main() {
             eprintln!("archive-sqlite-backup requires Unix file and filesystem semantics");
             std::process::exit(2);
         }
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-pending-progression"))
+    {
+        std::process::exit(progression_pending::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-progression-due"))
+    {
+        std::process::exit(progression_publication_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-pve-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-regular-risk-owners"))
+    {
+        std::process::exit(regular_risk_owner_publish::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-regular-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("backfill-regular-risk-references"))
+    {
+        std::process::exit(regular_risk_reference_backfill::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            "materialize-achievement-baselines-due",
+        ))
+    {
+        std::process::exit(achievement_baseline_cycle::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
         std::process::exit(average_writer::run());

@@ -410,7 +410,25 @@ fn current_generation(db: &Connection, scope: Scope<'_>) -> Result<Option<i64>> 
     .optional()
 }
 
-fn publish(db: &Connection, scope: Scope<'_>, observed: i64, now: i64) -> Result<i64> {
+pub(crate) enum AggregatePublication {
+    Published(i64),
+    Superseded(i64),
+}
+
+impl AggregatePublication {
+    fn generation(self) -> i64 {
+        match self {
+            Self::Published(generation) | Self::Superseded(generation) => generation,
+        }
+    }
+}
+
+fn publish(
+    db: &Connection,
+    scope: Scope<'_>,
+    observed: i64,
+    now: i64,
+) -> Result<AggregatePublication> {
     let Scope {
         mode,
         cycle,
@@ -428,7 +446,9 @@ fn publish(db: &Connection, scope: Scope<'_>, observed: i64, now: i64) -> Result
         )
         .optional()?;
     let Some(generation) = next else {
-        return current_generation(db, scope)?.ok_or(Error::QueryReturnedNoRows);
+        return current_generation(db, scope)?
+            .map(AggregatePublication::Superseded)
+            .ok_or(Error::QueryReturnedNoRows);
     };
     if bucket != Some(0.0) {
         let (condition, args): (&str, &[&dyn ToSql]) = if let Some(ref value) = bucket {
@@ -470,7 +490,7 @@ fn publish(db: &Connection, scope: Scope<'_>, observed: i64, now: i64) -> Result
         daily_aggregates.confidence, daily_aggregates.freshness_at, daily_aggregates.score_version)
         IS NOT (excluded.bucket_max, excluded.mean, excluded.p25, excluded.p75, excluded.n, excluded.confidence,
         excluded.freshness_at, excluded.score_version)")?;
-    Ok(generation)
+    Ok(AggregatePublication::Published(generation))
 }
 
 /// The PvE first-run bootstrap publishes the new baselines, their normalization
@@ -486,7 +506,7 @@ pub(crate) fn refresh_pve_bootstrap(db: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-fn refresh(path: &Path, scope: Scope<'_>) -> Result<Refresh> {
+fn refresh(path: &Path, scope: Scope<'_>) -> Result<(Refresh, AggregatePublication)> {
     // The scheduled Node job has already initialized the schema. Do not create
     // a database or run migrations on this connection.
     let mut db = Connection::open_with_flags(
@@ -496,18 +516,29 @@ fn refresh(path: &Path, scope: Scope<'_>) -> Result<Refresh> {
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = FILE")?;
     let read = db.transaction()?;
-    let mut staged = stage(&read, scope)?;
+    let staged = stage(&read, scope)?;
     read.commit()?;
     // A fresh transaction takes the writer only for reconciliation. The
     // staged revision checks protect rows changed since the read snapshot.
     let write = db.transaction()?;
-    staged.generation = publish(&write, scope, staged.generation, crate::now_ms())?;
+    let publication = publish(&write, scope, staged.generation, crate::now_ms())?;
     write.commit()?;
-    Ok(staged)
+    Ok((staged, publication))
 }
 
+pub(crate) fn refresh_scope(path: &Path, mode: &str, cycle: &str) -> Result<AggregatePublication> {
+    refresh(
+        path,
+        Scope {
+            mode,
+            cycle,
+            bucket: None,
+        },
+    )
+    .map(|(_, publication)| publication)
+}
 pub fn run_cli() -> i32 {
-    let result = (|| -> std::result::Result<Refresh, Box<dyn std::error::Error>> {
+    let result = (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
         let mut args = env::args_os().skip(2);
         let path = args.next().ok_or("missing progression database path")?;
         let mode = args
@@ -539,11 +570,11 @@ pub fn run_cli() -> i32 {
         )?)
     })();
     match result {
-        Ok(summary) => {
+        Ok((summary, publication)) => {
             println!(
                 "{}",
                 serde_json::json!({
-                    "intervals": summary.intervals, "aggregates": summary.aggregates, "generation": summary.generation
+                    "intervals": summary.intervals, "aggregates": summary.aggregates, "generation": publication.generation()
                 })
             );
             0
