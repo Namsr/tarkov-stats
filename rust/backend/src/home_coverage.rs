@@ -147,6 +147,16 @@ fn coverage(players: Option<&Connection>, progression: Option<&Connection>) -> O
     (total > 0).then_some((total, synced_at))
 }
 
+pub(crate) fn observed_count() -> Option<(PathBuf, i64)> {
+    let path = path(
+        &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
+        "/data/progression.db",
+    );
+    let progression = open(&path)?;
+    let players = open(&self::path(&["SQLITE_PATH"], "/data/players.db"))?;
+    coverage(Some(&players), Some(&progression)).map(|(total, _)| (path, total))
+}
+
 fn counter(progression: Option<&Connection>) -> Option<Value> {
     progression?
         .query_row(

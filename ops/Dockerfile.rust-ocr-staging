@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+# Staging-only AMD64 candidate; the production Alpine and Next images are unchanged.
+FROM rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64
+WORKDIR /build
+COPY rust/ ./rust/
+COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
+# Fixed compile-time brand assets for the opt-in native document shell.
+COPY app/favicon.ico app/icon.svg ./app/
+COPY public/tarkovstats-logo.svg ./public/tarkovstats-logo.svg
+COPY public/support/qr/btc-bitcoin.png \
+     public/support/qr/eth-ethereum-erc20.png \
+     public/support/qr/usdt-ethereum-erc20.png \
+     public/support/qr/usdt-ton.png \
+     ./public/support/qr/
+RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml \
+    --features axis-ocr-onnx,axis-ocr-vips --bin tarkov-backend \
+ && cargo build --release --locked --manifest-path rust/cohort-worker/Cargo.toml --bin tarkov-cohort-worker
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS native-libraries
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    mkdir -p /native/lib /native/licenses/onnxruntime /native/licenses/sharp-libvips; \
+    curl -fsSL --retry 3 'https://files.pythonhosted.org/packages/34/35/e7f862dbacbc99fadd9b14a614e49c99bf0f35fd9927a82f096e3de33531/onnxruntime-1.30.0-cp312-cp312-manylinux_2_28_x86_64.whl' -o /tmp/onnx.whl; \
+    echo 'fa688e7891a6aa206636fe7372e27ee75fd17713289f6b4fc7b190e0a7de9328  /tmp/onnx.whl' | sha256sum -c -; \
+    unzip -p /tmp/onnx.whl onnxruntime/capi/libonnxruntime.so.1.30.0 > /native/lib/libonnxruntime.so.1.30.0; \
+    unzip -p /tmp/onnx.whl onnxruntime/LICENSE > /native/licenses/onnxruntime/LICENSE; \
+    unzip -p /tmp/onnx.whl onnxruntime/ThirdPartyNotices.txt > /native/licenses/onnxruntime/ThirdPartyNotices.txt; \
+    curl -fsSL --retry 3 'https://registry.npmjs.org/@img/sharp-libvips-linux-x64/-/sharp-libvips-linux-x64-1.3.4.tgz' -o /tmp/sharp.tgz; \
+    printf '%s' 'GJ//SSXbnwSDes02umB3nDJLFcQzw8a18V8fyhqr6tV515tOEMdImjjxj1AoafMRz56F3PHgftnj1QEKSU1zkw==' | base64 -d > /tmp/expected.bin; \
+    sha512sum /tmp/sharp.tgz | cut -d' ' -f1 > /tmp/seen.hex; \
+    od -An -v -tx1 /tmp/expected.bin | tr -d ' \n' > /tmp/expected.hex; echo >> /tmp/expected.hex; \
+    cmp /tmp/seen.hex /tmp/expected.hex; \
+    tar -xOzf /tmp/sharp.tgz package/lib/libvips-cpp.so.8.18.7 > /native/lib/libvips-cpp.so.8.18.7; \
+    tar -xOzf /tmp/sharp.tgz package/README.md > /native/licenses/sharp-libvips/README.md; \
+    printf '%s\n' 'https://github.com/lovell/sharp-libvips/tree/v1.3.4' 'https://github.com/libvips/libvips/tree/v8.18.7' > /native/licenses/sharp-libvips/Source.txt; \
+    rm /tmp/onnx.whl /tmp/sharp.tgz /tmp/seen.hex /tmp/expected.hex /tmp/expected.bin
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates coreutils libstdc++6 \
+ && rm -rf /var/lib/apt/lists/* && install -d -o 1001 -g 1001 /data
+COPY --from=builder /build/rust/backend/target/release/tarkov-backend /app/tarkov-backend
+COPY --from=builder /build/rust/cohort-worker/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
+COPY --from=native-libraries /native/lib/ /app/native/
+COPY --from=native-libraries /native/licenses/ /usr/share/doc/tarkov-ocr/
+COPY assets/axis-ocr/ /app/assets/axis-ocr/
+WORKDIR /app
+ENV NODE_ENV=production RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
+    AXIS_NATIVE_VIPS_LIBRARY=/app/native/libvips-cpp.so.8.18.7 \
+    AXIS_NATIVE_ONNX_LIBRARY=/app/native/libonnxruntime.so.1.30.0 \
+    AXIS_NATIVE_OCR_ASSETS=/app/assets/axis-ocr \
+    SQLITE_PATH=/data/players.db BANS_SQLITE_PATH=/data/bans.db \
+    PROGRESSION_SQLITE_PATH=/data/progression.db ADMIN_ANALYTICS_SQLITE_PATH=/data/admin-analytics.db \
+    AVERAGE_PUBLICATION_SQLITE_PATH=/data/average-publications.db LEADERBOARD_SQLITE_PATH=/data/leaderboards.db
+USER 1001:1001
+EXPOSE 3001
+ENTRYPOINT ["/app/tarkov-backend"]

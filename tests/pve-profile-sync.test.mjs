@@ -757,3 +757,77 @@ test("PvE rate-limit wait is clamped to the run budget", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("native PvE feed advances available versions atomically without inventing snapshots", async (t) => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const dir = await mkdtemp(join(tmpdir(), "native-pve-feed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "players #?.db");
+  const historyPath = join(dir, "history #?.db");
+  const players = createPlayersDb(dbPath);
+  const history = new DatabaseSync(historyPath);
+  t.after(() => { players.close(); history.close(); });
+  initializeSeasonalSchema(history);
+  const invoke = async (input) => {
+    const run = execFileAsync(binary, ["reconcile-pve-profile-feed", dbPath, historyPath, "--from-stdin"], {
+      env: { ...process.env, PATH: "" },
+    });
+    run.child.stdin.on("error", () => {});
+    run.child.stdin.end(input);
+    return JSON.parse((await run).stdout);
+  };
+  const makePlayer = players.prepare("INSERT INTO mode_players(mode,aid,profile_updated_at) VALUES(?,?,?)");
+  const capture = history.prepare("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,stats_json) VALUES(?,?,?,?,?,?,'2025-11-15','{}')");
+  makePlayer.run("pve", 90, recent + 1000);
+  makePlayer.run("pve", 91, recent);
+  makePlayer.run("pve", 92, recent);
+  makePlayer.run("pve", 93, recent);
+  makePlayer.run("arena", 94, recent);
+  capture.run("pve", "persistent", 91, recent, recent, recent);
+  capture.run("regular", "persistent", 92, recent, recent, recent);
+  players.exec("INSERT INTO excluded_players(aid) VALUES(16),(93)");
+  const input = JSON.stringify({
+    10: recent, 11: String(recent / 1000), 16: recent, 17: cutoff - 1, 18: recent - 25 * 3_600_000,
+    90: recent, 91: recent, 94: recent, 95: 0, 96: Date.now() + 60_000, "not-aid": recent,
+  });
+  const result = await invoke(input);
+  assert.deepEqual(Object.fromEntries([
+    "pvePlayers","sourceEntries","invalidEntries","beforeFeedCutoff","trackedInFeed","unknownInFeed","excluded",
+    "upToDate","oldUnknownIgnored","eligible","newProfiles","updatedProfiles","queuedVersions","queuedNewProfiles",
+    "queuedUpdatedProfiles","previousWatermark","feedNotModified","feedHttpStatus",
+  ].map((key) => [key, result[key]])), {
+    pvePlayers: 3, sourceEntries: 11, invalidEntries: 2, beforeFeedCutoff: 1, trackedInFeed: 2,
+    unknownInFeed: 6, excluded: 1, upToDate: 1, oldUnknownIgnored: 2, eligible: 4, newProfiles: 3,
+    updatedProfiles: 1, queuedVersions: 5, queuedNewProfiles: 3, queuedUpdatedProfiles: 2,
+    previousWatermark: null, feedNotModified: false, feedHttpStatus: 200,
+  });
+  const queue = () => players.prepare("SELECT aid,feed_updated_at,status,attempts,http_status,error,last_run_id FROM pve_profile_sync_queue ORDER BY aid").all().map(row => ({ ...row }));
+  const compact = () => queue().map(({aid,feed_updated_at,status}) => [aid,feed_updated_at,status]);
+  const meta = () => players.prepare("SELECT * FROM pve_profile_sync_meta ORDER BY key").all();
+  assert.deepEqual(compact(), [[10,recent,"pending"],[11,recent,"pending"],[90,recent+1000,"pending"],[92,recent,"pending"],[94,recent,"pending"]]);
+  assert.equal(history.prepare("SELECT COUNT(*) AS n FROM progression_snapshots").get().n, 2);
+  assert.equal(players.prepare("SELECT COUNT(*) AS n FROM pve_profile_sync_lease").get().n, 0);
+  assert.equal((await invoke(input)).queuedVersions, 0);
+
+  players.exec("UPDATE pve_profile_sync_queue SET status='completed' WHERE aid=90; UPDATE pve_profile_sync_queue SET status='stale',updated_at=1,last_run_id='yesterday' WHERE aid=11");
+  capture.run("pve", "persistent", 92, recent, recent, recent);
+  const next = await invoke('{"10":' + (recent + 2000) + ',"10":' + recent + '}');
+  assert.equal(next.queuedVersions, 2);
+  assert.deepEqual(compact(), [[10,recent+2000,"pending"],[11,recent,"pending"],[90,recent+1000,"pending"],[92,recent,"completed"],[94,recent,"pending"]]);
+  assert.equal(queue().find(row => row.aid === 11).last_run_id, null);
+
+  const priorQueue = queue(), priorMeta = meta();
+  await assert.rejects(invoke('{"100":' + recent + ','), /invalid PvE feed/);
+  await assert.rejects(invoke('{"100":[]}'), /invalid PvE feed/);
+  assert.deepEqual(queue(), priorQueue);
+  assert.deepEqual(meta(), priorMeta);
+  players.exec("CREATE TRIGGER stop_meta BEFORE UPDATE ON pve_profile_sync_meta BEGIN SELECT RAISE(ABORT,'forced rollback'); END");
+  await assert.rejects(invoke('{"100":' + recent + '}'), /forced rollback/);
+  assert.deepEqual(queue(), priorQueue);
+  assert.deepEqual(meta(), priorMeta);
+  players.exec("DROP TRIGGER stop_meta");
+  players.prepare("INSERT INTO pve_profile_sync_lease VALUES(1,'already-running',?)").run(Date.now());
+  await assert.rejects(invoke('{}'), /another PvE profile sync is active/);
+  assert.equal(players.prepare("SELECT owner FROM pve_profile_sync_lease").get().owner, "already-running");
+});

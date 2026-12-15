@@ -479,3 +479,136 @@ test("averages column migrates in place and legacy rows read as null", () => {
     { phase: "averages", samples: 1, p50Ms: 8, p95Ms: 8, p99Ms: 8 },
   ]);
 });
+
+test("Rust admin health signal is private and matches the current per-host SQLite summary", async () => {
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(),"rust-admin-health-"));
+  const path = join(directory,"analytics.db");
+  const absent = join(directory,"missing.db");
+  const legacyPath = join(directory,"legacy.db");
+  const key = "test-admin-session-secret-0123456789-abcdefghijk";
+  const config = {NODE_ENV:"production",AUTH_SECRET:key,ADMIN_GOOGLE_SUB:"site-operator"};
+  const db = new DatabaseSync(path);
+  const old = createAnalyticsStore(db);
+  const legacy = new DatabaseSync(legacyPath);
+  legacy.exec("CREATE TABLE request_events(occurred_at INTEGER,host TEXT,operation TEXT,outcome TEXT,status INTEGER,storage TEXT,source TEXT)");
+  const now=Date.now();
+  old.record({ occurredAt:now-10_000,host:"tarkovstats.ru",operation:"player_profile",
+    outcome:"error",status:503,latencyMs:5, aid:42 });
+  old.record({ occurredAt:now-5_000,host:"tarkovstats.online",operation:"player_search",
+    outcome:"rate_limited",status:429,latencyMs:2 });
+  old.record({ occurredAt:now-3_000,host:"tarkovstats.online",operation:"risk_evaluation",
+    outcome:"error",status:503,latencyMs:5 });
+  old.record({ occurredAt:now-16*60_000,host:"tarkovstats.online",operation:"player_profile",
+    outcome:"error",status:503,latencyMs:5 });
+  old.record({ occurredAt:now-2_000,host:"tarkovstats.ru",operation:"player_profile",
+    outcome:"success",status:200,latencyMs:5 });
+  legacy.prepare("INSERT INTO request_events VALUES(?,?,?,?,?,?,?)")
+    .run(now-10_000,"tarkovstats.ru","player_profile","unavailable",429,"unavailable",null);
+  const mint=(sub: string)=>new SignJWT({ sub, name:"site-operator", email:"operator@example.test" })
+    .setProtectedHeader({alg:"HS256"}).setExpirationTime("10m").sign(new TextEncoder().encode(key));
+  const owner=await mint("site-operator");
+  const other=await mint("someone-else");
+  const dateVersion=db.prepare("PRAGMA data_version").get().data_version;
+  let runtime,oldSchema,noStorage;
+  try {
+    runtime=await startRustBackend({...config,ADMIN_ANALYTICS_SQLITE_PATH:path});
+    const endpoint=(r: typeof runtime)=>r.base+"/api/admin/health-signal";
+    const request=(domain:string, signed?:string)=>fetch(endpoint(runtime)+domain,
+      { headers:signed?{cookie:"session="+signed}:{},redirect:"manual" });
+    for(const [cookie,status] of [[undefined,401],["not-a-token",401],[other,403]] as const) {
+      const result=await request("?domain=bad.example",cookie);
+      assert.equal(result.status,status);
+      assert.deepEqual(await result.json(),{error:"admin_access_denied"});
+      assert.equal(result.headers.get("cache-control"),"no-store");
+      assert.equal(result.headers.get("x-robots-tag"),"noindex");
+    }
+    const invalid=await request("?domain=other.example",owner);
+    assert.equal(invalid.status,400);
+    assert.deepEqual(await invalid.json(),{error:"invalid_query"});
+    for(const domain of ["all","tarkovstats.ru","tarkovstats.online"] as const) {
+      const r=await request("?domain="+domain,owner);
+      assert.equal(r.status,200);
+      assert.deepEqual(await r.json(),old.healthSignal(domain,now));
+    }
+    assert.equal(db.prepare("PRAGMA data_version").get().data_version,dateVersion);
+    oldSchema=await startRustBackend({...config,ADMIN_ANALYTICS_SQLITE_PATH:legacyPath});
+    const legacyResult=await fetch(endpoint(oldSchema),{headers:{cookie:"session="+owner}});
+    assert.deepEqual(await legacyResult.json(),{status:"incident",activeIssueCount:1,
+      firstSeenAt:now-10_000,lastSeenAt:now-10_000});
+    assert.equal(legacy.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('request_events')").get().n,7);
+    noStorage=await startRustBackend({...config,ADMIN_ANALYTICS_SQLITE_PATH:absent});
+    const missing=await fetch(endpoint(noStorage),{headers:{cookie:"session="+owner}});
+    assert.equal(missing.status,200);
+    assert.deepEqual(await missing.json(),{status:"degraded",activeIssueCount:0,firstSeenAt:null,lastSeenAt:null,storageAvailable:false});
+    assert.equal(existsSync(absent),false);
+  } finally {
+    await noStorage?.stop();
+    await oldSchema?.stop();
+    await runtime?.stop();
+    legacy.close();
+    db.close();
+    rmSync(directory,{recursive:true,force:true});
+  }
+});
+
+test("Rust monthly admin archive reads the retention-owned table without recreating it", async () => {
+  const { existsSync } = await import("node:fs");
+  const { SignJWT } = await import("jose");
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory=mkdtempSync(join(tmpdir(),"rust-monthly-archive-"));
+  const path=join(directory,"analytics.db");
+  const missing=join(directory,"not-existing.db");
+  const secret="test-archive-secret-0123456789-abcdefghijk";
+  const config={NODE_ENV:"production",AUTH_SECRET:secret,ADMIN_GOOGLE_SUB:"site-operator"};
+  const db=new DatabaseSync(path);
+  const old=createAnalyticsStore(db);
+  const mint=(sub: string)=>new SignJWT({sub}).setProtectedHeader({alg:"HS256"})
+    .setExpirationTime("10m").sign(new TextEncoder().encode(secret));
+  const owner=await mint("site-operator");
+  const member=await mint("viewer");
+  let runtime,absent;
+  try {
+    runtime=await startRustBackend({...config,ADMIN_ANALYTICS_SQLITE_PATH:path});
+    const endpoint=(r=runtime)=>r.base+"/api/admin/archive";
+    const get=(query="",signed=owner,r=runtime)=>fetch(endpoint(r)+query,
+      {headers:signed?{cookie:"session="+signed}:{},redirect:"manual"});
+    assert.equal((await get("?domain=invalid","")).status,401);
+    assert.equal((await get("?domain=invalid",member)).status,403);
+    assert.equal((await get("?domain=invalid")).status,400);
+    const empty=await get();
+    assert.equal(empty.headers.get("cache-control"),"no-store");
+    assert.equal(empty.headers.get("x-robots-tag"),"noindex");
+    assert.deepEqual(await empty.json(),{months:null});
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='analytics_monthly'").get(),undefined);
+    db.exec("CREATE TABLE analytics_monthly(month,kind,host,operation,mode,events,successes,server_errors,"+
+      "not_found,rate_limited,cache_hits,latency_sum_ms,first_ms,last_ms)");
+    assert.deepEqual(await(await get()).json(),{months:[]});
+    const add=db.prepare("INSERT INTO analytics_monthly VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    add.run("2026-10","request_events","tarkovstats.ru","player_profile","regular",2,1,1,0,0,1,91,10,20);
+    add.run("2026-10","request_events","tarkovstats.online","player_search","",1,0,0,1,0,0,30,9,25);
+    add.run("2026-10","request_events","tarkovstats.ru","risk_evaluation","regular",80,70,10,0,0,0,800,1,55);
+    add.run("2026-11","page_views","tarkovstats.online","","",4,0,0,0,0,0,0,90,95);
+    const before=db.prepare("PRAGMA data_version").get().data_version;
+    for(const domain of ["all","tarkovstats.ru","tarkovstats.online"] as const){
+      const response=await get("?domain="+domain);
+      assert.equal(response.status,200);
+      assert.deepEqual(await response.json(),JSON.parse(JSON.stringify({months:old.monthlyArchive(domain)})));
+    }
+    assert.equal(db.prepare("PRAGMA data_version").get().data_version,before);
+    const trailing=await get("/?domain=all");
+    assert.equal(trailing.status,308);
+    absent=await startRustBackend({...config,ADMIN_ANALYTICS_SQLITE_PATH:missing});
+    assert.deepEqual(await(await get("",owner,absent)).json(),{months:null});
+    assert.equal(existsSync(missing),false);
+  } finally {
+    await absent?.stop();
+    await runtime?.stop();
+    db.close();
+    rmSync(directory,{recursive:true,force:true});
+  }
+});

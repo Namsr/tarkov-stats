@@ -2,6 +2,7 @@
 // @ts-nocheck -- node:sqlite types are not present in the project's Node 20 type package.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
@@ -243,4 +244,203 @@ test("an unchanged profile follow-up is not immediately requeued", async () => {
   db.prepare("UPDATE scan_tasks SET state = 'completed' WHERE id = ?").run(task.id);
   lifecycle.finalizeTask(cycle, task.id, 3_000);
   assert.equal(db.prepare("SELECT state FROM scan_tasks WHERE id = ?").get(task.id).state, "completed");
+});
+
+test("native Seasonal post-capture lifecycle preserves cohort members and trusted hours", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const dir=await mkdtemp(join(tmpdir(),"native-seasonal-lifecycle-"));
+  const playersFile=join(dir,"players.db"), path=join(dir,"history.db");
+  const native=new DatabaseSync(path), reference=new DatabaseSync(":memory:"), players=new DatabaseSync(playersFile);
+  createSqliteSeasonalStore(native);
+  createSqliteSeasonalStore(reference);
+  const oracle=createSqliteScannerLifecycle(reference);
+  const cycle={mode:"seasonal",cycleId:"paired-cycle",startsAt:1_783_000_000_000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const cycleName=cycle.cycleId;
+  const profile={aid:9000,nickname:"target"};
+  const run=(aid,inserted,at)=>JSON.parse(execFileSync(binary,[
+    "record-seasonal-capture",path,playersFile,cycleName,String(aid),inserted?"inserted":"duplicate",String(at),
+  ],{encoding:"utf8",timeout:8000,env:{...process.env,PATH:""}}));
+  const compare=()=>{
+    for(const table of ["scan_candidates","scan_cohorts","scan_members","player_profiles","progression_personal_revisions"]){
+      assert.deepEqual(native.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),
+        reference.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),table);
+    }
+  };
+  try{
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO players VALUES(9000,30),(9001,5500),(9002,55); INSERT INTO excluded_players VALUES(9001)");
+    for(const board of [native,reference]){
+      upsertSqliteSeasonCycle(board,cycle);
+      board.exec("BEGIN IMMEDIATE");
+      const insert=board.prepare("INSERT INTO player_profiles (mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,lifetime_pvp_hours,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at) VALUES ('seasonal',?,?,?,1,1,?,0,0,0,0,0,0,0,?,1)");
+      for(let aid=1;aid<=2800;aid+=1) insert.run(cycleName,aid,"p"+aid,aid<=1000?10:aid<=2200?80:900,aid);
+      insert.run(cycleName,9000,"target",null,0);
+      insert.run(cycleName,9001,"ban",null,0);
+      insert.run(cycleName,9002,"failed",null,0);
+      board.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=9001");
+      board.exec("COMMIT");
+      const interval=board.prepare("INSERT INTO progression_intervals(mode,cycle_id,aid,from_snapshot_id,to_snapshot_id,ended_at,local_date,elapsed_days,status,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc) VALUES('seasonal',?,9000,?,?,1,'2026-07-01',1,'valid',5,1,0,0,0,0,0)");
+      interval.run(cycleName,1,2);
+      interval.run(cycleName,2,3);
+    }
+    const early=cycle.startsAt+minute;
+    const inserted=run(9000,true,early);
+    oracle.recordCapture(cycle,profile,{inserted:true},30,early);
+    assert.equal(inserted.eligible,true);
+    assert.deepEqual(inserted.targetSeats,allocateSeasonalPanelForAge([1001,1200,0,0,600,0,0,0],minute));
+    compare();
+    const late=early+72*60*minute;
+    const dupe=run(9000,false,late);
+    oracle.recordCapture(cycle,profile,{inserted:false},30,late);
+    assert.equal(dupe.targetSeats.reduce((a,b)=>a+b,0),2000);
+    compare();
+    run(9001,true,late+1);
+    oracle.recordCapture(cycle,{aid:9001,nickname:"ban"},{inserted:true},null,late+1);
+    assert.equal(native.prepare("SELECT lifetime_pvp_hours FROM scan_candidates WHERE aid=9001").get().lifetime_pvp_hours,null);
+    compare();
+    native.exec("CREATE TRIGGER simulated_lifecycle_failure BEFORE UPDATE ON player_profiles WHEN NEW.aid=9002 BEGIN SELECT RAISE(ABORT,'test lifecycle rollback'); END");
+    assert.throws(()=>run(9002,true,late+2),/test lifecycle rollback/);
+    compare();
+    assert.throws(()=>run(9010,true,late+3),/Query returned no rows/);
+    compare();
+  } finally {
+    players.close();native.close();reference.close();
+    removeClosedFixture(t, dir);
+  }
+});
+
+test("native scanner prep matches daily priorities, deterministic discovery and atomic cursor advancement",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const root=await mkdtemp(join(tmpdir(),"native-seasonal-scanner-")),path=join(root,"progression.db"),publicPath=join(root,"players.db");
+  const native=new DatabaseSync(path),reference=new DatabaseSync(":memory:"),players=new DatabaseSync(publicPath);
+  const nativeStore=createSqliteSeasonalStore(native),refStore=createSqliteSeasonalStore(reference);
+  const now=1_783_500_000_000, cycle={mode:"seasonal",cycleId:"prep-cycle",startsAt:now-500_000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const key=cycle.cycleId;
+  const op=createSqliteScannerLifecycle(reference);
+  const run=(ts)=>JSON.parse(execFileSync(binary,["prepare-seasonal-scanner",path,publicPath,key,String(ts)],
+    {timeout:8000,encoding:"utf8",env:{...process.env,PATH:""}}));
+  const traces=()=>{
+    for(const name of ["scan_candidates","scan_daily_requeues","scan_discovery_state","scan_members","scan_tasks"]){
+      const all=db=>db.prepare("SELECT * FROM "+name+" ORDER BY rowid").all();
+      assert.deepEqual(all(native),all(reference),name);
+    }
+  };
+  try{
+    players.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT NOT NULL); CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);");
+    const seed=players.prepare("INSERT INTO player_index VALUES(?,?)");
+    const add=players.prepare("INSERT INTO players VALUES(?,?)");
+    const seen=[];
+    for(let aid=10;aid<275;aid+=1){
+      const p={aid,nickname:"p"+aid,trustedHours:aid%2===0?aid:null};
+      seed.run(aid,p.nickname);
+      if(p.trustedHours!==null)add.run(aid,p.trustedHours);
+      if(aid!==13) seen.push(p);
+    }
+    players.exec("INSERT INTO excluded_players VALUES(13)");
+    seen.sort((a,b)=>seasonalCandidateOrderKey(key,a.aid)-seasonalCandidateOrderKey(key,b.aid)||a.aid-b.aid);
+    for(const [db,store] of [[native,nativeStore],[reference,refStore]]){
+      upsertSqliteSeasonCycle(db,cycle);
+      for(const [aid,hours] of [[1,30],[2,null],[3,5500]]){
+        await store.upsertProfile({mode:"seasonal",cycleId:key,aid,nickname:"seed"+aid,
+          profileUpdatedAt:now,lastAccessAt:now,lifetimePvpHours:hours,
+          counters:{experience:0,pmcRaids:0,scavRaids:0,pmcSurvived:0,pmcDeaths:0,pmcKills:0,killedPmc:0}},now);
+      }
+      db.prepare("INSERT INTO scan_members(mode,cycle_id,aid,joined_at) VALUES('seasonal',?,1,?)").run(key,now);
+      db.prepare("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=3").run();
+      db.prepare("INSERT INTO scan_tasks(mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,available_at,created_at,updated_at) VALUES('seasonal',?,1,'profile',4,'leased','other-owner',?,?,?,?)").run(key,now+60_000,now,now,now);
+    }
+    const first=run(now);
+    assert.deepEqual(first,{supported:true,discovered:250,dailyRequeued:true});
+    op.requeueDaily(cycle,now);
+    function oracle(offset,count,at){
+      const page=seen.slice(offset,offset+count);
+      for(const p of page)op.recordCandidate({cycleId:key,...p,now:at});
+      const end=page.at(-1);
+      op.advanceDiscovery(key,page.length===250?{orderKey:seasonalCandidateOrderKey(key,end.aid),aid:end.aid}:null,at);
+    }
+    oracle(0,250,now);
+    traces();
+    assert.equal(native.prepare("SELECT lease_owner FROM scan_tasks WHERE aid=1").get().lease_owner,"other-owner");
+    assert.deepEqual(run(now+1),{supported:true,discovered:0,dailyRequeued:false});
+    traces();
+    for(const db of [native,reference]) db.exec("UPDATE scan_tasks SET state='completed' WHERE priority=4");
+    native.exec("CREATE TRIGGER reject_candidate BEFORE INSERT ON scan_candidates BEGIN SELECT RAISE(ABORT,'candidate rollback'); END");
+    assert.throws(()=>run(now+2),/candidate rollback/);
+    traces();
+    native.exec("DROP TRIGGER reject_candidate");
+    assert.deepEqual(run(now+3),{supported:true,discovered:14,dailyRequeued:false});
+    oracle(250,250,now+3);
+    traces();
+    assert.deepEqual(run(now+4),{supported:true,discovered:0,dailyRequeued:false});
+    traces();
+  }finally{native.close();reference.close();players.close();removeClosedFixture(t, root);}
+});
+
+test("native linked PvP enrichment matches Seasonal versioning and never changes combat history",async(t)=>{
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if(!binary)return t.skip("full Rust executable required");
+  const {execFileSync}=await import("node:child_process");
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
+  const root=await mkdtemp(join(tmpdir(),"native-linked-pvp-")),path=join(root,"progression.db"),publicPath=join(root,"players.db");
+  const native=new DatabaseSync(path),reference=new DatabaseSync(":memory:"),players=new DatabaseSync(publicPath);
+  const nativeStore=createSqliteSeasonalStore(native),refStore=createSqliteSeasonalStore(reference);
+  const at=1_783_500_000_000, cycle={mode:"seasonal",cycleId:"linked-fixture",startsAt:at-86_400_000,endsAt:null,enabled:true,upstreamContract:"direct_profile"};
+  const ref=createSqliteScannerLifecycle(reference), aid=5100;
+  const run=(account,now)=>JSON.parse(execFileSync(binary,["associate-seasonal-pvp",path,publicPath,cycle.cycleId,String(account),String(now)],{
+    timeout:8000,encoding:"utf8",env:{...process.env,PATH:""},
+  }));
+  function compare(){
+    for(const table of ["player_profiles","scan_candidates","scan_cohorts","scan_members","progression_snapshots","progression_personal_revisions"]){
+      assert.deepEqual(native.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),reference.prepare("SELECT * FROM "+table+" ORDER BY rowid").all(),table);
+    }
+  }
+  try{
+    players.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT,profile_updated_at INTEGER); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);");
+    const set=players.prepare("INSERT OR REPLACE INTO players VALUES(?,?,?,?)");
+    for(const [db,store] of [[native,nativeStore],[reference,refStore]]){
+      for(const key of [cycle.cycleId,"other-cycle"]){
+        upsertSqliteSeasonCycle(db,{...cycle,cycleId:key});
+        const p={mode:"seasonal",cycleId:key,aid,nickname:"participant",profileUpdatedAt:at,lastAccessAt:at,lifetimePvpHours:null,
+          counters:{experience:1234,pmcRaids:11,scavRaids:2,pmcSurvived:3,pmcDeaths:8,pmcKills:4,killedPmc:1}};
+        await store.upsertProfile(p,at);
+        await store.captureSnapshot(p,at);
+      }
+    }
+    const update=(account,hours,ids,version,now,expected)=>{
+      set.run(account,hours,JSON.stringify(ids),version);
+      const got=run(account,now);
+      assert.deepEqual(got,{found:true,linked:expected,profileUpdatedAt:version});
+      ref.recordLinkedPvp(cycle,account,{hours,achievementIds:ids.filter(x=>typeof x==="string"),profileUpdatedAt:version},now);
+      compare();
+    };
+    update(aid,20,["a","a","b",34],null,at,true);
+    update(aid,44,["too-old"],null,at+1,false);
+    update(aid,200,["new"],at+1000,at+2,true);
+    update(aid,300,["stale"],at+999,at+3,false);
+    update(aid,201,["new","edited"],at+1000,at+4,true);
+    update(5101,88,[],at+2000,at+5,false);
+    assert.deepEqual(run(5000,at+6),{found:false,linked:false});
+    players.exec("INSERT INTO excluded_players VALUES(5100)");
+    assert.deepEqual(run(aid,at+7),{found:false,linked:false});
+    players.exec("DELETE FROM excluded_players");
+    set.run(aid,333,"{broken",at+3000);
+    assert.throws(()=>run(aid,at+8),/Seasonal linked PvP write failed/);
+    compare();
+    assert.equal(native.prepare("SELECT experience FROM player_profiles WHERE cycle_id=?").get(cycle.cycleId).experience,1234);
+    assert.equal(native.prepare("SELECT lifetime_pvp_hours FROM player_profiles WHERE cycle_id='other-cycle'").get().lifetime_pvp_hours,null);
+  }finally{native.close();reference.close();players.close();removeClosedFixture(t, root);}
 });

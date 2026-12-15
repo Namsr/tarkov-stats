@@ -109,11 +109,7 @@ fn p20(sorted: &[f64]) -> Option<f64> {
         .copied()
 }
 
-pub fn achievements(
-    db: &Connection,
-    scope: Scope<'_>,
-    starts_at: Option<f64>,
-) -> Result<Option<Value>> {
+pub fn achievements(db: &Connection, scope: Scope<'_>, starts_at: Option<f64>) -> Result<Value> {
     let sql = format!(
         "SELECT p.aid, p.lifetime_pvp_hours, s.achievements {LATEST_PROFILE}
       AND s.achievements IS NOT NULL AND json_valid(s.achievements)"
@@ -121,45 +117,42 @@ pub fn achievements(
     let mut eligible = 0;
     let mut indices = HashMap::new();
     let mut achievements: Vec<(String, Achievement)> = Vec::new();
-    let mut fallback = false;
+    let collator = crate::search::collator().map_err(|error| {
+        rusqlite::Error::InvalidParameterName(format!("default ICU collation: {error}"))
+    })?;
     each(
         db,
         &sql,
         params![scope.mode, scope.cycle],
         |row| -> Result<()> {
-            if fallback {
-                return Ok(());
-            }
             let Some(items) = row["achievements"]
                 .as_str()
                 .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
             else {
                 return Ok(());
             };
-            // TypeScript's locale-dependent ordering and Number coercion are kept
-            // for legacy, noncanonical inputs. The native run has not promoted yet.
-            if items
-                .iter()
-                .filter_map(|item| item.get("unlockedAt"))
-                .any(|timestamp| !timestamp.is_null() && !timestamp.is_number())
-            {
-                fallback = true;
-                return Ok(());
-            }
-            let Some(unlocks) = unlocks(&items) else {
+            let Some(mut deduplicated) = unlocks(&items) else {
                 return Ok(());
             };
-            if unlocks.len() > 1
-                && unlocks.keys().any(|id| {
-                    !id.bytes()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+            // JS Map keeps the first insertion position even after adding a
+            // timestamp. A stable sort retains it for equivalent ICU strings.
+            let mut unlocks: Vec<_> = items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("id").and_then(Value::as_str))
                 })
-            {
-                fallback = true;
-                return Ok(());
+                .map(crate::config::trim)
+                .filter_map(|id| deduplicated.remove(id).map(|timestamp| (id, timestamp)))
+                .collect();
+            if unlocks.iter().all(|(id, _)| {
+                id.bytes()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+            }) {
+                unlocks.sort_unstable_by_key(|(id, _)| *id);
+            } else {
+                unlocks.sort_by(|(left, _), (right, _)| collator.compare(left, right));
             }
-            let mut unlocks: Vec<_> = unlocks.into_iter().collect();
-            unlocks.sort_unstable_by_key(|(id, _)| *id);
             eligible += 1;
             let hours = number(&row, "lifetime_pvp_hours").filter(|hours| *hours >= 0.0);
             for (id, unlocked_at) in unlocks {
@@ -181,11 +174,8 @@ pub fn achievements(
             Ok(())
         },
     )?;
-    if fallback {
-        return Ok(None);
-    }
     if eligible == 0 {
-        return Ok(Some(Value::Null));
+        return Ok(Value::Null);
     }
     let achievements: Vec<_> = achievements
         .into_iter()
@@ -202,9 +192,7 @@ pub fn achievements(
             "unlockDayP20": p20(&entry.days), "timestampOwners": entry.days.len()})
         })
         .collect();
-    Ok(Some(
-        json!({"eligibleN": eligible, "seasonStartsAt": starts_at, "achievements": achievements}),
-    ))
+    Ok(json!({"eligibleN": eligible, "seasonStartsAt": starts_at, "achievements": achievements}))
 }
 
 pub fn percentiles(db: &Connection, scope: Scope<'_>) -> Result<Map<String, Value>> {
