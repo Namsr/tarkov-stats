@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 
 test("the Regular profile overview retains known zeroes and safely omits missing snapshot values", async () => {
@@ -38,6 +38,47 @@ function sliceDeclaration(source, start, end) {
   assert.ok(to > from, `${JSON.stringify(end)} is missing after ${JSON.stringify(start)}`);
   return source.slice(from, to);
 }
+
+test("sparse Regular and PvE profile cards keep missing counts distinct from zero", async () => {
+  const source = await readFile("components/RegularPlayer.tsx", "utf8");
+  const messages = JSON.parse(await readFile("lib/i18n/messages.json", "utf8"));
+  const helper = source.includes("function formatStoredCount(")
+    ? sliceDeclaration(source, "function formatStoredCount(", "function ProfileActions(") : "";
+  const raid = sliceDeclaration(source, "  const raidStats:", "  // MissingInAction");
+  const progression = sliceDeclaration(source, "  const progressionStats:", "  const skills:");
+  const overview = sliceDeclaration(source, "    const regularOverviewCards", "    const regularStatistics");
+  const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const coreStats:");
+  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview",
+    stripTypeScriptTypes(helper + visibility + raid + progression + overview) +
+      "\nreturn [...raidStats, ...progressionStats, ...regularOverviewCards];");
+  const counters = {
+    totalKills: "player.totalKills", killedPmc: "player.pmcKills", deaths: "player.deaths",
+    experience: "player.experience", hoursPlayed: "metric.hours",
+  };
+  for (const lang of ["en", "ru"]) {
+    const t = (key) => messages[lang][key];
+    const valueFor = (cards, field) => cards.find(({ label }) => label === t(counters[field]))?.value;
+    for (const mode of ["regular", "pve"]) {
+      const shown = Object.keys(counters).filter((key) => key !== "hoursPlayed" || mode === "pve");
+      const renderCards = (stats) => render(stats, mode, lang, t, () => [], () => ({}));
+      for (const absent of [{}, ...[null, NaN, Infinity, "1234"].map((value) =>
+        Object.fromEntries(shown.map((field) => [field, value])))]) {
+        const cards = renderCards({ nickname: "StoredPlayer", ...absent });
+        for (const field of shown) assert.equal(valueFor(cards, field), t("common.notAvailable"), field);
+      }
+      const zeros = renderCards(Object.fromEntries(shown.map((key) => [key, 0])));
+      for (const field of shown) assert.equal(valueFor(zeros, field), (0).toLocaleString(), field);
+      const value = 12345.6;
+      const present = Object.fromEntries(shown.map((key) => [key, value]));
+      const formatted = renderCards(present);
+      for (const field of shown) assert.equal(valueFor(formatted, field),
+        value.toLocaleString(undefined, field === "hoursPlayed" ? { maximumFractionDigits: 0 } : undefined), field);
+      const unknownPvp = renderCards({ ...present, pvpStatsKnown: false });
+      assert.equal(valueFor(unknownPvp, "killedPmc"), t("common.notAvailable"));
+      assert.equal(valueFor(unknownPvp, "totalKills"), value.toLocaleString());
+    }
+  }
+});
 
 test("regular risk polling skips stale scores, verifies identity, and stops after unmount", async () => {
   const source = await readFile("components/RegularPlayer.tsx", "utf8");
@@ -1191,7 +1232,7 @@ test("unknown regular PvP stats are not rendered or scored as zero", async () =>
 
   assert.match(profile, /const pvpStatsKnown = stats\.pvpStatsKnown !== false/);
   assert.match(profile, /pvpStatsKnown \? stats\.pmcKdRatio : t\("common\.notAvailable"\)/);
-  assert.match(profile, /pvpStatsKnown \? stats\.killedPmc\.toLocaleString\(\) : t\("common\.notAvailable"\)/);
+  assert.match(profile, /pvpStatsKnown \? formatStoredCount\(stats\.killedPmc, t\("common\.notAvailable"\)\) : t\("common\.notAvailable"\)/);
   assert.match(profile, /regularProfileCards\(regularProfileOverview\(stats\), t, lang\)/);
   // The overview formatter decides whether to include a unit.
   const shell = await readFile("components/ProfileShell.tsx", "utf8");

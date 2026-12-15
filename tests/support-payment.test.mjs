@@ -237,23 +237,59 @@ test("the support page gates the inline editor on the exact admin subject", asyn
 
 test("Axum serves public payment settings and exact QR revisions without Node", async t => {
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
-  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { mkdtempSync, existsSync, unlinkSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
+  const { removeClosedFixture } = await import("./fixtures/remove-closed-fixture.mjs");
   const dir = mkdtempSync(join(tmpdir(), "rust-support-payment-"));
   const file = join(dir, "pending.db");
-  const rust = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
-  t.after(async () => { await rust.stop(); try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows */ } });
-  const doc = await fetch(rust.base + "/api/support/payment");
-  assert.equal(doc.status, 200);
-  assert.deepEqual(await doc.json(), DEFAULT_SUPPORT_PAYMENT);
-  assert.equal(doc.headers.get("cache-control"), "public, max-age=15, s-maxage=30");
+  let rust;
+  let db;
+  t.after(async () => {
+    try { await rust?.stop(); }
+    finally {
+      try { db?.close(); }
+      finally { globalThis.supportPaymentStore = null; }
+    }
+    removeClosedFixture(t, dir);
+  });
+  rust = await startRustBackend({ ADMIN_ANALYTICS_SQLITE_PATH: file });
+  const requestPayment = () => fetch(rust.base + "/api/support/payment", { signal: AbortSignal.timeout(5000) });
+  const assertUnavailable = async () => {
+    const response = await requestPayment();
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { error: "Support payment information is unavailable" });
+  };
+  await assertUnavailable();
   assert.equal(existsSync(file), false, "Rust should not seed or create a missing support database");
-  const db = new DatabaseSync(file);
-  t.after(() => db.close());
+  writeFileSync(file, "not a SQLite database: synthetic fixture");
+  await assertUnavailable();
+  unlinkSync(file);
+  db = new DatabaseSync(file);
+  const schema = await readFile(new URL("../rust/backend/src/donation_payment/edit.sql", import.meta.url), "utf8");
+  db.exec("CREATE TABLE support_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+  await assertUnavailable();
+  db.exec(schema);
+  db.exec("DROP TABLE support_bank_card");
+  await assertUnavailable();
+  db.exec("CREATE TABLE support_bank_card (id INTEGER PRIMARY KEY)");
+  await assertUnavailable();
+  db.exec("DROP TABLE support_bank_card; CREATE VIEW support_bank_card AS SELECT 1 AS id, '' AS number, '' AS details");
+  await assertUnavailable();
+  db.exec("DROP VIEW support_bank_card");
+  db.exec(schema);
+  const doc = await requestPayment();
+  assert.equal(doc.status, 200);
+  assert.equal(doc.headers.get("cache-control"), "public, max-age=15, s-maxage=30");
+  assert.deepEqual(Object.keys(await doc.json()).sort(), ["bank", "crypto", "donations", "sections"]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM support_settings").get().n, 0, "reads must not seed a valid virgin store");
+  db.exec("BEGIN EXCLUSIVE");
+  try { await assertUnavailable(); }
+  finally { db.exec("ROLLBACK"); }
+  assert.equal((await requestPayment()).status, 200, "a released lock must not leave an unavailable classification cached");
   const store = createSupportStore(db);
   globalThis.supportPaymentStore = store;
-  t.after(() => { globalThis.supportPaymentStore = null; });
   const first = store.getPaymentConfig().donations[0];
   store.deleteDonation(first.id);
   store.createDonation({ name: "Synthetic support", href: "https://example.invalid/support" });

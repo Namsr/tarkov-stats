@@ -1,0 +1,546 @@
+//! Native public Seasonal profile. Normal capture is independent from the
+//! operator lease endpoint and never borrows its authentication or privileges.
+use crate::{
+    arena_profile_http::{Phases, Reply},
+    config::Config,
+    http::App,
+    now_ms, player_risk, profile_enrichment,
+    reference::Reference,
+    seasonal_capture, seasonal_lifecycle, seasonal_manual_capture, seasonal_operator,
+    seasonal_portrait, seasonal_reader, seasonal_risk_sql, seasonal_scanner_prep, seasonal_wire,
+    tracked_profile_sync::{self, Profile},
+    tracked_pve_http::{Source, configured_path},
+};
+use axum::http::StatusCode;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, watch};
+
+const LIMIT: usize = 16;
+type Flights = HashMap<(String, i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
+pub(crate) struct Service {
+    app: Arc<App>,
+    reference: Reference,
+    players: PathBuf,
+    history: PathBuf,
+    source: Option<Source>,
+    owners: seasonal_risk_sql::OwnerCache,
+    reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    fetch: Arc<Semaphore>,
+    risk: Arc<Semaphore>,
+    flights: Mutex<Flights>,
+    background: Mutex<HashSet<(String, i64, &'static str)>>,
+}
+enum Upstream {
+    Missing,
+    Invalid,
+    Failed,
+    Unavailable,
+    Loaded(Value),
+}
+enum Capture {
+    Loaded(Value, Value),
+    Wrong,
+    Missing,
+    Invalid,
+    Unavailable,
+}
+struct Complete {
+    profile: Value,
+    capture: Value,
+    source: &'static str,
+}
+
+fn identity(cycle: &str, aid: i64) -> Value {
+    json!({"aid":aid,"mode":"seasonal","cycleId":cycle})
+}
+fn error(cycle: &str, aid: i64, status: StatusCode, message: &str) -> Reply {
+    let mut body = json!({"identity":identity(cycle,aid),"error":message});
+    if status == StatusCode::NOT_FOUND && message != "Seasonal profile unavailable" {
+        body["code"] = json!("mode_profile_unavailable");
+    }
+    Reply {
+        status,
+        data: body,
+        public: false,
+        source: "upstream",
+    }
+}
+fn version(v: &Value) -> i64 {
+    v["profileUpdatedAt"].as_i64().unwrap_or(0)
+}
+fn scope_config(cycle: &str) -> Option<Config> {
+    let conf = Config::from_env();
+    conf.ready(cycle, now_ms()).then_some(conf)
+}
+fn update_lifecycle(
+    history: &Path,
+    players: &Path,
+    cycle: &str,
+    aid: i64,
+    nickname: &str,
+    inserted: bool,
+    at: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if scope_config(cycle).is_none() {
+        return Ok(());
+    }
+    let mut db = Connection::open_with_flags(
+        history,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    let hours = seasonal_lifecycle::trusted(players, aid).ok().flatten();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    seasonal_lifecycle::record(&tx, cycle, aid, nickname, hours, inserted, at)?;
+    let row = tx
+        .query_row(
+            "SELECT profile_updated_at,snapshot_count,lifetime_pvp_hours,confirmed_banned
+      FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2",
+            params![cycle, aid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((prev, count, hours, false)) = row {
+        if hours.is_none() {
+            seasonal_scanner_prep::enqueue(&tx, cycle, aid, "linked_pvp", 3, None, at)?;
+        } else if count == 1 {
+            seasonal_scanner_prep::enqueue(&tx, cycle, aid, "profile", 3, Some(prev), at)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+impl Service {
+    pub(crate) fn new(app: Arc<App>, reference: Reference) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            reference,
+            players: configured_path(&["SQLITE_PATH"], "/data/players.db"),
+            history: configured_path(
+                &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
+                "/data/progression.db",
+            ),
+            source: Source::connect(),
+            owners: Default::default(),
+            reads: Arc::new(Semaphore::new(8)),
+            writes: Arc::new(Semaphore::new(2)),
+            fetch: Arc::new(Semaphore::new(4)),
+            risk: Arc::new(Semaphore::new(1)),
+            flights: Mutex::default(),
+            background: Mutex::default(),
+        })
+    }
+
+    async fn stored(&self, cycle: &str, aid: i64) -> Option<Value> {
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.reads.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return None;
+        };
+        let path = self.history.clone();
+        let cycle = cycle.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            seasonal_reader::job(&path, &cycle, aid)
+                .ok()
+                .filter(|v| !v.is_null())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn load(&self, aid: i64, force: bool) -> Upstream {
+        let Some((source, url)) = self.source.as_ref().zip(
+            env::var("SEASONAL_PROFILE_URL_TEMPLATE")
+                .ok()
+                .and_then(|template| seasonal_operator::endpoint(&template, aid)),
+        ) else {
+            return Upstream::Unavailable;
+        };
+        let Ok(Ok(_permit)) =
+            tokio::time::timeout(Duration::from_secs(2), self.fetch.clone().acquire_owned()).await
+        else {
+            return Upstream::Unavailable;
+        };
+        let url = source.seasonal_profile_url(url);
+        let upstream = if force {
+            tracked_profile_sync::fetch(&source.client, &url).await
+        } else {
+            tracked_profile_sync::fetch_cached(&source.client, &url).await
+        };
+        match upstream {
+            Ok(Profile::Missing) => Upstream::Missing,
+            Ok(Profile::Found(doc)) => serde_json::from_str(doc.get())
+                .map(Upstream::Loaded)
+                .unwrap_or(Upstream::Invalid),
+            Err("public profile returned invalid JSON") => Upstream::Invalid,
+            Err(_) => Upstream::Failed,
+        }
+    }
+
+    async fn upstream(self: &Arc<Self>, cycle: &str, aid: i64, force: bool) -> Arc<Upstream> {
+        let key = (cycle.to_owned(), aid, force);
+        let mut pending = {
+            let mut active = self.flights.lock().unwrap();
+            if let Some(job) = active.get(&key) {
+                job.clone()
+            } else {
+                if active.len() >= LIMIT {
+                    return Arc::new(Upstream::Unavailable);
+                }
+                let (send, recv) = watch::channel(None);
+                active.insert(key.clone(), recv.clone());
+                let state = self.clone();
+                tokio::spawn(async move {
+                    let reply = state.load(aid, force).await;
+                    let _ = send.send(Some(Arc::new(reply)));
+                    state.flights.lock().unwrap().remove(&key);
+                });
+                recv
+            }
+        };
+        loop {
+            if let Some(value) = pending.borrow().clone() {
+                return value;
+            }
+            if pending.changed().await.is_err() {
+                return Arc::new(Upstream::Unavailable);
+            }
+        }
+    }
+
+    fn task<F, Fut>(self: &Arc<Self>, cycle: &str, aid: i64, kind: &'static str, run: F)
+    where
+        F: FnOnce(Arc<Self>, String) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let key = (cycle.to_owned(), aid, kind);
+        {
+            let mut active = self.background.lock().unwrap();
+            if active.len() >= LIMIT || !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            run(state.clone(), key.0.clone()).await;
+            state.background.lock().unwrap().remove(&key);
+        });
+    }
+
+    fn lifecycle(
+        self: &Arc<Self>,
+        cycle: &str,
+        aid: i64,
+        profile: &Value,
+        capture: &Value,
+        at: i64,
+    ) {
+        let Some(nickname) = profile["nickname"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let inserted = capture["inserted"] == true;
+        self.task(cycle, aid, "lifecycle", move |state, cycle| async move {
+            let Ok(Ok(permit)) =
+                tokio::time::timeout(Duration::from_secs(2), state.writes.clone().acquire_owned())
+                    .await
+            else {
+                return;
+            };
+            let history = state.history.clone();
+            let players = state.players.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if inserted {
+                    tracked_profile_sync::mark_average_dirty(&format!("seasonal:{cycle}"), at);
+                }
+                let _ = update_lifecycle(&history, &players, &cycle, aid, &nickname, inserted, at);
+            })
+            .await;
+        });
+    }
+    fn schedule_risk(self: &Arc<Self>, cycle: &str, aid: i64) {
+        self.task(cycle, aid, "risk", move |state, cycle| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Ok(Ok(permit)) =
+                tokio::time::timeout(Duration::from_secs(2), state.risk.clone().acquire_owned())
+                    .await
+            else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _ = seasonal_risk_sql::evaluate(&state.owners, &cycle, aid, now_ms(), true);
+            })
+            .await;
+        });
+    }
+
+    async fn capture(
+        self: &Arc<Self>,
+        cycle: &str,
+        aid: i64,
+        upstream: Arc<Upstream>,
+        at: i64,
+    ) -> Capture {
+        let Ok(Ok(permit)) =
+            tokio::time::timeout(Duration::from_secs(2), self.writes.clone().acquire_owned()).await
+        else {
+            return Capture::Unavailable;
+        };
+        let path = self.history.clone();
+        let cycle = cycle.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Some(options) = scope_config(&cycle)
+                .and_then(|conf| seasonal_manual_capture::options(&cycle, &conf))
+            else {
+                return Capture::Unavailable;
+            };
+            let Upstream::Loaded(document) = upstream.as_ref() else {
+                return Capture::Unavailable;
+            };
+            let mut parsed = match seasonal_wire::parse(document, &options) {
+                Ok(data) => data["profile"].clone(),
+                Err(("no_completed_raids", _)) => return Capture::Missing,
+                Err(_) => return Capture::Invalid,
+            };
+            if parsed["aid"].as_i64() != Some(aid) {
+                return Capture::Wrong;
+            }
+            let stored = seasonal_capture::store(&path, document, &options, aid, 1, at, None).ok();
+            let Some(record) = stored.filter(|v| v["ok"] == true) else {
+                return Capture::Unavailable;
+            };
+            let Ok(saved) = seasonal_reader::job(&path, &cycle, aid) else {
+                return Capture::Unavailable;
+            };
+            if saved.is_null() {
+                return Capture::Unavailable;
+            }
+            if version(&saved) > version(&parsed) && saved["confirmedBanned"] != true {
+                return Capture::Loaded(saved, json!({"inserted":false,"status":"stored"}));
+            }
+            parsed["lifetimePvpHours"] = saved["lifetimePvpHours"].clone();
+            parsed["pvpEnrichment"] = saved["pvpEnrichment"].clone();
+            Capture::Loaded(parsed, record["capture"].clone())
+        })
+        .await
+        .unwrap_or(Capture::Unavailable)
+    }
+
+    async fn saved(
+        self: &Arc<Self>,
+        cycle: &str,
+        aid: i64,
+        profile: Value,
+        force: bool,
+        allow_stale: bool,
+    ) -> Reply {
+        let capture = if profile["snapshotCount"].as_i64() == Some(0) {
+            let path = self.history.clone();
+            let active = cycle.to_owned();
+            let at = now_ms();
+            match tokio::time::timeout(
+                Duration::from_millis(250),
+                self.writes.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    scope_config(&active)?;
+                    seasonal_capture::repair_initial(&path, &active, aid, at)
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .ok()
+                .flatten()
+                .inspect(|capture| self.lifecycle(cycle, aid, &profile, capture, at)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let capture = capture.unwrap_or_else(|| json!({"inserted":false,"status":"stored"}));
+        self.render(
+            cycle,
+            aid,
+            Complete {
+                profile,
+                capture,
+                source: "stored",
+            },
+            force,
+            allow_stale,
+        )
+        .await
+    }
+
+    pub(crate) async fn profile(
+        self: &Arc<Self>,
+        cycle: &str,
+        aid: i64,
+        force: bool,
+        allow_stale: bool,
+        phases: &mut Phases,
+    ) -> Reply {
+        if scope_config(cycle).is_none() {
+            return error(
+                cycle,
+                aid,
+                StatusCode::NOT_FOUND,
+                "Seasonal profile unavailable",
+            );
+        }
+        let started = Instant::now();
+        let saved = self.stored(cycle, aid).await;
+        phases.store = Some(started.elapsed().as_millis() as u64);
+        if let Some(saved) = saved
+            .as_ref()
+            .filter(|p| !force && p["pvpStatsParserVersion"].as_i64().unwrap_or(0) >= 1)
+        {
+            return self
+                .saved(cycle, aid, saved.clone(), force, allow_stale)
+                .await;
+        }
+        let started = Instant::now();
+        let upstream = self.upstream(cycle, aid, force).await;
+        phases.profile = Some(started.elapsed().as_millis() as u64);
+        let (failure, message) = match upstream.as_ref() {
+            Upstream::Loaded(_) => {
+                let at = now_ms();
+                match self.capture(cycle, aid, upstream, at).await {
+                    Capture::Loaded(profile, capture) => {
+                        let source = if capture["status"] == "stored" {
+                            "stored"
+                        } else {
+                            "upstream"
+                        };
+                        if source == "upstream" {
+                            self.lifecycle(cycle, aid, &profile, &capture, at);
+                        }
+                        return self
+                            .render(
+                                cycle,
+                                aid,
+                                Complete {
+                                    profile,
+                                    capture,
+                                    source,
+                                },
+                                force,
+                                allow_stale,
+                            )
+                            .await;
+                    }
+                    Capture::Wrong => {
+                        return error(
+                            cycle,
+                            aid,
+                            StatusCode::BAD_GATEWAY,
+                            "Seasonal profile account mismatch",
+                        );
+                    }
+                    Capture::Missing => (StatusCode::NOT_FOUND, "Invalid Seasonal profile payload"),
+                    Capture::Invalid => {
+                        (StatusCode::BAD_GATEWAY, "Invalid Seasonal profile payload")
+                    }
+                    Capture::Unavailable => {
+                        return error(
+                            cycle,
+                            aid,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Seasonal profile storage unavailable",
+                        );
+                    }
+                }
+            }
+            Upstream::Missing => (StatusCode::NOT_FOUND, "Seasonal profile not found"),
+            Upstream::Invalid => (StatusCode::BAD_GATEWAY, "Invalid Seasonal profile payload"),
+            Upstream::Failed => (StatusCode::BAD_GATEWAY, "Failed to fetch Seasonal profile"),
+            Upstream::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Seasonal upstream endpoint is not configured",
+            ),
+        };
+        if let Some(saved) = saved {
+            self.saved(cycle, aid, saved, force, allow_stale).await
+        } else {
+            error(cycle, aid, failure, message)
+        }
+    }
+
+    async fn render(
+        self: &Arc<Self>,
+        cycle: &str,
+        aid: i64,
+        complete: Complete,
+        force: bool,
+        allow_stale: bool,
+    ) -> Reply {
+        let Complete {
+            profile,
+            capture,
+            source,
+        } = complete;
+        let (risk, fresh) = match tokio::time::timeout(
+            Duration::from_millis(250),
+            self.reads.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => {
+                let cycle = cycle.to_owned();
+                let updated = version(&profile);
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    player_risk::read_seasonal_profile(aid, &cycle, updated, allow_stale)
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+            _ => (Value::Null, false),
+        };
+        if !fresh {
+            self.schedule_risk(cycle, aid);
+        }
+        let mut view = seasonal_portrait::project(&profile);
+        view["viewModel"]["risk"] = risk.clone();
+        profile_enrichment::seasonal(
+            &self.app.storage,
+            &self.reference,
+            cycle,
+            &mut view["viewModel"],
+        )
+        .await;
+        Reply::success(
+            json!({"profile":profile,"capture":capture,"identity":identity(cycle,aid),
+            "risk":risk,"comparisonStats":view["comparisonStats"],"viewModel":view["viewModel"]}),
+            !force,
+            source,
+        )
+    }
+}

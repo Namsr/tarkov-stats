@@ -1,6 +1,7 @@
 mod details;
 mod encoding;
 mod interval;
+pub(crate) mod legacy;
 pub(crate) mod population;
 mod series;
 mod service;

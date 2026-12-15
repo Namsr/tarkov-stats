@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
 import { computeAdminReport } from "../lib/admin/report-compute.ts";
@@ -23,15 +24,27 @@ test("native admin health report handles protected polling, retained result, and
   const env={AUTH_SECRET:secret,ADMIN_GOOGLE_SUB:"fixture-admin",ADMIN_ANALYTICS_SQLITE_PATH:file("analytics"),
     SYSTEM_METRICS_SQLITE_PATH:file("system"),SYSTEM_METRICS_INGEST_TOKEN:"",
     AVERAGE_PUBLICATIONS_ENABLED:"false",AVERAGE_PUBLICATION_SQLITE_PATH:file("publications"),NODE_ENV:"production"};
-  for(const [key,value] of Object.entries(env)){
-    const original=process.env[key];process.env[key]=value;
-    t.after(()=>{if(original===undefined)delete process.env[key];else process.env[key]=original;});
-  }
-  const main=new DatabaseSync(file("analytics"));
-  const vps=new DatabaseSync(file("system"));
+  const previous = Object.entries(env).map(([key]) => [key, process.env[key]]);
+  let main,vps;
   const clients=[];
-  t.after(async()=>{for(const client of clients)await client.stop();main.close();vps.close();
-    try{rmSync(dir,{recursive:true,force:true});}catch{/* TS handles on Windows */}});
+  t.after(async () => {
+    try {
+      const results = await Promise.allSettled(clients.map(client => client.stop()));
+      const failed = results.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      try { main?.close(); } finally {
+        try { vps?.close(); } finally { removeClosedFixture(t, dir); }
+      }
+    }
+  });
+  Object.assign(process.env,env);
+  main=new DatabaseSync(file("analytics"));
+  vps=new DatabaseSync(file("system"));
   createAnalyticsStore(main,{progressionDbPath:null});
   createSystemMetricsStore(vps);
   const event=main.prepare("INSERT INTO request_events(occurred_at,host,operation,mode,aid,outcome,status,latency_ms,request_id,storage,failure_stage,error_code) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)");

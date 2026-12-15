@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
 import { createSystemMetricsStore } from "../lib/admin/system-metrics.ts";
@@ -18,14 +19,23 @@ test("native health sources match browser, host metrics and publication health i
   const env={PATH:"",NODE_ENV:"production",ADMIN_ANALYTICS_SQLITE_PATH:file("analytics"),
     SYSTEM_METRICS_SQLITE_PATH:file("system"),SYSTEM_METRICS_INGEST_TOKEN:"synthetic key sufficiently long for fixture",
     SQLITE_PATH:file("players"),AVERAGE_PUBLICATION_SQLITE_PATH:file("average"),AVERAGE_PUBLICATIONS_ENABLED:"true"};
-  for(const key of ["SQLITE_PATH","AVERAGE_PUBLICATION_SQLITE_PATH","AVERAGE_PUBLICATIONS_ENABLED"]){
-    const original=process.env[key];
-    process.env[key]=env[key];
-    t.after(()=>{if(original===undefined)delete process.env[key];else process.env[key]=original;});
-  }
-  const main=new DatabaseSync(file("analytics"));
-  const system=new DatabaseSync(file("system"));
-  t.after(()=>{resetAveragePublicationForTests();main.close();system.close();rmSync(dir,{recursive:true,force:true});});
+  const keys = ["SQLITE_PATH", "AVERAGE_PUBLICATION_SQLITE_PATH", "AVERAGE_PUBLICATIONS_ENABLED"];
+  const previous = keys.map(key => [key, process.env[key]]);
+  let main,system;
+  t.after(() => {
+    try { resetAveragePublicationForTests(); } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      try { main?.close(); } finally {
+        try { system?.close(); } finally { removeClosedFixture(t, dir); }
+      }
+    }
+  });
+  for (const key of keys) process.env[key] = env[key];
+  main=new DatabaseSync(file("analytics"));
+  system=new DatabaseSync(file("system"));
   const now=1_800_000_004_000,day=86_400_000;
   const store=createAnalyticsStore(main,{progressionDbPath:null});
   const systemStore=createSystemMetricsStore(system);

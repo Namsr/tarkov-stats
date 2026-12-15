@@ -87,6 +87,9 @@ pub(crate) fn cookie(headers: &HeaderMap) -> Option<Result<String, ()>> {
                 .map_err(|_| ())
         })
 }
+pub(crate) fn enabled() -> bool {
+    signing_key().is_some()
+}
 fn signing_key() -> Option<hmac::Key> {
     if env::var("COMMUNITY_REVIEW_ENABLED").as_deref() != Ok("true") {
         return None;

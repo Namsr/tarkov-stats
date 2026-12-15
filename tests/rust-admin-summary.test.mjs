@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { pathToFileURL } from "node:url";
 import { SignJWT } from "jose";
 import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
@@ -43,10 +44,23 @@ test("native admin overview preserves real analytics and isolated moderation con
     CLOUDFLARE_ACCOUNT_ID:"",CLOUDFLARE_ANALYTICS_API_TOKEN:"",
     AUTH_SECRET:secret,ADMIN_GOOGLE_SUB:"fixture-admin",NODE_ENV:"production",
   };
-  Object.assign(process.env,env);
+  const previous = Object.entries(env).map(([key]) => [key, process.env[key]]);
   const clients=[];const databases=[];
-  t.after(async()=>{for(const client of clients)await client.stop();for(const db of databases)db.close();
-    try{rmSync(dir,{recursive:true,force:true});}catch{/* TS handles on Windows */}});
+  t.after(async () => {
+    try {
+      const results = await Promise.allSettled(clients.map(client => client.stop()));
+      const closes = await Promise.allSettled(databases.map(async db => db.close()));
+      const failed = [...results, ...closes].find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      removeClosedFixture(t, dir);
+    }
+  });
+  Object.assign(process.env,env);
   async function start(extra={}){
     const app=await startRustBackend({...env, PATH:"", ...extra});clients.push(app);return app;
   }
@@ -146,7 +160,10 @@ test("native admin overview preserves real analytics and isolated moderation con
       res.end(JSON.stringify({data:{viewer:{accounts:[{domains:[groupNow],series:[groupNow]}]}}}));
     });
     try{
-      await new Promise(resolve=>provider.listen(0,"127.0.0.1",resolve));
+      await new Promise((resolve, reject) => {
+        provider.once("error", reject);
+        provider.listen(0, "127.0.0.1", resolve);
+      });
       const pilot=await start({CLOUDFLARE_ACCOUNT_ID:"test-account",CLOUDFLARE_ANALYTICS_API_TOKEN:providerKey,
         RUST_TEST_TRAFFIC_FIXTURE_URL:`http://127.0.0.1:${provider.address().port}/client/v4/graphql`});
       const denied=await request(pilot,"",nonAdmin);
@@ -161,6 +178,14 @@ test("native admin overview preserves real analytics and isolated moderation con
       assert.equal(reply.traffic.from,seen[1].range.datetime_geq);
       assert.equal(reply.traffic.to,seen[1].range.datetime_leq);
       assert.ok(!JSON.stringify(reply).includes(providerKey));
-    }finally{provider.closeAllConnections();provider.close();}
+    }finally{
+      if (provider.listening) {
+        const closed = new Promise((resolve, reject) => {
+          provider.close(error => error ? reject(error) : resolve());
+        });
+        provider.closeAllConnections();
+        await closed;
+      }
+    }
   });
 });

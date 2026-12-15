@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { pathToFileURL } from "node:url";
 import { SignJWT } from "jose";
 import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
@@ -34,10 +35,23 @@ test("protected native account and report pages agree with the TypeScript route"
   const env={ADMIN_ANALYTICS_SQLITE_PATH:file("analytics"),SQLITE_PATH:file("players"),
     PROGRESSION_SQLITE_PATH:file("progression"),BANS_SQLITE_PATH:file("bans"),REPORTS_SQLITE_PATH:file("reports"),
     CLOUDFLARE_ACCOUNT_ID:"",CLOUDFLARE_ANALYTICS_API_TOKEN:"",AUTH_SECRET:secret,ADMIN_GOOGLE_SUB:"fixture-admin",NODE_ENV:"production"};
-  Object.assign(process.env,env);
+  const previous = Object.entries(env).map(([key]) => [key, process.env[key]]);
   const clients=[];const databases=[];
-  t.after(async()=>{for(const client of clients)await client.stop();for(const db of databases)db.close();
-    try{rmSync(dir,{recursive:true,force:true});}catch{/* TS handles on Windows */}});
+  t.after(async () => {
+    try {
+      const results = await Promise.allSettled(clients.map(client => client.stop()));
+      const closes = await Promise.allSettled(databases.map(async db => db.close()));
+      const failed = [...results, ...closes].find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      removeClosedFixture(t, dir);
+    }
+  });
+  Object.assign(process.env,env);
   async function start(extra={}){
     const client=await startRustBackend({...env, PATH:"", ...extra});clients.push(client);return client;
   }

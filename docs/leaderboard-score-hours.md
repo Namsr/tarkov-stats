@@ -25,3 +25,37 @@ Two public PvP top-500 windows (primary and K/D) yielded 676 unique players, inc
 These figures isolate the multiplier, not the exact full-rebuild outcome: rebuilding can update reference values and the published generation may predate the current repository formula. Ten hours is a product setting illustrating the intended strong reduction for new accounts, not a statistically optimal estimate. A high K/D can still contribute a high score; ranking cannot validate implausible upstream counters or establish cheating.
 
 Formula version 3 and metric version 4 force a full rebuild on the next materialization, including reference formulas for BlastGang and Last Hero. Focused requests do not insert freshly calculated values into an older metric generation. Source activity checks, live exclusions, atomic publication and stable account-ID tie-breaking remain in place.
+
+### Standalone personal-rank route
+
+The Axum `GET /api/leaderboard/rank` implementation covers Regular PvP,
+PvE, Seasonal PvP, and all Arena modes in both periods. It reads a single publication and applies current
+exclusions before returning a position. If the selected player's saved
+profile has changed, it runs the same native scorer as the publication and
+inserts the player into the published order without modifying the database.
+Fresh rows from an older or differently scored publication get an explicit
+503 until the compatible Rust writer publishes again. Previously published
+matching rows remain readable. The before-PvE Arena period uses the same
+historical snapshot rules and can recover Best ARP from verified archived
+payloads when not stored directly. The standalone `GET /api/leaderboard?aid=...`
+uses the same subject and score, and joins the published top rows and up to
+100 neighboring rows for any supported sort or direction. It never writes
+the placement into SQLite. Routing and deployment remain unchanged.
+
+### Native hover preview pilots
+
+With `RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED=true` the standalone backend
+serves `GET /api/leaderboard/preview?mode=arena&aid=...`. It reads the saved
+normalized Arena profile, uses the native matched-player and population
+comparison jobs, and calculates the same per-mode TSR as the current card.
+The dedicated preview lane requires the native cohort executable. It never
+fetches the upstream profile or invokes Node for a failed calculation.
+With the separate `RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED=true`
+flag the same endpoint also serves `mode=pvp-season` for the configured cycle.
+It reads the last saved Seasonal profile and shares the native Seasonal
+comparison cache, preserving exact PMC stats only for profiles that have
+them. `RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED=true` covers Regular
+and PvE, including compressed progression snapshots and PvE's saved-profile
+alternative. It recovers up to eight recent snapshots, never refreshes from
+upstream, and computes matching groups in the native worker. The site proxy
+and production defaults remain unchanged.

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { initializeTempoExclusions, readTempoReport, TEMPO_SCHEMA, tempoExclusions } from "../lib/achievement-tempo-store.ts";
 import { TEMPO_IDS, TEMPO_TRANSITIONS, TEMPO_TTL_MS, TEMPO_VERSION } from "../lib/achievement-tempo.ts";
@@ -22,7 +23,13 @@ async function fixture(t, enabled = true, other = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-achievement-tempo-"));
   const sourcePath = join(dir, "progression.db"), outputPath = join(dir, "achievement-tempo.db");
   let source, output, app;
-  t.after(async () => { source?.close(); output?.close(); await app?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await app?.stop(); } finally {
+      try { source?.close(); } finally {
+        try { output?.close(); } finally { removeClosedFixture(t, dir); }
+      }
+    }
+  });
   const auth = await cookie("tempo-admin");
   app = await startRustBackend({ PATH: "", NODE_ENV: "production", ADMIN_GOOGLE_SUB: "tempo-admin", AUTH_SECRET: secret,
     SQLITE_PATH: join(dir, "players.db"), PROGRESSION_SQLITE_PATH: sourcePath, ACHIEVEMENT_TEMPO_SQLITE_PATH: "",

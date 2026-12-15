@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
-test("native admin events list matches Unicode-safe filtering, rank cursor and legacy snapshot counts", async () => {
+test("native admin events list matches Unicode-safe filtering, rank cursor and legacy snapshot counts", async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-admin-accounts-core-"));
   const file=key=>join(dir,key+".db");
-  const history=new DatabaseSync(file("history"));
-  const analytics=new DatabaseSync(file("events"));
   const now=Date.now();
+  let history,analytics;
   try{
+    history=new DatabaseSync(file("history"));
+    analytics=new DatabaseSync(file("events"));
     history.exec(`CREATE TABLE player_profiles(aid INTEGER,mode TEXT,snapshot_count INTEGER);
       CREATE TABLE progression_snapshots(id INTEGER PRIMARY KEY,aid INTEGER,mode TEXT);
       CREATE INDEX history_aid ON progression_snapshots(aid,mode);
@@ -64,7 +66,8 @@ test("native admin events list matches Unicode-safe filtering, rank cursor and l
     await assert.rejects(call({},{ADMIN_ANALYTICS_SQLITE_PATH:missing}),/unavailable/);
     assert.equal(existsSync(missing),false);
   }finally{
-    analytics.close();history.close();
-    rmSync(dir,{recursive:true,force:true});
+    try { analytics?.close(); } finally {
+      try { history?.close(); } finally { removeClosedFixture(t, dir); }
+    }
   }
 });

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -239,7 +240,7 @@ test("Rust PvE/Arena sync matches Node output and rolls back malformed or trunca
     response.end(encoding === "gzip" ? gzipSync(body) : body);
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(directory, { recursive: true, force: true }); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); removeClosedFixture(t, directory); });
   const url = "http://127.0.0.1:" + server.address().port + "/index.json";
   async function run(mode, ...flags) {
     const { stdout } = await execFileAsync(rustBackendBinary(), ["sync-nickname-index", mode, ...flags], { env: {

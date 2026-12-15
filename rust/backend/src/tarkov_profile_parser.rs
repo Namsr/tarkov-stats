@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Read;
 
-const PARSER: u8 = 2;
+pub(crate) const PARSER: u8 = 2;
 const PVE_SKILL_CUTOFF: f64 = 1_763_154_000.0;
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
@@ -111,7 +111,7 @@ fn pve_decision(seen: Option<f64>) -> Value {
     };
     json!({"state":state,"lastSkillAccess":seen})
 }
-fn level(xp: &Value, levels: &[Level]) -> u32 {
+pub(crate) fn level(xp: &Value, levels: &[Level]) -> u32 {
     let Some(xp) = number(xp) else {
         return 0;
     };
@@ -128,7 +128,7 @@ fn level(xp: &Value, levels: &[Level]) -> u32 {
     }
     winner
 }
-fn mastery(value: &Value) -> Vec<Value> {
+pub(crate) fn mastery(value: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     value
         .as_array()

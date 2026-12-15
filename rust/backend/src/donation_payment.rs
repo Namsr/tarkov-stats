@@ -1,4 +1,9 @@
-//! Public support payment metadata and revision-addressed QR bytes. No writes.
+//! Public support configuration and QR bytes plus a separately gated admin editor.
+mod admin;
+pub(crate) mod edit;
+mod normalize;
+#[cfg(debug_assertions)]
+pub(crate) mod normalize_fixture;
 use crate::{arena, config, http};
 use axum::{
     Json, Router,
@@ -19,6 +24,25 @@ use tokio::sync::Semaphore;
 const DEFAULT: &str = include_str!("../../shared/support-payment-defaults.json");
 const PAY_CACHE: &str = "public, max-age=15, s-maxage=30";
 const QR_CACHE: &str = "public, max-age=31536000, immutable";
+// These historical URLs are not revision-addressed. Only bundled, named files are served.
+const DEFAULT_QR: [(&str, &[u8]); 4] = [
+    (
+        "/support/qr/btc-bitcoin.png",
+        include_bytes!("../../../public/support/qr/btc-bitcoin.png"),
+    ),
+    (
+        "/support/qr/eth-ethereum-erc20.png",
+        include_bytes!("../../../public/support/qr/eth-ethereum-erc20.png"),
+    ),
+    (
+        "/support/qr/usdt-ethereum-erc20.png",
+        include_bytes!("../../../public/support/qr/usdt-ethereum-erc20.png"),
+    ),
+    (
+        "/support/qr/usdt-ton.png",
+        include_bytes!("../../../public/support/qr/usdt-ton.png"),
+    ),
+];
 
 struct Service {
     path: PathBuf,
@@ -35,7 +59,7 @@ pub fn router() -> Router {
         permits: Arc::new(Semaphore::new(4)),
         defaults: serde_json::from_str(DEFAULT).expect("bundled payment JSON"),
     });
-    Router::new()
+    let router = Router::new()
         .route(
             "/api/support/payment",
             get(payment)
@@ -51,6 +75,21 @@ pub fn router() -> Router {
         .route("/api/support/payment/", any(http::trailing))
         .route("/api/support/qr/", any(http::trailing))
         .with_state(state)
+        .merge(admin::router());
+    DEFAULT_QR.into_iter().fold(router, |app, (path, png)| {
+        app.route(
+            path,
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "image/png"),
+                        (header::CACHE_CONTROL, "public, max-age=300"),
+                    ],
+                    png,
+                )
+            }),
+        )
+    })
 }
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -64,6 +103,38 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
 fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
     let mut db = open(path)?;
     let snapshot = db.transaction()?;
+    let config = config_from(&snapshot, defaults, true)?;
+    if config.is_none() {
+        validate_unseeded_schema(&snapshot)?;
+    }
+    Ok(config)
+}
+
+fn validate_unseeded_schema(snapshot: &Connection) -> rusqlite::Result<()> {
+    let tables: u32 = snapshot.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN
+         ('support_settings','support_donation_links','support_bank_card','support_crypto_methods')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables != 4 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // A settings marker lookup alone does not prove the payment store exists.
+    // Resolve the public columns without executing a query over payment rows.
+    drop(snapshot.prepare(
+        "SELECT s.key,s.value,d.id,d.name,d.href,d.sort_order,b.id,b.number,b.details,
+                c.id,c.asset,c.network,c.address,c.qr_data,c.qr_revision,c.qr_src,c.sort_order
+         FROM support_settings s, support_donation_links d, support_bank_card b, support_crypto_methods c
+         LIMIT 0",
+    )?);
+    Ok(())
+}
+fn config_from(
+    snapshot: &Connection,
+    defaults: &Value,
+    public: bool,
+) -> rusqlite::Result<Option<Value>> {
     if !snapshot.query_row(
         "SELECT EXISTS(SELECT 1 FROM support_settings WHERE key='payment_seeded')",
         [],
@@ -72,9 +143,11 @@ fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
         // A virgin database can display defaults without seeding or journaling.
         return Ok(None);
     }
-    let mut s = snapshot.prepare(
-        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id LIMIT 12",
-    )?;
+    let mut s = snapshot.prepare(if public {
+        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id LIMIT 12"
+    } else {
+        "SELECT id,name,href FROM support_donation_links ORDER BY sort_order,id"
+    })?;
     let donations=s.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"name":r.get::<_,String>(1)?,"href":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let bank = snapshot
         .query_row(
@@ -84,10 +157,9 @@ fn config_at(path: &Path, defaults: &Value) -> rusqlite::Result<Option<Value>> {
         )
         .optional()?
         .unwrap_or_else(|| defaults["bank"].clone());
-    let mut s = snapshot.prepare(
-        "SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src
-       FROM support_crypto_methods ORDER BY sort_order,id LIMIT 16",
-    )?;
+    let mut s = snapshot.prepare(if public {
+        "SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src FROM support_crypto_methods ORDER BY sort_order,id LIMIT 16"
+    } else {"SELECT id,asset,network,address,qr_data IS NOT NULL,qr_revision,qr_src FROM support_crypto_methods ORDER BY sort_order,id"})?;
     let crypto=s.query_map([],|r|{
        let id=r.get::<_,i64>(0)?;
        let version=r.get::<_,Option<String>>(5)?;
@@ -121,19 +193,30 @@ async fn permit(state: &Service) -> Option<tokio::sync::OwnedSemaphorePermit> {
     .ok()?
     .ok()
 }
+fn payment_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"error":"Support payment information is unavailable"})),
+    )
+        .into_response()
+}
+
 async fn payment(State(state): State<Arc<Service>>) -> Response {
-    let mut result = None;
-    if let Some(permit) = permit(&state).await {
-        let source = state.clone();
-        result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            config_at(&source.path, &source.defaults).ok().flatten()
-        })
-        .await
-        .ok()
-        .flatten();
-    }
-    let mut response = Json(result.unwrap_or_else(|| state.defaults.clone())).into_response();
+    let Some(permit) = permit(&state).await else {
+        return payment_unavailable();
+    };
+    let source = state.clone();
+    let Ok(Ok(config)) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        config_at(&source.path, &source.defaults)
+    })
+    .await
+    else {
+        return payment_unavailable();
+    };
+    // Only a successful read of an unseeded store may use the shipped defaults.
+    let mut response = Json(config.unwrap_or_else(|| state.defaults.clone())).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(PAY_CACHE));

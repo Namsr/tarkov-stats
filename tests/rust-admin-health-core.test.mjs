@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { createAnalyticsStore } from "../lib/admin/analytics-db.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
-test("native detailed diagnostics preserve successful percentiles, grouped risk, and active errors", async()=>{
+test("native detailed diagnostics preserve successful percentiles, grouped risk, and active errors", async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-admin-health-core-"));
   const file=join(dir,"admin.db");
-  const db=new DatabaseSync(file);
   const own=promisify(execFile);
   const now=1_800_000_004_000;
+  let db;
   try{
+    db=new DatabaseSync(file);
     const store=createAnalyticsStore(db,{progressionDbPath:null});
     const add=db.prepare("INSERT INTO request_events(occurred_at,host,operation,mode,aid,outcome,status,latency_ms,request_id,storage,failure_stage,error_code,source,cache,profile_ms,range_bounds_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     const hour=3_600_000;
@@ -69,5 +71,5 @@ test("native detailed diagnostics preserve successful percentiles, grouped risk,
     const missing=join(dir,"missing.db");
     await assert.rejects(read({},missing),/unavailable/);
     assert.equal(existsSync(missing),false);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{try { db?.close(); } finally { removeClosedFixture(t, dir); }}
 });
