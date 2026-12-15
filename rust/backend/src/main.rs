@@ -719,6 +719,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
     let community_enabled = std::env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
     let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
+    let home_enabled = env::var("RUST_HOME_SSR_ENABLED").as_deref() == Ok("true");
+    let player_enabled = env::var("RUST_PLAYER_SSR_ENABLED").as_deref() == Ok("true");
+    let population_enabled = env::var("RUST_POPULATION_SSR_ENABLED").as_deref() == Ok("true");
+    let account_enabled = env::var("RUST_ACCOUNT_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
@@ -734,17 +738,29 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
     let community_reports = community_reports::router(config.clone());
-    let site_ui =
-        if ui_enabled || compare_enabled || about_enabled || community_enabled || leaderboard_ui {
-            Some(
-                ui::Ui::start(arena.clone(), &config, about_enabled, community_enabled)
-                    .and_then(|ui| ui.with_compare(compare_enabled, &config))
-                    .and_then(|ui| ui.with_leaderboard(leaderboard_ui))
-                    .map_err(std::io::Error::other)?,
-            )
-        } else {
-            None
-        };
+    let site_ui = if ui_enabled
+        || account_enabled
+        || population_enabled
+        || player_enabled
+        || home_enabled
+        || compare_enabled
+        || about_enabled
+        || community_enabled
+        || leaderboard_ui
+    {
+        Some(
+            ui::Ui::start(arena.clone(), &config, about_enabled, community_enabled)
+                .and_then(|ui| ui.with_compare(compare_enabled, &config))
+                .and_then(|ui| ui.with_home(home_enabled))
+                .and_then(|ui| ui.with_player(player_enabled, &config, worker.clone()))
+                .and_then(|ui| ui.with_population(population_enabled, ui_enabled, &config))
+                .and_then(|ui| ui.with_account(account_enabled))
+                .and_then(|ui| ui.with_leaderboard(leaderboard_ui))
+                .map_err(std::io::Error::other)?,
+        )
+    } else {
+        None
+    };
     let search = search::Search::new(storage.clone(), config.clone());
     let state = Arc::new(http::App {
         config: config.clone(),
@@ -1023,6 +1039,77 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route(
                     "/_rust/client/compare/{version}/compare.css",
                     get(ui::compare_page::style)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if home_enabled {
+            router = router
+                .route(
+                    "/",
+                    get(ui::home_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route(
+                    "/_rust/client/home/{version}/{name}",
+                    get(ui::home_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if player_enabled {
+            let handler = get(ui::player_page::page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            router = router
+                .route("/player/{aid}", handler.clone())
+                .route("/player/{aid}/", any(http::trailing))
+                .route("/player/{mode}/{aid}", handler)
+                .route("/player/{mode}/{aid}/", any(http::trailing))
+                .route(
+                    "/_rust/client/player/{version}/{name}",
+                    get(ui::player_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if population_enabled {
+            let default_page = get(ui::population_page::default_page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            let mode_page = get(ui::population_page::mode_page)
+                .options(http::options)
+                .fallback(http::method_not_allowed);
+            router = router
+                .route("/population", default_page.clone())
+                .route("/population/", any(http::trailing))
+                .route("/population/{mode}", mode_page.clone())
+                .route("/population/{mode}/", any(http::trailing))
+                .route(
+                    "/_rust/client/population/{version}/{name}",
+                    get(ui::population_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+            router = router
+                .route("/average", default_page)
+                .route("/average/", any(http::trailing))
+                .route("/average/{mode}", mode_page)
+                .route("/average/{mode}/", any(http::trailing));
+        }
+        if account_enabled {
+            router = router
+                .route(
+                    "/profile",
+                    get(ui::account_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/profile/", any(http::trailing))
+                .route(
+                    "/_rust/client/account/{version}/account.js",
+                    get(ui::account_page::asset)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 );

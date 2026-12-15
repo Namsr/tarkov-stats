@@ -1,7 +1,11 @@
+pub(crate) mod account_page;
 mod browser;
 pub(crate) mod community;
 pub(crate) mod compare_page;
+pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
+pub(crate) mod player_page;
+pub(crate) mod population_page;
 
 use crate::{
     arena::{ArenaQuery, ArenaService},
@@ -49,6 +53,10 @@ pub struct Ui {
     about_contact: Option<String>,
     community: Option<community::Community>,
     compare: Option<compare_page::Compare>,
+    home: Option<browser::StyledPage>,
+    player: Option<player_page::PlayerPage>,
+    population: Option<population_page::Population>,
+    account: Option<browser::Module>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -152,6 +160,10 @@ impl Ui {
                 .then(|| community::Community::start(config))
                 .transpose()?,
             compare: None,
+            home: None,
+            player: None,
+            population: None,
+            account: None,
             leaderboard: None,
         })
     }
@@ -173,6 +185,36 @@ impl Ui {
         self.compare = enabled
             .then(|| compare_page::Compare::start(config))
             .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_home(mut self, enabled: bool) -> Result<Self, String> {
+        self.home = enabled.then(home_page::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_player(
+        mut self,
+        enabled: bool,
+        config: &Config,
+        worker: crate::compute::Worker,
+    ) -> Result<Self, String> {
+        self.player = enabled
+            .then(|| player_page::PlayerPage::start(config, worker))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_population(
+        mut self,
+        enabled: bool,
+        arena_enabled: bool,
+        config: &Config,
+    ) -> Result<Self, String> {
+        self.population = enabled
+            .then(|| population_page::Population::start(arena_enabled, config))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_account(mut self, enabled: bool) -> Result<Self, String> {
+        self.account = enabled.then(account_page::start).transpose()?;
         Ok(self)
     }
 }
