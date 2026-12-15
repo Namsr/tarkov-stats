@@ -9,6 +9,17 @@ import { createArenaSeasonalFixture, ARENA_TEST_MODES } from "./fixtures/rust-ar
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 import { startRustBackend, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
+function observedAfterWriter(read) {
+  try { return read(); }
+  catch (error) {
+    // The Rust refresh can hold the SQLite lock during this bounded poll.
+    // Retry only transient SQLite lock results; all other errors still fail.
+    const primary = Number.isInteger(error?.errcode) ? error.errcode & 0xff : null;
+    if (error?.code === "ERR_SQLITE_ERROR" && (primary === 5 || primary === 6)) return false;
+    throw error;
+  }
+}
+
 registerHooks({resolve(specifier,context,nextResolve) {
   try {return nextResolve(specifier,context);}
   catch(error) {
@@ -104,7 +115,7 @@ test("native Arena player profile preserves the public mode-specific contract", 
     f.playersDb.prepare("UPDATE arena_risk_evaluations SET risk_json=json_set(risk_json,'$.freshness.evaluatedAt',1) WHERE aid=?").run(savedAid);
     const stale=await get(native,query(savedAid));
     assert.equal(stale.data.risk,null);
-    await waitForCondition(()=>f.playersDb.prepare("SELECT json_extract(risk_json,\'$.freshness.evaluatedAt\') AS seen FROM arena_risk_evaluations WHERE aid=?").get(savedAid).seen>now,
+    await waitForCondition(()=>observedAfterWriter(()=>f.playersDb.prepare("SELECT json_extract(risk_json,\'$.freshness.evaluatedAt\') AS seen FROM arena_risk_evaluations WHERE aid=?").get(savedAid).seen>now),
       "stale Arena risk repaired by the native worker");
     assert.ok((await getStoredArenaProfileRisk(savedAid)).freshness.evaluatedAt>now);
   });
