@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec = promisify(execFile);
-test("community widget builds reproducibly without Next and without the legacy contact data", { timeout: 15000 }, async () => {
+test("community widget builds reproducibly without Next and without the legacy contact data", { timeout: 15000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "rust-community-client-"));
+  t.after(() => removeClosedFixture(t, directory));
   const build = async () => {
     await exec(process.execPath, ["scripts/build-rust-community-client.mjs", directory]);
     const manifest = JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"));
@@ -29,6 +31,5 @@ test("community widget builds reproducibly without Next and without the legacy c
     }
     return manifest;
   };
-  try { assert.deepEqual(await build(), await build()); }
-  finally { try { await rm(directory, { recursive: true, force: true }); } catch { } }
+  assert.deepEqual(await build(), await build());
 });

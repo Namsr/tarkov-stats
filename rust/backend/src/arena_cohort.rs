@@ -1,3 +1,5 @@
+mod persistent;
+
 use crate::{
     arena::{MODES, PARSER_VERSION, normalize_zero, number},
     config,
@@ -13,16 +15,54 @@ use axum::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
 
-pub fn router(state: Arc<App>) -> Router {
-    Router::new()
+#[derive(Clone)]
+struct Dispatcher {
+    app: Arc<App>,
+    arena_enabled: bool,
+    persistent: Option<Arc<persistent::Service>>,
+}
+pub fn router(
+    app: Arc<App>,
+    arena_enabled: bool,
+    persistent_enabled: bool,
+) -> Result<Router, reqwest::Error> {
+    let persistent = if persistent_enabled {
+        Some(Arc::new(persistent::Service::new(app.clone())?))
+    } else {
+        None
+    };
+    Ok(Router::new()
         .route(
             "/api/average/cohort",
-            get(cohort)
+            get(dispatch)
                 .options(http::options)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/average/cohort/", any(http::trailing))
-        .with_state(state)
+        .with_state(Dispatcher {
+            app,
+            arena_enabled,
+            persistent,
+        }))
+}
+async fn dispatch(
+    State(state): State<Dispatcher>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = raw.as_deref().unwrap_or("");
+    let mode = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "mode")
+        .map(|(_, value)| value);
+    if mode.as_deref() != Some("arena")
+        && let Some(persistent) = state.persistent
+    {
+        return persistent::respond(persistent, query, &headers).await;
+    }
+    if !state.arena_enabled {
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND);
+    }
+    cohort(State(state.app), RawQuery(raw), headers).await
 }
 
 pub fn valid_result(value: &Value, args: &Value) -> bool {

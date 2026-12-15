@@ -2,28 +2,122 @@ mod achievement_tempo;
 pub mod achievements;
 pub mod arena;
 mod arena_batch;
+mod arena_capture;
 mod arena_cohort;
+mod arena_collector;
+mod arena_feed;
+mod arena_normalized_writer;
+mod arena_profile_http;
+mod arena_profile_read;
+mod arena_queue;
+mod arena_repair;
+mod arena_risk_native;
+mod arena_wire;
+mod axis_access;
+mod axis_archive_publish;
+mod axis_archive_sync;
+mod axis_archive_wire;
+mod axis_editors;
+mod axis_history;
+mod axis_match_edits;
+mod axis_match_photo;
+mod axis_ocr_context;
+mod axis_ocr_layout;
+#[cfg(feature = "axis-ocr-onnx")]
+mod axis_ocr_onnx;
+#[cfg(feature = "axis-ocr-vips")]
+mod axis_ocr_photo;
+mod axis_ocr_tensor;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+mod axis_ocr_upload;
+mod axis_player_route;
+mod axis_player_summary;
+mod axis_review_names;
 mod axis_stats;
+#[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+mod axis_submission_http;
+mod axis_submission_write;
+mod axis_worker;
 mod baseline;
 mod browser_beacon;
 mod cache;
+mod caddy_topology;
+mod community_reports;
 mod compute;
 mod config;
+mod donation_payment;
+mod helper_reviews;
 mod home_coverage;
+mod home_coverage_sampler;
 mod http;
 mod language;
 mod leaderboard;
+mod mastery_reference;
+mod nonregular_risk;
+mod operator_profile_sync;
 mod persistent;
+mod persistent_profile_view;
 mod player_risk;
+mod profile_drain_rounds;
+mod profile_enrichment;
+mod profile_nightly;
+mod profile_parser_candidates;
 mod progression;
 mod progression_aggregates;
+mod progression_pending;
+mod progression_publication_cycle;
 mod progression_timeline;
+mod publication_nightly;
+mod pve_collector;
+mod pve_feed;
+mod pve_queue;
+mod pve_risk_sql;
+mod pve_seed;
+mod rank_nightly;
 pub mod reference;
+mod regular_profile_http;
+mod regular_risk;
+mod regular_risk_sql;
 mod search;
+mod seasonal_ban;
+mod seasonal_capture;
+mod seasonal_collector;
+mod seasonal_feed;
+mod seasonal_helper;
+mod seasonal_lifecycle;
+mod seasonal_linked;
+mod seasonal_manual_capture;
+mod seasonal_operator;
 mod seasonal_population;
+mod seasonal_portrait;
+mod seasonal_profile_http;
+mod seasonal_queue;
+mod seasonal_reader;
+mod seasonal_refresh_http;
+mod seasonal_refresh_state;
+mod seasonal_risk_owners;
+mod seasonal_risk_sql;
+mod seasonal_scanner_prep;
+mod seasonal_scanner_run;
+mod seasonal_wire;
+mod security_contact;
 mod showcase;
+mod showcase_admin;
+mod site_support_admin;
+mod snapshot_capture;
+mod snapshot_normalization;
+mod snapshot_upstream;
 mod storage;
+mod stored_profile_publication;
+mod support_content;
+mod tarkov_profile_parser;
+mod tarkov_xp_reference;
+mod tracked_profile_sync;
+mod tracked_pve_http;
 mod ui;
+mod upstream_index;
+
+mod portrait;
 
 use axum::{
     Json, Router,
@@ -36,6 +130,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod pageview;
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -47,7 +143,378 @@ pub fn log_json(value: &serde_json::Value) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
+mod arena_history_payload;
+mod average_cycle;
+mod average_refresh;
+mod average_writer;
+#[cfg(unix)]
+mod backup_archive;
+mod backup_snapshot;
+
+mod achievement_baseline_cycle;
+mod pve_achievement_baseline;
+mod regular_risk_owner_publish;
+mod regular_risk_reference_backfill;
+
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("restore-sqlite-backup-set")) {
+        #[cfg(target_os = "linux")]
+        std::process::exit(backup_archive::run_restore());
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("restore-sqlite-backup-set requires Linux atomic no-clobber rename");
+            std::process::exit(2);
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup-set")) {
+        #[cfg(target_os = "linux")]
+        std::process::exit(backup_archive::run_set());
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("archive-sqlite-backup-set requires Linux atomic no-clobber rename");
+            std::process::exit(2);
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("verify-sqlite-backup")) {
+        std::process::exit(backup_snapshot::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup")) {
+        #[cfg(unix)]
+        std::process::exit(backup_archive::run());
+        #[cfg(not(unix))]
+        {
+            eprintln!("archive-sqlite-backup requires Unix file and filesystem semantics");
+            std::process::exit(2);
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-ranks")) {
+        std::process::exit(rank_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
+        std::process::exit(publication_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
+        std::process::exit(profile_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("capture-profile-parser-candidate"))
+    {
+        std::process::exit(profile_parser_candidates::run_capture());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-profile-parser-debt"))
+    {
+        std::process::exit(profile_parser_candidates::run_refresh());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
+        std::process::exit(profile_parser_candidates::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-profile-queues")) {
+        std::process::exit(profile_drain_rounds::run());
+    }
+
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-pending-progression"))
+    {
+        std::process::exit(progression_pending::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-progression-due"))
+    {
+        std::process::exit(progression_publication_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-pve-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-regular-risk-owners"))
+    {
+        std::process::exit(regular_risk_owner_publish::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-regular-achievement-baseline"))
+    {
+        std::process::exit(pve_achievement_baseline::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("backfill-regular-risk-references"))
+    {
+        std::process::exit(regular_risk_reference_backfill::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            "materialize-achievement-baselines-due",
+        ))
+    {
+        std::process::exit(achievement_baseline_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
+        std::process::exit(average_writer::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-average-publication"))
+    {
+        std::process::exit(average_refresh::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-average-due")) {
+        std::process::exit(average_cycle::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-arena-source"))
+    {
+        std::process::exit(leaderboard::arena_candidates::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-leaderboard-arena")) {
+        std::process::exit(leaderboard::arena_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-leaderboard-arena")) {
+        std::process::exit(leaderboard::arena_publish::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
+    {
+        std::process::exit(leaderboard::standard_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("materialize-leaderboard-candidates"))
+    {
+        std::process::exit(leaderboard::candidate::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("publish-leaderboard-standard"))
+    {
+        std::process::exit(leaderboard::standard_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-standard"))
+    {
+        std::process::exit(leaderboard::standard_publish::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("install-leaderboard-profile-journal"))
+    {
+        std::process::exit(leaderboard::profile_journal::run(false));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-seasonal-source"))
+    {
+        std::process::exit(leaderboard::seasonal_source::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("install-leaderboard-seasonal-journal"))
+    {
+        std::process::exit(leaderboard::profile_journal::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-leaderboard-seasonal"))
+    {
+        std::process::exit(leaderboard::standard_publish::run_seasonal());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-delta")) {
+        std::process::exit(leaderboard::full_writer::run(true));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-snapshot"))
+    {
+        std::process::exit(leaderboard::full_writer::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-legacy-seasonal-series"))
+    {
+        std::process::exit(progression_timeline::legacy::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-seasonal-risk")) {
+        std::process::exit(seasonal_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("seasonal-risk-owners")) {
+        std::process::exit(seasonal_risk_owners::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-pve-risk")) {
+        std::process::exit(pve_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-nonregular-risk")) {
+        std::process::exit(nonregular_risk::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-regular-risk")) {
+        std::process::exit(regular_risk_sql::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("score-regular-risk")) {
+        std::process::exit(regular_risk::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-persistent-profile")) {
+        std::process::exit(persistent_profile_view::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-caddy-native-upstream"))
+    {
+        std::process::exit(caddy_topology::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-axis-upload")) {
+        #[cfg(feature = "axis-ocr-vips")]
+        let result = axis_submission_write::capture_cli(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-vips"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-vips feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native capture failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("store-axis-upload")) {
+        match axis_submission_write::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native submission failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("validate-axis-upload")) {
+        match axis_review_names::check_upload(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS upload validation failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-upload")) {
+        #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+        let result = axis_ocr_upload::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips")))]
+        let result = Err::<serde_json::Value, _>(
+            "this build lacks the combined axis-ocr-onnx and axis-ocr-vips features",
+        );
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native upload failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("normalize-axis-photo")) {
+        #[cfg(feature = "axis-ocr-vips")]
+        let result = axis_ocr_photo::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-vips"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-vips feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native photo failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recognize-axis-ocr")) {
+        #[cfg(feature = "axis-ocr-onnx")]
+        let result = axis_ocr_onnx::run(&env::args().skip(2).collect::<Vec<_>>());
+        #[cfg(not(feature = "axis-ocr-onnx"))]
+        let result = Err::<serde_json::Value, _>("this build lacks the axis-ocr-onnx feature");
+        match result {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS native OCR failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("axis-ocr-layout")) {
+        match axis_ocr_layout::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS OCR layout failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("axis-ocr-tensor")) {
+        match axis_ocr_tensor::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS OCR tensor failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("edit-axis-stats")) {
+        match axis_match_edits::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS manual match edit failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("recheck-axis-review")) {
+        match axis_review_names::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS review verification failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("summarize-axis-player")) {
+        match axis_player_summary::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS player summary failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
+        match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("AXIS worker configuration failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-archive")) {
+        match axis_archive_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS archive sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-axis-archive")) {
+        match axis_archive_publish::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("AXIS archive publication failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-axis-history")) {
+        match axis_archive_wire::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(page) => println!("{}", json!(page)),
+            Err(error) => {
+                eprintln!("AXIS archive validation failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sample-home-coverage")) {
+        std::process::exit(home_coverage_sampler::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-achievement-tempo"))
     {
@@ -60,10 +527,143 @@ fn main() {
             }
         }
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-weapon-mastery")) {
+        std::process::exit(mastery_reference::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
+        std::process::exit(profile_enrichment::run_seasonal());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-profile")) {
+        std::process::exit(seasonal_portrait::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("read-seasonal-profile")) {
+        std::process::exit(seasonal_reader::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("manage-seasonal-refresh")) {
+        std::process::exit(seasonal_refresh_state::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("associate-seasonal-pvp")) {
+        std::process::exit(seasonal_linked::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("prepare-seasonal-scanner")) {
+        std::process::exit(seasonal_scanner_prep::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-seasonal-profiles")) {
+        std::process::exit(seasonal_collector::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("poll-seasonal-profile-feed"))
+    {
+        std::process::exit(seasonal_feed::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("drain-seasonal-profile-queue"))
+    {
+        std::process::exit(seasonal_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("record-seasonal-capture")) {
+        std::process::exit(seasonal_lifecycle::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-seasonal-profile")) {
+        std::process::exit(seasonal_capture::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-seasonal-profile")) {
+        std::process::exit(seasonal_wire::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profiles")) {
+        std::process::exit(arena_collector::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("repair-arena-parser-history"))
+    {
+        std::process::exit(arena_repair::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("reconcile-arena-profile-feed"))
+    {
+        std::process::exit(arena_feed::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-arena-profile-queue")) {
+        std::process::exit(arena_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-arena-profile")) {
+        std::process::exit(arena_capture::run_live());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-arena-risk")) {
+        std::process::exit(arena_risk_native::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-arena-profile")) {
+        std::process::exit(arena_capture::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("store-arena-normalized")) {
+        std::process::exit(arena_normalized_writer::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-arena-profile")) {
+        std::process::exit(arena_wire::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-regular-profiles")) {
+        std::process::exit(pve_collector::run_regular());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("reconcile-regular-profile-feed"))
+    {
+        std::process::exit(pve_feed::run_regular());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-regular-profile-queue"))
+    {
+        std::process::exit(pve_queue::run_regular());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-pve-profiles")) {
+        std::process::exit(pve_collector::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("seed-pve-progression-baselines"))
+    {
+        std::process::exit(pve_seed::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-pve-profile-queue")) {
+        std::process::exit(pve_queue::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("reconcile-pve-profile-feed"))
+    {
+        std::process::exit(pve_feed::run());
+    }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
     {
         std::process::exit(progression_aggregates::run_cli());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-axis-standings")) {
+        match axis_standings_sync::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("AXIS standings sync failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-persistent-profile")) {
+        std::process::exit(tracked_profile_sync::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-public-profile")) {
+        std::process::exit(stored_profile_publication::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-public-profile")) {
+        std::process::exit(snapshot_upstream::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("capture-persistent-snapshot"))
+    {
+        std::process::exit(snapshot_capture::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("normalize-persistent-progression"))
+    {
+        std::process::exit(snapshot_normalization::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("profile-levels")) {
+        std::process::exit(tarkov_xp_reference::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("parse-persistent-profile")) {
+        std::process::exit(tarkov_profile_parser::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("materialize-progression-population"))
@@ -86,6 +686,22 @@ fn main() {
         }
         return;
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-nickname-index")) {
+        match upstream_index::run(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("nickname index sync failed: {e}");
+                std::process::exit(1)
+            }
+        };
+        return;
+    }
+    // Only the argument-free container entrypoint is allowed to start HTTP.
+    // Unknown or unavailable worker commands must not start a second listener.
+    if env::args_os().nth(1).is_some() {
+        eprintln!("Unknown tarkov-backend command; start HTTP with no arguments");
+        std::process::exit(2);
+    }
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)
@@ -94,23 +710,41 @@ fn main() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let ui_enabled = ui_selector("ARENA_UI_UPSTREAM")?;
+    let leaderboard_ui = env::var("RUST_LEADERBOARD_SSR_ENABLED").as_deref() == Ok("true");
+    if leaderboard_ui && env::var("LEADERBOARD_ENABLED").as_deref() == Ok("false") {
+        return Err(
+            std::io::Error::other("Leaderboard SSR requires the native leaderboard API").into(),
+        );
+    }
+    let about_enabled = std::env::var("RUST_ABOUT_SSR_ENABLED").as_deref() == Ok("true");
+    let community_enabled = std::env::var("RUST_COMMUNITY_SSR_ENABLED").as_deref() == Ok("true");
+    let compare_enabled = env::var("RUST_COMPARE_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
+    let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
+    let operator_status = operator_status::router(config.clone());
     let progression = progression::ProgressionService::new(storage.clone(), config.clone());
     let cache = cache::Cache::new(storage.clone(), worker.clone());
     let reference = reference::Reference::new(storage.clone()).map_err(std::io::Error::other)?;
     let achievements =
-        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference);
+        achievements::AchievementsService::new(cache.clone(), storage.clone(), reference.clone());
     let arena = arena::ArenaService::new(cache.clone(), storage.clone());
     let persistent =
         persistent::PersistentService::new(cache.clone(), storage.clone(), arena.clone());
-    let arena_ui = if ui_enabled {
-        Some(ui::Ui::start(arena.clone(), &config).map_err(std::io::Error::other)?)
-    } else {
-        None
-    };
+    let community_reports = community_reports::router(config.clone());
+    let site_ui =
+        if ui_enabled || compare_enabled || about_enabled || community_enabled || leaderboard_ui {
+            Some(
+                ui::Ui::start(arena.clone(), &config, about_enabled, community_enabled)
+                    .and_then(|ui| ui.with_compare(compare_enabled, &config))
+                    .and_then(|ui| ui.with_leaderboard(leaderboard_ui))
+                    .map_err(std::io::Error::other)?,
+            )
+        } else {
+            None
+        };
     let search = search::Search::new(storage.clone(), config.clone());
     let state = Arc::new(http::App {
         config: config.clone(),
@@ -119,6 +753,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     });
     let app = Router::new()
         .route("/api/leaderboard", get(leaderboard::get))
+        .route(
+            "/api/leaderboard/rank",
+            get(leaderboard::rank)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        )
+        .route("/api/leaderboard/rank/", any(http::trailing))
         .route(
             "/api/language",
             get(language::get)
@@ -146,6 +787,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_state(state.clone())
         .merge(browser_beacon::router())
+        .merge(seasonal_helper::router(&config))
         .merge(
             Router::new()
                 .route(
@@ -169,7 +811,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/average/metrics/", any(http::trailing))
-                .with_state(persistent),
+                .with_state(persistent)
+                .merge(community_reports),
         )
         .merge(
             Router::new()
@@ -191,7 +834,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route("/api/home/showcase/", any(http::trailing))
-                .with_state(showcase),
+                .with_state(showcase)
+                .merge(admin_health::router())
+                .merge(admin_moderation::router()),
         )
         .merge(
             Router::new()
@@ -203,7 +848,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/api/progression/average/", any(http::trailing))
                 .with_state(progression),
-        );
+        )
+        .merge(operator_status);
     let app = app.merge(
         Router::new()
             .route(
@@ -213,7 +859,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .fallback(http::method_not_allowed),
             )
             .route("/api/average/achievements/", any(http::trailing))
-            .with_state(achievements),
+            .with_state(achievements)
+            .merge(axis_standings::router(
+                env::var("NODE_ENV").as_deref() == Ok("production"),
+            )?),
     );
     let app = if ui_selector("ARENA_BATCH_API_UPSTREAM")? {
         app.merge(arena_batch::router(
@@ -228,8 +877,44 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if ui_selector("ARENA_COHORT_API_UPSTREAM")? {
-        app.merge(arena_cohort::router(state))
+    let app = if env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+        || env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+        || env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
+    {
+        app.merge(leaderboard::preview_router(state.clone()))
+    } else {
+        app
+    };
+    let arena_profile = env::var("RUST_ARENA_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_profile || regular_profile || pve_profile || seasonal_profile {
+        let regular = (regular_profile || pve_profile).then(|| {
+            regular_profile_http::Service::new(state.clone(), worker.clone(), reference.clone())
+        });
+        let seasonal =
+            seasonal_profile.then(|| seasonal_profile_http::Service::new(state.clone(), reference));
+        app.merge(arena_profile_http::router(
+            state.clone(),
+            arena_profile,
+            regular_profile,
+            pve_profile,
+            regular,
+            seasonal,
+        ))
+    } else {
+        app
+    };
+    let arena_cohort_enabled = ui_selector("ARENA_COHORT_API_UPSTREAM")?;
+    let persistent_cohort_enabled =
+        env::var("RUST_PERSISTENT_COHORT_API_ENABLED").as_deref() == Ok("true");
+    let app = if arena_cohort_enabled || persistent_cohort_enabled {
+        app.merge(arena_cohort::router(
+            state,
+            arena_cohort_enabled,
+            persistent_cohort_enabled,
+        )?)
     } else {
         app
     };
@@ -243,6 +928,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
+    let app = app.merge(donation_payment::router());
+    let app = app.merge(auth_entry::router()?);
+    let app = app.merge(showcase_admin::router());
+    let app = app.merge(progression_timeline::legacy::router(
+        config.clone(),
+        cache.clone(),
+    ));
     let app = if env::var("PROGRESSION_TIMELINE_API_UPSTREAM").as_deref() == Ok("web:3001")
         || env::var("RUST_PROGRESSION_TIMELINE_ENABLED").as_deref() == Ok("true")
     {
@@ -250,9 +942,17 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if let Some(state) = arena_ui {
-        app.merge(
-            Router::new()
+    let app = app.merge(security_contact::router());
+    let app = app.merge(pageview::router());
+    let app = if let Some(state) = site_ui {
+        let mut router = Router::new().route(
+            "/_rust/arena/{version}/{name}",
+            get(ui::asset)
+                .options(http::options)
+                .fallback(http::method_not_allowed),
+        );
+        if ui_enabled {
+            router = router
                 .route(
                     "/population/arena",
                     get(ui::page)
@@ -261,18 +961,92 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .route("/population/arena/", any(http::trailing))
                 .route("/average/arena", any(ui::alias))
-                .route("/average/arena/", any(http::trailing))
+                .route("/average/arena/", any(http::trailing));
+        }
+        if about_enabled {
+            router = router
                 .route(
-                    "/_rust/arena/{version}/{name}",
-                    get(ui::asset)
+                    "/about",
+                    get(ui::about)
                         .options(http::options)
                         .fallback(http::method_not_allowed),
                 )
-                .with_state(state),
-        )
+                .route("/about/", any(http::trailing));
+        }
+        if community_enabled {
+            router = router
+                .route(
+                    "/community",
+                    get(ui::community::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/community/", any(http::trailing))
+                .route(
+                    "/_rust/client/community/{version}/community.js",
+                    get(ui::community::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if leaderboard_ui {
+            router = router
+                .route(
+                    "/leaderboard",
+                    get(ui::leaderboard_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/leaderboard/", any(http::trailing))
+                .route(
+                    "/_rust/client/leaderboard/{version}/leaderboard.js",
+                    get(ui::leaderboard_page::asset)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        if compare_enabled {
+            router = router
+                .route(
+                    "/compare",
+                    get(ui::compare_page::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/compare/", any(http::trailing))
+                .route(
+                    "/_rust/client/compare/{version}/compare.js",
+                    get(ui::compare_page::script)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route(
+                    "/_rust/client/compare/{version}/compare.css",
+                    get(ui::compare_page::style)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                );
+        }
+        app.merge(router.with_state(state))
     } else {
         app
     };
+    let app = app.merge(support_content::router()).merge(portrait);
+    let app = app.merge(admin_data_audit::router());
+    let app = app.merge(admin_traffic::router());
+    let app = app.merge(tracked_pve_http::router());
+    let app = app.merge(operator_profile_sync::router());
+    let app = app.merge(seasonal_operator::router());
+    let app = app.merge(seasonal_ban::router());
+    let app = app.merge(seasonal_scanner_run::router());
+    let app = app.merge(seasonal_manual_capture::router());
+    let app = app.merge(seasonal_refresh_http::router());
+    let app = app.merge(axis_history::router());
+    let app = app.merge(axis_player_route::router());
+    let app = app.merge(axis_editors::router());
+    let app = app.merge(axis_ocr_context::router());
+    #[cfg(all(feature = "axis-ocr-onnx", feature = "axis-ocr-vips"))]
+    let app = app.merge(axis_submission_http::router());
     let app = http::secure(app);
     let bind = env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -287,6 +1061,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     worker.stop().await;
     Ok(())
 }
+mod operator_status;
+
 fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
     match env::var(name).as_deref() {
         Err(_) | Ok("") | Ok("web:3000") => Ok(false),
@@ -294,6 +1070,9 @@ fn ui_selector(name: &str) -> Result<bool, Box<dyn std::error::Error>> {
         _ => Err(format!("{name} must be web:3000 or web:3001").into()),
     }
 }
+mod axis_standings;
+mod axis_standings_sync;
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -307,3 +1086,13 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+mod admin_access;
+mod admin_data_audit;
+mod admin_health;
+mod admin_moderation;
+mod admin_traffic;
+mod auth_callback;
+mod auth_entry;
+mod auth_me;
+mod favorites;

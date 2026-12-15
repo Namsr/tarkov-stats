@@ -1,6 +1,27 @@
 use crate::{data::ArenaInitial, i18n::Lang, shell::SiteShell, view::ArenaDashboard};
 use leptos::prelude::*;
 
+// Leptos queues its island loader with requestIdleCallback and no timeout.
+// Background or busy pages can otherwise keep the server HTML forever without
+// starting the browser widgets. Bound only the bootstrap's next idle request;
+// immediately restore the browser scheduler for all later page tasks.
+#[cfg(feature = "ssr")]
+const BOUND_ISLAND_IDLE: &str = r#"
+{
+    const schedule = window.requestIdleCallback;
+    if (typeof schedule === "function") {
+        const bounded = (callback, options) => {
+            window.requestIdleCallback = schedule;
+            return schedule.call(window, callback, { ...options, timeout: options?.timeout ?? 500 });
+        };
+        window.requestIdleCallback = bounded;
+        document.addEventListener("DOMContentLoaded", () => {
+            if (window.requestIdleCallback === bounded) window.requestIdleCallback = schedule;
+        }, { once: true });
+    }
+}
+"#;
+
 #[island]
 pub fn ArenaApp(initial: ArenaInitial, lang: Lang) -> impl IntoView {
     let language = RwSignal::new(lang);
@@ -13,8 +34,154 @@ pub fn ArenaApp(initial: ArenaInitial, lang: Lang) -> impl IntoView {
     view! {<SiteShell lang=language return_to><ArenaDashboard initial lang=language/></SiteShell>}
 }
 
+#[island]
+pub fn AboutApp(
+    lang: Lang,
+    return_to: String,
+    contact: String,
+    contact_label: String,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {<SiteShell lang=language return_to><crate::about::About lang=language contact contact_label/></SiteShell>}
+}
+
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
+    page_document(lang, package, true, view! { <ArenaApp initial lang/> })
+}
+
+pub use crate::community::CommunityFeatures;
+
+#[island]
+pub fn CommunityApp(lang: Lang, return_to: String, features: CommunityFeatures) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {<SiteShell lang=language return_to><crate::community::Community lang=language features/></SiteShell>}
+}
+
+#[cfg(feature = "ssr")]
+pub fn community_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    features: CommunityFeatures,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <CommunityApp lang return_to features/> },
+    )
+}
+
+#[island]
+pub fn LeaderboardApp(lang: Lang, return_to: String, client_path: String) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-leaderboard-client" data-after-rust-shell="true">
+                <main class="page-frame leaderboard-page" aria-busy="true">
+                    <h1 class="page-title mt-7">{move || language.get().t("leaderboard.title")}</h1>
+                    <p role="status">{move || language.get().t("common.loading")}</p>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn leaderboard_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+) -> impl IntoView {
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <LeaderboardApp lang return_to client_path/> },
+    )
+}
+
+#[cfg(feature = "ssr")]
+pub fn about_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    contact: String,
+) -> impl IntoView {
+    // Send only the localized label, never the address from the legacy dictionary.
+    let contact_label = lang
+        .t("about.contact.email")
+        .split_once(':')
+        .map_or_else(String::new, |(label, _)| label.into());
+    page_document(
+        lang,
+        package,
+        false,
+        view! { <AboutApp lang return_to contact contact_label/> },
+    )
+}
+
+#[island]
+pub fn CompareApp(
+    lang: Lang,
+    return_to: String,
+    client_path: String,
+    seasonal_cycle: Option<String>,
+) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! {
+        <SiteShell lang=language return_to>
+            <div id="rust-compare-client" data-after-rust-shell="true"
+                data-seasonal-cycle-id=seasonal_cycle.unwrap_or_default()>
+                <main class="page-frame comparison-page" aria-busy="true">
+                    <h1 class="page-title">{move || language.get().t("compare.pageTitle")}</h1>
+                    <p role="status">{move || language.get().t("common.loading")}</p>
+                </main>
+            </div>
+            <script type="module" src=client_path></script>
+        </SiteShell>
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn compare_document(
+    lang: Lang,
+    package: String,
+    return_to: String,
+    client_path: String,
+    style_path: String,
+    seasonal_cycle: Option<String>,
+) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        false,
+        Some(style_path),
+        view! { <CompareApp lang return_to client_path seasonal_cycle/> },
+    )
+}
+
+#[cfg(feature = "ssr")]
+fn page_document(
+    lang: Lang,
+    package: String,
+    with_legacy_contact: bool,
+    body: impl IntoView,
+) -> impl IntoView {
+    page_document_plus_style(lang, package, with_legacy_contact, None, body)
+}
+
+#[cfg(feature = "ssr")]
+fn page_document_plus_style(
+    lang: Lang,
+    package: String,
+    with_legacy_contact: bool,
+    style: Option<String>,
+    body: impl IntoView,
+) -> impl IntoView {
     let options = LeptosOptions::builder()
         .output_name("tarkov_ui")
         .site_pkg_dir(package.clone())
@@ -30,11 +197,13 @@ pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl Into
                 <link rel="icon" href="/favicon.ico"/>
                 <link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg"/>
                 <link rel="stylesheet" href=format!("/{package}/tarkov_ui.css")/>
+                {style.map(|href| view! { <link rel="stylesheet" href=href/> })}
+                <script type="module" nonce=leptos::nonce::use_nonce()>{BOUND_ISLAND_IDLE}</script>
                 <HydrationScripts options islands=true/>
             </head>
             <body class="min-h-full flex flex-col bg-[var(--background)] text-[var(--foreground)]">
-                <ArenaApp initial lang/>
-                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang)></script>
+                {body}
+                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang, with_legacy_contact)></script>
             </body>
         </html>
     }

@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS home_showcase_items (
 CREATE INDEX IF NOT EXISTS idx_home_showcase_items_group ON home_showcase_items(group_id, sort, aid);
 ";
 
-fn initialize(db: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
     db.execute_batch("PRAGMA foreign_keys=ON")?;
     let columns = db

@@ -910,3 +910,67 @@ test("regular rate-limit wait is clamped to the run budget", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("native Regular feed preserves mode-specific backfill, stale deferral and SQLite rollback", async (t) => {
+  const binary=process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
+  const dir=await mkdtemp(join(tmpdir(),"rust-regular-feed-"));
+  const file=join(dir,"players #?.db"), progression=join(dir,"progression #?.db");
+  const db=new DatabaseSync(file), history=new DatabaseSync(progression);
+  const recent=Math.floor(Date.now()/1000)*1000-60_000, aged=recent-2*86_400_000;
+  const invoke=async(input)=>{
+    const run=execFileAsync(binary,["reconcile-regular-profile-feed",file,progression,"--from-stdin"],{
+      timeout:8000,env:{...process.env,PATH:""},
+    });
+    run.child.stdin.on("error",()=>{});
+    run.child.stdin.end(input);
+    return JSON.parse((await run).stdout);
+  };
+  try {
+    db.exec("CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY)");
+    history.exec("CREATE TABLE progression_snapshots(mode TEXT,cycle_id TEXT,aid INTEGER,profile_updated_at INTEGER)");
+    assert.equal((await invoke("{}")).queuedVersions,0);
+    const add=db.prepare("INSERT INTO players VALUES(?,?)");
+    for(const [aid,version] of [[301,recent],[302,0],[303,recent],[304,recent],[306,recent],[309,aged],[310,recent]]) add.run(aid,version);
+    db.exec("INSERT INTO excluded_players VALUES(306)");
+    const saved=history.prepare("INSERT INTO progression_snapshots VALUES(?,'persistent',?,?)");
+    saved.run("regular",303,recent);
+    saved.run("pve",302,recent);
+    saved.run("regular",309,aged-1000);
+    saved.run("regular",310,recent);
+    const queue=db.prepare("INSERT INTO regular_profile_sync_queue(aid,feed_updated_at,status,attempts,http_status,error,stale_version,last_run_id,updated_at) VALUES(?,?,?,?,409,'existing',?,'old',?)");
+    queue.run(301,recent,"error",3,recent-1000,Date.now());
+    queue.run(304,recent,"completed",2,null,Date.now());
+    queue.run(305,recent,"error",3,recent-1000,1);
+    queue.run(306,recent,"pending",0,null,Date.now());
+    queue.run(310,recent,"error",1,recent-1000,Date.now());
+    db.exec("INSERT INTO regular_profile_sync_meta VALUES('feed_source_url','https://players.tarkov.dev/profile/updated.json'),('feed_policy','tracked-versions-v2'),('feed_etag','\"previous\"')");
+    const feed=JSON.stringify({301:recent,303:recent,306:recent,307:String(recent/1000),308:aged,309:aged});
+    const result=await invoke(feed);
+    assert.equal(result.regularPlayers,6);
+    assert.equal(result.trackedExcluded,1);
+    assert.equal(result.bootstrapping,true);
+    assert.equal(result.oldUnknownIgnored,1);
+    assert.equal(result.queuedVersions,4);
+    assert.equal(result.queuedNewProfiles,1);
+    assert.equal(result.queuedUpdatedProfiles,3);
+    const rows=()=>db.prepare("SELECT aid,feed_updated_at,status,attempts,stale_version FROM regular_profile_sync_queue ORDER BY aid").all().map(row=>Object.values(row));
+    assert.deepEqual(rows(),[[301,recent,"error",3,recent-1000],[302,1,"pending",0,null],[304,recent,"pending",0,null],
+      [305,recent,"error",3,null],[307,recent,"pending",0,null],[309,aged,"pending",0,null],[310,recent,"completed",1,null]]);
+    assert.equal(db.prepare("SELECT value FROM regular_profile_sync_meta WHERE key='feed_etag'").get(),undefined);
+    assert.equal(db.prepare("SELECT value FROM regular_profile_sync_meta WHERE key='feed_watermark'").get().value,String(recent));
+    const bumped=await invoke(JSON.stringify({301:recent+2000}));
+    assert.equal(bumped.bootstrapping,false);
+    assert.deepEqual(rows().find(row=>row[0]===301),[301,recent+2000,"pending",0,null]);
+
+    const before=rows(), currentMeta=()=>db.prepare("SELECT * FROM regular_profile_sync_meta ORDER BY key").all();
+    const meta=currentMeta();
+    await assert.rejects(invoke('{"399":'+recent+','),/invalid Regular feed/);
+    db.exec("CREATE TRIGGER halt_regular_feed BEFORE UPDATE ON regular_profile_sync_meta BEGIN SELECT RAISE(ABORT,'forced atomic rollback'); END");
+    await assert.rejects(invoke('{"399":'+recent+'}'),/forced atomic rollback/);
+    assert.deepEqual(rows(),before);
+    assert.deepEqual(currentMeta(),meta);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM regular_profile_sync_lease").get().n,0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name='pve_profile_sync_queue'").get().n,0);
+  } finally {db.close();history.close();await rm(dir,{recursive:true,force:true});}
+});

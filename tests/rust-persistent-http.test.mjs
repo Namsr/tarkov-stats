@@ -85,11 +85,18 @@ test("native persistent HTTP preserves actual TS average/metric routes, publicat
     for (const q of ["mode=", "mode=seasonal", "mode=other", "minHours=-1", "maxHours=Infinity", "minHours=NaN"]) {
       assert.equal((await compare(q, path, rust, legacy)).status, 400);
     }
-    const jobs = () => rust.logs().split("\n").filter(line => line.includes('"cohort_job_v1"') && line.includes('"kind":"baseline"')).length;
-    const before = jobs();
-    const burst = await Promise.all(Array.from({ length: 10 }, () => get(rust.base, "minHours=42", path)));
+    const burstBackend = await native({ ...enabled, AVERAGE_PUBLICATION_SQLITE_PATH: join(fixture.directory, "baseline-burst.db") });
+    const jobs = kind => burstBackend.logs().split("\n")
+      .filter(line => line.includes('"event":"cohort_job_v1"') && line.includes(`"kind":"${kind}"`)).length;
+    const burst = await Promise.all(Array.from({ length: 10 }, () => get(burstBackend.base, "minHours=42", path)));
     assert.ok(burst.every(reply => reply.status === 200));
-    assert.equal(jobs() - before, 1, "identical cold requests must share one worker job");
+    // HTTP responses and child stdout arrive independently. A different cold
+    // job on the same real worker is logged after the burst, making its stdout
+    // event an ordered fence for *all* earlier baseline completions.
+    assert.equal((await get(burstBackend.base, "mode=pve&statistic=median&period=all", "/api/average/metrics")).status, 200);
+    await waitForCondition(() => jobs("persistent_metrics") === 1, "worker stdout must reach the post-burst fence");
+    assert.equal(jobs("baseline"), 1, "identical cold requests must share one worker job");
+    await burstBackend.stop();
     for (let i = 0; i <= 30; i++) {
       const headers = { "cf-connecting-ip": String(i), "x-forwarded-for": String(i) };
       const actual = await get(rust.base, "", path, headers);
