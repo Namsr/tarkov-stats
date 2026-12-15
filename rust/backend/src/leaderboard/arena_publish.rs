@@ -266,10 +266,9 @@ pub(crate) fn run(refresh: bool) -> i32 {
     let cutoff = number(args.next());
     let min = number(args.next());
     let last_hero = number(args.next());
-    let season = args.next().and_then(|v| {
-        let id = v.to_str()?;
-        crate::config::cycle(id).filter(|s| s == id)
-    });
+    let season = args
+        .next()
+        .and_then(|v| crate::config::canonical_cycle(v.to_str()?));
     let confirmed = args.next().and_then(|v| match v.to_str()? {
         "true" => Some(true),
         "false" => Some(false),

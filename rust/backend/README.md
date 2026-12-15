@@ -907,3 +907,68 @@ population promotion does not advance the current pointer, that scope retains
 its current population publication and defers with exit 75 unless another scope
 failed; unrelated due scopes are still attempted. The command neither
 activates cycles nor installs a timer.
+
+`drain-profile-queues EXISTING_PLAYERS EXISTING_PROGRESSION` supervises the four
+native profile collectors with one maximum five-hour window, five-minute
+slices, failure backoff, and a shared shutdown budget. It uses the running
+Rust binary for child processes and emits a structured per-mode report.
+`PROFILE_QUEUE_DEADLINE_MS` can set an earlier deadline. An interrupted or
+incomplete round has a nonzero exit; the separate legacy-parser refresh is
+explicitly not run and no recovery timer is retired. This does not change, or
+yet replace, the existing overnight job.
+
+`scan-profile-parser-debt PLAYERS PROGRESSION MODE CYCLE_OR_DASH OPTIONS_OR_DASH LIMIT SCAN_LIMIT`
+reads the records still needing the newest parser in Regular, PvE, Arena or an
+explicit Seasonal cycle. The optional JSON input carries the legacy
+`checkpoint`, known `pveVersions`, and the previous `nextCursor` as `cursor`.
+Batches are bounded in scanned identities and selected profiles; an unfinished
+scan provides a continuation that does not repeat candidate identities. Unknown
+PvE feed versions are reported, not fabricated. Commit a continuation only
+after its selected work is handled. This only plans work; it neither updates
+profiles from the network nor changes a checkpoint, timer or serving database.
+
+`capture-profile-parser-candidate PLAYERS PROGRESSION MODE CYCLE_OR_DASH AID EXPECTED_VERSION`
+fetches one selected profile from the public upstream directly and calls the
+existing native storage validators. This never goes through the site's HTTP
+routes or Node. A missing profile is distinguished from a stale/retryable
+source version (exit 75). Seasonal only admits the configured active capture
+cycle. This does not yet pace concurrent/rerun candidates or update a legacy
+refresh checkpoint; the nightly schedule is unchanged.
+
+`refresh-profile-parser-debt PLAYERS PROGRESSION CHECKPOINT LOCK` runs the
+native parser-refresh pass with the existing version-1 checkpoint, a shared
+exclusive lock, and default limits of 100 captures, three minutes and one
+request start per second. It fetches the PvE version feed only when legacy
+stored rows do not have a known version; live candidates then use the native
+writers and checkpoint after each result. A previous incomplete pass can
+resume; malformed state is not overwritten. Use the existing checkpoint and
+lock paths with the existing outer operator locks. This command does not
+replace the nightly launcher, remove a stale foreign lock or change a timer.
+
+`run-native-profile-night PLAYERS PROGRESSION CHECKPOINT LOCK` composes the
+native queue collectors and old-parser refresh under the existing
+`PROFILE_QUEUE_DEADLINE_MS` five-hour cap. An incomplete collector pass never
+advances the parser checkpoint. A clean pass with less than 60 seconds of
+useful time remaining reports a short-window skip; otherwise it runs the
+native parser refresh. It does not update the systemd units or retire recovery
+timers. Run only under the existing outer operator locks when using live data.
+
+`run-native-publications PLAYERS PROGRESSION AVERAGES TEMPO RUST_WORKER`
+composes the native daily average, progression and achievement-tempo phases
+in their existing order. An ordinary or deferred phase leaves its previous
+serving generation intact and does not suppress independent later phases.
+The CLI distinguishes deferred work, failure and signal; it has the existing
+three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
+fallback and does not change the live launcher, package, routes or timers.
+
+`run-native-publications --without-tempo PLAYERS PROGRESSION AVERAGES RUST_WORKER`
+runs only the first two phases; it explicitly reports omitted achievement
+Tempo, even if a tempo path exists in the process environment. Never create
+an empty tempo database to make a cutover pass.
+
+`run-native-ranks PLAYERS PROGRESSION LEADERBOARDS` checks the entire explicit
+rank policy before starting any child. The Arena ARP identifier and active
+Seasonal cycle must already be canonical, and disabling Seasonal ranks must
+not mask an enabled invalid Seasonal configuration. It runs only native
+children under the supplied deadline. See the separate, opt-in writer
+launcher docs; no units, production schedules or existing writers change.

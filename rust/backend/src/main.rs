@@ -58,17 +58,22 @@ mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
 mod player_risk;
+mod profile_drain_rounds;
 mod profile_enrichment;
+mod profile_nightly;
+mod profile_parser_candidates;
 mod progression;
 mod progression_aggregates;
 mod progression_pending;
 mod progression_publication_cycle;
 mod progression_timeline;
+mod publication_nightly;
 mod pve_collector;
 mod pve_feed;
 mod pve_queue;
 mod pve_risk_sql;
 mod pve_seed;
+mod rank_nightly;
 pub mod reference;
 mod regular_profile_http;
 mod regular_risk;
@@ -182,6 +187,31 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-ranks")) {
+        std::process::exit(rank_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-publications")) {
+        std::process::exit(publication_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-native-profile-night")) {
+        std::process::exit(profile_nightly::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("capture-profile-parser-candidate"))
+    {
+        std::process::exit(profile_parser_candidates::run_capture());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-profile-parser-debt"))
+    {
+        std::process::exit(profile_parser_candidates::run_refresh());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("scan-profile-parser-debt")) {
+        std::process::exit(profile_parser_candidates::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("drain-profile-queues")) {
+        std::process::exit(profile_drain_rounds::run());
+    }
+
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("normalize-pending-progression"))
     {
