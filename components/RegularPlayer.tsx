@@ -100,6 +100,12 @@ function viewModelAchievementItems(viewModel: ProfileCollectionsViewModel | null
   return null;
 }
 
+function formatStoredCount(value: unknown, unavailable: string, options?: Intl.NumberFormatOptions): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString(undefined, options)
+    : unavailable;
+}
+
 function ProfileActions({
   aid,
   mode,
@@ -530,9 +536,9 @@ function LegacyPlayer({
     { label: t("player.pmcRaids"), value: stats.pmcRaids },
     { label: t("player.scavRaids"), value: stats.scavRaids },
     { label: t("player.kdAll"), value: stats.kdRatio },
-    { label: t("player.totalKills"), value: stats.totalKills.toLocaleString() },
-    { label: t("player.pmcKills"), value: pvpStatsKnown ? stats.killedPmc.toLocaleString() : t("common.notAvailable") },
-    { label: t("player.deaths"), value: stats.deaths.toLocaleString() },
+    { label: t("player.totalKills"), value: formatStoredCount(stats.totalKills, t("common.notAvailable")) },
+    { label: t("player.pmcKills"), value: pvpStatsKnown ? formatStoredCount(stats.killedPmc, t("common.notAvailable")) : t("common.notAvailable") },
+    { label: t("player.deaths"), value: formatStoredCount(stats.deaths, t("common.notAvailable")) },
     { label: t("player.runThroughs"), value: stats.runThrough },
     { label: t("player.outcome.killed"), value: stats.pmcExitKilled },
     { label: t("player.outcome.left"), value: stats.pmcExitLeft },
@@ -548,7 +554,7 @@ function LegacyPlayer({
     { label: t("player.level"), value: stats.level },
     { label: t("player.prestige"), value: stats.prestige },
     { label: t("player.achievements"), value: stats.achievementsCount },
-    { label: t("player.experience"), value: stats.experience.toLocaleString() },
+    { label: t("player.experience"), value: formatStoredCount(stats.experience, t("common.notAvailable")) },
   ];
 
   const skills: SkillEntry[] = profile?.skills?.Common ?? [];
@@ -583,7 +589,7 @@ function LegacyPlayer({
           { label: t("player.kdAll"), value: stats.kdRatio },
           { label: t("player.survivalRate"), value: stats.survivalRate, suffix: "%" },
           { label: t("player.totalRaids"), value: stats.totalRaids },
-          { label: t("metric.hours"), value: stats.hoursPlayed.toLocaleString(undefined, { maximumFractionDigits: 0 }) },
+          { label: t("metric.hours"), value: formatStoredCount(stats.hoursPlayed, t("common.notAvailable"), { maximumFractionDigits: 0 }) },
         ]
       : regularProfileCards(regularProfileOverview(stats), t, lang);
     const regularStatistics = (

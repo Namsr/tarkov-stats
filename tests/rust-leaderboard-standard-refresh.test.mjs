@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { materializeCandidate } from "../lib/leaderboard/materialize.ts";
 import { leaderboardSourceRows } from "../lib/leaderboard/source.ts";
@@ -59,12 +60,14 @@ function parity(source,target,mode){
   assert.deepEqual(counts,["ranked","insufficient_sample"].map(status=>candidates.filter(({member})=>member.status===status).length));
 }
 
-test("complete native refresh safely chooses full vs incremental and matches TS visible ranks", {timeout:45_000},async()=>{
+test("complete native refresh safely chooses full vs incremental and matches TS visible ranks", {timeout:45_000},async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-standard-leaderboard-refresh-"));
   const file=join(dir,"profiles.db"),publication=join(dir,"boards.db");
-  const source=new DatabaseSync(file),target=new DatabaseSync(publication);
   const refresh=(mode,min="6")=>cli("refresh-leaderboard-standard",mode,file,publication,"10000",min);
+  let source, target;
   try{
+    source = new DatabaseSync(file);
+    target = new DatabaseSync(publication);
     source.exec(sourceSchema);
     await assert.rejects(refresh("regular"),/install-leaderboard-profile-journal/);
     await cli("install-leaderboard-profile-journal",file);
@@ -105,15 +108,23 @@ test("complete native refresh safely chooses full vs incremental and matches TS 
     await assert.rejects(refresh("regular","50"),/repair stale triggers/);
     assert.equal((await cli("install-leaderboard-profile-journal",file)).journalRevision,2);
     assert.equal((await refresh("regular","50")).fullReason,"journal_revision");parity(source,target,"regular");
-  }finally{target.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { target?.close(); } finally {
+      try { source?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
 
-test("native refresh recalibrates an unavailable reference only when a source change creates it",async()=>{
+test("native refresh recalibrates an unavailable reference only when a source change creates it",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-refresh-reference-"));
   const file=join(dir,"profiles.db"),publication=join(dir,"boards.db");
-  const source=new DatabaseSync(file),target=new DatabaseSync(publication);
   const refresh=()=>cli("refresh-leaderboard-standard","regular",file,publication,"10000","6");
+  let source, target;
   try{
+    source = new DatabaseSync(file);
+    target = new DatabaseSync(publication);
     source.exec(sourceSchema);
     await cli("install-leaderboard-profile-journal",file);
     save(source,1,7,5,4);
@@ -127,5 +138,11 @@ test("native refresh recalibrates an unavailable reference only when a source ch
     assert.equal((await refresh()).fullReason,"reference_available");
     parity(source,target,"regular");
     assert.ok(serving(target,"regular").members.every(row=>row.status==="ranked"));
-  }finally{target.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { target?.close(); } finally {
+      try { source?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

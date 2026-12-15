@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { storeArenaHistoryPayloadGroup } from "../lib/arena/history-payloads.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec=promisify(execFile);
 const command=(...args)=>exec(rustBackendBinary(),args,{env:{PATH:""},encoding:"utf8",timeout:25_000})
@@ -16,11 +17,13 @@ const command=(...args)=>exec(rustBackendBinary(),args,{env:{PATH:""},encoding:"
 const archive=(source,dest,reserve)=>command("archive-sqlite-backup",source,dest,...(reserve===undefined?[]:[String(reserve)]));
 const staged=(dir)=>readdirSync(dir).filter(name=>name.startsWith(".tarkovstats-snapshot-"));
 
-test("native backup archive restores live WAL data and Arena content without touching source",async()=>{
+test("native backup archive restores live WAL data and Arena content without touching source",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-backup-archive-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),packed=join(dir,"saved.db.gz");
-  const source=new DatabaseSync(file);
+  let source;
   try{
+    source=new DatabaseSync(file);
     source.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE markers(aid INTEGER PRIMARY KEY,name TEXT);"+
       "INSERT INTO markers VALUES(4,'record in WAL'); CREATE TABLE arena_mode_stats_history(raw_json TEXT);");
     const payload={history:"old history".repeat(900)};
@@ -48,14 +51,16 @@ test("native backup archive restores live WAL data and Arena content without tou
     assert.deepEqual(readFileSync(wal),live);
     assert.deepEqual(staged(dir),[]);
     assert.equal(existsSync(restored+"-wal"),false);
-  }finally{source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source?.close();}
 });
 
-test("native backup preserves existing archives and does not expose a failed or partial output",async()=>{
+test("native backup preserves existing archives and does not expose a failed or partial output",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-backup-archive-rollback-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),packed=join(dir,"existing.db.gz");
-  const source=new DatabaseSync(file);
+  let source;
   try{
+    source=new DatabaseSync(file);
     source.exec("CREATE TABLE notes(id INTEGER PRIMARY KEY);INSERT INTO notes VALUES(9);");
     await archive(file,packed,0);
     const previous=readFileSync(packed);
@@ -79,5 +84,5 @@ test("native backup preserves existing archives and does not expose a failed or 
     assert.equal(existsSync(failed),false);
     assert.deepEqual(readFileSync(packed),previous);
     assert.deepEqual(staged(dir),[]);
-  }finally{source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{source?.close();}
 });

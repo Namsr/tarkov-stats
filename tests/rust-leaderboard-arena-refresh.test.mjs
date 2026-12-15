@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { materializeCandidate } from "../lib/leaderboard/materialize.ts";
 import { leaderboardSourceRows, arenaTabCounts } from "../lib/leaderboard/source.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec=promisify(execFile);
 const cli=(file,dest,season="initial",confirmed="false")=>exec(rustBackendBinary(),[
@@ -39,11 +40,13 @@ function check(source,out,scope){
   return {cfg,members,cur};
 }
 
-test("all Arena mode/era leaderboards are recalibrated and published atomically in one native run", {timeout:45_000},async()=>{
+test("all Arena mode/era leaderboards are recalibrated and published atomically in one native run", {timeout:45_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-arena-leaderboard-publish-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),dest=join(dir,"publication.db");
-  const source=new DatabaseSync(file),out=new DatabaseSync(dest);
+  let source,out;
   try{
+    source=new DatabaseSync(file);out=new DatabaseSync(dest);
     source.exec(`
       CREATE TABLE arena_mode_stats(aid INTEGER NOT NULL,arena_mode TEXT NOT NULL,upstream_version INTEGER,
         parser_version INTEGER,fetched_at INTEGER,gameplay_activity_at INTEGER,games_count INTEGER,kills INTEGER,
@@ -93,22 +96,24 @@ test("all Arena mode/era leaderboards are recalibrated and published atomically 
     }
     source.exec("DELETE FROM leaderboard_profile_changes;");
     await assert.rejects(cli(file,dest),/precedes the published cursor/);
-  }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{try{out?.close();}finally{source?.close();}}
 });
 
-test("Arena incremental consumes one atomic change window across all scopes and reuses calibration", {timeout:45_000},async()=>{
+test("Arena incremental consumes one atomic change window across all scopes and reuses calibration", {timeout:45_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-arena-leaderboard-delta-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),dest=join(dir,"publication.db");
-  const source=new DatabaseSync(file),out=new DatabaseSync(dest);
+  let source,out;
   const native=(...args)=>exec(rustBackendBinary(),args,{env:{PATH:""},encoding:"utf8",timeout:20_000})
     .then(({stdout})=>JSON.parse(stdout));
-  const refresh=()=>native("refresh-leaderboard-arena",file,dest,"9000","6","20","initial","false");
+  const refresh=(season="initial",confirmed="false")=>native("refresh-leaderboard-arena",file,dest,"9000","6","20",season,confirmed);
   const readAll=()=>({
     generations:out.prepare("SELECT * FROM leaderboard_generations ORDER BY scope,generation").all(),
     current:out.prepare("SELECT * FROM leaderboard_current ORDER BY scope").all(),
     cursor:out.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='arena'").get().change_id,
   });
   try{
+    source=new DatabaseSync(file);out=new DatabaseSync(dest);
     const fields="aid INTEGER,nickname TEXT,profile_updated_at INTEGER,fetched_at INTEGER,pmc_killed_pmc INTEGER,"+
       "pmc_raids INTEGER,pmc_deaths INTEGER,hours REAL,last_played_at INTEGER,pvp_stats_known INTEGER,pvp_stats_version INTEGER,prestige INTEGER";
     source.exec(`
@@ -166,5 +171,41 @@ test("Arena incremental consumes one atomic change window across all scopes and 
     const repaired=await refresh();
     assert.ok(repaired.scopes.every(s=>s.kind==="full"&&s.fullReason==="journal_revision"));
     for(const {scope} of repaired.scopes)check(source,out,scope);
-  }finally{out.close();source.close();rmSync(dir,{recursive:true,force:true});}
+
+    await t.test("Arena A→B→A reactivation catches the two stale BlastGang scopes up to the shared cursor",async()=>{
+      const initial=["arena:blastGang:initial","arena:blastGang:initial:after-pve"];
+      const later=["arena:blastGang:later","arena:blastGang:later:after-pve"];
+      const cursor=()=>out.prepare("SELECT change_id FROM leaderboard_source_cursor WHERE mode='arena'").get().change_id;
+      const member=scope=>out.prepare("SELECT c.generation,m.nickname,json_extract(g.params_json,'$.nativeArenaSourceCursor') AS observed FROM leaderboard_current c"+
+        " JOIN leaderboard_generations g USING(scope,generation) JOIN leaderboard_members m USING(scope,generation) WHERE scope=? AND m.aid=2").get(scope);
+      const parked=initial.map(member);
+      const before=cursor();
+      assert.ok(parked.every(row=>row.nickname==="Name changed"));
+      const switchToLater=await refresh("later","true");
+      assert.equal(switchToLater.scopes.length,10);
+      assert.deepEqual(switchToLater.scopes.filter(row=>row.kind==="full").map(row=>row.scope),later);
+      source.exec("UPDATE mode_players SET fetched_at=fetched_at+1,nickname='Name after Arena season switch' WHERE mode='arena' AND aid=2");
+      const laterDelta=await refresh("later","true");
+      assert.deepEqual(laterDelta.scopes.filter(row=>later.includes(row.scope)&&row.changedMembers===1).map(row=>row.scope),later);
+      const consumed=cursor();
+      assert.ok(consumed>before,"the alternate season consumes the shared source change");
+      assert.deepEqual(initial.map(member),parked,"inactive persisted seasons must not silently change");
+
+      const activated=await refresh();
+      assert.equal(activated.scopes.length,10);
+      assert.deepEqual(activated.scopes.filter(row=>row.kind==="full").map(row=>[row.scope,row.fullReason]),
+        initial.map(scope=>[scope,"scope_cursor_drift"]));
+      assert.equal(activated.scopes.filter(row=>row.kind==="incremental"&&row.changedMembers===0).length,8);
+      for(const [index,scope] of initial.entries()){
+        const row=member(scope);
+        assert.equal(row.nickname,"Name after Arena season switch",scope);
+        assert.equal(row.observed,consumed,scope);
+        assert.ok(row.generation>parked[index].generation,scope);
+      }
+      assert.equal(cursor(),consumed,"reactivation repairs each stale scope without rewinding the shared cursor");
+      const repeated=await refresh();
+      assert.equal(repeated.scopes.length,10);
+      assert.ok(repeated.scopes.every(row=>row.kind==="incremental"&&row.changedMembers===0));
+    });
+  }finally{try{out?.close();}finally{source?.close();}}
 });

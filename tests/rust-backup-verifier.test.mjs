@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { createArenaHistoryPayloadReader, storeArenaHistoryPayloadGroup } from "../lib/arena/history-payloads.ts";
 import { encodeStorageJson } from "../lib/storage-json.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec=promisify(execFile);
 const check=(file)=>exec(rustBackendBinary(),["verify-sqlite-backup",file],{
@@ -17,11 +18,13 @@ const check=(file)=>exec(rustBackendBinary(),["verify-sqlite-backup",file],{
 }).then(({stdout})=>JSON.parse(stdout));
 const sha=(str)=>createHash("sha256").update(str).digest("hex");
 
-test("read-only native backup verification matches SQLite and TS Arena representations",async()=>{
+test("read-only native backup verification matches SQLite and TS Arena representations",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-backup-verify-"));
+  t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"profiles.db"),plain=join(dir,"bans.db");
-  const source=new DatabaseSync(file),other=new DatabaseSync(plain);
+  let source,other;
   try{
+    source=new DatabaseSync(file);other=new DatabaseSync(plain);
     other.exec("CREATE TABLE names(aid INTEGER PRIMARY KEY);INSERT INTO names VALUES(8);");
     assert.deepEqual(await check(plain),{quickCheck:"ok",arenaHistoryRows:0});
     source.exec("CREATE TABLE arena_mode_stats_history(raw_json TEXT);");
@@ -45,13 +48,16 @@ test("read-only native backup verification matches SQLite and TS Arena represent
     await assert.rejects(check(invalid),/backup verification failed/);
     const missing=join(dir,"absent.db");await assert.rejects(check(missing),/requires an existing SQLite/);
     assert.equal(existsSync(missing),false);
-  }finally{source.close();other.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{try{source?.close();}finally{other?.close();}}
 });
 
-test("backup history corruption rejects exactly the suspect members instead of suppressing bad payloads",async()=>{
+test("backup history corruption rejects exactly the suspect members instead of suppressing bad payloads",async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-backup-corrupt-"));
-  const file=join(dir,"history.db"),db=new DatabaseSync(file);
+  t.after(()=>removeClosedFixture(t,dir));
+  const file=join(dir,"history.db");
+  let db;
   try{
+    db=new DatabaseSync(file);
     db.exec("CREATE TABLE arena_mode_stats_history(raw_json TEXT)");
     const add=db.prepare("INSERT INTO arena_mode_stats_history VALUES(?)");
     const nativeAndTsReject=async(payload,pattern)=>{
@@ -78,5 +84,5 @@ test("backup history corruption rejects exactly the suspect members instead of s
     db.exec("DELETE FROM arena_history_payload_chunks");
     await nativeAndTsReject(refs[0],/missing or has incompatible metadata/);
     await nativeAndTsReject(null,/absent or exceeds/);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  }finally{db?.close();}
 });
