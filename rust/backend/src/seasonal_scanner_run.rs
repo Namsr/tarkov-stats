@@ -186,7 +186,17 @@ fn claim(db: &mut Connection, cycle: &str, owner: &str, at: i64) -> Result<Value
 }
 fn followup(db: &mut Connection, cycle: &str, task: i64, at: i64) -> rusqlite::Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let selected = tx
+    followup_locked(&tx, cycle, task, at)?;
+    tx.commit()
+}
+
+pub(crate) fn followup_locked(
+    db: &Connection,
+    cycle: &str,
+    task: i64,
+    at: i64,
+) -> rusqlite::Result<()> {
+    let selected = db
         .query_row(
             "SELECT aid,kind,previous_profile_updated_at FROM scan_tasks
          WHERE id=?1 AND mode='seasonal' AND cycle_id=?2 AND state='completed'",
@@ -201,7 +211,7 @@ fn followup(db: &mut Connection, cycle: &str, task: i64, at: i64) -> rusqlite::R
         )
         .optional()?;
     if let Some((aid, kind, prev)) = selected.filter(|(_, kind, _)| kind != "ban_check") {
-        let saved = tx
+        let saved = db
             .query_row(
                 "SELECT profile_updated_at,snapshot_count,confirmed_banned FROM player_profiles
            WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2",
@@ -218,7 +228,7 @@ fn followup(db: &mut Connection, cycle: &str, task: i64, at: i64) -> rusqlite::R
         if !saved.is_some_and(|(_, _, banned)| banned) {
             match kind.as_str() {
                 "linked_pvp" => seasonal_scanner_prep::enqueue(
-                    &tx,
+                    db,
                     cycle,
                     aid,
                     "profile",
@@ -235,7 +245,7 @@ fn followup(db: &mut Connection, cycle: &str, task: i64, at: i64) -> rusqlite::R
                         saved.filter(|(version, _, _)| prev.is_none_or(|v| *version > v))
                     {
                         seasonal_scanner_prep::enqueue(
-                            &tx,
+                            db,
                             cycle,
                             aid,
                             "profile",
@@ -249,7 +259,7 @@ fn followup(db: &mut Connection, cycle: &str, task: i64, at: i64) -> rusqlite::R
             }
         }
     }
-    tx.commit()
+    Ok(())
 }
 struct Outcome<'a> {
     run: i64,

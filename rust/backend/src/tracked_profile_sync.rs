@@ -89,10 +89,12 @@ async fn fetch_inner(
             "no-cache, no-store, max-age=0",
         );
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| "public profile request failed")?;
+    body(request.send().await).await
+}
+pub(crate) async fn body(
+    result: Result<reqwest::Response, reqwest::Error>,
+) -> Result<Profile, &'static str> {
+    let mut response = result.map_err(|_| "public profile request failed")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Profile::Missing);
     }

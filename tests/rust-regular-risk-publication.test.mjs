@@ -1,6 +1,7 @@
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, symlink, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -18,7 +19,7 @@ const stats = { pmcRaids: 500, hoursPlayed: 150, profileUpdatedAt: 1710000000000
   pvpStatsParserVersion: 2, regularRiskInputs: normal };
 const at = 1780000000000;
 
-test("Regular risk publication uses trusted saved profile and real matched SQLite data with previous-version fencing", async () => {
+test("Regular risk publication uses trusted saved profile and real matched SQLite data with previous-version fencing", async t => {
   const dir = await mkdtemp(join(tmpdir(), "regular-risk-sql-"));
   const file = (name) => join(dir, name + ".db");
   const players = new DatabaseSync(file("players"));
@@ -128,6 +129,6 @@ test("Regular risk publication uses trusted saved profile and real matched SQLit
     admin.close();
     progress.close();
     players.close();
-    await rm(dir, { recursive: true, force: true });
+    removeClosedFixture(t, dir);
   }
 });

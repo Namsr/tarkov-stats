@@ -3,6 +3,7 @@ import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const shim = (name) => ({ shortCircuit: true, url: pathToFileURL(resolve(`tests/fixtures/${name}`)).href });
 
@@ -59,15 +60,16 @@ test("the operator seasonal status route still requires a cycleId", async () => 
   assert.deepEqual(await response.json(), { error: "cycleId is required" });
 });
 
-test("Rust Seasonal operator status is read-only and matches the current SQLite view", async () => {
+test("Rust Seasonal operator status is read-only and matches the current SQLite view", async t => {
   const { DatabaseSync } = await import("node:sqlite");
-  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { mkdtempSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
   const { createSqliteSeasonalOperatorStore } = await import("../lib/seasonal/operator.ts");
   const directory = mkdtempSync(join(tmpdir(), "rust-operator-status-"));
+  t.after(() => removeClosedFixture(t, directory));
   const path = join(directory, "progression.db");
   const missing = join(directory, "missing.db");
   const secret = "local-operator-fixture-key-0123456789-abcdefghijk";
@@ -137,12 +139,12 @@ test("Rust Seasonal operator status is read-only and matches the current SQLite 
     const slash = await get("/?cycleId=" + cycle);
     assert.equal(slash.status, 308);
     assert.equal(slash.headers.get("location"), "/api/operator/seasonal/status?cycleId=" + cycle);
-  } finally { await runtime?.stop(); db.close(); }
+  } finally { try { await runtime?.stop(); } finally { db.close(); } }
   const absent = await startRustBackend({ ...env, PROGRESSION_SQLITE_PATH:missing });
   try {
     const reply = await fetch(absent.base + "/api/operator/seasonal/status?cycleId=" + cycle,
       { headers:{authorization:"Bearer " + secret} });
     assert.equal(reply.status, 503);
     assert.equal(existsSync(missing), false);
-  } finally { await absent.stop(); rmSync(directory, { recursive:true, force:true }); }
+  } finally { await absent.stop(); }
 });

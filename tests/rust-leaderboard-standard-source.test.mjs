@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { leaderboardSourceRows } from "../lib/leaderboard/source.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
 const exec=promisify(execFile);
-test("native Regular and PvE ranking sources match old and current SQLite shapes", async()=>{
+test("native Regular and PvE ranking sources match old and current SQLite shapes", async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-source-"));
   function file(name){return join(dir,name);}
-  const older=new DatabaseSync(file("old.db"));
-  const modern=new DatabaseSync(file("current.db"));
+  let older, modern;
   try{
+    older = new DatabaseSync(file("old.db"));
+    modern = new DatabaseSync(file("current.db"));
     const core="aid INTEGER,nickname TEXT,profile_updated_at INTEGER,pmc_deaths INTEGER,pmc_raids INTEGER,hours REAL,pvp_stats_known INTEGER";
     older.exec("CREATE TABLE players("+core+"); CREATE TABLE mode_players(mode TEXT,"+core+",stats_json TEXT); CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);");
     const slots=",pmc_killed_pmc INTEGER,last_played_at INTEGER,pvp_stats_version INTEGER,prestige INTEGER";
@@ -51,5 +53,11 @@ test("native Regular and PvE ranking sources match old and current SQLite shapes
     await assert.rejects(read("missing.db","regular"),/unavailable/);
     await assert.rejects(read("current.db","arena"),/read-leaderboard-standard-source/);
     assert.equal(existsSync(file("missing.db")),false);
-  }finally{older.close();modern.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { older?.close(); } finally {
+      try { modern?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
