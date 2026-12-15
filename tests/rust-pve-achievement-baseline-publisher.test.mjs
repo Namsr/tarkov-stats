@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { materializeAchievementBaseline, readPublishedAchievementBaseline } from "../lib/achievement-baseline-publication.ts";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
@@ -26,12 +27,14 @@ function compare(got,wanted){
   }
 }
 
-test("actual Rust PvE display achievement publication preserves TS eligibility and regular baseline isolation",async()=>{
+test("actual Rust PvE display achievement publication preserves TS eligibility and regular baseline isolation",async (t) => {
   const worker=rustCohortBinary();
   assert.ok(existsSync(worker),`build the native cohort worker first: ${worker}`);
   const dir=mkdtempSync(join(tmpdir(),"rust-pve-achievement-baseline-"));
-  const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
+  const file=join(dir,"profiles.db");
+  let db;
   try{
+    db = new DatabaseSync(file);
     db.exec(sourceSchema+"INSERT INTO excluded_players VALUES (5),(17);");
     const insert=db.prepare("INSERT INTO mode_players VALUES (?,?,?,?)");
     for(let i=1;i<=615;i++){
@@ -59,13 +62,19 @@ test("actual Rust PvE display achievement publication preserves TS eligibility a
     db.exec("UPDATE mode_players SET achievements='not-json' WHERE aid=535 AND mode='pve'");
     await assert.rejects(cli(file,worker),/malformed JSON/);
     assert.deepEqual(readPublishedAchievementBaseline(db,"pve"),served);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { db?.close(); } finally {
+      removeClosedFixture(t, dir);
+    }
+  }
 });
 
-test("PvE achievement publication failure preserves the previous generation and never uses Node",async()=>{
+test("PvE achievement publication failure preserves the previous generation and never uses Node",async (t) => {
   const worker=rustCohortBinary(),dir=mkdtempSync(join(tmpdir(),"rust-pve-achievement-staged-"));
-  const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
+  const file=join(dir,"profiles.db");
+  let db;
   try{
+    db = new DatabaseSync(file);
     db.exec(sourceSchema+"INSERT INTO mode_players VALUES('pve',1,12,'[\"a\"]');");
     const before=materializeAchievementBaseline(db,"pve",1200);
     db.exec("CREATE TRIGGER reject_pve BEFORE UPDATE ON achievement_baseline_publications BEGIN SELECT RAISE(ABORT,'baseline write interrupted'); END;");
@@ -80,5 +89,9 @@ test("PvE achievement publication failure preserves the previous generation and 
     }
     await cli(file,worker);
     assert.ok(readPublishedAchievementBaseline(db,"pve").generation>before.generation);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { db?.close(); } finally {
+      removeClosedFixture(t, dir);
+    }
+  }
 });

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { materializeRegularRiskAchievementOwners } from "../lib/achievement-baseline-publication.ts";
 import { initializeRegularRiskOwnerRevisions, readRegularRiskOwnerRevisions } from "../lib/regular-risk-owner-revision.ts";
@@ -21,10 +22,13 @@ const info=(db)=>({
   revisions:db.prepare("SELECT * FROM regular_risk_owner_revisions ORDER BY ach_id").all(),
   triggers:db.prepare("SELECT name,sql FROM sqlite_schema WHERE name LIKE 'risk_owner_revisions_%' ORDER BY name").all(),
 });
-test("native Regular owners and revision triggers match TS and keep live invalidation",async()=>{
+test("native Regular owners and revision triggers match TS and keep live invalidation",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-risk-owners-"));
-  const file=join(dir,"players.db"),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  const file=join(dir,"players.db");
+  let native, legacy;
   try{
+    native = new DatabaseSync(file);
+    legacy = new DatabaseSync(":memory:");
     for(const db of [native,legacy]){
       db.exec(source+"INSERT INTO excluded_players VALUES (5),(17);");
       const add=db.prepare("INSERT INTO players VALUES(?,?,?)");
@@ -58,13 +62,21 @@ test("native Regular owners and revision triggers match TS and keep live invalid
     assert.deepEqual(info(native),info(legacy));
     assert.deepEqual(readRegularRiskOwnerRevisions(native,targets).entries,previousRevision);
     assert.ok(native.prepare("PRAGMA schema_version").get().schema_version>oldSchema);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      try { legacy?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
 
-test("native owner rebuild rolls back old owner rows, revision triggers and totals on SQLite failure",async()=>{
+test("native owner rebuild rolls back old owner rows, revision triggers and totals on SQLite failure",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-risk-owner-rollback-"));
-  const file=join(dir,"players.db"),db=new DatabaseSync(file);
+  const file=join(dir,"players.db");
+  let db;
   try{
+    db = new DatabaseSync(file);
     db.exec(source+"INSERT INTO players VALUES (1,70,'[\"a\"]'),(2,75,'[\"b\"]');");
     await cli(file);
     const before=info(db);
@@ -80,5 +92,9 @@ test("native owner rebuild rolls back old owner rows, revision triggers and tota
     assert.equal(info(db).owners.find(row=>row.aid===1).ach_id,"changed");
     const missing=join(dir,"absent.db");await assert.rejects(cli(missing),/existing players SQLite/);
     assert.equal(existsSync(missing),false);
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { db?.close(); } finally {
+      removeClosedFixture(t, dir);
+    }
+  }
 });

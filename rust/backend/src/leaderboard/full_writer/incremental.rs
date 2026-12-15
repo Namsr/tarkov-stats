@@ -89,6 +89,19 @@ pub(in super::super) fn publish(
         &mut dyn FnMut(i64, Option<Member>, Vec<Order>) -> Result<(), Failure>,
     ) -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = stage(&tx, header, track_start, rows)?;
+    tx.commit()?;
+    Ok(result)
+}
+pub(in super::super) fn stage(
+    tx: &Connection,
+    header: Header,
+    track_start: bool,
+    rows: impl FnOnce(
+        &mut dyn FnMut(i64, Option<Member>, Vec<Order>) -> Result<(), Failure>,
+    ) -> Result<(), Failure>,
+) -> Result<Value, Failure> {
     if !header_ok(&header) {
         return Err(bad("invalid leaderboard delta header"));
     }
@@ -97,8 +110,7 @@ pub(in super::super) fn publish(
     };
     let scope = &header.scope;
     let generation = token.generation;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if super::token(&tx, scope)? != Some(token) {
+    if super::token(tx, scope)? != Some(token) {
         return Err(bad("leaderboard publication changed"));
     }
     if track_start {
@@ -238,7 +250,7 @@ pub(in super::super) fn publish(
     }
     let started = std::time::Instant::now();
     if !touched.is_empty() {
-        assign_ordinals(&tx, scope, generation, &touched, true)?;
+        assign_ordinals(tx, scope, generation, &touched, true)?;
     }
     let ordinal_ms = if touched.is_empty() {
         0
@@ -252,8 +264,7 @@ pub(in super::super) fn publish(
         "UPDATE leaderboard_current SET generated_at=?3 WHERE scope=?1 AND generation=?2",
         params![scope, generation, at],
     )?;
-    finish(&tx, scope, at, header.started_at, header.source_cursor)?;
-    tx.commit()?;
+    finish(tx, scope, at, header.started_at, header.source_cursor)?;
     Ok(
         json!({"generation":generation,"changedMembers":changed,"touchedSorts":touched.len(),"ordinalMs":ordinal_ms}),
     )

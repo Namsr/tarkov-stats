@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -12,16 +13,18 @@ import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 const exec=promisify(execFile);
 const CLI="materialize-achievement-baselines-due";
 
-test("native baseline pass repairs stale risk references but only publishes due display modes",async()=>{
+test("native baseline pass repairs stale risk references but only publishes due display modes",async (t) => {
   const worker=rustCohortBinary();assert.ok(existsSync(worker),`build the Rust cohort worker: ${worker}`);
   const dir=mkdtempSync(join(tmpdir(),"rust-achievement-cycle-"));
   const file=join(dir,"players.db"),snapshots=join(dir,"progression.db");
-  const source=new DatabaseSync(snapshots),db=new DatabaseSync(file);
   const cycle=(executable=worker,progression=snapshots)=>exec(rustBackendBinary(),[
     CLI,file,progression,executable,
   ],{env:{PATH:""},encoding:"utf8",timeout:20_000}).then(({stdout})=>JSON.parse(stdout));
   const read=(mode)=>db.prepare("SELECT * FROM achievement_baseline_publications WHERE mode=?").get(mode);
+  let source, db;
   try{
+    source = new DatabaseSync(snapshots);
+    db = new DatabaseSync(file);
     db.exec(`
       CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER,hours REAL,achievements TEXT,
         risk_raids INTEGER,risk_deaths INTEGER,risk_survived INTEGER,risk_kills INTEGER,risk_killed_pmc INTEGER,
@@ -56,5 +59,11 @@ test("native baseline pass repairs stale risk references but only publishes due 
     assert.deepEqual(repaired.modes.map(row=>[row.mode,row.status]),[["regular","published"],["pve","skipped"]]);
     assert.equal(repaired.regularRiskBackfill.status,"not_available");
     assert.equal(existsSync(join(dir,"not-created.db")),false);
-  }finally{source.close();db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { source?.close(); } finally {
+      try { db?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

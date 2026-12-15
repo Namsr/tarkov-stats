@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { initializeLeaderboardSchema, publishLeaderboardScope } from "../lib/leaderboard/publication.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -19,13 +20,14 @@ function candidate(aid,status,score,orders=[]){
     stats:{hours:aid*100,kills:aid%10,extra:{confidence:0.6,recent:[1,2,3]}}},orders};
 }
 
-test("native full leaderboard generations match TS ranks and preserve the last valid publication", {timeout:45_000},async()=>{
+test("native full leaderboard generations match TS ranks and preserve the last valid publication", {timeout:45_000},async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-full-"));
   function file(name){return join(dir,name);}
-  const rust=new DatabaseSync(file("native.db"));
-  const ts=new DatabaseSync(file("legacy.db"));
   let count=0;
+  let rust, ts;
   try{
+    rust = new DatabaseSync(file("native.db"));
+    ts = new DatabaseSync(file("legacy.db"));
     initializeLeaderboardSchema(ts);
     const stage=(header,rows,append=true)=>{
       const input=file("stage-"+(++count)+".ndjson");
@@ -95,5 +97,11 @@ test("native full leaderboard generations match TS ranks and preserve the last v
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='seasonal:fixture'").get().n,99);
     assert.equal(rust.prepare("SELECT COUNT(*) AS n FROM leaderboard_generations WHERE scope=?").get(other.scope).n,1);
     assert.equal(rust.prepare("SELECT COUNT(*) AS n FROM leaderboard_generations WHERE scope=?").get(next.scope).n,2);
-  }finally{rust.close();ts.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { rust?.close(); } finally {
+      try { ts?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

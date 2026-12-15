@@ -3,6 +3,7 @@ import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -107,9 +108,9 @@ test("the claim route charges the rate limiter for a rejected cookie", async () 
   assert.equal((await claim(claimRequest("not-a-token", "203.0.113.3"))).status, 429);
 });
 
-test("native operator reviews reads exactly one authorized aggregate without writing storage", async () => {
+test("native operator reviews reads exactly one authorized aggregate without writing storage", async t => {
   const { DatabaseSync } = await import("node:sqlite");
-  const { existsSync, mkdtempSync, rmSync } = await import("node:fs");
+  const { existsSync, mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
@@ -171,5 +172,9 @@ test("native operator reviews reads exactly one authorized aggregate without wri
     assert.deepEqual(await check(await fetch(runtime.base + "/api/operator/community-reviews?aid=7",
       { headers:{authorization:"Bearer " + secret} }), 503), { error:"Storage unavailable" });
     assert.equal(existsSync(missing), false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir, { recursive:true, force:true }); }
+  } finally {
+    try { await runtime?.stop(); } finally {
+      try { db.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  }
 });

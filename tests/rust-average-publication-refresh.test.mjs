@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { rustCohortBinary, syntheticCohortRows } from "./fixtures/rust-cohort-data.mjs";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./fixtures/rust-arena-seasonal-data.mjs";
@@ -27,10 +28,12 @@ test("offline native average refresh runs the actual Rust worker for all four SQ
   const worker=rustCohortBinary();
   assert.ok(existsSync(worker),`build the Rust cohort worker before this test: ${worker}`);
   const previous={SQLITE_PATH:process.env.SQLITE_PATH,PROGRESSION_SQLITE_PATH:process.env.PROGRESSION_SQLITE_PATH};
-  const f=await createSeasonalPopulationFixture("native-average-refresh-");
-  const players=process.env.SQLITE_PATH,progression=process.env.PROGRESSION_SQLITE_PATH;
-  const path=join(f.directory,"native.db"),out=new DatabaseSync(path);
+  let f,out;
   try{
+    f=await createSeasonalPopulationFixture("native-average-refresh-");
+    const players=process.env.SQLITE_PATH,progression=process.env.PROGRESSION_SQLITE_PATH;
+    const path=join(f.directory,"native.db");
+    out=new DatabaseSync(path);
     const now=Date.now();
     f.seed(seasonalPopulationRows(61,now),now);
     for(const mode of ["regular","pve"])f.seedPlayers(syntheticCohortRows(61),now,mode);
@@ -79,18 +82,22 @@ test("offline native average refresh runs the actual Rust worker for all four SQ
     await assert.rejects(cycle(worker,{SEASONAL_UPSTREAM_CONTRACT:"invalid"}),/invalid cycle configuration/);
 
   }finally{
-    out.close();await f.cleanup();
-    for(const [key,value] of Object.entries(previous)){
-      if(value===undefined)delete process.env[key];else process.env[key]=value;
+    try { try { out?.close(); } finally { await f?.cleanup(); } } finally {
+      for(const [key,value] of Object.entries(previous)){
+        if(value===undefined)delete process.env[key];else process.env[key]=value;
+      }
     }
   }
 });
 
-test("offline native average worker timeout or malformed response never writes payloads", {skip:process.platform==="win32"},async()=>{
+test("offline native average worker timeout or malformed response never writes payloads", {skip:process.platform==="win32"},async(t)=>{
   const directory=mkdtempSync(join(tmpdir(),"native-average-errors-"));
-  const path=join(directory,"publication.db"),out=new DatabaseSync(path);
-  const source=join(directory,"source.db"),input=new DatabaseSync(source);
+  t.after(() => removeClosedFixture(t, directory));
+  const path=join(directory,"publication.db"),source=join(directory,"source.db");
+  let out,input;
   try{
+    out=new DatabaseSync(path);
+    input=new DatabaseSync(source);
     const slow=join(directory,"slow-worker"),wrong=join(directory,"wrong-worker");
     writeFileSync(slow,"#!/bin/sh\nexec /bin/sleep 3\n",{mode:0o700});
     writeFileSync(wrong,"#!/bin/sh\nIFS= read -r request || exit 1\nprintf '%s\\n' '{\"id\":2,\"result\":{}}'\n",{mode:0o700});
@@ -99,6 +106,6 @@ test("offline native average worker timeout or malformed response never writes p
     assert.equal(out.prepare("SELECT COUNT(*) AS n FROM average_publication_payloads").get().n,0);
     assert.equal(out.prepare("SELECT COUNT(*) AS n FROM average_publication_current").get().n,0);
   }finally{
-    input.close();out.close();rmSync(directory,{recursive:true,force:true});
+    try { input?.close(); } finally { out?.close(); }
   }
 });

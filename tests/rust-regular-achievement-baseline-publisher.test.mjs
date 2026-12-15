@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { materializeAchievementBaseline, readPublishedAchievementBaseline } from "../lib/achievement-baseline-publication.ts";
@@ -33,11 +34,13 @@ function check(got,wanted){
   }
 }
 
-test("Regular display baseline and indexed owners commit in one native transaction",async()=>{
+test("Regular display baseline and indexed owners commit in one native transaction",async (t) => {
   const worker=rustCohortBinary();assert.ok(existsSync(worker),`build the Rust cohort worker: ${worker}`);
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-achievement-writer-"));
-  const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
+  const file=join(dir,"profiles.db");
+  let db;
   try{
+    db = new DatabaseSync(file);
     db.exec(source+"INSERT INTO excluded_players VALUES (5),(17);");
     const insert=db.prepare("INSERT INTO players VALUES(?,?,?)");
     for(let i=1;i<=615;i++)insert.run(i,100+i/7,JSON.stringify(["all","all",i%2===0?"even":"odd"]));
@@ -70,24 +73,36 @@ test("Regular display baseline and indexed owners commit in one native transacti
     check(saved(db).baseline,tsLegacy);
     assert.deepEqual(saved(db).pve,before.pve);
 
-  }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { db?.close(); } finally {
+      removeClosedFixture(t, dir);
+    }
+  }
 });
 
-test("changes during Regular worker calculation prevent mismatched reference and display snapshots", {skip:process.platform==="win32"},async()=>{
+test("changes during Regular worker calculation prevent mismatched reference and display snapshots", {skip:process.platform==="win32"},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-producing-race-"));
-  const file=join(dir,"profiles.db"),db=new DatabaseSync(file);
+  t.after(() => removeClosedFixture(t, dir));
+  const file=join(dir,"profiles.db");
+  let db,pending;
   const marker=join(dir,"started"),release=join(dir,"release"),mock=join(dir,"test-worker");
   try{
+    db=new DatabaseSync(file);
     db.exec(source+"INSERT INTO players VALUES(1,100,'[\"one\"]');");
     materializeAchievementBaseline(db,"regular",1200);
     const original=saved(db);
     writeFileSync(mock,`#!/bin/sh
 IFS= read -r request || exit 1
 : > "${marker}"
-while [ ! -f "${release}" ]; do /bin/sleep 0.02; done
+remaining=500
+while [ ! -f "${release}" ]; do
+  [ "$remaining" -gt 0 ] || exit 1
+  remaining=$((remaining - 1))
+  /bin/sleep 0.02
+done
 printf '%s\\n' '{"id":1,"result":{"mode":"regular","total":1,"achievements":[{"ach_id":"one","owners":1,"meanHours":100,"stdHours":0,"earlyHours":100,"unlockHours":100}]}}'
 `,{mode:0o700});
-    const pending=cli(file,mock);
+    pending=cli(file,mock);
     pending.catch(()=>{});
     for(let i=0;i<200&&!existsSync(marker);i++)await sleep(5);
     assert.ok(existsSync(marker),"worker started before source was changed");
@@ -96,7 +111,10 @@ printf '%s\\n' '{"id":1,"result":{"mode":"regular","total":1,"achievements":[{"a
     await assert.rejects(pending,/source changed during calculation/);
     assert.deepEqual(saved(db),original);
   }finally{
-    writeFileSync(release,"");
-    db.close();rmSync(dir,{recursive:true,force:true});
+    try { writeFileSync(release,""); } finally {
+      // The assertion above owns the expected rejection. Still wait on failed
+      // setup before closing SQLite or unlinking the worker's release marker.
+      try { await pending?.catch(() => undefined); } finally { db?.close(); }
+    }
   }
 });

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { initializeProfileChangeJournal } from "../lib/profile-change-journal.ts";
 import { leaderboardChangeWindow } from "../lib/leaderboard/source.ts";
@@ -23,10 +24,13 @@ const ddl=(db)=>db.prepare("SELECT name,sql FROM sqlite_schema WHERE name LIKE '
   "'leaderboard_profile_changes','idx_leaderboard_profile_changes_mode_change') ORDER BY name").all();
 const revision=(db)=>db.prepare("SELECT change_id,mode,aid,revision FROM leaderboard_profile_changes ORDER BY change_id").all();
 
-test("native profile journal bootstrap preserves the TS trigger definitions and change ordering",async()=>{
+test("native profile journal bootstrap preserves the TS trigger definitions and change ordering",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-profile-journal-"));
-  const file=join(dir,"profiles.db"),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  const file=join(dir,"profiles.db");
+  let native, legacy;
   try{
+    native = new DatabaseSync(file);
+    legacy = new DatabaseSync(":memory:");
     native.exec(sourceSchema);legacy.exec(sourceSchema);
     assert.deepEqual(initializeProfileChangeJournal(legacy),{created:true});
     const result=await call(file);
@@ -67,13 +71,22 @@ test("native profile journal bootstrap preserves the TS trigger definitions and 
     assert.equal(revision(native).length,3);
     assert.ok(revision(native).every(row=>row.revision===3));
     assert.ok(native.prepare("SELECT MIN(changed_at) AS n FROM leaderboard_profile_changes").get().n>1_000_000_000_000);
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      try { legacy?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
 
-test("stale or absent watched triggers require a full rebuild; failed repair leaves prior schema and cursor",async()=>{
+test("stale or absent watched triggers require a full rebuild; failed repair leaves prior schema and cursor",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-journal-repair-"));
-  const file=join(dir,"profiles.db"),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  const file=join(dir,"profiles.db");
+  let native, legacy;
   try{
+    native = new DatabaseSync(file);
+    legacy = new DatabaseSync(":memory:");
     native.exec(sourceSchema);legacy.exec(sourceSchema);
     initializeProfileChangeJournal(native);initializeProfileChangeJournal(legacy);
     const goodSchema=ddl(legacy);
@@ -113,5 +126,11 @@ test("stale or absent watched triggers require a full rebuild; failed repair lea
       await assert.rejects(call(bad),/change journal schema is incompatible/);
       assert.equal(ddl(wrong).length,1);
     }finally{wrong.close();}
-  }finally{native.close();legacy.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      try { legacy?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

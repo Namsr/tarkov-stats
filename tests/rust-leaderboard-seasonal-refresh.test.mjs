@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { materializeCandidate } from "../lib/leaderboard/materialize.ts";
 import { leaderboardSourceRows } from "../lib/leaderboard/source.ts";
@@ -48,14 +49,17 @@ function parity(source,target,cycle){
   }
 }
 
-test("complete Seasonal native refresh uses only the configured cycle and protects the serving publication", {timeout:45_000},async()=>{
+test("complete Seasonal native refresh uses only the configured cycle and protects the serving publication", {timeout:45_000},async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-leaderboard-refresh-"));
   const file=join(dir,"profiles.db"),global=join(dir,"global.db"),publication=join(dir,"boards.db");
-  const source=new DatabaseSync(file),players=new DatabaseSync(global),target=new DatabaseSync(publication);
   const refresh=(cycle="current",active="current",destination=publication)=>cli([
     "refresh-leaderboard-seasonal",cycle,file,global,destination,"9500","6",
   ],active);
+  let source, players, target;
   try{
+    source = new DatabaseSync(file);
+    players = new DatabaseSync(global);
+    target = new DatabaseSync(publication);
     source.exec(sourceSchema+"INSERT INTO excluded_players VALUES (5);");
     players.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);INSERT INTO excluded_players VALUES (9);");
     source.prepare("ATTACH DATABASE ? AS players_db").run(global);
@@ -103,5 +107,13 @@ test("complete Seasonal native refresh uses only the configured cycle and protec
     await cli(["install-leaderboard-seasonal-journal",file],"current");
     assert.equal((await refresh()).fullReason,"journal_revision");parity(source,target,"current");
     await assert.rejects(refresh("current","current",global),/exclusion database as its destination/);
-  }finally{target.close();source.close();players.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { target?.close(); } finally {
+      try { source?.close(); } finally {
+        try { players?.close(); } finally {
+          removeClosedFixture(t, dir);
+        }
+      }
+    }
+  }
 });

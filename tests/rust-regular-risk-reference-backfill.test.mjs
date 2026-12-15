@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { backfillRegularRiskReferences } from "../lib/regular-risk-reference-backfill.ts";
 import { encodeStorageJson } from "../lib/storage-json.ts";
@@ -21,11 +22,14 @@ const sourceSchema="CREATE TABLE progression_snapshots(id INTEGER PRIMARY KEY,mo
   "upstream_updated_at INTEGER,captured_at INTEGER,stats_json TEXT);";
 const seen=(db)=>db.prepare("SELECT * FROM players ORDER BY aid").all();
 
-test("native Regular risk backfill reads exactly matching snapshot revisions and mirrors TS",async()=>{
+test("native Regular risk backfill reads exactly matching snapshot revisions and mirrors TS",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-risk-backfill-"));
   const file=join(dir,"players.db"),sourcePath=join(dir,"progression.db");
-  const source=new DatabaseSync(sourcePath),native=new DatabaseSync(file),legacy=new DatabaseSync(":memory:");
+  let source, native, legacy;
   try{
+    source = new DatabaseSync(sourcePath);
+    native = new DatabaseSync(file);
+    legacy = new DatabaseSync(":memory:");
     source.exec(sourceSchema);
     for(const db of [native,legacy])db.exec(playerSchema+"INSERT INTO excluded_players VALUES (5),(17);");
     const put=source.prepare("INSERT INTO progression_snapshots VALUES(null,?,?,?,?,?,?)");
@@ -59,14 +63,24 @@ test("native Regular risk backfill reads exactly matching snapshot revisions and
     const absent=join(dir,"absent.db");await assert.rejects(cli(file,absent),/distinct existing/);
     await assert.rejects(cli(file,file),/distinct existing/);
     assert.equal(existsSync(absent),false);
-  }finally{native.close();legacy.close();source.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { native?.close(); } finally {
+      try { legacy?.close(); } finally {
+        try { source?.close(); } finally {
+          removeClosedFixture(t, dir);
+        }
+      }
+    }
+  }
 });
 
-test("backfill rolls back a failed batch but retains previously committed exact matches",async()=>{
+test("backfill rolls back a failed batch but retains previously committed exact matches",async (t) => {
   const dir=mkdtempSync(join(tmpdir(),"rust-regular-risk-backfill-batches-"));
   const file=join(dir,"players.db"),sourcePath=join(dir,"progression.db");
-  const db=new DatabaseSync(file),source=new DatabaseSync(sourcePath);
+  let db, source;
   try{
+    db = new DatabaseSync(file);
+    source = new DatabaseSync(sourcePath);
     db.exec(playerSchema);
     source.exec(sourceSchema);
     for(let i=1;i<=530;i++){
@@ -81,5 +95,11 @@ test("backfill rolls back a failed batch but retains previously committed exact 
     db.exec("DROP TRIGGER broken_batch;");
     assert.equal((await cli(file,sourcePath)).updated,30);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM players WHERE risk_raids IS NOT NULL").get().n,530);
-  }finally{source.close();db.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { source?.close(); } finally {
+      try { db?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });

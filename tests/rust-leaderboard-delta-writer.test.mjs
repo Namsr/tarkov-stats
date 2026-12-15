@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { promisify } from "node:util";
 import { initializeLeaderboardSchema, publishLeaderboardScope, updateLeaderboardScope } from "../lib/leaderboard/publication.ts";
 import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
@@ -22,10 +23,11 @@ function candidate(aid,status,score,orders=[]){
 test("native leaderboard delta preserves dense mixed-sort ordinals, revisions and atomic cursor", {timeout:45_000},async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-leaderboard-delta-"));
   function file(name){return join(dir,name);}
-  const rust=new DatabaseSync(file("native.db"));
-  const ts=new DatabaseSync(file("legacy.db"));
   let count=0;
+  let rust, ts;
   try{
+    rust = new DatabaseSync(file("native.db"));
+    ts = new DatabaseSync(file("legacy.db"));
     for(const db of [rust,ts])initializeLeaderboardSchema(db);
     const writes=[
       candidate(1,"ranked",25.5,[order(1,"primary",[25.5,1]),order(1,"hours",[100,1])]),
@@ -91,5 +93,11 @@ test("native leaderboard delta preserves dense mixed-sort ordinals, revisions an
     assert.equal(rust.prepare("SELECT generation AS n FROM leaderboard_current WHERE scope='regular'").get().n,1200);
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='regular'").get().n,25);
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='pve'").get().n,7);
-  }finally{rust.close();ts.close();rmSync(dir,{recursive:true,force:true});}
+  } finally {
+    try { rust?.close(); } finally {
+      try { ts?.close(); } finally {
+        removeClosedFixture(t, dir);
+      }
+    }
+  }
 });
