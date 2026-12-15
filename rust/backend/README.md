@@ -1016,3 +1016,11 @@ must be served together. The old Next route retains its original navigation
 adapter and the standalone build preserves selections, query replacement,
 local history restoration, the configured Seasonal cycle and the same-origin
 favorites/profile/cohort APIs. The native comparison document remains off unless RUST_COMPARE_SSR_ENABLED=true.
+
+`tarkov-backend list-admin-accounts QUERY [GENERATED_AT]` reads a bounded page of private analytics accounts from the configured SQLite database for offline parity verification. This command never creates or updates the analytics database; its output is not public.
+
+`GET /api/admin/accounts` reuses the established admin Google subject/session gate and reads analytics, reports and saved moderation state without writing. The URL-safe account cursor and the non-paginated suspicious-source behavior match the existing console.
+
+tarkov-backend read-admin-health-diagnostics QUERY [GENERATED_AT] compares private diagnostic series, status and slow requests with the legacy report. This read-only CLI does not mount a route. Do not expose its output publicly.
+
+POST /api/admin/support-payment performs support-page configuration edits only, and is closed to the owner Google subject with an allowed same-origin JSON request. Crypto glyphs are normalized to software-only lossless WebP, capped at 4 MiB and revision-addressed from their actual bytes. The route has no payment processor or Node dependency.

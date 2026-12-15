@@ -39,6 +39,11 @@ COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 COPY lib/project-links.json ./lib/project-links.json
+COPY public/support/qr/btc-bitcoin.png \
+     public/support/qr/eth-ethereum-erc20.png \
+     public/support/qr/usdt-ethereum-erc20.png \
+     public/support/qr/usdt-ton.png \
+     ./public/support/qr/
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.
