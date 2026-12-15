@@ -66,9 +66,12 @@ pub enum Kind {
     SeasonalAverage,
     SeasonalMetrics,
     ArenaCohort,
+    ArenaRisk,
     ArenaPopulation,
     PersistentAverage,
+    PersistentCohort,
     PersistentMetrics,
+    StoredRegularProfile,
     AchievementBaseline,
     AchievementMetadata,
 }
@@ -80,9 +83,12 @@ impl Kind {
             "seasonal_average" => Some(Self::SeasonalAverage),
             "seasonal_metrics" => Some(Self::SeasonalMetrics),
             "arena" => Some(Self::ArenaCohort),
+            "arena_risk" => Some(Self::ArenaRisk),
             "arena_population" => Some(Self::ArenaPopulation),
             "persistent_average" => Some(Self::PersistentAverage),
+            "persistent" => Some(Self::PersistentCohort),
             "persistent_metrics" => Some(Self::PersistentMetrics),
+            "stored_pvp_snapshot_v2" => Some(Self::StoredRegularProfile),
             "achievement_baseline" => Some(Self::AchievementBaseline),
             "achievement_metadata" => Some(Self::AchievementMetadata),
             _ => None,
@@ -95,9 +101,12 @@ impl Kind {
             Self::SeasonalAverage => "seasonal_average",
             Self::SeasonalMetrics => "seasonal_metrics",
             Self::ArenaCohort => "arena",
+            Self::ArenaRisk => "arena_risk",
             Self::ArenaPopulation => "arena_population",
             Self::PersistentAverage => "persistent_average",
+            Self::PersistentCohort => "persistent",
             Self::PersistentMetrics => "persistent_metrics",
+            Self::StoredRegularProfile => "stored_pvp_snapshot_v2",
             Self::AchievementBaseline => "achievement_baseline",
             Self::AchievementMetadata => "achievement_metadata",
         }
@@ -105,11 +114,14 @@ impl Kind {
     pub fn ttl_ms(self) -> f64 {
         match self {
             Self::Baseline => 60_000.0,
+            Self::StoredRegularProfile => 0.0,
             Self::Seasonal | Self::AchievementBaseline => 300000.0,
             Self::AchievementMetadata => 21600000.0,
+            Self::ArenaRisk => 18000000.0,
             Self::ArenaCohort
             | Self::ArenaPopulation
             | Self::PersistentAverage
+            | Self::PersistentCohort
             | Self::PersistentMetrics
             | Self::SeasonalAverage
             | Self::SeasonalMetrics => 900000.0,
@@ -126,13 +138,43 @@ impl Kind {
             return false;
         };
         match self {
+            Self::StoredRegularProfile => input.as_i64().is_some_and(|aid| {
+                (1..=9_007_199_254_740_991).contains(&aid)
+                    && (value.is_null()
+                        || (value["aid"].as_i64() == Some(aid)
+                            && value["mode"] == "regular"
+                            && value["stats"].is_object()
+                            && value["achievementIds"]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().all(Value::is_string))
+                            && ["id", "capturedAt", "upstreamUpdatedAt", "seriesId"]
+                                .iter()
+                                .all(|key| value[*key].as_i64().is_some())))
+            }),
             Self::Baseline => crate::baseline::valid(value),
             Self::Seasonal => valid_lookup(value, input),
             Self::SeasonalAverage => crate::seasonal_population::valid_cached(value, job, false),
             Self::SeasonalMetrics => crate::seasonal_population::valid_cached(value, job, true),
             Self::ArenaCohort => crate::arena_cohort::valid_result(value, &job["args"]),
+            Self::ArenaRisk => crate::arena_risk_native::valid(value, &job["args"]),
             Self::ArenaPopulation => value.is_null() || crate::arena::valid_result(value, input),
             Self::PersistentAverage => crate::persistent::valid_average(value, job),
+            Self::PersistentCohort => {
+                let mode = job["mode"]
+                    .as_str()
+                    .filter(|m| matches!(*m, "regular" | "pve"));
+                let aid = job["args"][2].as_i64().filter(|id| *id > 0);
+                mode.is_some()
+                    && aid.is_some()
+                    && value["mode"].as_str() == mode
+                    && value["aid"].as_i64() == aid
+                    && value["cycleId"] == "persistent"
+                    && value["identity"]["aid"].as_i64() == aid
+                    && value["identity"]["mode"].as_str() == mode
+                    && value["identity"]["cycleId"] == "persistent"
+                    && value["dimension"] == job["args"][3]
+                    && value["averages"].is_object()
+            }
             Self::PersistentMetrics => crate::persistent::valid_metrics(value, job),
             Self::AchievementBaseline => crate::achievements::valid_baseline(value, job),
             Self::AchievementMetadata => crate::reference::valid_metadata(value, job),
@@ -151,10 +193,13 @@ impl Kind {
                 value.get("available").and_then(Value::as_bool) == Some(true)
                     && value.get("result").is_some_and(|value| !value.is_null())
             }
+            Self::StoredRegularProfile => false,
             Self::Baseline
             | Self::ArenaCohort
             | Self::ArenaPopulation
+            | Self::ArenaRisk
             | Self::PersistentMetrics
+            | Self::PersistentCohort
             | Self::SeasonalMetrics => !value.is_null(),
             Self::SeasonalAverage => value.get("status").and_then(Value::as_str) == Some("ready"),
             Self::AchievementBaseline => {

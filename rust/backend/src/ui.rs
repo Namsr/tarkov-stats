@@ -1,3 +1,12 @@
+pub(crate) mod account_page;
+mod browser;
+pub(crate) mod community;
+pub(crate) mod compare_page;
+pub(crate) mod home_page;
+pub(crate) mod leaderboard_page;
+pub(crate) mod player_page;
+pub(crate) mod population_page;
+
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
@@ -41,6 +50,14 @@ pub struct Ui {
     hash: String,
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
+    about_contact: Option<String>,
+    community: Option<community::Community>,
+    compare: Option<compare_page::Compare>,
+    home: Option<browser::StyledPage>,
+    player: Option<player_page::PlayerPage>,
+    population: Option<population_page::Population>,
+    account: Option<browser::Module>,
+    leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -49,7 +66,23 @@ fn hash(value: &str) -> bool {
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
 }
 impl Ui {
-    pub fn start(service: ArenaService, config: &Config) -> Result<Self, String> {
+    pub fn start(
+        service: ArenaService,
+        config: &Config,
+        about_enabled: bool,
+        community_enabled: bool,
+    ) -> Result<Self, String> {
+        let about_contact = if about_enabled {
+            let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
+            if !valid_about_contact(&contact) {
+                return Err(
+                    "About SSR requires an explicitly configured public contact address".into(),
+                );
+            }
+            Some(contact)
+        } else {
+            None
+        };
         let root = PathBuf::from(
             std::env::var("RUST_UI_ASSETS").unwrap_or_else(|_| "public/_rust/arena".into()),
         );
@@ -122,8 +155,90 @@ impl Ui {
             hash: manifest.hash,
             assets,
             cycle: config.available_cycle.clone(),
+            about_contact,
+            community: community_enabled
+                .then(|| community::Community::start(config))
+                .transpose()?,
+            compare: None,
+            home: None,
+            player: None,
+            population: None,
+            account: None,
+            leaderboard: None,
         })
     }
+
+    pub(crate) fn with_leaderboard(mut self, enabled: bool) -> Result<Self, String> {
+        self.leaderboard = enabled
+            .then(|| {
+                browser::Module::load(
+                    "leaderboard",
+                    "Leaderboard",
+                    "RUST_LEADERBOARD_UI_ASSETS",
+                    "public/_rust/client/leaderboard",
+                )
+            })
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_compare(mut self, enabled: bool, config: &Config) -> Result<Self, String> {
+        self.compare = enabled
+            .then(|| compare_page::Compare::start(config))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_home(mut self, enabled: bool) -> Result<Self, String> {
+        self.home = enabled.then(home_page::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_player(
+        mut self,
+        enabled: bool,
+        config: &Config,
+        worker: crate::compute::Worker,
+    ) -> Result<Self, String> {
+        self.player = enabled
+            .then(|| player_page::PlayerPage::start(config, worker))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_population(
+        mut self,
+        enabled: bool,
+        arena_enabled: bool,
+        config: &Config,
+    ) -> Result<Self, String> {
+        self.population = enabled
+            .then(|| population_page::Population::start(arena_enabled, config))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_account(mut self, enabled: bool) -> Result<Self, String> {
+        self.account = enabled.then(account_page::start).transpose()?;
+        Ok(self)
+    }
+}
+fn valid_about_contact(value: &str) -> bool {
+    if value.len() > 254 {
+        return false;
+    }
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && local.len() <= 64
+            && local
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b".+_-".contains(&ch))
+            && domain.contains('.')
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+            })
+    })
 }
 pub fn language(headers: &HeaderMap) -> Lang {
     let mut cookie = None;
@@ -277,6 +392,48 @@ pub async fn page(State(ui): State<Ui>, request: Request<Body>) -> Response {
     );
     response
 }
+pub async fn about(State(ui): State<Ui>, request: Request<Body>) -> Response {
+    let Some(contact) = ui.about_contact else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let lang = language(request.headers());
+    let package = format!("_rust/arena/{}", ui.hash);
+    let return_to = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str())
+        .filter(|value| value.len() <= 2048)
+        .unwrap_or("/about")
+        .to_owned();
+    let mut response = if request.method() == Method::HEAD {
+        (
+            [("content-type", "text/html; charset=utf-8")],
+            Body::empty(),
+        )
+            .into_response()
+    } else {
+        let handler = leptos_axum::render_app_to_stream_with_context(
+            || {},
+            move || {
+                tarkov_ui::app::about_document(
+                    lang,
+                    package.clone(),
+                    return_to.clone(),
+                    contact.clone(),
+                )
+            },
+        );
+        handler(request).await
+    };
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("vary", HeaderValue::from_static("Cookie, Accept-Language"));
+    response
+}
+
 fn generated(headers: &HeaderMap) -> f64 {
     headers
         .get("x-statistics-generated-at")
@@ -302,6 +459,9 @@ pub async fn asset(
     let Some(asset) = ui.assets.get(&name).filter(|_| version == ui.hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    asset_response(asset, &headers)
+}
+fn asset_response(asset: &Asset, headers: &HeaderMap) -> Response {
     let fresh = headers.get("if-none-match") == Some(&asset.etag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
