@@ -34,13 +34,19 @@ RUN set -eu; case "$TARGETARCH" in \
 FROM rust-builder AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
+COPY rust/axis-probability/ ./rust/axis-probability/
 COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 COPY lib/project-links.json ./lib/project-links.json
-# The staged native site embeds only these fixed brand assets at compile time.
+# Fixed compile-time brand assets for the opt-in native document shell.
 COPY app/favicon.ico app/icon.svg ./app/
 COPY public/tarkovstats-logo.svg ./public/tarkovstats-logo.svg
+COPY public/support/qr/btc-bitcoin.png \
+     public/support/qr/eth-ethereum-erc20.png \
+     public/support/qr/usdt-ethereum-erc20.png \
+     public/support/qr/usdt-ton.png \
+     ./public/support/qr/
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
 
 # Independent API target. BuildKit skips both the web and WASM build graphs.
@@ -95,6 +101,7 @@ LABEL org.tarkovstats.rust-arena-cohort-api="v1"
 LABEL org.tarkovstats.rust-arena-batch-api="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
+LABEL org.tarkovstats.rust-axis-statistics="v1"
 LABEL org.tarkovstats.rust-progression-timeline="v1"
 RUN apk add --no-cache ca-certificates
 WORKDIR /app

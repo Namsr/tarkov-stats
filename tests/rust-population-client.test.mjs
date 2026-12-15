@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import test from "node:test";
+
+const exec = promisify(execFile);
+
+test("the current non-Arena population controls build without the Next runtime", { timeout: 25000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "rust-population-client-"));
+  const build = async () => {
+    await exec(process.execPath, ["scripts/build-rust-population-client.mjs", directory]);
+    return JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"));
+  };
+  try {
+    const manifest = await build();
+    assert.equal(manifest.version, 2);
+    assert.deepEqual(Object.keys(manifest.files), ["population.js", "population.css"]);
+    const sha = createHash("sha256");
+    for (const [file, info] of Object.entries(manifest.files)) {
+      const body = await readFile(join(directory, manifest.hash, file));
+      const digest = createHash("sha256").update(body).digest("hex");
+      assert.deepEqual(info, { bytes: body.length, sha256: digest });
+      sha.update(file).update("\0").update(digest).update("\0");
+      if (file.endsWith(".js")) {
+        const js = body.toString("utf8");
+        for (const endpoint of ["/api/average", "/api/seasonal/average", "/api/progression/average", "/api/average/achievements"]) {
+          assert.ok(js.includes(endpoint), `existing chart data path ${endpoint}`);
+        }
+        assert.ok(!/\/_next\/|node:fs|node:sqlite/u.test(js));
+        assert.ok(js.includes("tarkov-player-query-change"));
+      } else {
+        const css = body.toString("utf8");
+        assert.ok(css.includes(".arena-combat-gauges"), "legacy gauges included");
+      }
+    }
+    assert.equal(sha.digest("hex"), manifest.hash);
+    assert.deepEqual(await build(), manifest);
+  } finally { try { await rm(directory, { recursive: true, force: true }); } catch { } }
+});

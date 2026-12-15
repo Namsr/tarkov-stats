@@ -149,7 +149,7 @@ jobs:
       - run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
       - run: npm run precheck:native
-      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard rust/backend/target/release/tarkov-backend
+      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard rust/backend/target/release/tarkov-backend rust/backend/target/debug/tarkov-backend
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ github.run_id }}-${{ github.run_attempt }}
@@ -330,7 +330,17 @@ jobs:
             -e BASELINE_API_UPSTREAM=web:3001 -e PLAYER_RISK_API_UPSTREAM=web:3001 tarkovstats-api:smoke)
           trap 'docker logs "$id"; docker rm -f "$id"' EXIT
           base="http://$(docker port "$id" 3001/tcp)"
-          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$base/healthz" | grep -q '"service":"rust-api"'
+          # Docker's port proxy can reset the connection before Axum binds, not merely refuse it.
+          rust_ready=false
+          for _ in {1..20}; do
+            if health=$(curl -fsS --connect-timeout 1 --max-time 2 "$base/healthz") &&
+              grep -q '"service":"rust-api"' <<< "$health"; then
+              rust_ready=true
+              break
+            fi
+            sleep .25
+          done
+          test "$rust_ready" = true
           for route in baseline player/risk average/cohort/batch player/search; do
             test "$(curl -sS -X OPTIONS -o /dev/null -w '%{http_code}' "$base/api/$route")" = 204
           done

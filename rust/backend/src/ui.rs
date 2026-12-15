@@ -1,4 +1,15 @@
+pub(crate) mod account_page;
+pub(crate) mod admin_page;
+mod browser;
+pub(crate) mod community;
+pub(crate) mod compare_page;
+pub(crate) mod home_page;
+pub(crate) mod leaderboard_page;
+pub(crate) mod player_page;
+pub(crate) mod population_page;
 pub(crate) mod site_entry;
+pub(crate) mod support_page;
+
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
@@ -43,6 +54,15 @@ pub struct Ui {
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
     about_contact: Option<String>,
+    community: Option<community::Community>,
+    compare: Option<compare_page::Compare>,
+    home: Option<browser::StyledPage>,
+    player: Option<player_page::PlayerPage>,
+    population: Option<population_page::Population>,
+    account: Option<browser::Module>,
+    support: Option<support_page::Support>,
+    admin: Option<admin_page::Admin>,
+    leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -55,6 +75,7 @@ impl Ui {
         service: ArenaService,
         config: &Config,
         about_enabled: bool,
+        community_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
             let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
@@ -140,7 +161,76 @@ impl Ui {
             assets,
             cycle: config.available_cycle.clone(),
             about_contact,
+            community: community_enabled
+                .then(|| community::Community::start(config))
+                .transpose()?,
+            compare: None,
+            home: None,
+            player: None,
+            population: None,
+            account: None,
+            support: None,
+            admin: None,
+            leaderboard: None,
         })
+    }
+
+    pub(crate) fn with_leaderboard(mut self, enabled: bool) -> Result<Self, String> {
+        self.leaderboard = enabled
+            .then(|| {
+                browser::Module::load(
+                    "leaderboard",
+                    "Leaderboard",
+                    "RUST_LEADERBOARD_UI_ASSETS",
+                    "public/_rust/client/leaderboard",
+                )
+            })
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_compare(mut self, enabled: bool, config: &Config) -> Result<Self, String> {
+        self.compare = enabled
+            .then(|| compare_page::Compare::start(config))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_home(mut self, enabled: bool) -> Result<Self, String> {
+        self.home = enabled.then(home_page::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_player(
+        mut self,
+        enabled: bool,
+        config: &Config,
+        worker: crate::compute::Worker,
+    ) -> Result<Self, String> {
+        self.player = enabled
+            .then(|| player_page::PlayerPage::start(config, worker))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_population(
+        mut self,
+        enabled: bool,
+        arena_enabled: bool,
+        config: &Config,
+    ) -> Result<Self, String> {
+        self.population = enabled
+            .then(|| population_page::Population::start(arena_enabled, config))
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_account(mut self, enabled: bool) -> Result<Self, String> {
+        self.account = enabled.then(account_page::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_support(mut self, enabled: bool) -> Result<Self, String> {
+        self.support = enabled.then(support_page::Support::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_admin(mut self, enabled: bool) -> Result<Self, String> {
+        self.admin = enabled.then(admin_page::Admin::start).transpose()?;
+        Ok(self)
     }
 }
 fn valid_about_contact(value: &str) -> bool {
@@ -384,6 +474,9 @@ pub async fn asset(
     let Some(asset) = ui.assets.get(&name).filter(|_| version == ui.hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    asset_response(asset, &headers)
+}
+fn asset_response(asset: &Asset, headers: &HeaderMap) -> Response {
     let fresh = headers.get("if-none-match") == Some(&asset.etag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()

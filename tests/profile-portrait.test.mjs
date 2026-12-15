@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 import { profilePortraitUrl } from "../lib/profile-portrait.ts";
 
 registerHooks({
@@ -304,4 +307,136 @@ test("portrait retries after 30 and 60 seconds, stops after recovery or two fail
   removed.unmount();
   t.mock.timers.tick(300_000);
   assert.equal(removed.render().image, undefined, "unmounted images must cancel their retry timer");
+});
+
+const gear = { head: "68fb88b9d4b0e9617502c1c4", body: "5cc0858d14c02e000c6bea66",
+  feet: "5cc085bb14c02e000e67a5c5", hands: "5cc0876314c02e000c6bea6b" };
+const rustEquipment = { Id: "root", Items: [{ _id: "helmet", slotId: "Headwear" }] };
+const webp = Buffer.from([82, 73, 70, 70, 0, 255, 128, 0, 87, 69, 66, 80]);
+const rustProfile = (aid, mode) => ({ aid, customization: mode === "arena" ? { upperSuitId: "arena-suit" } : gear,
+  equipment: rustEquipment, info: { nickname: "Not sent to renderer" } });
+
+test("standalone Axum portrait serves renderer bytes, keeps mode boundaries and preserves cache/error semantics", async () => {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    calls.push({ path: url.pathname, data: url.searchParams.get("data"), agent: req.headers["user-agent"] });
+    const [mode, file] = url.pathname.slice(1).split("/");
+    const aid = Number(file.split(".")[0]);
+    if (mode === "player") {
+      if (aid === 95) return res.writeHead(500).end();
+      if (aid === 96) return res.writeHead(200, { "content-type": "text/html" }).end("oops");
+      if (aid === 97) return res.writeHead(200, { "content-type": "image/webp" }).end();
+      if (aid === 98) {
+        res.writeHead(200, { "content-type": "image/webp", "content-length": 9 * 1024 * 1024 });
+        return res.end();
+      }
+      if (aid === 99) {
+        res.writeHead(200, { "content-type": "image/webp" });
+        res.write(webp);
+        return res.destroy();
+      }
+      if (aid === 100) await sleep(50);
+      return res.writeHead(200, { "content-type": "image/webp;charset=binary" }).end(webp);
+    }
+    if (aid === 91) return res.writeHead(404).end();
+    if (aid === 92) return res.writeHead(403).end();
+    if (aid === 93) return res.end(JSON.stringify(rustProfile(999, mode)));
+    if (aid === 94) return res.end("{ broken");
+    if (aid === 100) await sleep(50);
+    return res.end(JSON.stringify(rustProfile(aid, mode)));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const upstream = "http://127.0.0.1:" + server.address().port;
+  const backend = await startRustBackend({
+    RUST_PORTRAIT_TEST_ORIGIN: upstream,
+    SEASONAL_ENABLED: "true", SEASONAL_CYCLE_ID: "portrait-test", SEASONAL_STARTS_AT: "2020-01-01",
+    SEASONAL_COLLECTION_SOURCE: "json_feed", SEASONAL_ENDS_AT: "", SEASONAL_UPSTREAM_FIXTURE_CONFIRMED: "true",
+    SEASONAL_UPSTREAM_CONTRACT: "direct_profile",
+    SEASONAL_PROFILE_URL_TEMPLATE: "https://players.tarkov.dev/{mode}/{aid}.json",
+    SEASONAL_PROFILE_UPDATED_URL: "https://players.tarkov.dev/pvp-season/updated.json",
+    SEASONAL_PROFILE_INDEX_URL: "https://players.tarkov.dev/pvp-season/index.json",
+    TRUSTED_IP_HEADER: "x-real-ip",
+  }).catch((error) => { server.close(); throw error; });
+  const base = backend.base + "/api/player/portrait";
+  const request = (query, init) => fetch(base + "?" + query, init);
+  try {
+    for (const query of ["aid=-1&mode=regular", "mode=regular", "aid=42&mode=invalid"]) {
+      const bad = await request(query);
+      assert.equal(bad.status, 400);
+      assert.equal(bad.headers.get("cache-control"), "no-store");
+    }
+    const archived = await request("aid=42&mode=seasonal&cycle=archive");
+    assert.equal(archived.status, 404);
+    assert.equal(archived.headers.get("cache-control"), "no-store");
+    assert.deepEqual(calls, []);
+
+    const inputs = [
+      ["regular", "profile"], ["pve", "pve"], ["arena", "arena"], ["seasonal", "pvp-season"],
+    ];
+    for (const [mode, upstreamMode] of inputs) {
+      const ok = await request("aid=42&mode=" + mode + "&cycle=portrait-test");
+      assert.equal(ok.status, 200);
+      assert.equal(ok.headers.get("cache-control"), "public, max-age=300, s-maxage=300");
+      assert.equal(ok.headers.get("content-type"), "image/webp");
+      assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(ok.headers.get("location"), null);
+      assert.deepEqual(Buffer.from(await ok.arrayBuffer()), webp);
+      assert.equal(calls.findLast((call) => call.data === null).path, "/" + upstreamMode + "/42.json");
+    }
+    assert.ok(calls.every(({ agent }) => agent === "tarkovstats.ru"));
+    assert.deepEqual(calls.filter(({ data }) => data).map(({ data }) => JSON.parse(data)),
+      ["profile", "arena"].map((mode) => JSON.parse(new URL(profilePortraitUrl(rustProfile(42, mode), 42)).searchParams.get("data"))));
+    const beforeHead = calls.length;
+    const head = await request("aid=42&mode=pve", { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.equal(calls.length, beforeHead);
+    const options = await request("aid=42&mode=pve", { method: "OPTIONS" });
+    assert.equal(options.status, 204);
+    assert.equal(options.headers.get("allow"), "GET, HEAD, OPTIONS");
+    assert.equal((await request("aid=42&mode=pve", { method: "POST" })).status, 405);
+    const redirect = await fetch(base + "/?aid=42&mode=pve", { redirect: "manual" });
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get("location"), "/api/player/portrait?aid=42&mode=pve");
+
+    for (const aid of [91, 93]) {
+      const missing = await request("aid=" + aid + "&mode=regular");
+      assert.equal(missing.status, 404);
+      assert.match(missing.headers.get("cache-control"), /max-age=300/);
+    }
+    for (const aid of [92, 94]) {
+      const failed = await request("aid=" + aid + "&mode=regular");
+      assert.equal(failed.status, 502);
+      assert.equal(failed.headers.get("x-upstream-status"), aid === 92 ? "403" : null);
+      assert.equal(failed.headers.get("cache-control"), "no-store");
+    }
+    for (const aid of [95, 96, 97, 98, 99]) {
+      for (let count = 0; count < 2; count++) {
+        const failed = await request("aid=" + aid + "&mode=regular");
+        assert.equal(failed.status, 503);
+        assert.equal(failed.headers.get("retry-after"), "30");
+        assert.equal(failed.headers.get("cache-control"), "no-store");
+      }
+      assert.equal(calls.filter(({ path }) => path === "/player/" + aid + ".webp").length, 1);
+    }
+    const burst = await Promise.all(Array.from({ length: 10 }, () => request("aid=100&mode=regular", {
+      headers: { "x-real-ip": "198.51.100.1" },
+    })));
+    assert.ok(burst.every(({ status }) => status === 200));
+    for (const suffix of ["/profile/100.json", "/player/100.webp"]) {
+      assert.equal(calls.filter(({ path }) => path === suffix).length, 1);
+    }
+    for (let i = 0; i < 21; i++) {
+      const response = await request("aid=42&mode=regular", {
+        headers: { "x-real-ip": "198.51.100.1", "x-forwarded-for": "192.0.2." + i },
+      });
+      assert.equal(response.status, i === 20 ? 429 : 200);
+    }
+    assert.equal((await request("aid=42&mode=regular", { headers: { "x-real-ip": "198.51.100.2" } })).status, 200);
+  } finally {
+    await backend.stop();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

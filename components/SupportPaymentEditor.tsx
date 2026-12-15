@@ -5,7 +5,6 @@ import { useEffect, useState } from "react";
 import CopyButton from "@/components/CopyButton";
 import { useI18n } from "@/lib/i18n/context";
 import {
-  DEFAULT_SUPPORT_PAYMENT,
   SUPPORT_QR_INPUT_TYPES,
   SUPPORT_QR_MAX_BYTES,
   normalizeSupportSections,
@@ -14,7 +13,7 @@ import {
   type DonationService,
   type SupportPaymentConfig,
   type SupportPaymentSection,
-} from "@/lib/support-payment";
+} from "@/lib/support-payment-contract";
 
 type T = (key: string, vars?: Record<string, string | number>) => string;
 type Mutate = (payload: Record<string, unknown>) => Promise<boolean>;
@@ -64,10 +63,14 @@ function checkQrFile(file: File, t: T): string {
  * read-only view; the signed-in ADMIN_GOOGLE_SUB account can flip the same
  * sections into forms. The write route enforces that same subject.
  */
-export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) {
+export default function SupportPaymentEditor({ isAdmin, initialConfig }: {
+  isAdmin: boolean;
+  initialConfig: SupportPaymentConfig | null;
+}) {
   const { t } = useI18n();
-  const [config, setConfig] = useState<SupportPaymentConfig>(DEFAULT_SUPPORT_PAYMENT);
+  const [config, setConfig] = useState<SupportPaymentConfig | null>(initialConfig);
   const [ready, setReady] = useState(false);
+  const [settled, setSettled] = useState(false);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -83,8 +86,10 @@ export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) 
           setReady(true);
         }
       })
-      // The shipped defaults are already rendered, so a failed read changes nothing.
-      .catch(() => {});
+      // The legacy document still supplies its initial defaults. The Rust
+      // bundle never embeds payment details: it waits for the public API.
+      .catch(() => {})
+      .finally(() => { if (current) setSettled(true); });
     return () => { current = false; request.abort(); };
   }, []);
 
@@ -112,6 +117,10 @@ export default function SupportPaymentEditor({ isAdmin }: { isAdmin: boolean }) 
     } finally {
       setBusy(false);
     }
+  }
+
+  if (!config) {
+    return <p role="status">{t(settled ? "common.loadFailed" : "common.loading")}</p>;
   }
 
   return (

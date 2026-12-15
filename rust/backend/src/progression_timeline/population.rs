@@ -1,7 +1,7 @@
 //! Scheduled, opt-in publisher. Node owns schema setup, due checks and retries.
 mod average;
 mod baseline;
-mod metric;
+pub(super) mod metric;
 
 use super::{
     series::{METRICS, number},
@@ -145,7 +145,7 @@ fn timeline_metrics(db: &Connection, scope: Scope<'_>) -> WriterResult<Map<Strin
     Ok(result)
 }
 
-fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Option<String>> {
+fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<String> {
     let cycle = if scope.mode == "seasonal" {
         db.query_row(
             "SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?",
@@ -157,9 +157,7 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Op
         None
     };
     let starts_at = cycle.as_ref().and_then(|row| number(row, "starts_at"));
-    let Some(achievements) = baseline::achievements(db, scope, starts_at)? else {
-        return Ok(None);
-    };
+    let achievements = baseline::achievements(db, scope, starts_at)?;
     let payload = json!({
         "metrics": timeline_metrics(db, scope)?,
         "riskBaselines": baseline::risk(db, scope)?,
@@ -167,7 +165,7 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<Op
         "progressionPercentiles": baseline::percentiles(db, scope)?,
         "average": average::build(db, scope, now, cycle.is_some())?,
     });
-    Ok(Some(serde_json::to_string(&payload)?))
+    Ok(serde_json::to_string(&payload)?)
 }
 
 const JS_INTEGERS: std::ops::RangeInclusive<i64> = -9_007_199_254_740_991..=9_007_199_254_740_991;
@@ -180,7 +178,20 @@ fn safe_integer(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<i64> 
     Ok(number)
 }
 
-fn materialize(db: &mut Connection, scope: Scope<'_>, now: i64) -> WriterResult<Value> {
+pub(crate) enum Publication {
+    Published(Value),
+    Superseded(Value),
+}
+
+impl Publication {
+    fn current(self) -> Value {
+        match self {
+            Self::Published(current) | Self::Superseded(current) => current,
+        }
+    }
+}
+
+fn materialize(db: &mut Connection, scope: Scope<'_>, now: i64) -> WriterResult<Publication> {
     let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let observed: Option<i64> = read
         .query_row(CURRENT, params![scope.mode, scope.cycle], |row| {
@@ -189,9 +200,6 @@ fn materialize(db: &mut Connection, scope: Scope<'_>, now: i64) -> WriterResult<
         .optional()?;
     let payload = build_payload(&read, scope, now)?;
     read.commit()?;
-    let Some(payload) = payload else {
-        return Ok(json!({"fallback": true}));
-    };
     promote(db, scope, now, observed, &payload)
 }
 
@@ -201,7 +209,7 @@ fn promote(
     now: i64,
     observed: Option<i64>,
     payload: &str,
-) -> WriterResult<Value> {
+) -> WriterResult<Publication> {
     // Read lock is gone before reserving the main writer. Allocate a generation
     // under that writer, then promote only if the observed generation is still
     // current or this run has a newer timestamp.
@@ -214,7 +222,7 @@ fn promote(
         params![scope.mode, scope.cycle, now, payload],
         |row| safe_integer(row, 0),
     )?;
-    write.execute("INSERT INTO progression_population_current (mode, cycle_id, generation, generated_at)
+    let advanced = write.execute("INSERT INTO progression_population_current (mode, cycle_id, generation, generated_at)
       VALUES (?1, ?2, ?3, ?4) ON CONFLICT(mode, cycle_id) DO UPDATE SET
         generation = excluded.generation, generated_at = excluded.generated_at
         WHERE progression_population_current.generation IS ?5 OR excluded.generated_at > progression_population_current.generated_at",
@@ -230,10 +238,18 @@ fn promote(
         Ok(json!({"generation": safe_integer(row, 0)?, "generatedAt": safe_integer(row, 1)?}))
     })?;
     write.commit()?;
-    Ok(current)
+    Ok(if advanced == 0 {
+        Publication::Superseded(current)
+    } else {
+        Publication::Published(current)
+    })
 }
 
 pub fn run(args: &[String]) -> WriterResult<Value> {
+    run_with_receipt(args).map(Publication::current)
+}
+
+pub(crate) fn run_with_receipt(args: &[String]) -> WriterResult<Publication> {
     let [path, mode, cycle, now] = args else {
         return Err("usage: materialize-progression-population DATABASE MODE CYCLE NOW_MS".into());
     };
@@ -272,10 +288,16 @@ mod tests {
             cycle: "persistent",
         };
         let initial = promote(&mut db, scope, 100, None, "initial")?;
-        assert_eq!(initial, json!({"generation": 100, "generatedAt": 100}));
+        assert!(matches!(&initial, Publication::Published(_)));
+        assert_eq!(
+            initial.current(),
+            json!({"generation": 100, "generatedAt": 100})
+        );
         let newer = promote(&mut db, scope, 200, Some(100), "newer")?;
         let stale = promote(&mut db, scope, 150, Some(100), "stale")?;
-        assert_eq!(stale, newer);
+        assert!(matches!(&newer, Publication::Published(_)));
+        assert!(matches!(&stale, Publication::Superseded(_)));
+        assert_eq!(stale.current(), newer.current());
         let retained = |db: &Connection| -> rusqlite::Result<Vec<String>> {
             db.prepare(
                 "SELECT payload FROM progression_population_generations ORDER BY generation",
@@ -286,7 +308,11 @@ mod tests {
         assert_eq!(retained(&db)?, ["newer", "stale"]);
 
         let rollback = promote(&mut db, scope, 99, Some(200), "rollback")?;
-        assert_eq!(rollback, json!({"generation": 202, "generatedAt": 99}));
+        assert!(matches!(&rollback, Publication::Published(_)));
+        assert_eq!(
+            rollback.current(),
+            json!({"generation": 202, "generatedAt": 99})
+        );
         assert_eq!(retained(&db)?, ["stale", "rollback"]);
 
         let max = *JS_INTEGERS.end();

@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { comparisonSelectionParams, readComparisonSelection, saveComparisonSelection } from "@/lib/comparison-selection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
 import CompareProgressionSection from "@/components/CompareProgressionSection";
 import ComparisonDossiers from "@/components/ComparisonDossiers";
 import ProfilePortrait from "@/components/ProfilePortrait";
@@ -375,7 +374,11 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
   return { state, reload };
 }
 
-export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: string | null }) {
+export default function ComparePage({ seasonalCycleId, searchParams, replace }: {
+  seasonalCycleId?: string | null;
+  searchParams: URLSearchParams;
+  replace: (href: string, restore?: boolean) => void;
+}) {
   const { t, lang } = useI18n();
   const { favorites, authStatus, loading: favoritesLoading } = useFavorites();
   const frameRef = useRef<HTMLElement>(null);
@@ -389,8 +392,6 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     observer.observe(toolbar);
     return () => observer.disconnect();
   }, []);
-  const router = useRouter();
-  const searchParams = useSearchParams();
   const resolution = useMemo(
     () => comparisonScopeFromSearchParams(searchParams, seasonalCycleId ?? null),
     [searchParams, seasonalCycleId],
@@ -428,13 +429,13 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
       if (saved) {
         const params = comparisonSelectionParams(saved);
         if (comparisonScopeFromSearchParams(params, seasonalCycleId ?? null).status === "available") {
-          window.history.replaceState(null, "", `/compare?${params}`);
+          replace(`/compare?${params}`, true);
         }
       }
       return;
     }
     if (scope) saveComparisonSelection({ scope, primary: primaryAid, secondary: secondaryAid });
-  }, [primaryAid, secondaryAid, scope, searchParams, seasonalCycleId]);
+  }, [primaryAid, secondaryAid, scope, searchParams, seasonalCycleId, replace]);
   const cohortController = useComparisonCohort(scope, scopeKey, primaryAid, t);
   const primary = useComparisonProfile(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController.reload);
   const secondaryCohortController = useComparisonCohort(scope, scopeKey, secondaryAid, t);
@@ -469,7 +470,7 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     params.delete("cycle");
     if (mode === "seasonal" && seasonalCycleId) params.set("cycle", seasonalCycleId);
     const query = params.toString();
-    router.replace(`/compare${query ? `?${query}` : ""}`, { scroll: false });
+    replace(`/compare${query ? `?${query}` : ""}`);
   }
 
   function updateSelection(slot: "primary" | "secondary", aid: number) {
@@ -477,13 +478,13 @@ export default function ComparePage({ seasonalCycleId }: { seasonalCycleId?: str
     const params = new URLSearchParams(searchParams.toString());
     params.set(slot === "primary" ? "aid" : "vs", String(aid));
     const query = params.toString();
-    router.replace(`/compare${query ? `?${query}` : ""}`, { scroll: false });
+    replace(`/compare${query ? `?${query}` : ""}`);
   }
 
   function changeArenaMode(arenaMode: ArenaStoredMode) {
     const params = new URLSearchParams(searchParams.toString());
     params.set("arenaMode", arenaMode);
-    router.replace(`/compare?${params.toString()}`, { scroll: false });
+    replace(`/compare?${params.toString()}`);
   }
 
   function favoritePicker(slot: "primary" | "secondary", aid: number | null) {
