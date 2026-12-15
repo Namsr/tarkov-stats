@@ -1,4 +1,5 @@
 pub(crate) mod account_page;
+pub(crate) mod admin_page;
 mod browser;
 pub(crate) mod community;
 pub(crate) mod compare_page;
@@ -6,6 +7,7 @@ pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
 pub(crate) mod player_page;
 pub(crate) mod population_page;
+pub(crate) mod support_page;
 
 use crate::{
     arena::{ArenaQuery, ArenaService},
@@ -57,6 +59,8 @@ pub struct Ui {
     player: Option<player_page::PlayerPage>,
     population: Option<population_page::Population>,
     account: Option<browser::Module>,
+    support: Option<support_page::Support>,
+    admin: Option<admin_page::Admin>,
     leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
@@ -164,6 +168,8 @@ impl Ui {
             player: None,
             population: None,
             account: None,
+            support: None,
+            admin: None,
             leaderboard: None,
         })
     }
@@ -215,6 +221,14 @@ impl Ui {
     }
     pub(crate) fn with_account(mut self, enabled: bool) -> Result<Self, String> {
         self.account = enabled.then(account_page::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_support(mut self, enabled: bool) -> Result<Self, String> {
+        self.support = enabled.then(support_page::Support::start).transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_admin(mut self, enabled: bool) -> Result<Self, String> {
+        self.admin = enabled.then(admin_page::Admin::start).transpose()?;
         Ok(self)
     }
 }
