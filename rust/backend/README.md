@@ -972,3 +972,47 @@ Seasonal cycle must already be canonical, and disabling Seasonal ranks must
 not mask an enabled invalid Seasonal configuration. It runs only native
 children under the supplied deadline. See the separate, opt-in writer
 launcher docs; no units, production schedules or existing writers change.
+
+### Portable Community browser widget and optional Rust document
+
+`npm run build:rust-community-client` builds the existing interactive React
+widget as one immutable browser module. This is build-time Node only, with
+no Next code or legacy contact/payment configuration in the asset. The
+manifest in `public/_rust/client/community` records its digest and byte size.
+
+The native /community GET/HEAD is dormant until RUST_COMMUNITY_SSR_ENABLED=true. Keep the existing route and host selection unchanged. When the Seasonal helper or review is active and has its signing configuration, a verified widget manifest is required; otherwise the native document serves the localized coming-soon state with no widget script. The immutable asset is selected by its exact checksum. The page itself is no-store and varies on Cookie and Accept-Language. Run the existing native helper/review APIs before enabling this preview.
+
+### Portable leaderboard browser asset
+
+`node scripts/build-rust-leaderboard-client.mjs` builds the existing React
+table and controls with no Next runtime. The asset reads the public dictionary
+from the staged Rust document rather than bundling the full old dictionary.
+Local filter changes and back/forward navigation preserve the same API queries.
+This command does not register a Rust page or change a production build.
+
+### Staging the leaderboard document natively
+
+Build the portable leaderboard client plus the shared Rust UI package. With
+`RUST_LEADERBOARD_SSR_ENABLED=true`, Axum validates both manifests before it
+starts and emits the localized shell/loading state for `/leaderboard`. This
+option requires the native leaderboard API to be enabled. Browsers hydrate
+the shared Rust shell and then mount the unchanged table and controls, again
+reading the same-origin Rust `/api/leaderboard`. Only the checked immutable
+client hash is served. Keep the document, its assets and the API on the same
+verified native route when staging; this branch installs no Caddy rules.
+
+Test the currently served leaderboard generation on a restored database
+before selecting this route. If the native API requires a scorer-version
+rebuild, prepare and verify that publication before shifting traffic; do
+not use a hidden Next fallback. While Next still serves other pages,
+navigation into the Rust document must use a document load rather than
+assuming Rust answers Next's client-prefetch protocol.
+
+### Portable comparison browser assets
+
+`node scripts/build-rust-compare-client.mjs` emits the existing comparison
+widget and its comparison/profile/arena CSS as one hashed asset set. Both files
+must be served together. The old Next route retains its original navigation
+adapter and the standalone build preserves selections, query replacement,
+local history restoration, the configured Seasonal cycle and the same-origin
+favorites/profile/cohort APIs. The native comparison document remains off unless RUST_COMPARE_SSR_ENABLED=true.

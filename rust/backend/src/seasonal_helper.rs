@@ -335,14 +335,24 @@ async fn session_options() -> Response {
     response
 }
 
+fn active(config: &Config, now: i64) -> bool {
+    env::var("COMMUNITY_HELPER_ENABLED").as_deref() == Ok("true")
+        && env::var("SEASONAL_COLLECTION_SOURCE").as_deref() != Ok("json_feed")
+        && config
+            .available_cycle
+            .as_deref()
+            .is_some_and(|cycle| config.ready(cycle, now))
+}
+
+pub(crate) fn enabled(config: &Config) -> bool {
+    active(config, crate::now_ms()) && secret_key().is_some()
+}
+
 pub(crate) fn router(config: &Config) -> Router {
     let cycle = config.available_cycle.clone().unwrap_or_default();
-    let now = chrono::Utc::now().timestamp_millis();
-    let enabled = env::var("COMMUNITY_HELPER_ENABLED").as_deref() == Ok("true")
-        && env::var("SEASONAL_COLLECTION_SOURCE").as_deref() != Ok("json_feed")
-        && config.ready(&cycle, now);
+    let enabled = active(config, crate::now_ms());
     let state = Arc::new(Helper {
-        key: if enabled { secret_key() } else { None },
+        key: enabled.then(secret_key).flatten(),
         cycle,
         path: ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
             .into_iter()

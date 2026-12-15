@@ -1,3 +1,8 @@
+mod browser;
+pub(crate) mod community;
+pub(crate) mod compare_page;
+pub(crate) mod leaderboard_page;
+
 use crate::{
     arena::{ArenaQuery, ArenaService},
     config::Config,
@@ -42,6 +47,9 @@ pub struct Ui {
     assets: HashMap<String, Asset>,
     cycle: Option<String>,
     about_contact: Option<String>,
+    community: Option<community::Community>,
+    compare: Option<compare_page::Compare>,
+    leaderboard: Option<browser::Module>,
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -54,6 +62,7 @@ impl Ui {
         service: ArenaService,
         config: &Config,
         about_enabled: bool,
+        community_enabled: bool,
     ) -> Result<Self, String> {
         let about_contact = if about_enabled {
             let contact = std::env::var("RUST_ABOUT_CONTACT_ADDRESS").unwrap_or_default();
@@ -139,7 +148,32 @@ impl Ui {
             assets,
             cycle: config.available_cycle.clone(),
             about_contact,
+            community: community_enabled
+                .then(|| community::Community::start(config))
+                .transpose()?,
+            compare: None,
+            leaderboard: None,
         })
+    }
+
+    pub(crate) fn with_leaderboard(mut self, enabled: bool) -> Result<Self, String> {
+        self.leaderboard = enabled
+            .then(|| {
+                browser::Module::load(
+                    "leaderboard",
+                    "Leaderboard",
+                    "RUST_LEADERBOARD_UI_ASSETS",
+                    "public/_rust/client/leaderboard",
+                )
+            })
+            .transpose()?;
+        Ok(self)
+    }
+    pub(crate) fn with_compare(mut self, enabled: bool, config: &Config) -> Result<Self, String> {
+        self.compare = enabled
+            .then(|| compare_page::Compare::start(config))
+            .transpose()?;
+        Ok(self)
     }
 }
 fn valid_about_contact(value: &str) -> bool {
@@ -383,6 +417,9 @@ pub async fn asset(
     let Some(asset) = ui.assets.get(&name).filter(|_| version == ui.hash) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    asset_response(asset, &headers)
+}
+fn asset_response(asset: &Asset, headers: &HeaderMap) -> Response {
     let fresh = headers.get("if-none-match") == Some(&asset.etag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
