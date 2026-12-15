@@ -58,6 +58,7 @@ mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
 mod player_risk;
+mod profile_admission;
 mod profile_drain_rounds;
 mod profile_enrichment;
 mod profile_nightly;
@@ -314,6 +315,13 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-leaderboard-snapshot"))
     {
         std::process::exit(leaderboard::full_writer::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("serve-profile-admission")) {
+        if profile_admission::run().is_err() {
+            eprintln!("Profile admission configuration or listener unavailable");
+            std::process::exit(1);
+        }
+        return;
     }
     #[cfg(debug_assertions)]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("test-support-payment-qr")) {
@@ -743,6 +751,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let support_enabled = env::var("RUST_SUPPORT_SSR_ENABLED").as_deref() == Ok("true");
     let admin_enabled = env::var("RUST_ADMIN_SSR_ENABLED").as_deref() == Ok("true");
     let worker = compute::Worker::start().map_err(std::io::Error::other)?;
+    if env::var("RUST_REQUIRE_COHORT_CONTRACT").as_deref() == Ok("true")
+        && let Err(failure) = worker.require_native_contract().await
+    {
+        worker.stop().await;
+        return Err(std::io::Error::other(format!(
+            "Rust cohort worker does not satisfy the required native contract ({})",
+            failure.reason
+        ))
+        .into());
+    }
     let storage = storage::Storage::start();
     let config = config::Config::from_env();
     let portrait = portrait::router(config.clone())?;

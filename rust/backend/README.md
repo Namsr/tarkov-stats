@@ -1042,3 +1042,48 @@ redirects, hidden AXIS/admin pages, the challenge document, fixed assets and ver
 It is intentionally not green on the About-only pilot. The probe does not run
 OCR, publish data, test production restores or alter an installed Caddy file.
 Adding this file does not configure or switch any production traffic.
+
+## Standalone profile admission (staging only)
+
+Run `tarkov-backend serve-profile-admission`; it starts no web application,
+SQLite store, Next server or profile worker. The default listener is
+`127.0.0.1:3119`; `PROFILE_ADMISSION_BIND` selects a private service address
+in an isolated proxy network. Do not publish it to the Internet. This mode
+does not change any Compose or Caddy configuration.
+
+Set `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, and the existing 32-byte
+hexadecimal `PROFILE_CHALLENGE_SIGNING_KEY` through the private service
+environment. Configure `PROFILE_CHALLENGE_HOSTS` only for widget-authorized
+site hosts. Also set a distinct 32-byte hexadecimal
+`PROFILE_ADMISSION_PROXY_KEY`. The trusted reverse proxy must overwrite
+`X-Profile-Proxy-Auth` on both internal Auth and public challenge
+upstream requests with the unpadded base64url HMAC-SHA256 of the UTF-8 string
+`tarkovstats-profile-admission-proxy-v1` under that proxy key. Keep the tag
+private like a bearer token. Do not pass client-supplied values of this
+header, the client IP header, or the effective request URI. Deploy proxy
+and native service together only after configuration and rollback checks.
+This deliberately rejects direct requests that would previously depend
+solely on network isolation.
+
+`GET /__health` checks the listener before proxy routing, not widget
+availability. The private service preserves the old per-IP and global
+admission budgets, distinct HTML and API responses, provider host/action
+checks and existing host/IP-bound signed cookie format. Failed verification
+does not issue cookies; DNS exceptions, saturation and timeouts treat
+crawlers as unverified. Provider redirects are never followed. Deployment
+tests use the production-shaped listener with a local synthetic verifier;
+they do not call the external website or require a real widget key.
+
+### Optional readiness check for the paired cohort worker
+
+Set `RUST_REQUIRE_COHORT_CONTRACT=true` when rehearsing the assembled native
+release. Before binding HTTP, Axum sends a bounded, database-free contract
+request to the configured native worker over the ordinary worker protocol.
+Missing, old, mismatched and unresponsive worker processes prevent readiness.
+Build both binaries from the same reviewed tree and verify their release
+asset hashes as well: the probe is protocol compatibility, not a signature
+or a substitute for checking the intended Caddy upstream and saved data.
+
+The check is off by default for legacy configurations. This change does
+not alter a scheduled job, live proxy, readiness URL or worker result
+fallback. There is no separate public contract endpoint.

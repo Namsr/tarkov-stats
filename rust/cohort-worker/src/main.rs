@@ -742,6 +742,9 @@ fn metric_series_job(job: &mut Job) -> Result<(), String> {
     Ok(())
 }
 
+#[path = "../../shared/native_worker_contract.rs"]
+mod worker_contract;
+
 fn handle(frame: &[u8], databases: &mut Databases) -> Value {
     let raw: Value = match serde_json::from_slice(frame) {
         Ok(value) => value,
@@ -760,6 +763,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         }
         let job = &job;
         match job.kind.as_str() {
+            "native_worker_contract" if job.args.len() == 1 && job.args[0].as_u64() == Some(1) => {
+                Ok(json!(worker_contract::NATIVE_WORKER_CONTRACT))
+            }
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
