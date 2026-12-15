@@ -138,6 +138,17 @@ pub fn log_json(value: &serde_json::Value) {
 }
 fn main() {
     if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("read-leaderboard-arena-source"))
+    {
+        std::process::exit(leaderboard::arena_candidates::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("publish-leaderboard-arena")) {
+        std::process::exit(leaderboard::arena_publish::run(false));
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-leaderboard-arena")) {
+        std::process::exit(leaderboard::arena_publish::run(true));
+    }
+    if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("read-leaderboard-standard-source"))
     {
         std::process::exit(leaderboard::standard_source::run());
