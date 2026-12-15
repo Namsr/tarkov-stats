@@ -18,7 +18,7 @@ fn list(raw: &Value) -> Option<Vec<Value>> {
         _ => None,
     }
 }
-fn unlocks(raw: &Value) -> Option<Vec<(String, Option<i64>)>> {
+pub(crate) fn unlocks(raw: &Value) -> Option<Vec<(String, Option<i64>)>> {
     let mut out = HashMap::<String, Option<i64>>::new();
     for item in list(raw)? {
         let id = item

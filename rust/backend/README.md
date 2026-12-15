@@ -471,6 +471,58 @@ handbook, or from a supplied local JSON fixture. It keeps the last known
 good cache on upstream failure and skips the network while the cache is
 fresh. It does not enable scheduling or a production route.
 
+### Review the physical native Caddy target before a deployment
+
+The existing Caddy selectors are logical `web:3000` or `web:3001`.
+To test the split-service topology, adapt the normal Caddyfile with the chosen
+selectors, then run `tarkov-backend stage-caddy-native-upstream rust-api:3001`
+against that JSON on stdin. The command adjusts only native reverse-proxy dials
+(including retry routes), leaves web and admission unchanged, and rejects an
+unselected or invalid configuration. The output must pass `caddy validate`.
+This is a staging tool, **not** a reload/install action. A deploy must separately
+check the selected physical service, not an unrelated healthy in-web instance.
+
+### Isolated About SSR
+
+After building the verified Rust UI assets, run Axum on an isolated bound
+address with `RUST_ABOUT_SSR_ENABLED=true` and an explicitly approved public
+`RUST_ABOUT_CONTACT_ADDRESS` (use a synthetic address in tests). `GET /about` then returns
+localized HTML using the existing shared shell; selectors for Arena remain
+independent. The title, CSS, translations and contact links are shared with
+the old site. `HEAD` is bodyless and trailing slash normalization preserves
+the query. The server verifies the UI manifest before announcing readiness.
+No live Caddy rule, environment default, or automatic rollout is changed.
+The shell still expects same-origin auth, telemetry and static assets; this
+is a single-page SSR slice, not a fully Node-free runtime image.
+
+### Native AXIS worker
+
+`tarkov-backend run-axis-worker` runs the standings and archive collectors together on a 30-second tick. Each collector keeps its existing SQLite lease and refresh cooldown. The worker stops on SIGTERM, and a failure in one stream does not block the other. Use `--once` for a single run, or `--once --dry-run` to fetch and verify without updating SQLite.
+
+The command requires the initialized AXIS tables at `ADMIN_ANALYTICS_SQLITE_PATH`; it does not create or migrate the database. Existing deployment schedules and public routing are unchanged. The two optional fixture URLs must both be explicit loopback addresses.
+
+### Optional packaged AXIS OCR rehearsal
+
+`ops/Dockerfile.rust-ocr-staging` is an unpublished AMD64 Debian/glibc
+candidate on top of the native AXIS intake. The current Alpine/Next deployment,
+compose, runtime routes and scheduler do not reference it. It locks matching
+builder/runtime base image digests, verifies the two native upstream downloads
+and includes their license/source notices with the checked-in model. The shape
+and revision of a synthetic scoreboard are checked by the dedicated pull-request
+workflow inside the final image without network, under UID 1001 and with PATH
+empty for OCR, at one CPU and 768 MiB. GitHub does not push this image.
+
+To rehearse on an AMD64 Docker workbench (not the VPS):
+
+```sh
+docker build --platform linux/amd64 -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:local .
+node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:local
+```
+
+This gate tests packaging, not real screenshot acceptance, public routes or a
+production budget. The browser, Discord and moderator AXIS submission selectors
+remain off unless deliberately enabled through a separate rollout.
+
 ### Persistent player comparison HTTP
 
 `RUST_PERSISTENT_COHORT_API_ENABLED=true` opts the standalone backend into
@@ -491,3 +543,110 @@ The Regular, PvE, Arena and Seasonal rows use the existing stored contracts.
 Only Regular and explicitly refreshed Arena rows may fetch a public profile,
 with two active fetches per response and a ten-second refresh budget. Started
 atomic writes use the existing Rust publishers. Deployment routing is unchanged.
+
+### Standalone Arena player profile
+
+`RUST_ARENA_PROFILE_API_ENABLED=true` opts the standalone backend into
+`GET /api/player/profile?mode=arena&aid=...`. This covers saved or incomplete
+legacy rows, public cold reads, both refresh policies, Arena TSR and display
+risk. Same-account source reads and risk work are coalesced; normal refreshes
+return the saved profile while a bounded re-fetch runs in the background.
+Other modes intentionally return unavailable on this opt-in service.
+Do not globally switch the site's player profile route while these modes
+still need a separate native handler. Existing production routing is unchanged.
+
+### Manual admin bans
+
+`RUST_ADMIN_BANS_API_ENABLED=true` enables the native manual ban and restore
+routes for the existing verified administrator and allowed site origins. The
+admin and ban databases must use durable rollback journals. Their authority
+and audit commit first; the players/progression WAL mirrors are repaired
+separately after the write and on backend startup. No journal mode is changed
+and no profile history is deleted. This opt-in does not switch site routing.
+
+### Persistent player profile projection
+
+`tarkov-backend render-persistent-profile` reads a bounded JSON object on stdin
+and emits the shared, public PvP/PvE `comparisonStats` and `viewModel` DTOs.
+The input carries `aid`, `mode`, `cycleId`, normalized `stats`, and optionally
+an upstream `profile`, ordered `achievementIds` for stats-only saved rows,
+`capturedAt`, and a previously sanitized public `risk` projection. It performs
+no fetches or writes. It preserves unknown vs. zero counters, the existing
+Regular/PvE survival visibility differences and achievement/skill order.
+Publication enrichment and routing remain separate; this does not enable PvP
+or PvE on the optional native player-profile endpoint.
+
+Pass `--enrich-local` to join the existing mode-specific SQLite achievement
+publication and the shared regular reference files. The command keeps owner
+counts separate by mode, omits sample percentages below 30 eligible players,
+uses the regular-language metadata and never downloads reference files. It
+keeps the existing Seasonal projection/enrichment CLI behavior.
+
+### Regular PvP statistical risk
+
+The offline `tarkov-backend score-regular-risk` command reads bounded JSON
+`{ stats, baseline?, achievements?, peers?, center?, excludeAid? }` from stdin
+and emits the exact Regular model's baseline and score. Provided peers are
+capped at 2,000; a matched baseline can also be supplied. The model preserves
+invalid/unknown evidence, independent cohort windows, the Kappa family, and
+existing statistical weights. It has no production routing, moderation
+write, ban action, or database dependency.
+
+Use `tarkov-backend refresh-regular-risk AID [EVALUATED_AT]` for a dry run from
+an already captured Regular profile, bounded matched neighbors, and indexed
+achievement owners. Add `--publish` to update only the existing Regular risk
+evaluation when no newer profile or evaluation has won. The command never
+creates the database, initializes schemas, changes reviews/bans, or enables
+automatic refreshes. Missing schemas and invalid snapshots fail explicitly.
+
+Set `RUST_REGULAR_PROFILE_API_ENABLED=true` to opt into the complete Regular
+branch of `GET /api/player/profile`. It serves stored history or the canonical
+public source, persists new captures after the response, and refreshes the
+same Regular statistical risk from native code. Force without `wait=1`
+returns the retained snapshot; explicit waiting can use it when the source
+fails. It shares the profile ingress with the separate Arena flag; disabled
+modes are not executed or delegated to Node. No default proxy or deployment
+settings are changed.
+
+`tarkov-backend score-nonregular-risk` compares the PvE and Seasonal scoring
+paths offline with input `{ mode, stats, baseline?, achievements? }`.
+It preserves the PvE usable-cohort gate, Seasonal validity and its separate
+achievement clock, event exclusions and factor ordering. This command neither
+reads/writes databases nor enables any new scoring or route in a deployment.
+
+`tarkov-backend refresh-pve-risk AID [EVALUATED_AT] [--publish]` computes
+the PvE estimate from the last trusted `mode_players` snapshot, its own
+PvE cohort, and the published PvE achievement sample. Dry-run is default;
+`--publish` updates only the version-fenced PvE risk row. Nothing is made
+public, scheduled, or migrated by this command.
+
+Set `RUST_PVE_PROFILE_API_ENABLED=true` to opt into the PvE branch of the
+same endpoint, independently of Arena and Regular. It uses the PvE-only
+snapshot/risk and preserves the cold profile's skill cutoff and mode not found
+summary. Stale results never invoke Next. Supported newly captured snapshots
+refresh risk in Rust; profiles that do not meet the capture contract are
+shown from the public upstream without publishing a new evaluation. Proxy,
+default flags and production are unchanged.
+
+`tarkov-backend seasonal-risk-owners CYCLE [EXCLUDE_AID]` assembles an
+offline, read-only Seasonal achievement reference from the latest eligible
+snapshots in the requested cycle. It excludes both the target and excluded
+players, retains known zero-hours/missing unlock dates, preserves the owner
+percentile thresholds, and never creates database files. It does not publish
+a score or activate a cycle.
+
+`tarkov-backend refresh-seasonal-risk CYCLE AID [EVALUATED_AT] [--publish]`
+calculates the Seasonal risk from a trusted saved profile, its own current
+cycle's neighbors and prepared achievement owner samples. It is dry-run by
+default. Persistence requires the configured active cycle, an unchanged
+source profile, and a version-fenced existing risk table. Archives, reviews,
+bans, proxy configuration and scheduling are untouched.
+
+Set `RUST_SEASONAL_PROFILE_API_ENABLED=true` to opt into active-cycle Seasonal
+profiles on the same endpoint. It reads a saved compatible portrait, validates
+and captures public upstream changes when requested, keeps the saved result
+on transient source failure, and schedules native Seasonal risk and scanner
+bookkeeping. Requires a configured and already initialized cycle. Does not
+publish archived cycles or turn on any proxy/deployment setting.
+
+GET /api/seasonal/progression preserves the former cumulative/tempo/form API behind the full active-cycle gate. It uses stored tempo/form scores and exact nearby playtime windows, with distinct revision-aware caching and at most one expensive read. The separate combined Timeline API and its publisher are unchanged.

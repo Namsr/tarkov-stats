@@ -330,7 +330,17 @@ jobs:
             -e BASELINE_API_UPSTREAM=web:3001 -e PLAYER_RISK_API_UPSTREAM=web:3001 tarkovstats-api:smoke)
           trap 'docker logs "$id"; docker rm -f "$id"' EXIT
           base="http://$(docker port "$id" 3001/tcp)"
-          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$base/healthz" | grep -q '"service":"rust-api"'
+          # Docker's port proxy can reset the connection before Axum binds, not merely refuse it.
+          rust_ready=false
+          for _ in {1..20}; do
+            if health=$(curl -fsS --connect-timeout 1 --max-time 2 "$base/healthz") &&
+              grep -q '"service":"rust-api"' <<< "$health"; then
+              rust_ready=true
+              break
+            fi
+            sleep .25
+          done
+          test "$rust_ready" = true
           for route in baseline player/risk average/cohort/batch player/search; do
             test "$(curl -sS -X OPTIONS -o /dev/null -w '%{http_code}' "$base/api/$route")" = 204
           done

@@ -3,6 +3,7 @@ import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const shim = (name) => ({ shortCircuit: true, url: pathToFileURL(resolve(`tests/fixtures/${name}`)).href });
 
@@ -153,7 +154,7 @@ test("native Seasonal operator performs a version-checked capture without Node",
     } finally {await disabled.stop();await backend.stop();}
   } finally {
     upstream.closeAllConnections();upstream.close();db.close();players.close();avg.close();
-    await rm(dir,{recursive:true,force:true});
+    removeClosedFixture(t, dir);
   }
 });
 
@@ -236,7 +237,7 @@ test("native Seasonal ban confirmation preserves the existing lease and cycle bo
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM upstream_ban_confirmations").get().n,1);
       assert.equal(db.prepare("SELECT COUNT(*) AS n FROM player_profiles").get().n,2);
     } finally{await gated.stop();await backend.stop();}
-  }finally{db.close();reference.close();await rm(root,{recursive:true,force:true});}
+  }finally{db.close();reference.close();removeClosedFixture(t, root);}
 });
 
 test("native manual Seasonal run preserves claims, lease recovery and the five-error stop",async(t)=>{
@@ -320,7 +321,7 @@ test("native manual Seasonal run preserves claims, lease recovery and the five-e
       assert.notEqual(fresh.run.id,first.run.id);
       assert.equal(fresh.task.aid,7000);
     }finally{await jsonFeed.stop();await backend.stop();}
-  }finally{db.close();players.close();await rm(dir,{recursive:true,force:true});}
+  }finally{db.close();players.close();removeClosedFixture(t, dir);}
 });
 
 test("native manual Seasonal capture fences both raw and linked PvP jobs",async(t)=>{
@@ -414,7 +415,7 @@ test("native manual Seasonal capture fences both raw and linked PvP jobs",async(
     }finally{await jsonCollector.stop();await backend.stop();}
   }finally{
     source.closeAllConnections();source.close();db.close();players.close();
-    await rm(root,{recursive:true,force:true});
+    removeClosedFixture(t, root);
   }
 });
 
@@ -527,6 +528,6 @@ test("native Seasonal targeted refresh settles its candidate in the same transac
     }finally{await backend.stop();}
   }finally{
     source.closeAllConnections();source.close();db.close();players.close();avg.close();
-    await rm(dir,{recursive:true,force:true});
+    removeClosedFixture(t, dir);
   }
 });

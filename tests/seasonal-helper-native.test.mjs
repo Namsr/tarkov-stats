@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { SignJWT } from "jose";
 import { createSqliteHelperStore } from "../lib/seasonal/helper-storage.ts";
 import { HELPER_COOKIE, signHelperSession, verifyHelperSession } from "../lib/seasonal/helper-core.ts";
@@ -17,9 +18,14 @@ const nextOwner = "50652418-e2f9-49f0-84ec-d83cb0687d41";
 
 async function fixture(t, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), "native-seasonal-helper-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "progress.db");
-  const server = await startRustBackend({
+  let server, db;
+  t.after(async () => {
+    try { await server?.stop(); } finally {
+      try { db?.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  });
+  server = await startRustBackend({
     PATH: "", RUST_COHORT_BIN: join(dir, "no-cohort-worker"),
     PROGRESSION_SQLITE_PATH: path, REPORTS_SQLITE_PATH: join(dir, "reports.db"),
     SEASONAL_CYCLE_ID: "fixture", SEASONAL_STARTS_AT: "2026-07-01",
@@ -29,15 +35,14 @@ async function fixture(t, extra = {}) {
     COMMUNITY_REVIEW_ENABLED: "true", NODE_ENV: "production",
     TRUSTED_IP_HEADER: "x-fixture-ip", ...valid, ...extra,
   });
-  t.after(() => server.stop());
   const call = (suffix, init = {}) => fetch(server.base + "/api/seasonal/helper/" + suffix, {
     signal: AbortSignal.timeout(3000), ...init,
   });
-  return { call, server, path };
+  return { call, server, path, openDb: () => (db ??= new DatabaseSync(path)) };
 }
 
 test("native Seasonal helper shares its cookie and stores the same three-minute polling session", async (t) => {
-  const { call, server, path } = await fixture(t);
+  const { call, server, openDb } = await fixture(t);
   const issued = await call("session", { method: "POST" });
   assert.equal(issued.status, 200);
   assert.equal(issued.headers.get("cache-control"), "no-store");
@@ -47,8 +52,7 @@ test("native Seasonal helper shares its cookie and stores the same three-minute 
   const sub = await verifyHelperSession(token, valid);
   assert.match(sub, /^[0-9a-f-]{36}$/);
   const body = await issued.json();
-  const db = new DatabaseSync(path);
-  t.after(() => db.close());
+  const db = openDb();
   const row = db.prepare("SELECT created_at, last_seen_at, polling_until FROM helper_sessions WHERE helper_id=?").get(sub);
   assert.equal(row.created_at, row.last_seen_at);
   assert.equal(row.created_at + 180_000, row.polling_until);
@@ -66,9 +70,8 @@ test("native Seasonal helper shares its cookie and stores the same three-minute 
 });
 
 test("status accepts a legacy token and returns only unexpired leases of its owner and active cycle", async (t) => {
-  const { call, path } = await fixture(t);
-  const db = new DatabaseSync(path);
-  t.after(() => db.close());
+  const { call, openDb } = await fixture(t);
+  const db = openDb();
   const current = Date.now();
   const legacy = createSqliteHelperStore(db);
   const expires = legacy.touchSession(owner, current - 190_000);
@@ -142,9 +145,8 @@ test("disabled helpers do not open the DB; rate limits use only the configured a
 
 
 test("native skip settles exactly one live owned Seasonal task and never writes on rejection", async (t) => {
-  const { call, path } = await fixture(t);
-  const db = new DatabaseSync(path);
-  t.after(() => db.close());
+  const { call, openDb } = await fixture(t);
+  const db = openDb();
   createSqliteHelperStore(db);
   const now = Date.now();
   const put = db.prepare(`INSERT INTO scan_tasks
@@ -197,9 +199,8 @@ test("native skip settles exactly one live owned Seasonal task and never writes 
 });
 
 test("skip rechecks the lease expiry after SQLite acquires its write lock", async (t) => {
-  const { call, path } = await fixture(t);
-  const db = new DatabaseSync(path);
-  t.after(() => db.close());
+  const { call, openDb } = await fixture(t);
+  const db = openDb();
   createSqliteHelperStore(db);
   const token = await signHelperSession(owner, valid);
   const expires = Date.now() + 100;
@@ -219,10 +220,10 @@ test("skip rechecks the lease expiry after SQLite acquires its write lock", asyn
 });
 
 test("Seasonal helper claim matches the existing scheduler and never overbooks concurrent helper requests", async (t) => {
-  const { call, path } = await fixture(t);
-  const db = new DatabaseSync(path);
+  const { call, openDb } = await fixture(t);
+  const db = openDb();
   const mirror = new DatabaseSync(":memory:");
-  t.after(() => { db.close(); mirror.close(); });
+  t.after(() => mirror.close());
   const { createSqliteSeasonalStore } = await import("../lib/seasonal/storage.ts");
   const current = Date.now();
   function seed(target) {
@@ -295,14 +296,19 @@ test("Seasonal helper claim matches the existing scheduler and never overbooks c
 test("native helper claim discovers through the Rust scanner and rolls back an interrupted assignment", async (t) => {
   const dir = mkdtempSync(join(tmpdir(),"native-helper-index-"));
   const pathPlayers=join(dir,"players.db");
-  const source=new DatabaseSync(pathPlayers);
-  t.after(()=>{ source.close(); rmSync(dir,{recursive:true,force:true}); });
+  let source, app;
+  t.after(async () => {
+    try { await app?.server.stop(); } finally {
+      try { source?.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  });
+  source = new DatabaseSync(pathPlayers);
   source.exec("CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT); CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL);"+
     "CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); INSERT INTO player_index VALUES(20,'observed'),(21,'unseen'),(22,'excluded'); "+
     "INSERT INTO players VALUES(20,480.0),(22,540.0); INSERT INTO excluded_players VALUES(22)");
-  const { call, path } = await fixture(t,{SQLITE_PATH:pathPlayers});
-  const db=new DatabaseSync(path);
-  t.after(()=>db.close());
+  app = await fixture(t, { SQLITE_PATH: pathPlayers });
+  const { call, openDb } = app;
+  const db = openDb();
   const helper=createSqliteHelperStore(db);
   const now=Date.now();
   const deadline=helper.touchSession(owner,now-300000);
@@ -336,7 +342,23 @@ test("Seasonal helper verify uses the stored lease's two native providers and fe
   const at=Date.now(), begins=season.updated-86400000, ends=at+86400000, aid=season.aid;
   const dir=mkdtempSync(join(tmpdir(),"native-helper-verify-players-"));
   const playersPath=join(dir,"players.db");
-  const players=new DatabaseSync(playersPath);
+  let players, upstream, live;
+  t.after(async () => {
+    try { await live?.server.stop(); } finally {
+      try {
+        if (upstream?.listening) {
+          const closed = new Promise((resolve, reject) => {
+            upstream.close((error) => error ? reject(error) : resolve());
+          });
+          upstream.closeAllConnections();
+          await closed;
+        }
+      } finally {
+        try { players?.close(); } finally { removeClosedFixture(t, dir); }
+      }
+    }
+  });
+  players = new DatabaseSync(playersPath);
   const oldSchema=(await readFile(new URL("../lib/db.ts",import.meta.url),"utf8"))
     .match(/CREATE TABLE IF NOT EXISTS players [(][\s\S]*?\n[)];/)?.[0];
   assert.ok(oldSchema);
@@ -348,7 +370,7 @@ test("Seasonal helper verify uses the stored lease's two native providers and fe
   const calls=[];
   let scenario="good";
   let db;
-  const upstream=createServer((req,res)=>{
+  upstream = createServer((req,res)=>{
     const target=new URL(req.url,"http://127.0.0.1");
     calls.push({path:target.pathname,version:target.searchParams.getAll("v"),
       authorization:req.headers.authorization,cookie:req.headers.cookie});
@@ -369,9 +391,8 @@ test("Seasonal helper verify uses the stored lease's two native providers and fe
   await new Promise((ok,reject)=>{upstream.once("error",reject);upstream.listen(0,"127.0.0.1",ok);});
   const env={SQLITE_PATH:playersPath,NODE_ENV:"test",RUST_PVE_SYNC_TEST_ORIGIN:"http://127.0.0.1:"+upstream.address().port,
     SEASONAL_STARTS_AT:String(begins),SEASONAL_ENDS_AT:String(ends)};
-  const live=await fixture(t,env);
-  db=new DatabaseSync(live.path);
-  t.after(()=>{upstream.closeAllConnections();upstream.close();db.close();players.close();rmSync(dir,{recursive:true,force:true});});
+  live = await fixture(t, env);
+  db = live.openDb();
   createSqliteHelperStore(db);
   upsertSqliteSeasonCycle(db,{cycleId:"fixture",mode:"seasonal",startsAt:begins,endsAt:ends,enabled:true,upstreamContract:"direct_profile"});
   const add=db.prepare("INSERT INTO scan_tasks (id,mode,cycle_id,aid,kind,priority,state,lease_owner,leased_until,"+

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { createAxisLeagueStore } from "../lib/admin/axis-league-db.ts";
 
 const mock = source => ({ shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(source) });
@@ -162,8 +163,8 @@ test("session flags share one role query for players and accounts without an AXI
   }
 });
 
-test("native AXIS photo reads only authorized exact revisions and observes revocation", async () => {
-  const { existsSync, mkdtempSync, rmSync } = await import("node:fs");
+test("native AXIS photo reads only authorized exact revisions and observes revocation", async t => {
+  const { existsSync, mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { SignJWT } = await import("jose");
@@ -246,5 +247,9 @@ test("native AXIS photo reads only authorized exact revisions and observes revoc
     check(await get("?match=9&meta=1",admin),503);
     check(await get("?match=9&meta=1",player),403);
     assert.equal(existsSync(missing),false);
-  } finally { await runtime?.stop(); db.close(); rmSync(dir,{ recursive:true, force:true }); }
+  } finally {
+    try { await runtime?.stop(); } finally {
+      try { db.close(); } finally { removeClosedFixture(t, dir); }
+    }
+  }
 });

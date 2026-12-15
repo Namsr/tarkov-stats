@@ -803,6 +803,7 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 compute(databases.population(input.mode.as_str())?, &input)
             }
+            "arena_risk" => arena::risk(databases.arena()?, &job.args),
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
                 let Ok(db) = databases.arena() else {
