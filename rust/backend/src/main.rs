@@ -137,6 +137,9 @@ pub fn log_json(value: &serde_json::Value) {
     let _ = writeln!(std::io::stdout().lock(), "{value}");
 }
 mod arena_history_payload;
+mod average_cycle;
+mod average_refresh;
+mod average_writer;
 #[cfg(unix)]
 mod backup_archive;
 mod backup_snapshot;
@@ -171,6 +174,16 @@ fn main() {
             eprintln!("archive-sqlite-backup requires Unix file and filesystem semantics");
             std::process::exit(2);
         }
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("write-average-publication")) {
+        std::process::exit(average_writer::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("refresh-average-publication"))
+    {
+        std::process::exit(average_refresh::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("materialize-average-due")) {
+        std::process::exit(average_cycle::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("read-leaderboard-arena-source"))

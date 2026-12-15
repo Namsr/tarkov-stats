@@ -830,3 +830,25 @@ state/secret plan. Treat any additional standalone databases discovered in a
 live inventory as out of scope until their snapshot or regeneration is
 explicitly verified. In particular, keep the same authorized signing keys and
 upstream credentials rather than substituting fixture values.
+`write-average-publication EXISTING_SQLITE BATCH_JSON` verifies and commits one
+complete calculated average generation for PvP, PvE, Arena, or one Seasonal
+cycle. Input carries `scope`, `startedAt`, `generatedAt`, indexed `payloads`
+and a required `expectedCurrent` (either the observed generation/time pair
+or null for an uninitialized scope). Stale or incomplete batches do not
+replace a serving generation. Profile changes during calculation keep the
+scope dirty. This does not yet invoke the worker or switch scheduled jobs.
+
+`refresh-average-publication SCOPE SOURCE_SQLITE PUBLICATION_SQLITE RUST_WORKER
+[TIMEOUT_MS]` computes and publishes one scope using the existing native cohort
+worker. Standard and Arena read players SQLite; Seasonal reads progression
+SQLite and requires the configured active cycle. The offline child has a
+separate bounded response/time budget and does not share the HTTP computation
+queue. A timeout or invalid reply retains the serving generation and records
+a brief failure if that generation has not already been superseded.
+
+`materialize-average-due PLAYERS_SQLITE PROGRESSION_SQLITE PUBLICATION_SQLITE
+RUST_WORKER` performs one native due pass. It skips fresh scopes, observes the
+existing debounce/forced-refresh intervals, and defers with exit code 75
+while the Arena profile-sync lease is active. Failed scopes leave the last
+publication available and cause a nonzero exit; other due scopes are still
+attempted. This does not install or activate a timer.
