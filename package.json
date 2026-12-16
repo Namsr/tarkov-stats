@@ -21,7 +21,7 @@
     "precheck:native": "npm run rust:axis:build && npm run rust:axis:test && npm run rust:build && npm run rust:test && npm run rust:backend:build && npm run rust:backend:test",
     "precheck:ui": "npm run rust:leaderboard:wasm && npm run rust:ui:test && npm run rust:ui:contract:build && npm run rust:ui:build",
     "precheck:node": "npm run test:ops && npm run test:storage && npm run test:average-publication && npm run test:average-client && npm run test:leaderboard && npm run test:axis-ocr && npm run test:discord",
-    "test:storage": "node --experimental-strip-types --experimental-sqlite --test tests/storage-json.test.ts tests/arena-history-payloads.test.ts tests/compact-storage.test.mjs",
+    "test:storage": "node --experimental-strip-types --experimental-sqlite --test tests/storage-json.test.ts tests/arena-history-payloads.test.ts tests/compact-storage.test.mjs tests/rust-players-core-schema.test.mjs",
     "storage:compact": "node --experimental-strip-types --experimental-sqlite scripts/compact-storage.mjs",
     "test:arena-ui": "node --experimental-strip-types --test tests/arena-ui.test.mjs",
     "test:regular-progression": "node --experimental-strip-types --test tests/regular-progression.test.ts",
