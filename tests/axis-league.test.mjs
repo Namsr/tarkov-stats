@@ -1150,7 +1150,7 @@ test("AXIS League section is hidden from the public site", async () => {
   for (const view of [["leaderboard"], ["statistics"], ["history"], ["profiles"], ["unknown"], ["history", "extra"], ["toString"], undefined]) {
     await assert.rejects(route(view), { message: "not-found" });
   }
-  for (const file of ["components/SiteHeader.tsx", "components/LeaderboardPage.tsx", "app/profile/page.tsx"]) {
+  for (const file of ["components/SiteHeader.tsx", "components/LeaderboardPage.tsx", "components/ProfilePage.tsx"]) {
     assert.doesNotMatch(await readFile(file, "utf8"), /href=["']\/axis-league/, `${file} must not link to the hidden section`);
   }
   assert.doesNotMatch(await readFile("components/ArenaPlayer.tsx", "utf8"), /axis\.profile\.tab/, "the AXIS profile tab must stay hidden");

@@ -6,7 +6,7 @@ test("population routes delegate to the retained average implementation", async 
   const [populationPage, populationModePage, averagePage, averageModePage] = await Promise.all([
     readFile("app/population/page.tsx", "utf8"),
     readFile("app/population/[mode]/page.tsx", "utf8"),
-    readFile("app/average/page.tsx", "utf8"),
+    readFile("components/AveragePage.tsx", "utf8"),
     readFile("app/average/[mode]/page.tsx", "utf8"),
   ]);
   await Promise.all([

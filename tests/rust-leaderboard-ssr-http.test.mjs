@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { assertIndependentClientRoot } from "./fixtures/rust-ssr-assets.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,6 +43,7 @@ test("the selected Rust leaderboard serves its own localized document, module an
   const body = page.body.toString("utf8");
   assert.match(body, /<html[^>]+lang="ru"/);
   assert.match(body, /id="rust-leaderboard-client"/);
+  assertIndependentClientRoot(body, "leaderboard");
   assert.ok(!body.includes("/_next/"));
   assert.ok(body.includes("returnTo=%2Fleaderboard%3Fmode%3Darena%26arenaMode%3DblastGang%26arenaPeriod%3Dbefore-pve"));
   const moduleUrl = `/_rust/client/leaderboard/${browser.hash}/leaderboard.js`;
