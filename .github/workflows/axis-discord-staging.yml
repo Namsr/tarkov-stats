@@ -5,6 +5,7 @@ on:
       - .github/workflows/axis-discord-staging.yml
       - .dockerignore
       - Dockerfile.axis-discord
+      - Dockerfile.axis-discord.dockerignore
       - package-lock.json
       - packages/axis-discord/**
       - scripts/axis-discord-bot.mjs
@@ -18,7 +19,8 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  discord-image-smoke:
+    name: AXIS Discord isolated container smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
