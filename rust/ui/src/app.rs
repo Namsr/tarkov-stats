@@ -52,6 +52,15 @@ pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl Into
 
 pub use crate::community::CommunityFeatures;
 
+// Hydrate only the shared header and footer on mixed React pages. The
+// caller's children are opaque to Leptos, so the browser bundle can replace
+// its SSR placeholder before the shell's WASM finishes initializing.
+#[island]
+fn ClientShell(lang: Lang, return_to: String, children: Children) -> impl IntoView {
+    let language = RwSignal::new(lang);
+    view! { <SiteShell lang=language return_to>{children()}</SiteShell> }
+}
+
 #[island]
 pub fn CommunityApp(lang: Lang, return_to: String, features: CommunityFeatures) -> impl IntoView {
     let language = RwSignal::new(lang);
@@ -73,19 +82,20 @@ pub fn community_document(
     )
 }
 
-#[island]
+#[cfg(feature = "ssr")]
+#[component]
 pub fn LeaderboardApp(lang: Lang, return_to: String, client_path: String) -> impl IntoView {
     let language = RwSignal::new(lang);
     view! {
-        <SiteShell lang=language return_to>
-            <div id="rust-leaderboard-client" data-after-rust-shell="true">
+        <ClientShell lang return_to>
+            <div id="rust-leaderboard-client">
                 <main class="page-frame leaderboard-page" aria-busy="true">
                     <h1 class="page-title mt-7">{move || language.get().t("leaderboard.title")}</h1>
                     <p role="status">{move || language.get().t("common.loading")}</p>
                 </main>
             </div>
             <script type="module" src=client_path></script>
-        </SiteShell>
+        </ClientShell>
     }
 }
 
@@ -124,7 +134,8 @@ pub fn about_document(
     )
 }
 
-#[island]
+#[cfg(feature = "ssr")]
+#[component]
 pub fn CompareApp(
     lang: Lang,
     return_to: String,
@@ -133,8 +144,8 @@ pub fn CompareApp(
 ) -> impl IntoView {
     let language = RwSignal::new(lang);
     view! {
-        <SiteShell lang=language return_to>
-            <div id="rust-compare-client" data-after-rust-shell="true"
+        <ClientShell lang return_to>
+            <div id="rust-compare-client"
                 data-seasonal-cycle-id=seasonal_cycle.unwrap_or_default()>
                 <main class="page-frame comparison-page" aria-busy="true">
                     <h1 class="page-title">{move || language.get().t("compare.pageTitle")}</h1>
@@ -142,7 +153,7 @@ pub fn CompareApp(
                 </main>
             </div>
             <script type="module" src=client_path></script>
-        </SiteShell>
+        </ClientShell>
     }
 }
 
@@ -164,7 +175,8 @@ pub fn compare_document(
     )
 }
 
-#[island]
+#[cfg(feature = "ssr")]
+#[component]
 pub fn HomeApp(
     lang: Lang,
     return_to: String,
@@ -177,8 +189,8 @@ pub fn HomeApp(
         .join(", ");
     let fallback = format!("{assets}/hero-1280.webp");
     view! {
-        <SiteShell lang=language return_to>
-            <div id="rust-home-client" data-after-rust-shell="true">
+        <ClientShell lang return_to>
+            <div id="rust-home-client">
                 <main class="home-page" aria-busy="true">
                     <section class="home-search-hero" id="search">
                         <div class="home-hero-art" aria-hidden="true">
@@ -193,7 +205,7 @@ pub fn HomeApp(
                 </main>
             </div>
             <script type="module" src=client_path></script>
-        </SiteShell>
+        </ClientShell>
     }
 }
 
@@ -217,7 +229,8 @@ pub fn home_document(
     )
 }
 
-#[island]
+#[cfg(feature = "ssr")]
+#[component]
 pub fn PlayerApp(
     lang: Lang,
     return_to: String,
@@ -242,8 +255,8 @@ pub fn PlayerApp(
         ("metric.hours", "hoursPlayed", ""),
     ];
     view! {
-        <SiteShell lang=language return_to>
-            <div id="rust-player-client" data-after-rust-shell="true">
+        <ClientShell lang return_to>
+            <div id="rust-player-client">
                 <main class="page-frame profile-page" aria-busy=(!unavailable).then_some("true")>
                     <h1 class="page-title">{move || if unavailable {language.get().t("seasonal.unavailable")} else {title.clone()}}</h1>
                     {metric_data.map(|metrics| view! {
@@ -260,7 +273,7 @@ pub fn PlayerApp(
             </div>
             <script id="rust-player-initial" type="application/json" inner_html=initial></script>
             <script type="module" src=client_path></script>
-        </SiteShell>
+        </ClientShell>
     }
 }
 
@@ -284,7 +297,8 @@ pub fn player_document(
     )
 }
 
-#[island]
+#[cfg(feature = "ssr")]
+#[component]
 pub fn PopulationApp(
     lang: Lang,
     return_to: String,
@@ -296,8 +310,8 @@ pub fn PopulationApp(
     let public: serde_json::Value = serde_json::from_str(&initial).unwrap_or_default();
     let unavailable = public["mode"] == "seasonal" && public["cycleId"].is_null();
     view! {
-        <SiteShell lang=language return_to>
-            <div id="rust-population-client" data-after-rust-shell="true">
+        <ClientShell lang return_to>
+            <div id="rust-population-client">
                 <main class="page-frame" aria-busy=(!unavailable).then_some("true")>
                     <h1 class="page-title">{move || language.get().t(if unavailable {"seasonal.unavailable"} else {&label})}</h1>
                     {if unavailable {None} else {Some(view! { <p role="status">{move || language.get().t("common.loading")}</p> })}}
@@ -305,7 +319,7 @@ pub fn PopulationApp(
             </div>
             <script id="rust-population-initial" type="application/json" inner_html=initial></script>
             <script type="module" src=client_path></script>
-        </SiteShell>
+        </ClientShell>
     }
 }
 

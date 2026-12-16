@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pageAssets } from "./fixtures/rust-ssr-assets.mjs";
+import { assertIndependentClientRoot, pageAssets } from "./fixtures/rust-ssr-assets.mjs";
 import test from "node:test";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { seedComparePageFixture } from "./fixtures/rust-compare-page-snapshot.mjs";
@@ -34,6 +34,7 @@ test("opt-in Rust Compare serves both checked assets and the same-origin Rust pr
   const html = page.body.toString("utf8");
   assert.match(html, /<html[^>]+lang="ru"/);
   assert.match(html, /id="rust-compare-client"/);
+  assertIndependentClientRoot(html, "compare");
   assert.ok(html.includes('data-seasonal-cycle-id=""'));
   assert.ok(!html.includes("/_next/"));
   const stem = `/_rust/client/compare/${browser.hash}/compare`;

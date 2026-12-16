@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pageAssets } from "./fixtures/rust-ssr-assets.mjs";
+import { assertIndependentClientRoot, pageAssets } from "./fixtures/rust-ssr-assets.mjs";
 import test from "node:test";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { createPopulationFixture, syntheticPopulationRows } from "./fixtures/rust-population-data.mjs";
@@ -41,6 +41,7 @@ test("Rust population documents retain the old paths, scoped Seasonal behavior, 
     assert.equal(result.headers.vary,"Cookie, Accept-Language");
     const html = result.body.toString("utf8");
     assert.ok(html.includes('lang="'+lang+'"')&&html.includes('id="rust-population-client"'));
+    assertIndependentClientRoot(html, "population");
     assert.ok(html.includes(dictionary[lang][testLabel]));
     assert.ok(html.includes(stem+"population.js"));
     assert.ok(html.split("</head>")[0].includes(stem+"population.css"));

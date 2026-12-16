@@ -2,7 +2,8 @@
 @source "../rust/ui/src";
 
 /* Rust islands retain the existing body flex layout. */
-body > leptos-island { display: contents; }
+body > leptos-island,
+.site-main > leptos-children { display: contents; }
 
 :root {
   --background: #090909;
