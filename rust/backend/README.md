@@ -552,10 +552,11 @@ unchanged.
 ### Private favorite statistics
 
 `tarkov-backend init-favorites-schema EXISTING_PLAYERS_SQLITE` is an explicit
-offline operation on a standalone, checkpointed staged copy with all writers
-stopped. It refuses existing WAL, SHM and rollback-journal sidecars before
-opening the file. No HTTP startup
-or request runs it. It installs only the favorites table and lookup index in
+offline operation on Unix only. Use a private, standalone, checkpointed
+staged copy with all writers stopped. It requires a regular file with exactly
+one hard link and refuses existing WAL, SHM and rollback-journal sidecars
+before opening the file. No HTTP startup or request runs it.
+It installs only the favorites table and lookup index in
 an empty SQLite file or players database, or adds regular/persistent defaults
 to the original six-column global-key table without replacing rows. Only the
 known DDL variants are supported. It refuses dependent schema objects,

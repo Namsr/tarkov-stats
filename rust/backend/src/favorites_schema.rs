@@ -112,6 +112,24 @@ fn check_existing_rows(db: &Connection, current: bool) -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[cfg(unix)]
+fn require_single_link_copy(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Err("favorites migration requires a regular SQLite file, not a link".into());
+    }
+    if metadata.nlink() != 1 {
+        return Err("favorites migration must not open a hard link; use a standalone copy".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_single_link_copy(_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Err("favorites migration requires Unix to verify a single-link staged copy".into())
+}
+
 fn initialize(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Validate and open the same literal path. An absolute filesystem path
     // avoids SQLite's special interpretations of some relative names.
@@ -125,9 +143,7 @@ fn initialize(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }) {
         return Err("favorites migration requires the main SQLite file, not a sidecar".into());
     }
-    if !path.is_file() {
-        return Err("expected an existing players database file".into());
-    }
+    require_single_link_copy(&path)?;
     // This is an offline command on a standalone snapshot. Merely opening a
     // WAL or hot rollback journal read-write may recover/checkpoint it before
     // the schema preflight can refuse it.

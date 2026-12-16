@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,6 +31,7 @@ const legacy = `CREATE TABLE favorites (
   PRIMARY KEY (user_sub, aid));
   CREATE INDEX idx_favorites_user ON favorites(user_sub);
   INSERT INTO favorites VALUES ('owner',42,'Saved','keep',1,100);`;
+const favoritesUnix = { skip: process.platform === "win32" && "favorites migration requires Unix link-count checks" };
 
 function playersFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "rust-favorites-"));
@@ -47,7 +48,7 @@ function initialize(file, status = 0, cwd) {
 }
 
 for (const old of [false, true]) {
-  test("native favorites CLI and authenticated HTTP: " + (old ? "legacy" : "empty"), async t => {
+  test("native favorites CLI and authenticated HTTP: " + (old ? "legacy" : "empty"), favoritesUnix, async t => {
     const file = playersFixture(t);
     const db = new DatabaseSync(file);
     const secret = randomBytes(32).toString("base64url");
@@ -96,7 +97,7 @@ for (const old of [false, true]) {
   });
 }
 
-test("native favorites CLI refuses unrecognized or dependent schemas without changing the database", t => {
+test("native favorites CLI refuses unrecognized or dependent schemas without changing the database", favoritesUnix, t => {
   const absent = playersFixture(t);
   initialize(absent, 1);
   assert.ok(!existsSync(absent));
@@ -150,7 +151,7 @@ test("native favorites CLI refuses unrecognized or dependent schemas without cha
   }
 });
 
-test("the native favorites CLI does not open a staged copy with an outstanding SQLite WAL", t => {
+test("the native favorites CLI does not open a staged copy with an outstanding SQLite WAL", favoritesUnix, t => {
   const file = playersFixture(t);
   const db = new DatabaseSync(file);
   try {
@@ -181,7 +182,45 @@ test("the native favorites CLI refuses an explicit SQLite sidecar target", t => 
   }
 });
 
-test("the native favorites CLI opens the literal relative filesystem name", { skip: process.platform === "win32" }, t => {
+test("the native favorites CLI refuses both names of a hard-linked fixture and accepts a real copy", favoritesUnix, t => {
+  const original = playersFixture(t);
+  const alias = join(dirname(original), "alias.db");
+  const copy = join(dirname(original), "copy.db");
+  const db = new DatabaseSync(original);
+  try { db.exec(legacy); } finally { db.close(); }
+  const bytes = readFileSync(original);
+  linkSync(original, alias);
+  for (const path of [alias, original]) {
+    assert.match(initialize(path, 1), /must not open a hard link/);
+  }
+  assert.deepEqual(readFileSync(original), bytes);
+  assert.deepEqual(readFileSync(alias), bytes);
+  for (const path of [original, alias]) {
+    for (const suffix of ["-wal", "-shm", "-journal"]) assert.equal(existsSync(path + suffix), false);
+  }
+  copyFileSync(original, copy);
+  initialize(copy);
+  const migrated = new DatabaseSync(copy, { readOnly: true });
+  try {
+    assert.deepEqual({ ...migrated.prepare("SELECT mode,cycle_id,note FROM favorites").get() },
+      { mode: "regular", cycle_id: "persistent", note: "keep" });
+  } finally { migrated.close(); }
+  for (const path of [original, alias]) {
+    assert.deepEqual(readFileSync(path), bytes);
+    for (const suffix of ["-wal", "-shm", "-journal"]) assert.equal(existsSync(path + suffix), false);
+  }
+});
+
+test("the native favorites CLI fails closed without Unix link-count checks", { skip: process.platform !== "win32" }, t => {
+  const file = playersFixture(t);
+  const db = new DatabaseSync(file);
+  try { db.exec(legacy); } finally { db.close(); }
+  const bytes = readFileSync(file);
+  assert.match(initialize(file, 1), /requires Unix to verify a single-link staged copy/);
+  assert.deepEqual(readFileSync(file), bytes);
+});
+
+test("the native favorites CLI opens the literal relative filesystem name", favoritesUnix, t => {
   const file = playersFixture(t);
   const root = dirname(file);
   const sibling = new DatabaseSync(file);
@@ -198,7 +237,7 @@ test("the native favorites CLI opens the literal relative filesystem name", { sk
   } finally { fixture.close(); }
 });
 
-test("native favorites CLI accepts a players rowid key and leaves unrelated views and rows alone", t => {
+test("native favorites CLI accepts a players rowid key and leaves unrelated views and rows alone", favoritesUnix, t => {
   const file = playersFixture(t);
   const db = new DatabaseSync(file);
   try {
