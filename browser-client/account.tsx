@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import ProfilePage from "@/app/profile/page";
+import ProfilePage from "@/components/ProfilePage";
 import { FavoritesProvider } from "@/lib/favorites/context";
 import { LanguageProvider } from "@/lib/i18n/context";
 import type { Dict } from "@/lib/i18n/dictionary";
