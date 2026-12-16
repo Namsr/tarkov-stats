@@ -105,7 +105,10 @@ impl Service {
         let upstream = if force {
             tracked_profile_sync::fetch(&source.client, &url).await
         } else {
-            tracked_profile_sync::fetch_cached(&source.client, &url).await
+            self.app
+                .profile_reads
+                .fetch(mode, &source.client, url)
+                .await
         };
         match upstream {
             Ok(Profile::Missing) => Upstream::Missing,

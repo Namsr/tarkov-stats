@@ -808,6 +808,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         config: config.clone(),
         cache: cache.clone(),
         storage,
+        profile_reads: Default::default(),
     });
     let app = Router::new()
         .route("/api/leaderboard", get(leaderboard::get))
