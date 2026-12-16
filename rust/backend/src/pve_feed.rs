@@ -488,16 +488,20 @@ pub(crate) async fn download(
         body: Some((raw, path)),
     })
 }
+fn tracked_players(mode: Mode) -> (&'static str, &'static str) {
+    match mode {
+        Mode::Pve => ("mode_players", "p.mode='pve'"),
+        Mode::Regular => ("players", "TRUE"),
+    }
+}
+
 fn tracked(db: &Connection, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked>> {
-    let from = match mode {
-        Mode::Pve => "mode_players p WHERE p.mode='pve'",
-        Mode::Regular => "players p",
-    };
+    let (table, scope) = tracked_players(mode);
     let name = mode.as_str();
     let mut query = db.prepare(&format!(
         "SELECT p.aid,COALESCE(p.profile_updated_at,0),
          (SELECT MAX(s.profile_updated_at) FROM progression_sync.progression_snapshots s
-             WHERE s.mode='{name}' AND s.cycle_id='persistent' AND s.aid=p.aid) FROM {from}"
+             WHERE s.mode='{name}' AND s.cycle_id='persistent' AND s.aid=p.aid) FROM {table} p WHERE {scope}"
     ))?;
 
     query
@@ -512,6 +516,19 @@ fn tracked(db: &Connection, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked
         })?
         .collect()
 }
+fn count_unblocked_tracked(db: &Connection, mode: Mode) -> rusqlite::Result<usize> {
+    let (table, scope) = tracked_players(mode);
+    let count: i64 = db.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM {table} p WHERE {scope}
+             AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=p.aid)"
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    usize::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
+}
+
 fn excluded(db: &Connection) -> rusqlite::Result<HashSet<i64>> {
     let mut query = db.prepare("SELECT aid FROM excluded_players")?;
     query.query_map([], |r| r.get(0))?.collect()
@@ -519,25 +536,33 @@ fn excluded(db: &Connection) -> rusqlite::Result<HashSet<i64>> {
 fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyResult<Counts> {
     let mode = lease.mode;
     let name = mode.as_str();
-    let current = tracked(&lease.db, mode)?;
-    let blocked = excluded(&lease.db)?;
-    let scan = Scan {
-        mode,
-        tracked: &current,
-        excluded: &blocked,
-        started,
-    };
+    let unchanged = feed.body.is_none();
     // Finish parsing the complete, bounded spool before obtaining a write lock.
-    let mut plan = match &mut feed.body {
-        Some((raw, _)) => parse(raw, &scan).map_err(|e| {
+    let (mut plan, count) = if let Some((raw, _)) = &mut feed.body {
+        let current = tracked(&lease.db, mode)?;
+        let blocked = excluded(&lease.db)?;
+        let scan = Scan {
+            mode,
+            tracked: &current,
+            excluded: &blocked,
+            started,
+        };
+        let plan = parse(raw, &scan).map_err(|e| {
             format!(
                 "invalid {} feed at line {} column {}",
                 mode.feed_label(),
                 e.line(),
                 e.column()
             )
-        })?,
-        None => Plan::default(),
+        })?;
+        (
+            plan,
+            current.keys().filter(|aid| !blocked.contains(aid)).count(),
+        )
+    } else {
+        // A validated 304 has no document to scan; the pre-lock view only supplies a count.
+        // The mandatory under-lock profile/snapshot reconciliation below still runs.
+        (Plan::default(), count_unblocked_tracked(&lease.db, mode)?)
     };
     let changed = now_ms();
     let tx = lease
@@ -553,9 +578,7 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     let previous = read_mode_meta(&tx, "feed_watermark", mode)?
         .and_then(|n| n.parse::<f64>().ok())
         .and_then(|n| timestamp(Some(n)));
-    let unchanged = feed.body.is_none();
     plan.counts.previous_watermark = previous;
-    let count = current.keys().filter(|aid| !blocked.contains(aid)).count();
     match mode {
         Mode::Pve => {
             plan.counts.pve_players = Some(count);
@@ -813,6 +836,91 @@ mod tests {
             headers.to_ascii_lowercase()
         });
         (url, task)
+    }
+
+    #[test]
+    fn not_modified_counts_unblocked_mode_profiles_and_still_reconciles_the_queue() {
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "ATTACH ':memory:' AS progression_sync;
+                 CREATE TABLE players(aid INTEGER PRIMARY KEY, profile_updated_at INTEGER);
+                 CREATE TABLE mode_players(mode TEXT NOT NULL, aid INTEGER NOT NULL,
+                     profile_updated_at INTEGER, PRIMARY KEY(mode, aid));
+                 CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                 CREATE TABLE progression_sync.progression_snapshots(mode TEXT, cycle_id TEXT,
+                     aid INTEGER, profile_updated_at INTEGER);
+                 INSERT INTO excluded_players VALUES(2),(99);",
+            )
+            .unwrap();
+            let started = now_ms();
+            let version = CUTOFF + 1_000;
+            db.execute("INSERT INTO players VALUES(1,?1),(2,?1),(3,?1)", [version])
+                .unwrap();
+            db.execute(
+                "INSERT INTO mode_players VALUES('pve',1,?1),('pve',2,?1),('pve',3,?1),
+                     ('other',3,?1),('other',4,?1)",
+                [version],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO progression_sync.progression_snapshots
+                    VALUES(?1,'persistent',1,?2),(?1,'persistent',3,?2-1)",
+                params![mode.as_str(), version],
+            )
+            .unwrap();
+            let mut lease = Lease::get_mode(db, started, mode).unwrap();
+            let queue = format!("{}_profile_sync_queue", mode.as_str());
+            lease
+                .db
+                .execute(
+                    &format!(
+                        "INSERT INTO {queue}(aid,feed_updated_at,status,updated_at)
+                 VALUES(2,?1,'pending',?1)"
+                    ),
+                    [version],
+                )
+                .unwrap();
+            set_mode_meta(&lease.db, "feed_watermark", &version.to_string(), mode).unwrap();
+            set_mode_meta(&lease.db, "feed_etag", "unchanged", mode).unwrap();
+            let counts = apply(
+                &mut lease,
+                Feed {
+                    validators: Validators::default(),
+                    body: None,
+                },
+                started,
+                true,
+            )
+            .unwrap();
+            assert_eq!(counts.feed_http_status, 304);
+            assert!(counts.feed_not_modified);
+            assert_eq!(counts.source_entries, 0);
+            assert_eq!(counts.watermark, Some(version));
+            assert_eq!(counts.queued_updated_profiles, 1);
+            assert_eq!(
+                counts.regular_players,
+                matches!(mode, Mode::Regular).then_some(2)
+            );
+            assert_eq!(counts.pve_players, matches!(mode, Mode::Pve).then_some(2));
+            assert_eq!(
+                read_mode_meta(&lease.db, "feed_etag", mode)
+                    .unwrap()
+                    .as_deref(),
+                Some("unchanged")
+            );
+            let rows = lease
+                .db
+                .prepare(&format!("SELECT aid,status FROM {queue} ORDER BY aid"))
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows, [(3, "pending".to_string())]);
+        }
     }
 
     #[tokio::test]
