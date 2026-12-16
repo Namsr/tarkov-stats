@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Staging build only; the existing deployment does not reference this image.
 ARG NODE_IMAGE=node:22-alpine
 FROM ${NODE_IMAGE} AS build

@@ -145,7 +145,7 @@ test("CI selector consumes NUL-delimited paths and writes only boolean step outp
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("workflow keeps scoped tests, full fallback and cached image validation wired to the selector", async () => {
+test("workflow keeps scoped tests, full fallback and bundled image validation wired to the selector", async () => {
   const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
@@ -182,8 +182,12 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.equal(workflow.match(/echo "\$DIGEST  web.tar.gz" \| sha256sum --check/g)?.length, 2);
   assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
-  assert.match(workflow, /cache-from: type=gha,scope=vps-image/);
-  assert.match(workflow, /load: true/);
+  assert.doesNotMatch(workflow, /docker\/setup-buildx-action/);
+  const productionImage = workflow.match(/- name: Build the production image\n([\s\S]*?)(?=\n      - )/);
+  assert.ok(productionImage);
+  assert.match(productionImage[1], /uses: docker\/build-push-action@/);
+  assert.match(productionImage[1], /load: true\s+platforms: linux\/amd64/);
+  assert.doesNotMatch(productionImage[1], /cache-(?:from|to):.*type=gha/);
   assert.match(workflow, /name: Verify the runtime image\s+run:/);
 });
 
