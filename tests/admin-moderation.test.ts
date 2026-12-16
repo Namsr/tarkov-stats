@@ -939,6 +939,9 @@ test("Rust native manual ban and restore keep the authority audit atomic and WAL
   assert.deepEqual(mirrors(),[null,null,0]);
   f.db.exec("DROP TRIGGER progression_db.block_project");
   await live.stop();
+  // A visible WAL projection doesn't mean startup repair has released all its
+  // locks on the rollback-journal authority. Match the production reader's wait.
+  f.db.exec("PRAGMA busy_timeout = 250");
   const recovered=await start();
   await waitForCondition(()=>mirrors()[2]===1,"startup repaired an interrupted derived projection");
   assert.deepEqual(mirrors(),["admin_manual","admin_manual",1]);

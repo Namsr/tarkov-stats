@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { rustCohortBinary, syntheticCohortRows } from "./fixtures/rust-cohort-data.mjs";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./fixtures/rust-arena-seasonal-data.mjs";
@@ -52,14 +53,95 @@ test("native daily job publishes all three families and isolates an average-work
     assert.deepEqual(avg.prepare("SELECT * FROM average_publication_payloads WHERE scope='regular' ORDER BY generation,variant").all(),previous);
     await assert.rejects(run(worker,{},progression),/database paths must be distinct/);
     await assert.rejects(run(worker,{PUBLICATION_DEADLINE_MS:String(now-1000)}),error=>error.code===75&&JSON.parse(error.stdout).reason==="deadline");
-    const omitted=join(fixture.directory,"omitted-tempo.db");
-    const {stdout}=await exec(rustBackendBinary(), [
-      "run-native-publications","--without-tempo",players,progression,average,worker,
-    ],{env:{...settings,ACHIEVEMENT_TEMPO_SQLITE_PATH:omitted},encoding:"utf8",timeout:20_000});
-    const report=JSON.parse(stdout);
-    assert.deepEqual(report.omitted,["achievementTempo"]);
-    assert.deepEqual(report.phases.map(phase=>phase.phase),["averages","progression"]);
-    assert.equal(existsSync(omitted),false);
+    await t.test("pinned role owns due baselines and risk repair before progression, never Tempo", async t=>{
+      const { playersDb:db, seasonalDb:history, directory }=fixture;
+      const omitted=join(directory,"omitted-tempo.db"),missing=join(directory,"missing-worker");
+      const pinned=(bin=worker,env={})=>exec(rustBackendBinary(), [
+        "run-native-publications","--without-tempo",players,progression,average,bin,
+      ],{env:{...settings,ACHIEVEMENT_TEMPO_SQLITE_PATH:omitted,...env},encoding:"utf8",timeout:20_000});
+      const read=()=>db.prepare("SELECT * FROM achievement_baseline_publications ORDER BY mode").all();
+      const stale=()=>history.prepare("UPDATE progression_population_current SET generated_at=? WHERE mode='regular'").run(old);
+      const current=()=>history.prepare("SELECT * FROM progression_population_current WHERE mode='regular'").get();
+      const {profile_updated_at:version}=db.prepare("SELECT profile_updated_at FROM players WHERE aid=1").get();
+      fixture.snapshots([{mode:"regular",cycle_id:"persistent",aid:1,profile_updated_at:version,upstream_updated_at:version}]);
+      history.prepare("UPDATE progression_snapshots SET stats_json=? WHERE mode='regular' AND aid=1").run(
+        JSON.stringify({profileUpdatedAt:version,nickname:"Synthetic",hoursPlayed:80,experience:1200,
+          pmcRaids:28,pmcDeaths:14,pmcSurvived:14,scavRaids:3,pmcKills:30,killedPmc:9,
+          pvpStatsVersion:1,pvpStatsKnown:true,pvpStatsParserVersion:2}));
+      db.exec(`UPDATE players SET achievements='["one"]' WHERE aid=1;
+        UPDATE mode_players SET achievements='["two"]' WHERE mode='pve' AND aid=1`);
+      const report=JSON.parse((await pinned()).stdout);
+      assert.deepEqual(report.omitted,["achievementTempo"]);
+      assert.deepEqual(report.phases.map(p=>[p.phase,p.status]),[
+        ["averages","completed"],["achievementBaselines","completed"],["progression","completed"]]);
+      const baseline=report.phases[1].report;
+      assert.deepEqual(baseline.modes.map(row=>[row.mode,row.status]),[["regular","published"],["pve","published"]]);
+      assert.equal(baseline.regularRiskBackfill.updated,1);
+      assert.equal(db.prepare("SELECT risk_raids FROM players WHERE aid=1").get().risk_raids,28);
+      const saved=read();
+      assert.equal(saved.length,2);
+      for (const {mode,publication} of baseline.modes) {
+        assert.equal(saved.find(row=>row.mode===mode).generation,publication.generation);
+      }
+      assert.ok(JSON.parse((await pinned(missing)).stdout).phases[1].report.modes.every(row=>row.status==="skipped"));
+      db.exec("DELETE FROM regular_risk_reference_state");
+      const repair=JSON.parse((await pinned(missing)).stdout).phases[1].report;
+      assert.deepEqual(repair.modes.map(row=>row.status),["owners_rebuilt","skipped"]);
+      assert.deepEqual(read(),saved);
+
+      db.exec(`UPDATE players SET risk_raids=NULL,risk_parser_version=NULL WHERE aid=1;
+        CREATE TRIGGER reject_backfill BEFORE UPDATE OF risk_raids ON players
+        BEGIN SELECT RAISE(ABORT,'fixture rejects risk update'); END`);
+      await assert.rejects(pinned(),error=>{
+        const phase=JSON.parse(error.stdout).phases[1];
+        return error.code===1 && phase.status==="failed" && phase.report.regularRiskBackfill.status==="failed" &&
+          phase.report.modes.every(row=>row.status==="skipped");
+      });
+      db.exec("DROP TRIGGER reject_backfill");
+
+      db.prepare("UPDATE achievement_baseline_publications SET generated_at=? WHERE mode='pve'").run(old);
+      const previous=read();
+      stale();
+      await assert.rejects(pinned(missing),error=>{
+        const partial=JSON.parse(error.stdout);
+        return error.code===1 && !partial.ok && partial.reason==="partial_failure" &&
+          partial.phases[0].status==="completed" && partial.phases[1].status==="failed" &&
+          partial.phases[1].report.modes[1].status==="failed" && partial.phases[2].status==="completed";
+      });
+      assert.notEqual(current().generated_at,old);
+      assert.deepEqual(read(),previous);
+
+      await t.test("signal or shared deadline during baselines cannot commit the next phase",
+        {skip:process.platform!=="linux"},async()=>{
+          const blocked=join(directory,"blocked-worker"),marker=join(directory,"started");
+          writeFileSync(blocked,`#!/bin/sh
+IFS= read -r request || exit 1
+case "$request" in *achievement_publication*) : > "$MARKER";; *) exit 1;; esac
+i=0
+while [ "$i" -lt 100 ] && kill -0 "$PPID" 2>/dev/null; do /bin/sleep 0.05; i=$((i+1)); done
+`,{mode:0o700});
+          stale();
+          const before=current();
+          const pending=pinned(blocked,{MARKER:marker});
+          const cancelled=assert.rejects(pending,error=>{
+            const result=JSON.parse(error.stdout);
+            return error.code===143 && result.reason==="signal" && result.phases.length===2 &&
+              result.phases[1].status==="stopped";
+          });
+          for(let i=0;i<500&&!existsSync(marker);i++)await delay(10);
+          pending.child.kill("SIGTERM");
+          await cancelled;
+          assert.ok(existsSync(marker));
+          await assert.rejects(pinned(blocked,{MARKER:marker,PUBLICATION_DEADLINE_MS:String(Date.now()+2000)}),error=>{
+            const result=JSON.parse(error.stdout);
+            return error.code===75 && result.reason==="deadline" && result.phases.length===2 &&
+              result.phases[1].status==="deadline";
+          });
+          assert.deepEqual(current(),before);
+          assert.deepEqual(read(),previous);
+        });
+      assert.equal(existsSync(omitted),false);
+    });
 
   }finally{try{tempoDb?.close();}finally{avg.close();}}
 });

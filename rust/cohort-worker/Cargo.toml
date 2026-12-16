@@ -14,6 +14,9 @@ rusqlite = { version = "0.41", features = ["bundled", "array"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 
+[dev-dependencies]
+rusqlite = { version = "0.41", features = ["hooks"] }
+
 [profile.release]
 lto = "thin"
 strip = true
