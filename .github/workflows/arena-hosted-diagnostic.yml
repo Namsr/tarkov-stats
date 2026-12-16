@@ -1,0 +1,38 @@
+name: Isolated Arena hosted diagnostic
+
+'on':
+  pull_request:
+    types: [opened]
+    branches: [astra/arena-hosted-diagnostic-base-20261217]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  arena-hosted-diagnostic:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'astra/arena-hosted-diagnostic-run-20261217' &&
+      github.event.pull_request.base.ref == 'astra/arena-hosted-diagnostic-base-20261217' &&
+      github.event.pull_request.base.sha == 'c667e781be8db3a8a3befa1c0c8a2d10ea93d47c' &&
+      github.event.pull_request.draft == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - name: Verify and unpack pinned release test inputs from run 49900846783
+        env:
+          ARENA_ARTIFACT_TOKEN: ${{ github.token }}
+        run: timeout --kill-after=5s 120s python3 scripts/diagnostics/arena-hosted-artifacts.py "$RUNNER_TEMP/arena-hosted-inputs"
+      - name: Prove direct Arena SSR and transient failure cleanup
+        run: bash scripts/diagnostics/arena-hosted-diagnostic.sh "$RUNNER_TEMP/arena-hosted-inputs"
