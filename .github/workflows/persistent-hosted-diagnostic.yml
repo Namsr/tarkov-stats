@@ -1,0 +1,86 @@
+name: Isolated persistent HTTP diagnostic
+
+'on':
+  pull_request:
+    types: [opened]
+    branches: [astra/persistent-hosted-diagnostic-base-20261217]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  persistent-hosted-diagnostic:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.actor == 'Namsr' &&
+      github.triggering_actor == 'Namsr' &&
+      github.event.pull_request.user.login == 'Namsr' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'astra/persistent-hosted-diagnostic-run-20261217' &&
+      github.event.pull_request.base.ref == 'astra/persistent-hosted-diagnostic-base-20261217' &&
+      github.event.pull_request.base.sha == 'c667e781be8db3a8a3befa1c0c8a2d10ea93d47c' &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      SOURCE: c667e781be8db3a8a3befa1c0c8a2d10ea93d47c
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require one diagnostic-only commit directly on the frozen source
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-list --parents -n 1 HEAD)" = "$HEAD_SHA $SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = ed18c56cdb6d674ee21b743e34bf51f142c98846
+          diff -u <(printf 'A\t%s\n' .github/workflows/persistent-hosted-diagnostic.yml \
+            scripts/diagnostics/persistent/{diagnostic.mjs,lanes.sh,stage.py}) \
+            <(git diff --name-status --no-renames "$SOURCE" HEAD)
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      # Cross-run, not same-run. Verify the original ZIP identities before extraction.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: Namsr/tarkov-stats
+          run-id: 49900846783
+          name: native-49900846783-1
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/native
+          skip-decompress: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          repository: Namsr/tarkov-stats
+          run-id: 49900846783
+          name: ui-49900846783-1
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ui
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Build actual Next from the base and run all four synthetic lanes in order
+        id: diagnostic
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d /var/tmp/persistent.XXXXXXXX)
+          mkdir "$work/source" "$RUNNER_TEMP/evidence"
+          git archive "$SOURCE" | tar -xC "$work/source"
+          python3 -I scripts/diagnostics/persistent/stage.py "$work"
+          bash scripts/diagnostics/persistent/lanes.sh "$work"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.diagnostic.outcome != 'skipped' }}
+        with:
+          name: synthetic-persistent-diagnostic-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/evidence/*.json
+            ${{ runner.temp }}/evidence/*.log
+          retention-days: 3
+          if-no-files-found: error
