@@ -78,6 +78,21 @@ migrates it. Missing/uninitialized storage returns the documented 503 rather
 than emulating TypeScript's first-ever lazy bootstrap. No request is forwarded
 to Next.js to initialize a database or perform business logic.
 
+`tarkov-backend init-players-core-schema STAGED_SQLITE_PATH` creates
+only the cross-section profile tables, their local tombstones, views, and
+query indexes. Use an owned staging directory with writers stopped. The
+path should not exist. On Unix a single-link zero-byte file is also allowed.
+The command refuses nonempty files, links and SQLite sidecar paths or
+neighbors. An interrupted attempt can leave a zero-byte reservation or a
+journal. If anything remains other than an allowed zero-byte file, use a
+new staging path rather than retrying, removing files, or treating the old
+path as a valid database. This is not an upgrade or automatic HTTP hook.
+Favorites, nickname directories,
+leaderboard journals, Regular risk owners (including their auxiliary index),
+Arena analytics and progression storage are separate. A cold Regular cohort
+read and PvE profile publication can use these tables, but a full Regular
+profile publication still needs its separate risk-owner schema.
+
 ## Bounded compute
 
 `RUST_COHORT_BIN` selects the existing Rust JSONL compute binary; by default it
@@ -536,6 +551,21 @@ unchanged.
 
 ### Private favorite statistics
 
+`tarkov-backend init-favorites-schema EXISTING_PLAYERS_SQLITE` is an explicit
+offline operation on a standalone, checkpointed staged copy with all writers
+stopped. It refuses existing WAL, SHM and rollback-journal sidecars before
+opening the file. No HTTP startup
+or request runs it. It installs only the favorites table and lookup index in
+an empty SQLite file or players database, or adds regular/persistent defaults
+to the original six-column global-key table without replacing rows. Only the
+known DDL variants are supported. It refuses dependent schema objects,
+unexpected constraints and indexes, unfinished rebuilds, and multiple main
+favorites per owner. Existing rows must use the integer and UTF-8 text types
+the native route can read. A mode-specific composite key is not deduplicated.
+The existing HTTP behavior is unchanged: on the original six-column table,
+`GET /api/favorites` fails while PATCH and DELETE can still work.
+This is not a full players database bootstrap or a production restore check.
+
 `RUST_FAVORITE_STATS_API_ENABLED=true` opts the standalone backend into
 `GET /api/favorites/stats`. It validates the current signed session, reads only
 that account's favorites, and never shares the private response through a cache.
@@ -962,7 +992,8 @@ three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
 fallback and does not change the live launcher, package, routes or timers.
 
 `run-native-publications --without-tempo PLAYERS PROGRESSION AVERAGES RUST_WORKER`
-runs only the first two phases; it explicitly reports omitted achievement
+runs averages, then `materialize-achievement-baselines-due`, then progression
+within that same window. It explicitly reports omitted achievement
 Tempo, even if a tempo path exists in the process environment. Never create
 an empty tempo database to make a cutover pass.
 
