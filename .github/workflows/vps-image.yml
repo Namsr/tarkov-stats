@@ -266,6 +266,9 @@ jobs:
         run: |
           npm run precheck:node
           npm --ignore-scripts test
+      - name: Verify the read-only analytics restore check on synthetic databases
+        if: needs.scope.outputs.full == 'true'
+        run: python3 tests/analytics-restore-preflight.test.py
       - if: needs.scope.outputs.full == 'true'
         run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer
 
@@ -296,8 +299,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # Use the runner's bundled BuildKit; do not bootstrap a second engine from Docker Hub.
       - name: Build the production image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -306,8 +308,6 @@ jobs:
           platforms: linux/amd64
           tags: tarkovstats-web:${{ github.sha }}
           build-args: SOURCE_REVISION=${{ github.sha }}
-          cache-from: type=gha,scope=vps-image
-          cache-to: type=gha,scope=vps-image,mode=max,ignore-error=true
       - name: Smoke test standalone Rust API without Node
         run: |
           docker buildx build --target rust-api --load --platform linux/amd64 \
@@ -464,18 +464,20 @@ jobs:
       - name: Verify the independently enabled Rust Arena UI runtime
         if: needs.scope.outputs.runtime_contract == 'true'
         run: |
+          # Start Axum directly; Node is used only for the synthetic fixture and HTTP assertions.
           docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
             --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700 \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-            --tmpfs /app/.next/cache:rw,noexec,nosuid,nodev,size=32m,uid=1001,gid=1001,mode=0700 \
-            --env WEB_BACKGROUND_WORKERS=false --env SEASONAL_API_UPSTREAM=web:3000 \
+            --entrypoint /app/rust/backend/target/release/tarkov-backend --env RUST_API_BIND=127.0.0.1:3001 \
+            --env SEASONAL_API_UPSTREAM=web:3000 \
             --env HOME_SHOWCASE_API_UPSTREAM=web:3000 --env ARENA_UI_UPSTREAM=web:3001 \
             --env SEASONAL_ENABLED=false --env AVERAGE_PUBLICATIONS_ENABLED=false \
             --env RUST_UI_RUNTIME_FIXTURE=true --env SQLITE_PATH=/data/rust-arena-runtime-smoke.db \
             --env AVERAGE_PUBLICATION_SQLITE_PATH=/data/rust-arena-runtime-cache.db \
             --name rust-arena-ui-smoke "tarkovstats-web:$GITHUB_SHA"
           trap 'docker logs rust-arena-ui-smoke; docker rm --force rust-arena-ui-smoke' EXIT
+          test "$(docker container inspect --format '{{.Path}} {{len .Args}}' rust-arena-ui-smoke)" = '/app/rust/backend/target/release/tarkov-backend 0'
           docker exec rust-arena-ui-smoke node --experimental-strip-types --experimental-sqlite scripts/verify-rust-http-runtime.mjs --arena-ui
       - name: Select independent benchmark runners
         id: plan

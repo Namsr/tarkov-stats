@@ -46,3 +46,24 @@ working site on its current deployment until verified cutover. No automatic
 Node fallback.
 
 Synthetic proof: python3 tests/native-backup-job.test.py ABS_NATIVE_BINARY
+
+### Optional admin analytics metadata gate (staging only)
+
+On POSIX, with Python 3 and its SQLite module, run this only on an independent,
+checkpointed restore in a private directory, with no other connection or writer:
+
+    python3 scripts/check-analytics-restore.py /absolute/path/to/staged/admin-analytics.db
+
+Do not pass the live data directory. The check rejects symlinks, hard links,
+sidecars, and WAL-format database files before SQLite opens them. It opens with
+SQLite `mode=ro` and `query_only` and does not convert formats or run upgrades.
+It verifies the known audience table and trigger definitions (including the
+legacy auth table rename), and both audience schema-marker values. It returns
+nonzero for unknown definitions or incomplete upgrades, even if a different
+DDL spelling might be equivalent. It reads no analytics records, prints no
+paths or values, and does not replace checks for restorable data, writer
+ownership, analytics retention, or the actual native service. A failed gate is
+not permission to repair or convert the database in place.
+
+Synthetic proof, with Node 22 for the existing legacy fixture owner:
+`NODE=node python3 tests/analytics-restore-preflight.test.py`.

@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 
 # Native pilot is a separate process; the runtime contains no Rust toolchain.
 FROM rust:1.98.1-alpine AS rust-builder

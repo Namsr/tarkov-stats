@@ -1,0 +1,22 @@
+# Staging build only; the existing deployment does not reference this image.
+ARG NODE_IMAGE=node:22-alpine
+FROM ${NODE_IMAGE} AS build
+WORKDIR /app
+COPY packages/axis-discord/package.json packages/axis-discord/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund --engine-strict
+COPY scripts/axis-discord-bot.mjs ./scripts/
+COPY lib/discord-bot/*.mjs ./lib/discord-bot/
+COPY lib/i18n/dictionary.ts lib/i18n/messages.json ./lib/i18n/
+COPY packages/axis-discord/smoke.mjs ./.smoke.mjs
+RUN --network=none node --experimental-strip-types --experimental-sqlite .smoke.mjs && rm .smoke.mjs
+
+FROM ${NODE_IMAGE}
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+WORKDIR /app
+ENV NODE_ENV=production
+RUN addgroup -S -g 1001 bot && adduser -S -u 1001 -G bot bot \
+    && mkdir -p /data && chown bot:bot /data
+COPY --from=build /app/ ./
+USER bot
+CMD ["node", "--experimental-strip-types", "--experimental-sqlite", "scripts/axis-discord-bot.mjs"]
