@@ -655,7 +655,7 @@ test("profile achievements use sortable desktop columns and readable mobile card
 });
 
 test("average profiles always reuse the responsive profile achievements section", async () => {
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const breakdown = await readFile("components/AchievementBreakdown.tsx", "utf8");
   const achievements = await readFile("components/ProfileAchievements.tsx", "utf8");
   const route = await readFile("app/api/average/achievements/route.ts", "utf8");
@@ -978,7 +978,7 @@ test("the FAQ dialog takes focus, traps Tab behind an inert page, and gives it b
 });
 
 test("average statistic switch keeps URL state and masks stale portrait values", async () => {
-  const source = await readFile("app/average/page.tsx", "utf8");
+  const source = await readFile("components/AveragePage.tsx", "utf8");
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
   const styles = await readFile("app/globals.css", "utf8");
   const segmented = await readFile("components/SegmentedRadio.tsx", "utf8");
@@ -1008,7 +1008,7 @@ test("active navigation links go back only for an unmodified click at their dest
   const helper = await readFile("lib/active-link.ts", "utf8");
   const header = await readFile("components/SiteHeader.tsx", "utf8");
   const compare = await readFile("components/AverageNavButton.tsx", "utf8");
-  const averagePage = await readFile("app/average/page.tsx", "utf8");
+  const averagePage = await readFile("components/AveragePage.tsx", "utf8");
   const modes = await readFile("components/ProfileModeSwitch.tsx", "utf8");
 
   const primary = {
@@ -1066,7 +1066,7 @@ test("active navigation links go back only for an unmodified click at their dest
 });
 
 test("regular average period switch keeps URL state and masks stale responses", async () => {
-  const source = await readFile("app/average/page.tsx", "utf8");
+  const source = await readFile("components/AveragePage.tsx", "utf8");
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
 
   assert.match(source, /mode === "regular" && searchParams\.get\("period"\) === "90d"/);
@@ -1445,7 +1445,7 @@ test("progression uses revision-aware five-hour bundle and timeline caches", asy
 
 test("regular average mounts median raid progression and cumulative tooltips include XP level", async () => {
   const canonical = await readFile("app/average/[mode]/page.tsx", "utf8");
-  const average = await readFile("app/average/page.tsx", "utf8");
+  const average = await readFile("components/AveragePage.tsx", "utf8");
   const progression = await readFile("components/RegularAverageProgression.tsx", "utf8");
   const chart = await readFile("components/SeasonalProgressionChart.tsx", "utf8");
   const route = await readFile("app/api/progression/average/route.ts", "utf8");
@@ -1488,7 +1488,7 @@ test("average dashboard publishes standard variants outside the web process and 
   const average = await readFile("app/api/average/route.ts", "utf8");
   const seasonal = await readFile("app/api/seasonal/average/route.ts", "utf8");
   const progression = await readFile("app/api/progression/average/route.ts", "utf8");
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const warmer = await readFile("scripts/warm-average-cache.mjs", "utf8");
   const dockerfile = await readFile("Dockerfile", "utf8");
   const startup = await readFile("scripts/start-web.mjs", "utf8");
@@ -1599,7 +1599,7 @@ test("PvE profiles use the persistent shell and mode-scoped UI data", async () =
 });
 
 test("PvE averages include the persistent progression charts", async () => {
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const route = await readFile("app/average/[mode]/page.tsx", "utf8");
   const averageProgression = await readFile("components/RegularAverageProgression.tsx", "utf8");
   const chart = await readFile("components/SeasonalProgressionChart.tsx", "utf8");

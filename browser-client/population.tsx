@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import AveragePage from "@/app/average/page";
+import AveragePage from "@/components/AveragePage";
 import ModeUnavailable from "@/components/ModeUnavailable";
 import { FavoritesProvider } from "@/lib/favorites/context";
 import { LanguageProvider } from "@/lib/i18n/context";
