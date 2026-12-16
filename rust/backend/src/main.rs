@@ -46,6 +46,7 @@ mod community_reports;
 mod compute;
 mod config;
 mod donation_payment;
+mod favorites_schema;
 mod helper_reviews;
 mod home_coverage;
 mod home_coverage_sampler;
@@ -58,6 +59,7 @@ mod operator_profile_sync;
 mod persistent;
 mod persistent_profile_view;
 mod player_risk;
+mod players_core_schema;
 mod profile_admission;
 mod profile_drain_rounds;
 mod profile_enrichment;
@@ -158,6 +160,9 @@ mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
+        std::process::exit(favorites_schema::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("restore-sqlite-backup-set")) {
         #[cfg(target_os = "linux")]
         std::process::exit(backup_archive::run_restore());
@@ -178,6 +183,9 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("verify-sqlite-backup")) {
         std::process::exit(backup_snapshot::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-players-core-schema")) {
+        std::process::exit(players_core_schema::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("archive-sqlite-backup")) {
         #[cfg(unix)]
