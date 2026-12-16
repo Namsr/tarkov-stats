@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pageAssets } from "./fixtures/rust-ssr-assets.mjs";
+import { assertIndependentClientRoot, pageAssets } from "./fixtures/rust-ssr-assets.mjs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
@@ -45,6 +45,7 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
     assert.equal(result.headers.vary,"Cookie, Accept-Language");
     const html = result.body.toString("utf8");
     assert.ok(html.includes('lang="'+lang+'"') && html.includes('id="rust-player-client"'));
+    assertIndependentClientRoot(html, "player");
     assert.ok(html.includes(stem+"player.js"));
     assert.ok(html.split("</head>")[0].includes(stem+"player.css"));
     assert.ok(!html.includes("/_next/"));

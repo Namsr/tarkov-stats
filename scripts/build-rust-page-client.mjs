@@ -30,10 +30,14 @@ export async function buildPageClient(name, location) {
       ...(documentNavigation ? { "next/navigation": "./browser-client/player-navigation.ts" } : {}),
     },
   });
-  if (Object.keys(bundle.metafile.inputs).some(path =>
+  const inputs = Object.keys(bundle.metafile.inputs);
+  if (inputs.some(path => /^(?:\.\/)?app\//u.test(path))) {
+    throw new Error(`${name} imported a legacy Next route instead of a browser component`);
+  }
+  if (inputs.some(path =>
     /(?:^|\/)node_modules\/next\/|(?:^|\/)lib\/(?:support[.]ts|i18n\/messages[.]json)$/.test(path),
   )) throw new Error(`${name} imported Next or the full legacy dictionary`);
-  if (name === "support" && Object.keys(bundle.metafile.inputs).some(path =>
+  if (name === "support" && inputs.some(path =>
     /(?:^|\/)support-payment-defaults[.]json$/.test(path),
   )) throw new Error("Support browser code must load payment details from the public endpoint");
   const files = new Map(bundle.outputFiles.map(file => [file.path.split(/[\\/]/u).at(-1), file.contents]));

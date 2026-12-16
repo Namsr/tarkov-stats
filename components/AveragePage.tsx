@@ -1,0 +1,624 @@
+"use client";
+
+import { Suspense, useEffect, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import AchievementBreakdown from "@/components/AchievementBreakdown";
+import AverageHeroGauges from "@/components/AverageHeroGauges";
+import AverageSelectionCompare from "@/components/AverageSelectionCompare";
+import RangeSlider from "@/components/RangeSlider";
+import RegularAverageProgression from "@/components/RegularAverageProgression";
+import AveragePageHeader from "@/components/AveragePageHeader";
+import SegmentedRadio from "@/components/SegmentedRadio";
+import StatCard from "@/components/StatCard";
+import {
+  buildHistogram,
+  buildNumericHistogram,
+  type BracketAgg,
+  type BucketAgg,
+  type HistBin,
+} from "@/lib/histogram";
+import { useI18n } from "@/lib/i18n/context";
+import { DEFAULT_Y, formatValue, resolveY, Y_METRICS } from "@/lib/metrics";
+import { cancelAveragePrefetches, loadAverageJson } from "@/lib/client-average-request";
+import type { AveragePeriod, AverageStatistic } from "@/lib/db";
+import type { LevelBand } from "@/lib/seasonal/ui";
+import type { GameMode } from "@/types/seasonal";
+import type { AverageDashboardResponse } from "@/types/average";
+
+type RangeDimension = "hours" | "pmc_raids";
+
+interface AverageRow {
+  n: number;
+  [metric: string]: number | null;
+}
+
+interface RangeBounds {
+  min: number;
+  max: number;
+}
+
+interface AverageResponse extends Omit<AverageDashboardResponse, "mode" | "cycleId" | "averages" | "dimension" | "buckets" | "bounds"> {
+  mode?: GameMode;
+  cycleId?: string;
+  averages: AverageRow | null;
+  brackets?: BracketAgg[];
+  buckets?: BucketAgg[];
+  histogram?: HistBin[];
+  bounds?: RangeBounds;
+  dimension?: RangeDimension;
+  metric: string;
+}
+
+const METRICS: { key: string; suffix?: string; decimals?: number }[] = [
+  { key: "kd_ratio", decimals: 2 },
+  { key: "pmc_kd_ratio", decimals: 2 },
+  { key: "survival_rate", suffix: "%", decimals: 1 },
+  { key: "kills_per_raid", decimals: 2 },
+  { key: "total_raids", decimals: 0 },
+  { key: "total_kills", decimals: 0 },
+  { key: "killed_pmc", decimals: 0 },
+  { key: "deaths", decimals: 0 },
+  { key: "run_through", decimals: 1 },
+  { key: "longest_win_streak", decimals: 1 },
+  { key: "achv_count", decimals: 1 },
+  { key: "hours", decimals: 0 },
+  { key: "level", decimals: 0 },
+  { key: "prestige", decimals: 2 },
+];
+
+const Y_GROUPS: { labelKey: string; keys: string[] }[] = [
+  { labelKey: "metric.players", keys: ["players"] },
+  {
+    labelKey: "average.groupCombat",
+    keys: ["kd_ratio", "pmc_kd_ratio", "kills_per_raid", "total_kills", "killed_pmc", "deaths"],
+  },
+  { labelKey: "average.groupSurvival", keys: ["survival_rate", "longest_win_streak", "run_through"] },
+  {
+    labelKey: "average.groupProgress",
+    keys: ["total_raids", "pmc_raids", "level", "prestige", "achv_count", "hours"],
+  },
+];
+
+const FALLBACK_BOUNDS: Record<RangeDimension, RangeBounds> = {
+  hours: { min: 0, max: 5000 },
+  pmc_raids: { min: 0, max: 1000 },
+};
+
+const BAR_MIN_PX = 26;
+const BAR_GAP_PX = 6;
+const MIN_RANGE_SPAN = 50;
+
+function fmt(value: number | null | undefined, decimals = 1): string {
+  if (value == null || Number.isNaN(value)) return "—";
+  return value.toLocaleString(undefined, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function validBounds(bounds: RangeBounds | undefined): bounds is RangeBounds {
+  return Boolean(
+    bounds &&
+      Number.isFinite(bounds.min) &&
+      Number.isFinite(bounds.max) &&
+      bounds.min >= 0 &&
+      bounds.max > bounds.min,
+  );
+}
+
+function inferBounds(bins: HistBin[], fallback: RangeBounds): RangeBounds {
+  if (bins.length === 0) return fallback;
+  const first = bins[0];
+  const last = bins[bins.length - 1];
+  const previous = bins[bins.length - 2];
+  const inferredWidth =
+    last.hi != null
+      ? last.hi - last.lo
+      : previous?.hi != null
+        ? previous.hi - previous.lo
+        : Math.max(1, fallback.max - fallback.min);
+  return {
+    min: Math.max(0, Math.floor(first.lo)),
+    max: Math.max(Math.ceil(last.hi ?? last.lo + inferredWidth), Math.floor(first.lo) + 1),
+  };
+}
+
+/** Horizontal selected fraction within one histogram column. */
+function selectedSlice(bin: HistBin, range: RangeBounds, axisMax: number) {
+  const end = bin.hi ?? axisMax + 1;
+  const width = Math.max(1, end - bin.lo);
+  // Slider endpoints are inclusive. Represent the selection as a half-open
+  // interval so even a single selected value remains visible.
+  const selectedStart = Math.max(bin.lo, range.min);
+  const selectedEnd = Math.min(end, range.max + 1);
+  const overlap = Math.max(0, selectedEnd - selectedStart);
+  return {
+    left: Math.min(100, Math.max(0, ((selectedStart - bin.lo) / width) * 100)),
+    width: Math.min(100, Math.max(0, (overlap / width) * 100)),
+  };
+}
+
+function AveragePageContent({
+  mode = "regular",
+  levelBands = [],
+  cycleId,
+  seasonalCycleId,
+}: {
+  mode?: GameMode;
+  levelBands?: LevelBand[];
+  cycleId?: string;
+  seasonalCycleId?: string;
+}) {
+  const { t } = useI18n();
+  const pathname = usePathname();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const statistic: AverageStatistic =
+    searchParams.get("statistic") === "median" ? "median" : "trimmed_mean";
+  const urlPeriod: AveragePeriod = searchParams.get("period") === "90d" ? "90d" : "all";
+  const [selectedPeriod, setSelectedPeriod] = useState<AveragePeriod>(urlPeriod);
+  const period = selectedPeriod;
+  const [dimension, setDimension] = useState<RangeDimension>("hours");
+  const [selection, setSelection] = useState<RangeBounds | null>(null);
+  const [requestedRange, setRequestedRange] = useState<RangeBounds | null>(null);
+  const [yMetric, setYMetric] = useState(DEFAULT_Y);
+  const [data, setData] = useState<AverageResponse | null>(null);
+  const [baseline, setBaseline] = useState<AverageResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const chartRef = useRef<HTMLDivElement>(null);
+  const [chartWidth, setChartWidth] = useState(0);
+  const averageRequestRef = useRef<AbortController | null>(null);
+  const progressionRequestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => setSelectedPeriod(urlPeriod), [urlPeriod]);
+
+  useEffect(() => {
+    const element = chartRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      setChartWidth(entries[0].contentRect.width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!selection) return;
+    const timer = window.setTimeout(() => setRequestedRange(selection), 250);
+    return () => window.clearTimeout(timer);
+  }, [selection]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    averageRequestRef.current = controller;
+    // The regular request used this shape before Seasonal shared the adapter:
+    // new URLSearchParams({ dimension, metric: yMetric, mode, statistic, period })
+    // Keep the old mode/period semantics documented while the endpoint now
+    // switches by identity and cycle.
+    // Legacy regular period guard: mode === "regular" && searchParams.get("period") === "90d"
+    // Legacy regular request branch: mode === "regular" && (
+    const params = new URLSearchParams({ dimension, metric: yMetric, statistic, period });
+    const endpoint = mode === "seasonal" ? "/api/seasonal/average" : "/api/average";
+    if (mode !== "seasonal") params.set("mode", mode);
+    if (mode === "seasonal" && cycleId) params.set("cycle", cycleId);
+    if (requestedRange) {
+      params.set("min", String(requestedRange.min));
+      params.set("max", String(requestedRange.max));
+    }
+
+    queueMicrotask(() => {
+      if (!controller.signal.aborted) {
+        setLoading(true);
+        setError("");
+      }
+    });
+
+    loadAverageJson<AverageResponse>(`${endpoint}?${params.toString()}`, {
+      signal: controller.signal,
+      retryUnavailable: true,
+      onUpdate: (json) => { setData(json); setError(""); },
+    })
+      .then((json) => {
+        if (controller.signal.aborted) return;
+        setData(json);
+      })
+      .catch((fetchError: unknown) => {
+        if (fetchError instanceof Error && fetchError.name === "AbortError") return;
+        setError(t("common.loadFailed"));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+      if (averageRequestRef.current === controller) averageRequestRef.current = null;
+    };
+  }, [cycleId, dimension, mode, period, requestedRange, statistic, t, yMetric]);
+
+  useEffect(() => {
+    if (mode === "arena") return;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ dimension, metric: yMetric, statistic, period });
+    const endpoint = mode === "seasonal" ? "/api/seasonal/average" : "/api/average";
+    if (mode !== "seasonal") params.set("mode", mode);
+    if (mode === "seasonal" && cycleId) params.set("cycle", cycleId);
+    loadAverageJson<AverageResponse>(`${endpoint}?${params.toString()}`, {
+      signal: controller.signal,
+      retryUnavailable: true,
+      onUpdate: setBaseline,
+    })
+      .then((json) => {
+        if (!controller.signal.aborted) setBaseline(json);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setBaseline(null);
+      });
+    return () => controller.abort();
+  }, [cycleId, dimension, mode, period, statistic, yMetric]);
+
+  function cancelAverageRequests() {
+    averageRequestRef.current?.abort();
+    progressionRequestRef.current?.abort();
+    cancelAveragePrefetches();
+  }
+
+  function changeStatistic(next: AverageStatistic) {
+    if (next === statistic) return;
+    const params = new URLSearchParams(searchParams.toString());
+    if (next === "median") params.set("statistic", next);
+    else params.delete("statistic");
+    const query = params.toString();
+    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
+  }
+
+  function changePeriod(next: AveragePeriod) {
+    if (next === period) return;
+    setSelectedPeriod(next);
+    setSelection(null);
+    setRequestedRange(null);
+    setData(null);
+    const params = new URLSearchParams(searchParams.toString());
+    if (next === "90d") params.set("period", next);
+    else params.delete("period");
+    const query = params.toString();
+    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
+  }
+
+  function changeDimension(next: RangeDimension) {
+    if (next === dimension) return;
+    setDimension(next);
+    setSelection(null);
+    setRequestedRange(null);
+    setData(null);
+  }
+
+  const currentData =
+    data?.mode === mode &&
+    (mode !== "seasonal" || data.cycleId === cycleId) &&
+    data?.statistic === statistic &&
+    data.period === period &&
+    data.dimension === dimension &&
+    data.metric === yMetric
+      ? data
+      : null;
+  const terminalError = Boolean(error) && !loading && currentData === null;
+  const averages = currentData?.averages ?? null;
+  const sampleN = averages?.n ?? 0;
+  const baselineData =
+    baseline?.mode === mode &&
+    (mode !== "seasonal" || baseline.cycleId === cycleId) &&
+    baseline?.statistic === statistic &&
+    baseline.period === period &&
+    baseline.dimension === dimension &&
+    baseline.metric === yMetric
+      ? baseline
+      : null;
+  const baselineAverages = baselineData?.averages ?? null;
+  const showCompare =
+    selection !== null && currentData !== null && baselineAverages !== null && sampleN > 0;
+  const yDef = resolveY(currentData?.metric ?? yMetric);
+  const isCount = yDef.agg === "count";
+  const fitBins =
+    chartWidth > 0
+      ? Math.max(1, Math.floor((chartWidth + BAR_GAP_PX) / (BAR_MIN_PX + BAR_GAP_PX)))
+      : undefined;
+  const bins = currentData?.buckets?.length
+    ? buildNumericHistogram(currentData.buckets, fitBins)
+    : buildHistogram(currentData?.brackets ?? [], fitBins);
+  const bounds = validBounds(currentData?.bounds)
+    ? { min: Math.floor(currentData.bounds.min), max: Math.ceil(currentData.bounds.max) }
+    : inferBounds(bins, FALLBACK_BOUNDS[dimension]);
+  const visibleSelection = selection ?? bounds;
+  const minRangeSpan = Math.min(MIN_RANGE_SPAN, bounds.max - bounds.min);
+  const valueOf = (bin: Pick<HistBin, "n" | "sum">) =>
+    isCount ? bin.n : bin.n > 0 ? bin.sum / bin.n : 0;
+  const maxValue = Math.max(1, ...bins.map(valueOf));
+  const dimensionUnit = t(
+    dimension === "hours"
+      ? mode === "seasonal" ? "average.seasonalLifetimeHoursUnit" : "unit.h"
+      : "average.unitRaids",
+  );
+  const showAverageProgression = mode === "regular" || mode === "pve" || mode === "seasonal";
+  const detailMetrics = METRICS.slice(4).map((metric) =>
+    dimension === "pmc_raids" && metric.key === "total_raids"
+      ? { ...metric, key: "pmc_raids" }
+      : metric,
+  );
+
+  function boundaryPosition(value: number, edge: "low" | "high"): number {
+    if (bins.length === 0 || value <= bins[0].lo) return 0;
+    const width = Math.max(1, chartWidth);
+    const gap = chartWidth > 0 ? BAR_GAP_PX : 0;
+    const barWidth = Math.max(0, (width - gap * (bins.length - 1)) / bins.length);
+    for (let index = 0; index < bins.length; index += 1) {
+      const bin = bins[index];
+      const end = bin.hi ?? bounds.max + 1;
+      if (value < end || (edge === "high" && value === end)) {
+        const fraction = Math.min(1, Math.max(0, (value - bin.lo) / Math.max(1, end - bin.lo)));
+        return (index * (barWidth + gap) + fraction * barWidth) / width;
+      }
+    }
+    return 1;
+  }
+
+  function valueAtPosition(position: number, edge: "low" | "high"): number {
+    if (bins.length === 0) return edge === "low" ? bounds.min : bounds.max;
+    const width = Math.max(1, chartWidth);
+    const gap = chartWidth > 0 ? BAR_GAP_PX : 0;
+    const barWidth = Math.max(0, (width - gap * (bins.length - 1)) / bins.length);
+    const cellWidth = barWidth + gap;
+    const pixel = Math.min(width, Math.max(0, position * width));
+    const index = Math.min(bins.length - 1, Math.floor(pixel / Math.max(1, cellWidth)));
+    const bin = bins[index];
+    const end = bin.hi ?? bounds.max + 1;
+    const offset = pixel - index * cellWidth;
+    if (offset > barWidth && index < bins.length - 1) {
+      return edge === "low" ? Math.ceil(bins[index + 1].lo) : Math.ceil(end) - 1;
+    }
+    const fraction = Math.min(1, Math.max(0, offset / Math.max(1, barWidth)));
+    const boundary = bin.lo + fraction * Math.max(1, end - bin.lo);
+    const value = edge === "high" ? Math.round(boundary) - 1 : Math.round(boundary);
+    return Math.min(bounds.max, Math.max(bounds.min, value));
+  }
+
+  function selectBin(bin: HistBin) {
+    let min = Math.max(bounds.min, Math.ceil(bin.lo));
+    let max = Math.min(bounds.max, Math.ceil(bin.hi ?? bounds.max + 1) - 1);
+    if (max - min < minRangeSpan) max = min + minRangeSpan;
+    if (max > bounds.max) {
+      max = bounds.max;
+      min = Math.max(bounds.min, max - minRangeSpan);
+    }
+    setSelection({ min, max });
+  }
+
+  function renderMetric(metric: (typeof METRICS)[number]) {
+    return (
+      <div key={metric.key}>
+        <StatCard
+          label={t("metric." + metric.key)}
+          value={fmt(averages?.[metric.key], metric.decimals ?? 1)}
+          suffix={metric.suffix}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <main className="page-frame">
+      <AveragePageHeader
+        current={mode}
+        statistic={statistic}
+        onStatisticChange={changeStatistic}
+        period={period}
+        onPeriodChange={changePeriod}
+        onBeforeNavigate={cancelAverageRequests}
+        seasonalCycleId={seasonalCycleId}
+      />
+
+      <p className="average-sampleline" aria-live="polite">
+        {loading ? t("common.loading") : t("average.basedOn", { n: sampleN.toLocaleString() })}
+      </p>
+
+      {error && !loading && <p className="mt-5 text-sm text-[var(--danger)]">{error}</p>}
+
+      {terminalError ? null : !currentData ? (
+        <div className="arena-combat-gauges mt-5" role="status" aria-label={t("common.loading")}>
+          {Array.from({ length: 3 }).map((_, index) => (
+            <div key={index} className="h-64 rounded-xl skeleton" />
+          ))}
+        </div>
+      ) : sampleN === 0 ? (
+        <p className="mt-5 text-[var(--muted)]">{t("average.emptyRange")}</p>
+      ) : (
+        <div className="mt-5">
+          <AverageHeroGauges averages={averages} />
+        </div>
+      )}
+
+      <section className="mt-10">
+        <div className="mb-4">
+          <div className="average-chart-toolbar">
+            <div className="w-full">
+              <SegmentedRadio
+                name="average-dimension"
+                legend={t("average.dimensionLabel")}
+                value={dimension}
+                options={[
+                  { value: "hours", label: t("average.dimensionHours") },
+                  { value: "pmc_raids", label: t("average.dimensionPmcRaids") },
+                ]}
+                onChange={changeDimension}
+              />
+            </div>
+            <div className="flex flex-wrap items-end gap-x-5 gap-y-3">
+              <label className="native-select">
+                <span>{t("average.metricLabel")}</span>
+                <select value={yMetric} onChange={(event) => setYMetric(event.target.value)}>
+                  {Y_GROUPS.map((group) => {
+                    const options = group.keys
+                      .map((key) => Y_METRICS.find((metric) => metric.key === key))
+                      .filter((metric): metric is (typeof Y_METRICS)[number] => Boolean(metric));
+                    if (options.length === 0) return null;
+                    return (
+                      <optgroup key={group.labelKey} label={t(group.labelKey)}>
+                        {options.map((metric) => (
+                          <option key={metric.key} value={metric.key}>
+                            {metric.agg === "avg"
+                              ? `${t("common.avg")} ${t("metric." + metric.key)}`
+                              : t("metric." + metric.key)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {!terminalError && (
+          <div ref={chartRef} className="chart-panel data-panel">
+          {!currentData ? (
+            <div className="h-60 rounded skeleton" />
+          ) : bins.length === 0 ? (
+            <p className="text-sm text-[var(--muted)]">{t("average.noDataYet")}</p>
+          ) : (
+            <div className={`overflow-x-auto transition-opacity ${loading ? "opacity-60" : ""}`}>
+              <div className="flex h-60 items-end gap-1.5 border-b border-[var(--card-border)]">
+                {bins.map((bin) => {
+                  const value = valueOf(bin);
+                  const slice = selectedSlice(bin, visibleSelection, bounds.max);
+                  return (
+                    <button
+                      type="button"
+                      key={`${bin.lo}-${bin.hi ?? "open"}`}
+                      className="flex h-full min-w-[26px] flex-1 flex-col items-center justify-end"
+                      onClick={() => selectBin(bin)}
+                      title={t(
+                        isCount
+                          ? "average.barTipCountDimension"
+                          : "average.barTipAvgDimension",
+                        {
+                          label: bin.label,
+                          unit: dimensionUnit,
+                          ...(isCount
+                            ? { n: bin.n.toLocaleString() }
+                            : {
+                                avg: formatValue(yDef, value),
+                                n: bin.n.toLocaleString(),
+                              }),
+                        },
+                      )}
+                    >
+                      <span className="mb-2 text-[10px] leading-none text-[var(--muted)]">
+                        {formatValue(yDef, value)}
+                      </span>
+                      <div
+                        className="relative w-full overflow-hidden rounded-t bg-[var(--accent)]/15"
+                        style={{ height: `${(value / maxValue) * 88}%`, minHeight: 2 }}
+                      >
+                        <div
+                          className="absolute inset-y-0 bg-[var(--accent)]/70 transition-[left,width] duration-150 hover:bg-[var(--accent)]"
+                          style={{ left: `${slice.left}%`, width: `${slice.width}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-3 flex gap-1.5">
+                {bins.map((bin, index) => {
+                  const axisStep = Math.max(1, Math.ceil(bins.length / 12));
+                  const showLabel = index % axisStep === 0;
+                  return (
+                    <span
+                      key={`${bin.lo}-${bin.hi ?? "open"}`}
+                      aria-hidden={!showLabel}
+                      className="chart-axis-label min-w-[26px] flex-1 text-center text-[11px] leading-tight text-[var(--muted)]"
+                    >
+                      {showLabel ? bin.label : ""}
+                    </span>
+                  );
+                })}
+              </div>
+            <div className="mt-3 text-center text-[10px] text-[var(--muted)]">
+                {t(dimension === "hours"
+                  ? mode === "seasonal" ? "average.seasonalLifetimeHoursUnit" : "average.hoursPlayed"
+                  : "average.pmcRaidsPlayed")}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-6 border-t border-[var(--card-border)] pt-5">
+            <p className="mb-3 text-center text-sm text-[var(--muted)]" aria-live="polite">
+              {t("average.selectedRange", {
+                min: visibleSelection.min.toLocaleString(),
+                max: visibleSelection.max.toLocaleString(),
+                unit: dimensionUnit,
+              })}
+            </p>
+            <RangeSlider
+              min={bounds.min}
+              max={bounds.max}
+              low={visibleSelection.min}
+              high={visibleSelection.max}
+              lowLabel={t("average.rangeMinAria")}
+              highLabel={t("average.rangeMaxAria")}
+              disabled={!currentData || bounds.max <= bounds.min}
+              minSpan={minRangeSpan}
+              minVisualGap={chartWidth > 0 ? 20 / chartWidth : 0}
+              toPosition={(value, edge) =>
+                boundaryPosition(edge === "high" ? value + 1 : value, edge)
+              }
+              fromPosition={valueAtPosition}
+              onChange={(min, max) => setSelection({ min, max })}
+            />
+          </div>
+          </div>
+        )}
+      </section>
+
+      {showCompare && (
+        <AverageSelectionCompare
+          selection={averages}
+          baseline={baselineAverages}
+          baselineN={baselineAverages?.n ?? 0}
+        />
+      )}
+
+      {showAverageProgression && levelBands.length > 0 && (
+        <RegularAverageProgression
+          levelBands={levelBands}
+          mode={mode === "seasonal" ? "seasonal" : mode === "pve" ? "pve" : "regular"}
+          cycleId={cycleId}
+          requestRef={progressionRequestRef}
+        />
+      )}
+
+      {currentData && sampleN > 0 && (
+        <div className="detail-grid detail-grid--compact mt-10">{detailMetrics.map(renderMetric)}</div>
+      )}
+
+      {mode !== "arena" && (
+        <AchievementBreakdown
+          key={`${mode}:${cycleId ?? "persistent"}`}
+          mode={mode}
+          cycleId={cycleId}
+        />
+      )}
+    </main>
+  );
+}
+
+export default function AveragePage(props: { mode?: GameMode; levelBands?: LevelBand[]; cycleId?: string; seasonalCycleId?: string }) {
+  const identity = `${props.mode ?? "regular"}:${props.cycleId ?? "persistent"}`;
+  return (
+    <Suspense fallback={<main className="page-frame" />}>
+      <AveragePageContent key={identity} {...props} />
+    </Suspense>
+  );
+}

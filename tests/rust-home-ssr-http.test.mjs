@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { cpSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pageAssets } from "./fixtures/rust-ssr-assets.mjs";
+import { assertIndependentClientRoot, pageAssets } from "./fixtures/rust-ssr-assets.mjs";
 import test from "node:test";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { seedHomePageFixture } from "./fixtures/rust-home-page-snapshot.mjs";
@@ -36,6 +36,7 @@ test("opt-in Rust Home serves localized initial HTML and a checked responsive bu
     assert.equal(page.headers.vary, "Cookie, Accept-Language");
     const html = page.body.toString("utf8");
     assert.ok(html.includes('lang="'+lang+'"') && html.includes('id="rust-home-client"'));
+    assertIndependentClientRoot(html, "home");
     const title = JSON.parse(readFileSync("lib/i18n/messages.json", "utf8"))[lang]["home.title"];
     assert.ok(html.includes(title), html.slice(0, 1200));
     assert.ok(html.includes(stem+"home.js"));

@@ -21,7 +21,7 @@ test("admin access uses only the exact Google subject and hides the page", async
 test("admin UI exposes the agreed tabs, manual refresh, and guarded moderation inputs", async () => {
   const [dashboard, profile, dictionary, styles, accountsRoute] = await Promise.all([
     readFile("components/AdminDashboard.tsx", "utf8"),
-    readFile("app/profile/page.tsx", "utf8"),
+    readFile("components/ProfilePage.tsx", "utf8"),
     readFile("lib/i18n/messages.json", "utf8"),
     readFile("app/globals.css", "utf8"),
     readFile("app/api/admin/accounts/route.ts", "utf8"),

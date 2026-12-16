@@ -223,7 +223,7 @@ test("concurrent profile signal loads share one network request", async () => {
 
 test("mode navigation wiring keeps only the last request alive", async () => {
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
-  const averagePage = await readFile("app/average/page.tsx", "utf8");
+  const averagePage = await readFile("components/AveragePage.tsx", "utf8");
   const switcher = await readFile("components/ProfileModeSwitch.tsx", "utf8");
   const populationModePage = await readFile("app/population/[mode]/page.tsx", "utf8");
   const panel = await readFile("components/ProgressionPanel.tsx", "utf8");
