@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
+import { expectedDiscordLock } from "../scripts/lock-axis-discord.mjs";
 import { prepareDiscordRuntime } from "../scripts/prepare-discord-runtime.mjs";
 
 async function removeDirectory(directory) {
@@ -24,6 +25,11 @@ test("the production runtime includes a loadable Discord client and its dependen
     try { await client?.destroy(); } catch { /* cleanup must not replace the test assertion */ }
     await removeDirectory(directory);
   }
+});
+
+test("the standalone worker lock matches the root Discord dependency graph exactly", async () => {
+  const lock = await readFile(new URL("../packages/axis-discord/package-lock.json", import.meta.url), "utf8");
+  assert.deepEqual(JSON.parse(lock), expectedDiscordLock());
 });
 
 test("Discord hosting is opt-in and keeps its token and state outside the web service", async () => {
