@@ -9,6 +9,7 @@ const RUN_WINDOW_MS: i64 = 3 * 60 * 60_000;
 #[derive(Clone, Copy)]
 enum Kind {
     Averages,
+    Baselines,
     Progression,
     Tempo,
 }
@@ -16,6 +17,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Averages => "averages",
+            Self::Baselines => "achievementBaselines",
             Self::Progression => "progression",
             Self::Tempo => "achievementTempo",
         }
@@ -23,11 +25,76 @@ impl Kind {
     fn valid(self, report: &Value) -> bool {
         match self {
             Self::Averages | Self::Progression => report["scopes"].is_array(),
+            Self::Baselines => valid_baselines(report),
             Self::Tempo => {
                 report["event"] == "achievement_tempo_publication"
                     && report["errors"].as_array().is_some_and(Vec::is_empty)
             }
         }
+    }
+}
+fn valid_baselines(report: &Value) -> bool {
+    let backfill = &report["regularRiskBackfill"];
+    let (Some(updated), Some(candidates)) = (
+        backfill["updated"].as_u64(),
+        backfill["candidates"].as_u64(),
+    ) else {
+        return false;
+    };
+    // Both source databases are mandatory in this role. A standalone
+    // not_available backfill or a missing/duplicate mode is not a clean pass.
+    let Some(modes) = report["modes"].as_array() else {
+        return false;
+    };
+    if updated > candidates || backfill.get("status").is_some() || modes.len() != 2 {
+        return false;
+    }
+    modes.iter().zip(["regular", "pve"]).all(|(row, mode)| {
+        if row["mode"] != mode {
+            return false;
+        }
+        if row["status"] == "skipped" {
+            return row.get("publication").is_none();
+        }
+        let publication = &row["publication"];
+        publication["mode"] == mode
+            && publication["generatedAt"].as_u64().is_some_and(|at| at > 0)
+            && publication["total"].is_u64()
+            && match row["status"].as_str() {
+                Some("published") => {
+                    publication["generation"].as_u64().is_some_and(|n| n > 0)
+                        && publication["achievements"].is_u64()
+                }
+                Some("owners_rebuilt") => mode == "regular" && publication["owners"].is_u64(),
+                _ => false,
+            }
+    })
+}
+#[test]
+fn baseline_success_requires_both_modes_and_a_completed_backfill() {
+    let skipped = json!({
+        "modes":[{"mode":"regular","status":"skipped"},{"mode":"pve","status":"skipped"}],
+        "regularRiskBackfill":{"updated":0,"candidates":0}
+    });
+    assert!(Kind::Baselines.valid(&skipped));
+    for (field, value) in [
+        ("regularRiskBackfill", json!({"status":"not_available"})),
+        (
+            "regularRiskBackfill",
+            json!({"status":"failed","updated":0,"candidates":0}),
+        ),
+        ("regularRiskBackfill", json!({"updated":2,"candidates":1})),
+        ("modes", json!([skipped["modes"][0]])),
+        ("modes", json!([skipped["modes"][0], skipped["modes"][0]])),
+    ] {
+        let mut malformed = skipped.clone();
+        malformed[field] = value;
+        assert!(!Kind::Baselines.valid(&malformed));
+    }
+    for status in ["failed", "owners_rebuilt", "published", "unknown"] {
+        let mut malformed = skipped.clone();
+        malformed["modes"][1]["status"] = json!(status);
+        assert!(!Kind::Baselines.valid(&malformed));
     }
 }
 async fn publish(
@@ -47,16 +114,26 @@ async fn publish(
             (OsStr::new("ACHIEVEMENT_TEMPO_SQLITE_PATH"), tempo),
         ]
     });
-    for kind in [Kind::Averages, Kind::Progression]
-        .into_iter()
-        .chain(tempo.map(|_| Kind::Tempo))
-    {
+    // Only the pinned no-Tempo role takes ownership of the baseline pass
+    // formerly embedded in the legacy progression startup.
+    let phases = if tempo.is_none() {
+        [Kind::Averages, Kind::Baselines, Kind::Progression]
+    } else {
+        [Kind::Averages, Kind::Progression, Kind::Tempo]
+    };
+    for kind in phases {
         let args = match kind {
             Kind::Averages => vec![
                 OsStr::new("materialize-average-due"),
                 players,
                 progression,
                 averages,
+                worker,
+            ],
+            Kind::Baselines => vec![
+                OsStr::new("materialize-achievement-baselines-due"),
+                players,
+                progression,
                 worker,
             ],
             Kind::Progression => vec![OsStr::new("materialize-progression-due"), progression],
@@ -81,7 +158,11 @@ async fn publish(
             Ok(result) if result.success() && kind.valid(&result.report) => {
                 ("completed", result.report)
             }
-            Ok(result) if result.code == Some(75) && result.report["scopes"].is_array() => {
+            Ok(result)
+                if !matches!(kind, Kind::Baselines)
+                    && result.code == Some(75)
+                    && result.report["scopes"].is_array() =>
+            {
                 deferred = true;
                 ("deferred", result.report)
             }

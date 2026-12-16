@@ -962,7 +962,8 @@ three-hour window (or an earlier `PUBLICATION_DEADLINE_MS`). It has no Node
 fallback and does not change the live launcher, package, routes or timers.
 
 `run-native-publications --without-tempo PLAYERS PROGRESSION AVERAGES RUST_WORKER`
-runs only the first two phases; it explicitly reports omitted achievement
+runs averages, then `materialize-achievement-baselines-due`, then progression
+within that same window. It explicitly reports omitted achievement
 Tempo, even if a tempo path exists in the process environment. Never create
 an empty tempo database to make a cutover pass.
 

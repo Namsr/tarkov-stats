@@ -44,7 +44,10 @@ The exact command is:
 /app/tarkov-backend run-native-publications --without-tempo /data/players.db /data/progression.db /data/average-publications.db /app/tarkov-cohort-worker
 ```
 
-This opt-in runs averages and progression only and explicitly reports
+This opt-in runs averages, the Regular risk backfill and due Regular/PvE
+achievement baselines, then progression under one deadline and owner. An
+ordinary baseline failure still allows progression but fails the job. A
+signal or deadline stops the sequence. The job explicitly reports
 `omitted: ["achievementTempo"]`. It neither initializes nor refreshes a
 tempo database. A previous successful generation remains readable on failed
 or deferred work. The original CLI with a tempo path still performs all
@@ -62,5 +65,7 @@ tempo still absent. The host test mocks Docker/systemd and uses real
 `flock`, shell signals and deadlines. It does not install a unit, validate
 the installed slice on the VPS, perform Docker promotion, or prove that
 other installed jobs have relinquished write ownership. Rehearse exact
-limits, shutdown/restart and ownership on a private host before an approved
-promotion. Keep original timer states and image digests for rollback.
+limits (including SQLite scratch space for legacy achievement sorts and
+the cost of rebuilding Regular owners), shutdown/restart and ownership on a
+private host before an approved promotion. Keep original timer states and
+image digests for rollback.
