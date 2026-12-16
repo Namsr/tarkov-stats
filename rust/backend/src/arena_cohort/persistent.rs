@@ -173,7 +173,8 @@ impl Service {
         let client = if fixture.is_some() {
             reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(2))
+                // Match the profile transport. The fixture deadline belongs to this waiter.
+                .timeout(Duration::from_secs(8))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?
         } else {
@@ -202,7 +203,18 @@ impl Service {
     }
     async fn upstream(&self, input: Input) -> Result<Value, Failure> {
         let url = self.upstream_url(input);
-        let source = tracked_profile_sync::fetch_cached(&self.client, &url)
+        let read = self.app.profile_reads.fetch(input.mode, &self.client, url);
+        #[cfg(debug_assertions)]
+        let read = async {
+            if self.fixture.is_some() {
+                tokio::time::timeout(Duration::from_secs(2), read)
+                    .await
+                    .unwrap_or(Err("public profile request timed out"))
+            } else {
+                read.await
+            }
+        };
+        let source = read
             .await
             .map_err(|_| failure("profile_upstream", "Public comparison profile unavailable"))?;
         let tracked_profile_sync::Profile::Found(raw) = source else {

@@ -4,16 +4,19 @@ use crate::{
     snapshot_upstream::{self, Prepared},
     stored_profile_publication, tarkov_profile_parser, tarkov_xp_reference,
 };
+use futures_util::future::{BoxFuture, FutureExt, WeakShared};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
+    collections::HashMap,
     env,
     error::Error,
     ffi::OsStr,
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -31,10 +34,49 @@ enum Source {
     Stdin,
     Static { live_levels: bool },
 }
+#[derive(Clone)]
 pub(crate) enum Profile {
     Found(Box<RawValue>),
     Missing,
 }
+
+type PendingRead = WeakShared<BoxFuture<'static, Result<Profile, &'static str>>>;
+
+/// Only the two public HTTP readers, after their existing admission limits.
+/// The full canonical URL includes the origin and aid. Never retain a body
+/// or keep the transport alive after the last waiter leaves.
+#[derive(Default)]
+pub(crate) struct PublicReads(Mutex<HashMap<String, PendingRead>>);
+
+impl PublicReads {
+    pub(crate) async fn fetch(
+        &self,
+        mode: Mode,
+        client: &reqwest::Client,
+        url: String,
+    ) -> Result<Profile, &'static str> {
+        if !matches!(mode, Mode::Regular) {
+            return fetch_cached(client, &url).await;
+        }
+        let pending = {
+            let mut reads = self.0.lock().unwrap();
+            reads.retain(|_, weak| weak.upgrade().is_some_and(|read| read.peek().is_none()));
+            if let Some(read) = reads.get(&url).and_then(WeakShared::upgrade) {
+                read
+            } else {
+                let key = url.clone();
+                let client = client.clone();
+                let read = async move { fetch_cached(&client, &url).await }
+                    .boxed()
+                    .shared();
+                reads.insert(key, read.downgrade().expect("unpolled read"));
+                read
+            }
+        };
+        pending.await
+    }
+}
+
 #[derive(Serialize)]
 struct Payload<'a> {
     profile: &'a RawValue,

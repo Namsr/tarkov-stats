@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertIndependentClientRoot, pageAssets } from "./fixtures/rust-ssr-assets.mjs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { seedComparePageFixture } from "./fixtures/rust-compare-page-snapshot.mjs";
-import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
+import { readWorkerEvents, startRustBackend, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
 test("opt-in Rust serves public profile documents, respects Seasonal scope and only loads stored overview data", { timeout: 35000 }, async t=>{
   const assets = pageAssets(t, "player");
@@ -100,4 +100,55 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
   }
   assert.match(await startRejectedUi({...settings,RUST_PVE_PROFILE_API_ENABLED:"false"}),
     /Player SSR requires native profile, cohort, risk and progression APIs/);
+  await t.test("an expired SSR overview does not send a stored snapshot frame", async () => {
+    const events = join(fixture.directory, "queued-overview-events.jsonl");
+    const release = join(fixture.directory, "release-queued-overview");
+    const worker = `
+      import { appendFileSync, existsSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      import { setTimeout as sleep } from "node:timers/promises";
+      const [events, release] = process.argv.slice(1);
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, args: [{ kind, args: [aid, mode, statistic] }] } = JSON.parse(line);
+        appendFileSync(events, JSON.stringify({ kind, aid, pid: process.pid }) + "\\n");
+        let result;
+        if (kind === "arena") {
+          while (!existsSync(release)) await sleep(10);
+          result = { aid, mode, statistic, quality: "sufficient" };
+        } else if (kind === "stored_pvp_snapshot_v2") {
+          const now = Date.now();
+          result = { id: 1, aid, mode: "regular", upstreamUpdatedAt: now, capturedAt: now,
+            seriesId: 1, stats: { nickname: "Stored fixture", profileUpdatedAt: now,
+              pvpStatsParserVersion: 999 }, achievementIds: [] };
+        } else {
+          throw new Error("Unexpected worker job: " + kind);
+        }
+        process.stdout.write(JSON.stringify({ id, result }) + "\\n");
+      }
+    `;
+    const held = await start({
+      RUST_REQUIRE_COHORT_CONTRACT: "false",
+      RUST_COHORT_BIN: process.execPath,
+      RUST_COHORT_ARGS: JSON.stringify(["--input-type=module", "--eval", worker, "--", events, release]),
+    });
+    const cohort = raw(held.base, "/api/average/cohort?mode=arena&arenaMode=overall&aid=2200");
+    let document;
+    try {
+      await waitForCondition(() => readWorkerEvents(events).some(job => job.kind === "arena"), "Arena job started");
+      [document] = await page(held, "/player/2100");
+      assert.equal(document.initialOverview, undefined);
+    } finally {
+      writeFileSync(release, "");
+      await cohort;
+    }
+    assert.equal((await cohort).status, 200);
+    const profile = await raw(held.base, "/api/player/profile?mode=regular&aid=2101");
+    assert.equal(profile.status, 200, held.logs());
+    assert.equal(JSON.parse(profile.body).stats.nickname, "Stored fixture");
+    const jobs = readWorkerEvents(events);
+    assert.ok(!jobs.some(job => job.kind === "stored_pvp_snapshot_v2" && job.aid === 2100),
+      "the worker received a snapshot frame after its SSR caller had returned");
+    const live = jobs.find(job => job.kind === "stored_pvp_snapshot_v2" && job.aid === 2101);
+    assert.equal(live?.pid, jobs[0].pid, "the next profile still uses the existing session");
+  });
 });

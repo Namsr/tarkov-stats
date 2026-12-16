@@ -17,6 +17,7 @@ pub struct App {
     pub config: Config,
     pub cache: Cache,
     pub storage: Storage,
+    pub(crate) profile_reads: Arc<crate::tracked_profile_sync::PublicReads>,
 }
 pub(crate) struct Timing {
     mode: &'static str,
