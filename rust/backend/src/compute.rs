@@ -232,6 +232,12 @@ struct Job {
     reply: oneshot::Sender<Result<Computed, Failure>>,
     _permit: OwnedSemaphorePermit,
 }
+impl Job {
+    fn is_abandoned_snapshot(&self) -> bool {
+        self.reply.is_closed()
+            && matches!(Kind::from_job(&self.args), Some(Kind::StoredRegularProfile))
+    }
+}
 struct Session {
     child: Child,
     input: ChildStdin,
@@ -373,6 +379,11 @@ impl Worker {
             let mut next_id = 0;
             loop {
                 let job = tokio::select! {biased;_ = stopped.changed()=>break,job=receiver.recv()=>match job{Some(job)=>job,None=>break}};
+                // The optional profile overview can stop waiting before
+                // dispatch. Do not spend the shared worker on an unused read.
+                if job.is_abandoned_snapshot() {
+                    continue;
+                }
                 let dispatched = Instant::now();
                 let queue_ms = (dispatched - job.queued).as_millis() as u64;
                 let result = if dispatched >= job.deadline {
@@ -485,6 +496,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_abandoned_stored_profiles_are_skipped() {
+        let slots = Arc::new(Semaphore::new(2));
+        let enqueue = |kind| {
+            let (reply, answer) = oneshot::channel();
+            let queued = Instant::now();
+            let job = Job {
+                args: json!({"kind":kind}),
+                queued,
+                deadline: queued + Duration::from_secs(1),
+                reply,
+                _permit: slots.clone().try_acquire_owned().unwrap(),
+            };
+            (job, answer)
+        };
+        let (snapshot, answer) = enqueue("stored_pvp_snapshot_v2");
+        assert!(!snapshot.is_abandoned_snapshot());
+        drop(answer);
+        assert!(snapshot.is_abandoned_snapshot());
+        let (cohort, answer) = enqueue("arena");
+        drop(answer);
+        assert!(!cohort.is_abandoned_snapshot());
+    }
+
     #[tokio::test]
     async fn reply_frames_are_bounded_and_preserve_following_frame() {
         let mut reader = BufReader::new(b"{\"id\":1}\nsecond\n".as_slice());

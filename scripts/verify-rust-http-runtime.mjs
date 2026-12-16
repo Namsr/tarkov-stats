@@ -1,4 +1,4 @@
-// Runs inside the built image against real production Next and Rust listeners.
+// Runs inside the built image against real servers. The Arena-only mode needs only Rust.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -10,17 +10,20 @@ if (arenaUi) await seedArenaFixture();
 
 const next = process.env.NEXT_HTTP_URL || "http://127.0.0.1:3000";
 const native = process.env.RUST_HTTP_URL || "http://127.0.0.1:3001";
-for (const base of [next, native]) {
+for (const base of arenaUi ? [native] : [next, native]) {
   let ready = false;
+  let nativeHealth;
   for (let attempt = 0; attempt < 60; attempt++) {
     try {
       const response = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(1000) });
-      await response.body?.cancel();
+      if (arenaUi && response.status === 200) nativeHealth = await response.json();
+      else await response.body?.cancel();
       if (response.status === 200) { ready = true; break; }
     } catch { /* Wait only for these freshly started local listeners. */ }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   assert.ok(ready, `${base} did not become healthy`);
+  if (arenaUi) assert.deepEqual(nativeHealth, { status: "ok", service: "rust-api" });
 }
 const headers = ["content-security-policy", "x-frame-options", "x-content-type-options",
   "referrer-policy", "permissions-policy", "x-dns-prefetch-control", "strict-transport-security",
@@ -140,5 +143,5 @@ if (arenaUi) {
   const head = await fetch(`${native}/population/arena`, { method: "HEAD", signal: AbortSignal.timeout(5000) });
   assert.equal(head.status, 200); assert.equal(await head.text(), "");
   console.log(JSON.stringify({ event: "rust_arena_ui_runtime_verified", sampleN: 30, assets: 3,
-    scope: "Synthetic production-image Rust SSR, shipped WASM/CSS and immutable asset HTTP; UI-only opt-in, not browser hydration or a VPS/performance test" }));
+    scope: "Synthetic production-image Rust SSR with no Next server, shipped WASM/CSS and immutable asset HTTP; not browser hydration or a VPS/performance test" }));
 }

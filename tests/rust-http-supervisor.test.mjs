@@ -268,7 +268,7 @@ test("Arena UI image CI verifies WASM and retains opt-in defaults", async () => 
   assert.match(docker, /LABEL org\.tarkovstats\.rust-arena-ui="v1"/);
   assert.ok(workflow.includes('"org.tarkovstats.rust-arena-ui"'));
   const start = workflow.indexOf("- name: Verify the independently enabled Rust Arena UI runtime");
-  const end = workflow.indexOf("- name: Benchmark isolated TypeScript and Rust API workloads", start);
+  const end = workflow.indexOf("- name: Select independent benchmark runners", start);
   assert.ok(start >= 0 && end > start);
   const smoke = workflow.slice(start, end);
   for (const flag of ["SEASONAL_API_UPSTREAM", "HOME_SHOWCASE_API_UPSTREAM"]) assert.ok(smoke.includes(`--env ${flag}=web:3000`));
@@ -276,6 +276,10 @@ test("Arena UI image CI verifies WASM and retains opt-in defaults", async () => 
   assert.ok(smoke.includes("--network none"));
   assert.ok(smoke.includes("--read-only"));
   assert.ok(smoke.includes("--env RUST_UI_RUNTIME_FIXTURE=true"));
+  assert.ok(smoke.includes("--entrypoint /app/rust/backend/target/release/tarkov-backend"));
+  assert.ok(smoke.includes("--env RUST_API_BIND=127.0.0.1:3001"));
+  assert.ok(smoke.includes("docker container inspect --format"));
+  assert.doesNotMatch(smoke, /\.next\/cache|start-web|server\.js/);
   assert.ok(smoke.includes("SQLITE_PATH=/data/rust-arena-runtime-smoke.db"));
   assert.ok(smoke.includes("scripts/verify-rust-http-runtime.mjs --arena-ui"));
 });

@@ -120,6 +120,71 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal(actual.data.risk.score, 12);
   assert.equal(actual.data.capture.status, "stored");
 
+  await t.test("cold profile and comparison share only concurrent canonical Regular reads", async (st) => {
+    const calls = [];
+    const releaseSlow = Promise.withResolvers();
+    const releaseForced = Promise.withResolvers();
+    const origin = createServer(async (req, res) => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      calls.push(req.url);
+      const aid = Number(url.pathname.split("/").at(-1).split(".")[0]);
+      if (url.search) await releaseForced.promise;
+      if (aid === 9203) await releaseSlow.promise;
+      await sleep(250);
+      if (aid === 9204) return res.writeHead(503).end();
+      // No version means no capture: a later request must go back to the origin.
+      res.end(JSON.stringify(sample(aid, 0, url.search ? "forced" : url.pathname)));
+    });
+    await new Promise(resolve => origin.listen(0, "127.0.0.1", resolve));
+    st.after(() => {
+      releaseSlow.resolve();
+      releaseForced.resolve();
+      origin.closeAllConnections();
+      origin.close();
+    });
+    const base = "http://127.0.0.1:" + origin.address().port;
+    const debug = resolve("rust/backend/target/debug", process.platform === "win32" ? "tarkov-backend.exe" : "tarkov-backend");
+    const app = await startRustBackend({ ...opts, NODE_ENV: "test", RUST_PVE_SYNC_TEST_ORIGIN: base,
+      RUST_TEST_COHORT_PUBLIC_PROFILE_BASE: base, RUST_PERSISTENT_COHORT_API_ENABLED: "true",
+      RUST_PVE_PROFILE_API_ENABLED: "true" }, debug);
+    servers.push(app);
+    const cohort = async aid => {
+      const response = await fetch(app.base + "/api/average/cohort?aid=" + aid, { signal: AbortSignal.timeout(6000) });
+      return { status: response.status, data: await response.json() };
+    };
+    const [regular, comparison, pve, other] = await Promise.all([
+      request(app, 9200), cohort(9200), request(app, 9200, "&mode=pve"), cohort(9201),
+    ]);
+    for (const result of [regular, comparison, pve, other]) assert.equal(result.status, 200, app.logs());
+    assert.equal(regular.data.stats.nickname, "/profile/9200.json");
+    assert.equal(pve.data.stats.nickname, "/pve/9200.json");
+    assert.equal(comparison.data.identity.aid, 9200);
+    assert.equal(other.data.identity.aid, 9201);
+    assert.deepEqual([...calls].sort(), ["/profile/9200.json", "/profile/9201.json", "/pve/9200.json"]);
+    assert.equal((await request(app, 9200)).status, 200);
+    assert.equal(calls.filter(path => path === "/profile/9200.json").length, 2);
+
+    const forced = request(app, 9202, "&refresh=1&wait=1");
+    await until(() => calls.some(path => /^\/profile\/9202\.json\?v=\d+$/.test(path)), "forced fetch started");
+    assert.equal((await cohort(9202)).status, 200, "canonical read must not wait for force");
+    releaseForced.resolve();
+    assert.equal((await forced).data.stats.nickname, "forced");
+
+    const slowComparison = cohort(9203);
+    await until(() => calls.includes("/profile/9203.json"), "comparison started first");
+    const slowProfile = request(app, 9203);
+    assert.equal((await slowComparison).status, 503, "debug cohort retains its shorter deadline");
+    releaseSlow.resolve();
+    assert.equal((await slowProfile).status, 200, "the profile still owns the pending request");
+    assert.equal(calls.filter(path => path === "/profile/9203.json").length, 1);
+
+    const failed = await Promise.all([request(app, 9204), cohort(9204)]);
+    assert.deepEqual(failed.map(result => result.status), [502, 503]);
+    assert.equal(calls.filter(path => path === "/profile/9204.json").length, 1);
+    assert.equal((await request(app, 9204)).status, 502);
+    assert.equal(calls.filter(path => path === "/profile/9204.json").length, 2);
+  });
+
   await t.test("cold source, refresh timing, invalid identity and fallback to saved result", {
     skip: process.env.PVE_SYNC_HTTP_FIXTURE !== "1" && "debug backend and controlled HTTP fixture required",
   }, async () => {

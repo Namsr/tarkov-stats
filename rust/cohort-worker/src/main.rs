@@ -313,8 +313,10 @@ fn read_population(
         "pmc_kd_ratio"
     };
     // Match the existing covering-index read, avoiding profile JSON/table lookups.
+    // In both persistent queries put the range before eligibility: bundled SQLite
+    // otherwise seeks from hours > 0 instead of the tighter hours >= ? bound.
     let sql = format!(
-        "SELECT hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level FROM {table} INDEXED BY {index} WHERE {eligible}{range_sql}"
+        "SELECT hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level FROM {table} INDEXED BY {index} WHERE 1{range_sql} AND {eligible}"
     );
     let mut statement = db.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = statement
@@ -420,7 +422,7 @@ fn selected_percent(db: &Connection, input: &Input, cutoff: i64) -> Result<Optio
     // the threshold; a sparse request still scans the widest window once.
     let other = PERCENTAGES.len() - 1;
     let sql = format!(
-        "SELECT CASE{cases} ELSE {other} END FROM {table} INDEXED BY {index} WHERE {eligible}{broad}"
+        "SELECT CASE{cases} ELSE {other} END FROM {table} INDEXED BY {index} WHERE 1{broad} AND {eligible}"
     );
     let mut statement = db.prepare_cached(&sql).map_err(|error| error.to_string())?;
     let mut rows = statement
@@ -1013,6 +1015,31 @@ mod tests {
         let population = read_population(&db, &input(), 50, Some(10)).unwrap();
         assert_eq!(population.n, 21);
         assert_eq!(selected_percent(&db, &input(), 200).unwrap(), None);
+    }
+
+    #[test]
+    fn persistent_ranges_seek_past_the_low_hours_prefix() {
+        let mut db = database();
+        db.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<2069)
+             INSERT INTO players(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT i, CASE WHEN i<2050 THEN 1 WHEN i<2060 THEN 90 ELSE 110 END, 100, 1, 100 FROM ids;
+             INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT 'pve',aid,hours,pmc_raids,pvp_stats_known,profile_updated_at FROM players;",
+        )
+        .unwrap();
+        // Both plans report a covering index. Interrupt a scan of 2,048 irrelevant
+        // rows, but allow ample VM steps to seek and read the 20 boundary peers.
+        db.progress_handler(10_000, Some(|| true)).unwrap();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            let percent = selected_percent(&db, &input, 50).unwrap();
+            assert_eq!(percent, Some(10));
+            let population = read_population(&db, &input, 50, percent).unwrap();
+            assert_eq!(population.n, 20);
+            let hours = population.hours.unwrap();
+            assert_eq!((hours.min, hours.max), (90.0, 110.0));
+        }
     }
 
     #[test]

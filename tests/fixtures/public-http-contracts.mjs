@@ -4,9 +4,11 @@ export const DEFAULT_SECURITY_CONTACT = "namsrr@protonmail.com";
 
 // [configured value, documented address, legacy input if different].
 export const securityContacts = [
+  [undefined, DEFAULT_SECURITY_CONTACT],
   ["", DEFAULT_SECURITY_CONTACT],
   ["  ", DEFAULT_SECURITY_CONTACT],
   ["security@example.com", "security@example.com"],
+  ["mailto:security@example.com", "security@example.com"],
   ["MAILTO: security@example.com", "security@example.com"],
   ["mailto:   ", DEFAULT_SECURITY_CONTACT],
   ["security+site@example.com?subject=Report", "security+site@example.com?subject=Report"],

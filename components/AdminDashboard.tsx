@@ -232,7 +232,7 @@ export default function AdminDashboard() {
   }, [t]);
 
   // The search box writes on every keystroke; copy the term `load` depends on
-  // only after a pause, the way app/average/page.tsx debounces its selection.
+  // only after a pause, the way components/AveragePage.tsx debounces its selection.
   useEffect(() => {
     const timer = window.setTimeout(() => setSearchQuery(search), 250);
     return () => window.clearTimeout(timer);

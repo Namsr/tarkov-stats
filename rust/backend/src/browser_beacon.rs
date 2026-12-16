@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, post},
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, config::DbConfig, params};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -75,27 +75,41 @@ impl Beacon {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/admin-analytics.db"));
         let (queue, rx) = mpsc::sync_channel::<Job>(64);
-        thread::Builder::new().name("browser-performance".into()).spawn(move||{
-            let (mut db,mut next_prune,mut retry)=(None,0,0);
-            for (batch,done) in rx {
-                if batch.at>=retry {
-                    if db.as_ref().is_some_and(connection_moved) {db=None;next_prune=0;}
-                    if db.is_none(){db=open(&path).ok();}
-                    if let Some(conn)=db.as_mut(){
-                        if record(conn,&batch).is_ok() {
-                            if batch.at>=next_prune {
-                                let trim=conn.execute("DELETE FROM browser_performance WHERE id IN (SELECT id FROM browser_performance WHERE occurred_at<? ORDER BY occurred_at LIMIT 5000)",[batch.at-7*24*HOUR]);
-                                next_prune=batch.at+match trim {Ok(n) if n<5000=>HOUR,_=>5_000};
-                            }
-                        }else{
-                            db=None;
-                            retry=batch.at+1_000;
+        thread::Builder::new()
+            .name("browser-performance".into())
+            .spawn(move || {
+                let (mut db, mut next_prune, mut retry) = (None, 0, 0);
+                for (batch, done) in rx {
+                    if batch.at >= retry {
+                        if db.as_ref().is_some_and(connection_moved) {
+                            db = None;
+                            next_prune = 0;
                         }
-                    }else{retry=batch.at+1_000;}
+                        if db.is_none() {
+                            db = open(&path).ok();
+                        }
+                        if let Some(conn) = db.as_mut() {
+                            if record(conn, &batch).is_ok() {
+                                if batch.at >= next_prune {
+                                    let trim = prune(conn, batch.at);
+                                    next_prune = batch.at
+                                        + match trim {
+                                            Ok(n) if n < 5000 => HOUR,
+                                            _ => 5_000,
+                                        };
+                                }
+                            } else {
+                                db = None;
+                                retry = batch.at + 1_000;
+                            }
+                        } else {
+                            retry = batch.at + 1_000;
+                        }
+                    }
+                    let _ = done.send(());
                 }
-                let _=done.send(());
-            }
-        }).expect("browser performance writer thread");
+            })
+            .expect("browser performance writer thread");
         Self {
             trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
             limiter: Mutex::default(),
@@ -118,23 +132,60 @@ fn connection_moved(_: &Connection) -> bool {
     true
 }
 
+fn require_delete_journal(db: &Connection) -> rusqlite::Result<()> {
+    // Shared with request events and atomic attached-database moderation.
+    let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !journal.eq_ignore_ascii_case("delete") {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn delete_journal_transaction(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    // Acquiring the writer lock refreshes the pager before checking, and keeps
+    // another connection from switching modes between the check and the write.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_delete_journal(&tx)?;
+    Ok(tx)
+}
+
 fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
-    let db = Connection::open(path)?;
+    let mut db = Connection::open(path)?;
+    // Even rejecting WAL can otherwise checkpoint and unlink it on last close.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.busy_timeout(Duration::from_millis(100))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-      CREATE TABLE IF NOT EXISTS browser_performance (
+    require_delete_journal(&db)?;
+    let tx = delete_journal_transaction(&mut db)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS browser_performance (
        id INTEGER PRIMARY KEY, occurred_at INTEGER NOT NULL, host TEXT NOT NULL, path TEXT NOT NULL,
        endpoint TEXT, metric TEXT NOT NULL, value REAL NOT NULL
       ); CREATE INDEX IF NOT EXISTS idx_browser_performance_time ON browser_performance(occurred_at);")?;
+    tx.commit()?;
     Ok(db)
 }
+
+fn prune(db: &mut Connection, now: i64) -> rusqlite::Result<usize> {
+    let tx = delete_journal_transaction(db)?;
+    let deleted = tx.execute(
+        "DELETE FROM browser_performance WHERE id IN (SELECT id FROM browser_performance WHERE occurred_at<? ORDER BY occurred_at LIMIT 5000)",
+        [now - 7 * 24 * HOUR],
+    )?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
 fn record(db: &mut Connection, batch: &Batch) -> rusqlite::Result<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = delete_journal_transaction(db)?;
     {
         let mut insert=tx.prepare_cached("INSERT INTO browser_performance(occurred_at,host,path,endpoint,metric,value) VALUES(?,?,?,?,?,?)")?;
         for s in &batch.samples {
             insert.execute(params![
-                batch.at, batch.host, batch.path, s.endpoint, s.metric, s.value
+                batch.at,
+                batch.host,
+                &batch.path,
+                s.endpoint,
+                s.metric,
+                s.value
             ])?;
         }
     }

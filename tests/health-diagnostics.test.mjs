@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
@@ -19,6 +19,7 @@ import { dict } from "../lib/i18n/dictionary.ts";
 import { cohortFailureDiagnostic } from "../lib/cohort-worker.ts";
 import { ComputeUnavailableError } from "../lib/compute-worker.ts";
 import { DynamicComputeTimeoutError } from "../lib/average-dynamic-cache.ts";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 process.env.ADMIN_ANALYTICS_SQLITE_PATH = ":memory:";
 registerHooks({ resolve(specifier, context, nextResolve) {
@@ -391,6 +392,7 @@ test("Axum writes only approved anonymous browser samples to the existing SQLite
   const directory = mkdtempSync(join(tmpdir(), "rust-browser-performance-"));
   const file = join(directory, "analytics.db");
   const db = new DatabaseSync(file);
+  assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "delete");
   const old = Date.now() - 8 * 86_400_000;
   const store = createBrowserPerformanceStore(db);
   store.record("tarkovstats.ru", "/", [{ endpoint: null, metric: "fcp", value: 1 }], old);
@@ -412,6 +414,11 @@ test("Axum writes only approved anonymous browser samples to the existing SQLite
   const values = () => db.prepare("SELECT host,path,endpoint,metric,value FROM browser_performance ORDER BY id").all().map(row => ({ ...row }));
   const [status, headers, body] = await post({ path: "/player/pve/AccountSecret?token=drop", samples, visitor: "ignored" });
   assert.equal(status, 204); assert.equal(headers["cache-control"], "no-store"); assert.equal(headers["x-robots-tag"], "noindex"); assert.equal(body, "");
+  // A connection opened before Rust wrote can still report its old mode.
+  for (const suffix of ["-wal", "-shm"]) assert.equal(existsSync(file + suffix), false, suffix);
+  const observer = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(observer.prepare("PRAGMA journal_mode").get().journal_mode, "delete"); }
+  finally { observer.close(); }
   const eligible = { path: "/average/arena", samples: [{ metric: "client_ready", value: 1.235, endpoint: null }] };
   assert.equal((await post(eligible, {
     "x-forwarded-host": " WWW.TarkovStats.Online:443, ignored.invalid", origin: "https://www.tarkovstats.online",
@@ -450,4 +457,73 @@ test("Axum writes only approved anonymous browser samples to the existing SQLite
   assert.equal((await post(null, {}, "/api/performance", "GET"))[0], 405);
   const options = await post(null, {}, "/api/performance", "OPTIONS");
   assert.equal(options[0], 204); assert.equal(options[1].allow, "OPTIONS, POST");
+});
+
+async function postNativeBrowserSample(rust, path = "/") {
+  const response = await fetch(rust.base + "/api/performance", {
+    method: "POST", headers: { origin: "https://tarkovstats.ru", "x-forwarded-host": "tarkovstats.ru" },
+    body: JSON.stringify({ path, samples: [{ metric: "lcp", value: 123 }] }),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 204);
+  assert.equal(await response.text(), "");
+}
+
+test("Axum browser samples refuse WAL after the existing handle has accepted DELETE samples", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(), "rust-browser-switch-guard-"));
+  const file = join(directory, "analytics.db");
+  let rust, owner;
+  t.after(async () => {
+    try { await rust?.stop(); }
+    finally { owner?.close(); removeClosedFixture(t, directory); }
+  });
+  rust = await startRustBackend({ PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: file });
+  await postNativeBrowserSample(rust);
+  owner = new DatabaseSync(file);
+  assert.equal(owner.prepare("SELECT path FROM browser_performance").get().path, "/");
+  assert.equal(owner.prepare("PRAGMA journal_mode=WAL").get().journal_mode, "wal");
+  owner.exec("CREATE TABLE sentinel(id INTEGER)");
+  const before = readFileSync(file + "-wal");
+
+  await postNativeBrowserSample(rust, "/compare");
+  assert.equal(owner.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+  assert.deepEqual(owner.prepare("SELECT path FROM browser_performance").all().map(r => r.path), ["/"]);
+  assert.ok(readFileSync(file + "-wal").equals(before), "refused batch must not append to WAL");
+});
+
+test("Axum browser samples do not checkpoint a detached WAL analytics copy", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(), "rust-browser-wal-guard-"));
+  const file = join(directory, "analytics.db");
+  const source = join(directory, "source.db");
+  let rust;
+  t.after(async () => {
+    try { await rust?.stop(); }
+    finally { removeClosedFixture(t, directory); }
+  });
+  const paths = [file, file + "-wal"];
+  const db = new DatabaseSync(source);
+  try {
+    db.exec("CREATE TABLE sentinel(value TEXT); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+      + "INSERT INTO sentinel VALUES('detached WAL frame');");
+    assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    copyFileSync(source, file);
+    copyFileSync(source + "-wal", file + "-wal");
+  } finally { db.close(); }
+  // Nothing has opened the copy; the Rust connection will be the last on close.
+  assert.equal(existsSync(file + "-shm"), false);
+  const before = paths.map(path => readFileSync(path));
+  rust = await startRustBackend({ PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: file });
+  await postNativeBrowserSample(rust);
+  await rust.stop();
+  // SQLite can reconstruct its transient SHM index to read the journal mode.
+  assert.ok(paths.every((path, i) => existsSync(path) && readFileSync(path).equals(before[i])),
+    "refusing the detached WAL copy must not checkpoint or remove its main file or WAL");
+  const observer = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(observer.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    assert.equal(observer.prepare("SELECT value FROM sentinel").get().value, "detached WAL frame");
+    assert.equal(observer.prepare("SELECT 1 FROM sqlite_schema WHERE name='browser_performance'").get(), undefined);
+  } finally { observer.close(); }
 });

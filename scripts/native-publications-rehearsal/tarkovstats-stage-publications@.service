@@ -1,0 +1,31 @@
+[Unit]
+Description=TarkovStats private rehearsal publications (%i)
+
+[Service]
+Type=oneshot
+User=ts-stage-publish
+Group=ts-stage-publish
+ExecStart=/usr/bin/python3 -I -B /opt/tarkovstats-native-daemons/publish.py %i
+TimeoutStartSec=15min
+TimeoutStopSec=30s
+KillMode=mixed
+CPUQuota=50%
+CPUWeight=12
+MemoryMax=512M
+MemorySwapMax=256M
+TasksMax=128
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+TemporaryFileSystem=/tmp:rw,noexec,nosuid,nodev,size=64M,mode=1777
+ReadWritePaths=/var/lib/tarkovstats-native-publications-rehearsal/copy
