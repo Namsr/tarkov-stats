@@ -1,0 +1,24 @@
+[Unit]
+Description=TarkovStats disposable native ingress smoke (%i)
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=ts-smoke
+UMask=0077
+WorkingDirectory=/opt/tarkovstats-native-smoke
+ExecStart=/usr/bin/python3 -I -B scripts/native-rehearsal/run.py %i
+TimeoutStartSec=180
+TimeoutStopSec=5
+KillMode=control-group
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/data -/srv -/var/lib -/var/backups
+TemporaryFileSystem=/run/ts-smoke:mode=1777,size=256M,nodev,nosuid,exec
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
