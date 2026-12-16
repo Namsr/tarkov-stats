@@ -20,6 +20,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const SPOOLED_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
+// Only complete on-disk regular PvP input gets a separate local
+// parse/SQLite budget. The HTTP client and request deadline remain 30s.
+const SPOOLED_PUBLICATION_BUDGET: Duration = Duration::from_secs(300);
 
 struct Index {
     mode: &'static str,
@@ -141,8 +144,8 @@ fn validate_origin(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
 }
-fn deadline(start: Instant) -> Result<()> {
-    if start.elapsed() >= REQUEST_BUDGET {
+fn check_deadline(until: Instant) -> Result<()> {
+    if Instant::now() >= until {
         Err("index sync timed out".into())
     } else {
         Ok(())
@@ -156,7 +159,7 @@ fn open_reader(path: &Path) -> Option<Connection> {
     .ok()
 }
 struct ReadRows<'a, 'b> {
-    start: Instant,
+    until: Instant,
     synced_at: i64,
     mode: &'a str,
     cycle: Option<&'a str>,
@@ -184,7 +187,7 @@ impl<'de> Visitor<'de> for ReadRows<'_, '_> {
         while let Some((raw, name)) = map.next_entry::<String, String>()? {
             counts.source += 1;
             if counts.source.is_multiple_of(1000) {
-                deadline(self.start).map_err(M::Error::custom)?;
+                check_deadline(self.until).map_err(M::Error::custom)?;
             }
             let valid = arena::number(&raw).filter(|n| {
                 n.is_finite() && n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(n)
@@ -359,6 +362,13 @@ fn parse(input: &Input, reader: ReadRows<'_, '_>) -> Result<Counts> {
         }
     }
 }
+fn publication_deadline(idx: &Index, input: &Input, request_until: Instant) -> Instant {
+    if idx.regular() && matches!(input, Input::Disk { .. }) {
+        Instant::now().min(request_until) + SPOOLED_PUBLICATION_BUDGET
+    } else {
+        request_until
+    }
+}
 fn verify(old: usize, new: usize) -> Result<()> {
     if new == 0 {
         return Err("index contains no valid players".into());
@@ -384,16 +394,17 @@ struct Publication<'a> {
     input: &'a Input,
     synced_at: i64,
     start: Instant,
+    until: Instant,
 }
 fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<Value> {
-    deadline(job.start)?;
+    check_deadline(job.until)?;
     let table = &idx.table;
     let mode = idx.mode;
     if dry {
         let counts = parse(
             job.input,
             ReadRows {
-                start: job.start,
+                until: job.until,
                 synced_at: job.synced_at,
                 mode,
                 cycle: idx.cycle.as_deref(),
@@ -404,12 +415,23 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
             .and_then(|db| idx.count(&db, table).ok())
             .unwrap_or_default();
         verify(old, counts.valid)?;
+        check_deadline(job.until)?;
         return Ok(summary(&job, counts, counts.valid, dry));
     }
     if let Some(cycle) = &idx.cycle {
         return publish_seasonal(idx, path, job, cycle);
     }
     let mut db = writer(path)?;
+    if idx.regular() && matches!(job.input, Input::Disk { .. }) {
+        let until = job.until;
+        db.progress_handler(8_000, Some(move || Instant::now() >= until))?;
+    }
+    publish_nonseasonal(&mut db, idx, job)
+}
+
+fn publish_nonseasonal(db: &mut Connection, idx: &Index, job: Publication<'_>) -> Result<Value> {
+    let table = &idx.table;
+    let mode = idx.mode;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let staging = &idx.next;
     let previous = &idx.previous;
@@ -436,7 +458,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
         parse(
             job.input,
             ReadRows {
-                start: job.start,
+                until: job.until,
                 synced_at: job.synced_at,
                 mode,
                 cycle: idx.cycle.as_deref(),
@@ -477,7 +499,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
        CREATE INDEX idx_{table}_nickname_lower ON {table}({columns});"
     ))?;
     write_metadata(idx, &tx, &job, counts, idx.count(&tx, table)?)?;
-    deadline(job.start)?;
+    check_deadline(job.until)?;
     tx.commit()?;
     Ok(summary(&job, counts, inserted, false))
 }
@@ -502,7 +524,7 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
     let counts = parse(
         job.input,
         ReadRows {
-            start: job.start,
+            until: job.until,
             synced_at: job.synced_at,
             mode: idx.mode,
             cycle: Some(cycle),
@@ -532,7 +554,7 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
         [cycle],
     )?;
     write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
-    deadline(job.start)?;
+    check_deadline(job.until)?;
     tx.commit()?;
     let mut report = summary(&job, counts, inserted, false);
     report["cycleId"] = json!(cycle);
@@ -577,6 +599,7 @@ fn seasonal_index_url(configured: &str) -> Result<Url> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
+    let request_until = start + REQUEST_BUDGET;
     let Some(mode) = args.first() else {
         return Err(
             "usage: sync-nickname-index regular|pve|arena|seasonal [--force] [--dry-run]".into(),
@@ -721,6 +744,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
         }
     }
     let mut response = request.send().await?;
+    check_deadline(request_until)?;
     if response.status() == StatusCode::NOT_MODIFIED {
         if !conditional {
             return Err("unexpected 304 for an empty or forced nickname index".into());
@@ -740,7 +764,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
                 "duration_ms",
                 Some(&start.elapsed().as_millis().to_string()),
             )?;
-            deadline(start)?;
+            check_deadline(request_until)?;
             tx.commit()?;
         }
         return Ok(
@@ -767,9 +791,10 @@ pub async fn run(args: &[String]) -> Result<Value> {
             if size > SPOOLED_MAX_BYTES {
                 return Err("index download exceeds 512 MiB".into());
             }
-            deadline(start)?;
+            check_deadline(request_until)?;
             file.write_all(&chunk)?;
         }
+        check_deadline(request_until)?;
         Input::Disk {
             spool,
             gzip: wire_encoding == "gzip",
@@ -780,9 +805,10 @@ pub async fn run(args: &[String]) -> Result<Value> {
             if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
                 return Err("index download exceeds 128 MiB".into());
             }
-            deadline(start)?;
+            check_deadline(request_until)?;
             bytes.extend_from_slice(&chunk);
         }
+        check_deadline(request_until)?;
         if wire_encoding == "gzip" {
             let mut decoded = Vec::new();
             MultiGzDecoder::new(bytes.as_slice())
@@ -795,6 +821,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
         }
         Input::Memory(bytes)
     };
+    let until = publication_deadline(&idx, &input, request_until);
     // The network is finished before opening a write transaction. A parse,
     // truncation, SQLite or deadline error rolls staging/rotation back together.
     let value = |key| {
@@ -813,6 +840,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
             input: &input,
             synced_at: crate::now_ms(),
             start,
+            until,
         },
         dry,
     )
@@ -821,6 +849,187 @@ pub async fn run(args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod seasonal_index_url_tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_disk_input_gets_a_second_bounded_phase() {
+        let stamp = Instant::now();
+        let request_until = stamp + REQUEST_BUDGET;
+        let memory = Input::Memory(Vec::new());
+        let regular = Index::new("regular", None);
+        let seasonal = Index::new("seasonal", Some("test".into()));
+        assert_eq!(
+            publication_deadline(&regular, &memory, request_until),
+            request_until
+        );
+        let spool = Spool::create(&std::env::temp_dir().join("tarkov-nickname-budget.db")).unwrap();
+        let input = Input::Disk { spool, gzip: false };
+        assert_eq!(
+            publication_deadline(&seasonal, &input, request_until),
+            request_until
+        );
+        let local = publication_deadline(&regular, &input, request_until);
+        assert!(local >= stamp + SPOOLED_PUBLICATION_BUDGET);
+        assert!(local <= request_until + SPOOLED_PUBLICATION_BUDGET);
+        assert!(check_deadline(stamp).is_err());
+    }
+
+    #[test]
+    fn expired_disk_publication_keeps_original_index_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "tarkov-nickname-budget-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("players.db");
+        let index = Index::new("regular", None);
+        let source = Url::parse("https://players.tarkov.dev/profile/index.json").unwrap();
+        let original = Input::Memory(br#"{"1":"OldName"}"#.to_vec());
+        let job = |input, until| Publication {
+            source: &source,
+            etag: Some("reviewed-old"),
+            last_modified: None,
+            input,
+            synced_at: 1,
+            start: Instant::now(),
+            until,
+        };
+        publish(
+            &index,
+            &path,
+            job(&original, Instant::now() + REQUEST_BUDGET),
+            false,
+        )
+        .unwrap();
+        let mut spool = Spool::create(&path).unwrap();
+        spool
+            .file
+            .as_mut()
+            .unwrap()
+            .write_all(br#"{"1":"NewName"}"#)
+            .unwrap();
+        let disk = Input::Disk { spool, gzip: false };
+        assert!(publish(&index, &path, job(&disk, Instant::now()), false).is_err());
+        {
+            let previous = open_reader(&path).unwrap();
+            let nickname: String = previous
+                .query_row("SELECT nickname FROM player_index WHERE aid=1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(nickname, "OldName");
+            assert_eq!(
+                index.get(&previous, "etag").as_deref(),
+                Some("reviewed-old")
+            );
+        }
+        let until = publication_deadline(&index, &disk, Instant::now() + REQUEST_BUDGET);
+        publish(&index, &path, job(&disk, until), false).unwrap();
+        {
+            let current = open_reader(&path).unwrap();
+            let nickname: String = current
+                .query_row("SELECT nickname FROM player_index WHERE aid=1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(nickname, "NewName");
+        }
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sqlite_interrupt_during_final_index_creation_preserves_the_published_generation() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // One in-memory SQLite fixture. No wall-clock sleeps or live data.
+        let mut db = Connection::open_in_memory().unwrap();
+        let idx = Index::new("regular", None);
+        let source = Url::parse("https://players.tarkov.dev/profile/index.json").unwrap();
+        let job = |input, etag| Publication {
+            source: &source,
+            etag: Some(etag),
+            last_modified: None,
+            input,
+            synced_at: 1,
+            start: Instant::now(),
+            until: Instant::now() + REQUEST_BUDGET,
+        };
+        let previous = Input::Memory(br#"{"1":"PriorName"}"#.to_vec());
+        let published = Input::Memory(br#"{"1":"PublishedName"}"#.to_vec());
+        publish_nonseasonal(&mut db, &idx, job(&previous, "prior")).unwrap();
+        publish_nonseasonal(&mut db, &idx, job(&published, "published")).unwrap();
+
+        // The large final CREATE INDEX necessarily executes >8,000 VM steps.
+        // This authorizer arm is exact: previous-generation index construction
+        // is not interrupted; only the final active-generation index is.
+        let rows: serde_json::Map<String, Value> = (1..=4_000)
+            .map(|id| (id.to_string(), Value::String(format!("Candidate{id}"))))
+            .collect();
+        let input = Input::Memory(serde_json::to_vec(&rows).unwrap());
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let arm = Arc::clone(&armed);
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::CreateIndex {
+                index_name: "idx_player_index_nickname_lower",
+                ..
+            } = ctx.action
+            {
+                arm.store(true, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let report = Arc::clone(&fired);
+        db.progress_handler(
+            8_000,
+            Some(move || {
+                let stop = armed.load(Ordering::SeqCst);
+                if stop {
+                    report.store(true, Ordering::SeqCst);
+                }
+                stop
+            }),
+        )
+        .unwrap();
+
+        let error = publish_nonseasonal(&mut db, &idx, job(&input, "candidate")).unwrap_err();
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "final DDL never reached SQLite interrupt: {error}"
+        );
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        db.progress_handler(0, None::<fn() -> bool>).unwrap();
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert!(db.is_autocommit());
+        for (table, name) in [
+            ("player_index", "PublishedName"),
+            ("player_index_previous", "PriorName"),
+        ] {
+            let got: String = db
+                .query_row(
+                    &format!("SELECT nickname FROM {table} WHERE aid = 1"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got, name);
+            assert_eq!(idx.count(&db, table).unwrap(), 1);
+        }
+        assert_eq!(idx.get(&db, "etag").as_deref(), Some("published"));
+        publish_nonseasonal(&mut db, &idx, job(&input, "recovered")).unwrap();
+        assert_eq!(idx.count(&db, "player_index").unwrap(), 4_000);
+    }
 
     #[test]
     fn resolves_the_legacy_configured_mode_before_requesting_the_index() {
