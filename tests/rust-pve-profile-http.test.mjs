@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import { registerHooks } from "node:module";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -181,6 +183,55 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
       status="error";
       assert.equal((await request(pilot,9903)).status,503);
       assert.equal((await request(pilot,coldAid,"&refresh=1&wait=1")).data.stats.nickname,name);
+
+      if (process.platform !== "win32") {
+        status = "good";
+        const runner = await start({
+          NODE_ENV: "test", RUST_PVE_SYNC_TEST_ORIGIN: "http://127.0.0.1:" + source.address().port,
+          RUST_SEASONAL_PROFILE_API_ENABLED: "false",
+        });
+        const before = saved();
+        version = before.profile_updated_at + 3000;
+        name = "PvE refresh admitted before shutdown";
+        pending = new Promise(resolve => { paused = resolve; });
+        try {
+          const callsBefore = calls.length;
+          const stale = await request(runner, coldAid, "&refresh=1");
+          assert.equal(stale.status, 200);
+          assert.equal(stale.data.stats.nickname, before.nickname);
+          await waitForCondition(
+            () => calls.slice(callsBefore).some(call => call.path === "/pve/9900.json" && call.search),
+            "the admitted refresh started using the held loopback origin",
+          );
+          const exit = once(runner.child, "close");
+          assert.equal(runner.child.kill("SIGTERM"), true);
+          const port = Number(new URL(runner.base).port);
+          const until = Date.now() + 1500;
+          let closed = false;
+          while (!closed && Date.now() < until) {
+            closed = await new Promise(resolve => {
+              const socket = createConnection({ host: "127.0.0.1", port });
+              socket.once("connect", () => { socket.destroy(); resolve(false); });
+              socket.once("error", error => resolve(error.code === "ECONNREFUSED"));
+              socket.setTimeout(100, () => { socket.destroy(); resolve(false); });
+            });
+            if (!closed) await sleep(10);
+          }
+          assert.ok(closed, "listener closes while the profile response is still withheld");
+          paused();
+          pending = null;
+          assert.deepEqual(await Promise.race([exit, sleep(2500, null, { ref: false })]), [0, null], runner.logs());
+          assert.equal(saved()?.profile_updated_at, version);
+          assert.equal(saved()?.nickname, name);
+          const scopeEvent = runner.logs().trim().split("\n").flatMap(line => {
+            try { const event = JSON.parse(line); return event.event === "persistent_profile_capture_drain_v1" ? [event] : []; }
+            catch { return []; }
+          });
+          assert.deepEqual(scopeEvent, [{ event: "persistent_profile_capture_drain_v1", drained: true, incomplete: 0 }]);
+        } finally {
+          if (pending) { paused(); pending = null; }
+        }
+      }
     } finally { source.closeAllConnections(); source.close(); }
   });
 });

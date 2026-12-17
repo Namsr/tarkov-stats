@@ -210,6 +210,12 @@ pub(crate) fn sync(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
 pub(crate) fn sync_raw(job: &Job, raw: &RawValue) -> Result<Value, Box<dyn Error>> {
     sync_raw_with_levels(job, raw, tarkov_xp_reference::fallback())
 }
+
+pub(crate) fn capture_for_web(job: &Job, raw: &RawValue) -> Result<bool, Box<dyn Error>> {
+    capture_raw_with_dirty(job, raw, tarkov_xp_reference::fallback())
+        .map(|(_, dirty)| dirty)
+        .map_err(|(_, error)| error)
+}
 pub(crate) fn sync_raw_with_levels(
     job: &Job,
     raw: &RawValue,
@@ -235,6 +241,14 @@ pub(crate) fn capture_raw(
     raw: &RawValue,
     levels: &[tarkov_profile_parser::Level],
 ) -> CaptureResult {
+    capture_raw_with_dirty(job, raw, levels).map(|(output, _)| output)
+}
+
+fn capture_raw_with_dirty(
+    job: &Job,
+    raw: &RawValue,
+    levels: &[tarkov_profile_parser::Level],
+) -> Result<(Value, bool), (CaptureStage, Box<dyn Error>)> {
     let source = serde_json::to_vec(&Payload {
         profile: raw,
         levels,
@@ -243,9 +257,11 @@ pub(crate) fn capture_raw(
     capture(job, &source)
 }
 pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
-    capture(job, source).map_err(|(_, error)| error)
+    capture(job, source)
+        .map(|(output, _)| output)
+        .map_err(|(_, error)| error)
 }
-fn capture(job: &Job, source: &[u8]) -> CaptureResult {
+fn capture(job: &Job, source: &[u8]) -> Result<(Value, bool), (CaptureStage, Box<dyn Error>)> {
     let candidate = snapshot_upstream::prepare_with_levels(
         source,
         job.aid,
@@ -256,7 +272,7 @@ fn capture(job: &Job, source: &[u8]) -> CaptureResult {
     .map_err(|e| (CaptureStage::Payload, e.into()))?;
     let snapshot = match candidate {
         Prepared::Snapshot(snapshot) => snapshot,
-        Prepared::Unchanged(output) => return Ok(output),
+        Prepared::Unchanged(output) => return Ok((output, true)),
     };
     let history =
         fs::canonicalize(&job.progression).map_err(|e| (CaptureStage::Paths, e.into()))?;
@@ -274,18 +290,17 @@ fn capture(job: &Job, source: &[u8]) -> CaptureResult {
     let is_new = saved["inserted"] == true;
     let published =
         stored_profile_publication::write(&players, job.mode, &snapshot, snapshot.captured_at);
-    if is_new {
-        mark_average_dirty(job.mode.as_str(), snapshot.captured_at);
-    }
+    let dirty = !is_new || mark_average_dirty(job.mode.as_str(), snapshot.captured_at);
     let published = published.map_err(|e| (CaptureStage::Current, e))?;
     let state = if is_new {
         json!("updated")
     } else {
         saved["status"].clone()
     };
-    Ok(
+    Ok((
         json!({"state":state,"profileUpdatedAt":snapshot.upstream_updated_at,"playersState":published.state,"capture":saved}),
-    )
+        dirty,
+    ))
 }
 async fn with_network(job: &Job, live_levels: bool) -> Result<Value, Box<dyn Error>> {
     let client = tarkov_xp_reference::client()?;

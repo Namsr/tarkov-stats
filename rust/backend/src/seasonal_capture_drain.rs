@@ -1,4 +1,4 @@
-//! Tracks already admitted Seasonal profile capture work, not global web I/O.
+//! Tracks already admitted public profile capture work, not global web I/O.
 use tokio::sync::{oneshot, watch};
 
 #[derive(Clone, Copy, Default)]
@@ -11,13 +11,13 @@ struct State {
 #[derive(Clone)]
 pub(crate) struct Drain(watch::Sender<State>);
 
-struct Ticket {
+pub(crate) struct Ticket {
     drain: Drain,
     complete: bool,
 }
 
 impl Ticket {
-    fn complete(mut self, complete: bool) {
+    pub(crate) fn complete(mut self, complete: bool) {
         self.complete = complete;
     }
 }
@@ -38,12 +38,7 @@ impl Drain {
         Self(watch::channel(State::default()).0)
     }
 
-    /// Retain admission until all blocking work (including work after sending
-    /// the HTTP reply) has ended. The receiver does not own the write ticket.
-    pub(crate) fn spawn<T: Send + 'static>(
-        &self,
-        run: impl FnOnce(oneshot::Sender<T>) -> bool + Send + 'static,
-    ) -> Option<oneshot::Receiver<T>> {
+    pub(crate) fn admit(&self) -> Option<Ticket> {
         let mut admitted = false;
         self.0.send_if_modified(|state| {
             if state.closing {
@@ -53,13 +48,19 @@ impl Drain {
             admitted = true;
             true
         });
-        if !admitted {
-            return None;
-        }
-        let ticket = Ticket {
+        admitted.then(|| Ticket {
             drain: self.clone(),
             complete: false,
-        };
+        })
+    }
+
+    /// Retain admission until all blocking work (including work after sending
+    /// the HTTP reply) has ended. The receiver does not own the write ticket.
+    pub(crate) fn spawn<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(oneshot::Sender<T>) -> bool + Send + 'static,
+    ) -> Option<oneshot::Receiver<T>> {
+        let ticket = self.admit()?;
         let (send, reply) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
             ticket.complete(run(send));
