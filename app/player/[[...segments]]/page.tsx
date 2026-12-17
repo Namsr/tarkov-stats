@@ -10,7 +10,7 @@ import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
 import { parsePlayerId } from "@/lib/player-id";
 import { gameModeFromAppRoute } from "@/types/seasonal";
-import { readLatestRegularSnapshot } from "@/lib/progression-db";
+import { readLatestRegularSnapshot, readSeasonalOverview } from "@/lib/progression-db";
 import { regularProfileOverview } from "@/lib/regular-profile-overview";
 
 interface Props {
@@ -18,7 +18,7 @@ interface Props {
   searchParams: Promise<{ cycle?: string | string[]; radarDemo?: string | string[] }>;
 }
 
-function SeasonalPlayerRoute({ aid, cycleId }: { aid: number; cycleId: string }) {
+async function SeasonalPlayerRoute({ aid, cycleId }: { aid: number; cycleId: string }) {
   // Level bands are presentation metadata. Keep the remote reference fetch
   // out of the mode-switch critical path; this versioned table is also the
   // parser's validated fallback.
@@ -26,6 +26,7 @@ function SeasonalPlayerRoute({ aid, cycleId }: { aid: number; cycleId: string })
     <SeasonalPlayer
       aid={aid}
       cycleId={cycleId}
+      initialOverview={await readSeasonalOverview(aid, cycleId)}
       levelBands={cumulativeLevelBands(PLAYER_LEVELS_V2026_07_22)}
     />
   );
@@ -43,16 +44,14 @@ export default async function CanonicalPlayerPage({ params, searchParams }: Prop
   const parsedAid = parsePlayerId(aid);
   if (parsedAid === null) notFound();
   if (mode !== "seasonal") {
-    const savedRegular = mode === "regular"
-      ? await readLatestRegularSnapshot(parsedAid)
-      : null;
+    const saved = mode === "arena" ? null : await readLatestRegularSnapshot(parsedAid, mode);
     return (
       <RegularPlayer
         key={`${mode}:${aid}`}
         aid={aid}
         radarDemo={query.radarDemo}
         mode={mode}
-        initialOverview={savedRegular ? regularProfileOverview(savedRegular.stats) : undefined}
+        initialOverview={saved ? regularProfileOverview(saved.stats, mode === "pve" ? "pve" : "regular") : undefined}
       />
     );
   }

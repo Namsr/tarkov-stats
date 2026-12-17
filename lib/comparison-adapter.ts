@@ -95,7 +95,7 @@ export function buildComparisonCohortUrl(scope: ComparisonScope, aid: number): s
     mode: scope.mode,
     cycle: scope.cycleId,
     statistic: "median",
-    period: scope.mode === "regular" ? "90d" : "all",
+    period: "all",
   });
   if (scope.mode === "arena") params.set("arenaMode", scope.arenaMode);
   return `${endpoint}?${params.toString()}`;

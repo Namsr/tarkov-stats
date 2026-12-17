@@ -6,6 +6,7 @@ import { useFavorites } from "@/lib/favorites/context";
 import { useI18n } from "@/lib/i18n/context";
 import { loadAverageJson } from "@/lib/client-average-request";
 import { loadPlayerProfileResponse, PlayerProfileResponseError } from "@/lib/client-profile-request";
+import type { ProfileBenchmarks } from "@/components/useProfileBenchmarks";
 import ProfileRadar from "@/components/ProfileRadar";
 import StatCard from "@/components/StatCard";
 import AverageComparison from "@/components/AverageComparison";
@@ -95,6 +96,7 @@ interface NormalizedCohort {
 }
 
 interface Props {
+  onBenchmarks?: (group: ProfileBenchmarks) => void;
   aid: number;
   stats: ComparisonStats;
   mode?: GameMode;
@@ -283,7 +285,7 @@ function valuesFromStats(stats: ComparisonStats): Record<MetricKey, number | nul
   ) as Record<MetricKey, number | null>;
 }
 
-export default function PlayerRadarComparison({ aid, stats, mode = "regular", cycleId = "persistent", demo = false, nickname }: Props) {
+export default function PlayerRadarComparison({ aid, stats, mode = "regular", cycleId = "persistent", demo = false, nickname, onBenchmarks }: Props) {
   const { t, lang } = useI18n();
   const favoriteHintId = useId();
   const pathname = usePathname();
@@ -292,9 +294,9 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
   const statistic: AverageStatistic =
     searchParams.get("statistic") === "median" ? "median" : "trimmed_mean";
   const urlPeriod: AveragePeriod =
-    mode === "regular" && searchParams.get("period") === "90d" ? "90d" : "all";
+    mode !== "arena" && searchParams.get("period") === "90d" ? "90d" : "all";
   const [selectedPeriod, setSelectedPeriod] = useState<AveragePeriod>(urlPeriod);
-  const period = mode === "regular" ? selectedPeriod : "all";
+  const period = mode !== "arena" ? selectedPeriod : "all";
   const { authStatus, favorites } = useFavorites();
   const [remoteCohort, setRemoteCohort] = useState<NormalizedCohort | null>(null);
   const [cohortLoading, setCohortLoading] = useState(!demo);
@@ -398,7 +400,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     if (next === "median") params.set("statistic", next);
     else params.delete("statistic");
     const query = params.toString();
-    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
+    router.replace((query ? `${pathname}?${query}` : pathname) + window.location.hash, { scroll: false });
   }
 
   function changePeriod(next: AveragePeriod) {
@@ -408,7 +410,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     if (next === "90d") params.set("period", next);
     else params.delete("period");
     const query = params.toString();
-    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
+    router.replace((query ? `${pathname}?${query}` : pathname) + window.location.hash, { scroll: false });
   }
 
   const eligibleFavorites = useMemo(
@@ -491,8 +493,8 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     : remoteCohort?.requestId === cohortRequestId
       ? remoteCohort
       : null;
-  const playerStatsKnown = demo || mode !== "regular" || stats.pvpStatsKnown !== false;
-  const favoriteStatsKnown = demo || mode !== "regular" || favoriteStats?.pvpStatsKnown !== false;
+  const playerStatsKnown = demo || mode === "arena" || stats.pvpStatsKnown !== false;
+  const favoriteStatsKnown = demo || mode === "arena" || favoriteStats?.pvpStatsKnown !== false;
   const playerValues = demo ? DEMO_PLAYER : playerStatsKnown ? valuesFromStats(stats) : null;
   const favoriteValues = demo
     ? DEMO_FAVORITE
@@ -521,6 +523,12 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
       baseline, digits: metric.decimals, percent: metric.suffix === "%",
     };
   });
+  const kd = rows.find((row) => row.key === "pmc_kd_ratio")?.baseline ?? null;
+  const survival = rows.find((row) => row.key === "pmc_survival_rate")?.baseline ?? null;
+  useEffect(() => {
+    onBenchmarks?.({ kd, survival, median: statistic === "median" });
+  }, [kd, survival, statistic, onBenchmarks]);
+
   const killedPmcRow = rows.find((row) => row.key === "killed_pmc_per_raid")!;
   const formatRate = (value: number | null) => value === null ? t("common.notAvailable")
     : value.toLocaleString(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -541,7 +549,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     </div>
     <div className="profile-comparison-method">
       <label className="profile-select"><span className="sr-only">{t("average.statistic.label")}</span><select value={statistic} onChange={(event) => changeStatistic(event.target.value as AverageStatistic)}><option value="trimmed_mean">{t("average.statistic.trimmedMean")}</option><option value="median">{t("average.statistic.median")}</option></select></label>
-      {mode === "regular" && <label className="profile-select"><span className="sr-only">{t("average.period.label")}</span><select value={period} onChange={(event) => changePeriod(event.target.value as AveragePeriod)}><option value="all">{t("average.period.all")}</option><option value="90d">{t("average.period.last90Days")}</option></select></label>}
+      {mode !== "arena" && <label className="profile-select"><span className="sr-only">{t("average.period.label")}</span><select value={period} onChange={(event) => changePeriod(event.target.value as AveragePeriod)}><option value="all">{t("average.period.all")}</option><option value="90d">{t("average.period.last90Days")}</option></select></label>}
     </div>
     {(cohortLoading || cohortError || (useFavorite && (favoriteLoading || favoriteError))) && <p className="profile-chart-notice" role="status">{cohortError
       ? t("radar.error.cohort")

@@ -29,7 +29,7 @@ export type SeasonalProfileResult =
       profile: SeasonalProfile;
       capture: { inserted: boolean; status: string };
     }
-  | { ok: false; status: 404 | 409 | 502 | 503; error: string };
+  | { ok: false; status: 404 | 409 | 502 | 503; noRaids?: boolean; error: string };
 
 /**
  * Canonical Seasonal profile pipeline. The network adapter is deliberately
@@ -121,7 +121,7 @@ export async function resolveSeasonalProfile(
     const fallback = await storedResult();
     if (fallback) return fallback;
     const status = validated.code === "no_completed_raids" ? 404 : 502;
-    return { ok: false, status, error: "Invalid Seasonal profile payload" };
+    return { ok: false, status, ...(status === 404 ? { noRaids: true } : {}), error: "Invalid Seasonal profile payload" };
   }
   if (validated.profile.aid !== input.aid) {
     return { ok: false, status: 502, error: "Seasonal profile account mismatch" };

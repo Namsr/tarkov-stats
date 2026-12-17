@@ -10,13 +10,18 @@ import { favoriteHref, favoriteKey } from "@/lib/favorites/identity";
 import type { ArenaCardStats } from "@/components/arena-ui";
 import { arenaMetricValue, formatArenaMetric, parsedStats, toArenaProfile } from "@/components/arena-ui";
 
+import type { SeasonalFavorite } from "@/lib/favorites/seasonal";
+import { profileNumber } from "@/lib/regular-profile-overview";
+
 interface Props {
+  seasonalByFavorite: Map<string, SeasonalFavorite>;
+  onRefresh: (force: boolean, target: Favorite) => Promise<number | null | undefined>;
   statsByFavorite: Map<string, ArenaCardStats>;
   /** True until the first /favorites/stats load resolves. */
   statsLoading: boolean;
 }
 
-export default function FavoritesList({ statsByFavorite, statsLoading }: Props) {
+export default function FavoritesList({ statsByFavorite, statsLoading, seasonalByFavorite, onRefresh }: Props) {
   const { t } = useI18n();
   const { favorites, remove, setNote, setMain } = useFavorites();
 
@@ -29,6 +34,8 @@ export default function FavoritesList({ statsByFavorite, statsLoading }: Props) 
             key={favoriteKey(fav)}
             fav={fav}
             stats={statsByFavorite.get(favoriteKey(fav)) ?? null}
+            seasonal={seasonalByFavorite.get(favoriteKey(fav))}
+            onRefresh={onRefresh}
             statsLoading={statsLoading}
             onRemove={remove}
             onSetNote={setNote}
@@ -44,6 +51,8 @@ function FavoriteRow({
   fav,
   stats,
   statsLoading,
+  seasonal,
+  onRefresh,
   onRemove,
   onSetNote,
   onSetMain,
@@ -51,11 +60,13 @@ function FavoriteRow({
   fav: Favorite;
   stats: ArenaCardStats;
   statsLoading: boolean;
+  seasonal?: SeasonalFavorite;
+  onRefresh: Props["onRefresh"];
   onRemove: (aid: number, identity?: FavoriteIdentity) => void;
   onSetNote: (aid: number, note: string | null, identity?: FavoriteIdentity) => void;
   onSetMain: (aid: number, identity?: FavoriteIdentity) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [note, setNoteLocal] = useState(fav.note ?? "");
   // A rejected save reverts `fav.note` and the row is keyed by identity, so it
   // never remounts. Resync or the input keeps showing text that was not stored.
@@ -73,7 +84,8 @@ function FavoriteRow({
     onSetNote(fav.aid, next || null, identity);
   }
 
-  const legacy = parsedStats(stats);
+  const number = (value: number | null, digits = 0) => profileNumber(value, lang, digits, t("common.notAvailable"));
+  const legacy = seasonal ?? parsedStats(stats);
   const arena = fav.mode === "arena" ? toArenaProfile(stats, fav.aid) : null;
   const arenaIsLegacy = arena?.parserVersion === 0;
   const arenaKdRatio = arena ? arenaMetricValue(arena.overall, "kd_ratio") : null;
@@ -87,7 +99,7 @@ function FavoriteRow({
         ? t("common.loading")
         : t("profile.statsUnavailable")
       : legacy
-      ? `${t("compare.kdRatio")} ${legacy.kdRatio.toFixed(2)} · ${Math.round(legacy.hoursPlayed).toLocaleString()} ${t("unit.h")} · ${legacy.survivalRate}%`
+      ? `${t("compare.kdRatio")} ${number(legacy.kdRatio, 2)} · ${number(legacy.hoursPlayed)} ${t("unit.h")} · ${number(legacy.survivalRate, 1)}${legacy.survivalRate == null ? "" : "%"}`
       : statsLoading
         ? t("common.loading")
         : t("profile.statsUnavailable");
@@ -100,7 +112,7 @@ function FavoriteRow({
             href={favoriteHref(fav)}
             className="font-[var(--heading-font)] font-bold tracking-wide text-[var(--foreground)] hover:text-[var(--accent)] truncate"
           >
-            {fav.nickname || `#${fav.aid}`}
+            {seasonal?.nickname || legacy?.nickname || fav.nickname || `#${fav.aid}`}
           </Link>
           {fav.isMain && (
             <span className="text-[10px] uppercase tracking-wider bg-[var(--accent)]/15 text-[var(--accent)] px-2 py-1 rounded-full">
@@ -117,7 +129,10 @@ function FavoriteRow({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 shrink-0">
-        {(fav.mode === "regular" || fav.mode === "arena") && <RefreshButton aid={fav.aid} mode={fav.mode} />}
+        <RefreshButton aid={fav.aid} mode={fav.mode} onCheck={async () => {
+          const updated = await onRefresh(true, fav);
+          return updated != null && updated > (legacy?.profileUpdatedAt ?? arena?.profileUpdatedAt ?? 0) ? "updated" : "unchanged";
+        }} />
         <input
           value={note}
           onChange={(e) => setNoteLocal(e.target.value)}
