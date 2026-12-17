@@ -958,9 +958,16 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let seasonal_drain = seasonal_profile.then(seasonal_capture_drain::Drain::new);
+    let persistent_drain =
+        (regular_profile || pve_profile).then(seasonal_capture_drain::Drain::new);
     let app = if arena_profile || regular_profile || pve_profile || seasonal_profile {
-        let regular = (regular_profile || pve_profile).then(|| {
-            regular_profile_http::Service::new(state.clone(), worker.clone(), reference.clone())
+        let regular = persistent_drain.as_ref().map(|drain| {
+            regular_profile_http::Service::new(
+                state.clone(),
+                worker.clone(),
+                reference.clone(),
+                drain.clone(),
+            )
         });
         let seasonal = seasonal_drain.as_ref().map(|drain| {
             seasonal_profile_http::Service::new(state.clone(), reference, drain.clone())
@@ -1253,33 +1260,40 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     log_json(&json!({"event":"rust_api_ready","address":listener.local_addr()?.to_string()}));
     let signal_worker = worker.clone();
     let signal_seasonal = seasonal_drain.clone();
+    let signal_persistent = persistent_drain.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            if let Some(drain) = signal_seasonal {
+            for drain in [signal_seasonal, signal_persistent].into_iter().flatten() {
                 drain.close();
             }
             signal_worker.shutdown();
         })
         .await?;
-    let seasonal_result = if let Some(drain) = seasonal_drain {
-        match tokio::time::timeout(std::time::Duration::from_secs(3), drain.wait()).await {
-            Ok(incomplete) => {
-                log_json(
-                    &json!({"event":"seasonal_capture_drain_v1","drained":true,"incomplete":incomplete}),
-                );
-                Ok(())
-            }
-            Err(_) => {
-                log_json(&json!({"event":"seasonal_capture_drain_v1","drained":false}));
-                Err("Seasonal capture drain timed out")
-            }
-        }
-    } else {
-        Ok(())
-    };
+    let (seasonal_done, persistent_done) = tokio::join!(
+        flush_profile_capture(seasonal_drain, "seasonal_capture_drain_v1"),
+        flush_profile_capture(persistent_drain, "persistent_profile_capture_drain_v1"),
+    );
     worker.stop().await;
-    seasonal_result.map_err(Into::into)
+    if seasonal_done && persistent_done {
+        Ok(())
+    } else {
+        Err("Profile capture drain timed out".into())
+    }
+}
+
+async fn flush_profile_capture(drain: Option<seasonal_capture_drain::Drain>, event: &str) -> bool {
+    let Some(drain) = drain else { return true };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), drain.wait()).await {
+        Ok(incomplete) => {
+            log_json(&json!({"event":event,"drained":true,"incomplete":incomplete}));
+            true
+        }
+        Err(_) => {
+            log_json(&json!({"event":event,"drained":false}));
+            false
+        }
+    }
 }
 mod operator_status;
 

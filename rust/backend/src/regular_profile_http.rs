@@ -8,6 +8,7 @@ use crate::{
     player_risk, profile_enrichment, pve_risk_sql,
     reference::Reference,
     regular_risk_sql,
+    seasonal_capture_drain::{Drain, Ticket},
     snapshot_normalization::Mode,
     snapshot_upstream, tarkov_profile_parser, tarkov_xp_reference,
     tracked_profile_sync::{self, Job, Profile},
@@ -27,6 +28,25 @@ const CYCLE: &str = "persistent";
 const REFRESH_MS: i64 = 5 * 60_000;
 const LIMIT: usize = 16;
 type Flights = HashMap<(&'static str, i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
+type ScheduleKey = (i64, &'static str, i64);
+
+enum CaptureAdmission {
+    Queued,
+    AtCapacity,
+    Closing,
+}
+
+struct CaptureSlot {
+    service: Arc<Service>,
+    key: ScheduleKey,
+}
+
+impl Drop for CaptureSlot {
+    fn drop(&mut self) {
+        self.service.scheduling.lock().unwrap().remove(&self.key);
+    }
+}
+
 pub(crate) struct Service {
     app: Arc<App>,
     worker: Worker,
@@ -40,7 +60,8 @@ pub(crate) struct Service {
     risk: Arc<Semaphore>,
     risk_read: Arc<Semaphore>,
     flights: Mutex<Flights>,
-    scheduling: Mutex<HashSet<(i64, &'static str, i64)>>,
+    scheduling: Mutex<HashSet<ScheduleKey>>,
+    capture_drain: Drain,
 }
 struct Fetched {
     source: Box<RawValue>,
@@ -54,7 +75,12 @@ enum Upstream {
     Loaded(Fetched),
 }
 impl Service {
-    pub(crate) fn new(app: Arc<App>, worker: Worker, references: Reference) -> Arc<Self> {
+    pub(crate) fn new(
+        app: Arc<App>,
+        worker: Worker,
+        references: Reference,
+        capture_drain: Drain,
+    ) -> Arc<Self> {
         Arc::new(Self {
             app,
             worker,
@@ -72,6 +98,7 @@ impl Service {
             risk_read: Arc::new(Semaphore::new(8)),
             flights: Mutex::default(),
             scheduling: Mutex::default(),
+            capture_drain,
         })
     }
 
@@ -197,13 +224,72 @@ impl Service {
         });
     }
 
-    async fn capture(self: &Arc<Self>, mode: Mode, aid: i64, snapshot: &Fetched) {
+    fn schedule_capture(
+        self: &Arc<Self>,
+        mode: Mode,
+        aid: i64,
+        kind: &'static str,
+        version: i64,
+        upstream: Option<Arc<Upstream>>,
+    ) -> CaptureAdmission {
+        // A duplicate accepted before close can share existing work. A
+        // duplicate presented after close must not be reported as new work.
+        let Some(ticket) = self.capture_drain.admit() else {
+            return CaptureAdmission::Closing;
+        };
+        let key = (aid, kind, version);
+        {
+            let mut active = self.scheduling.lock().unwrap();
+            if active.contains(&key) {
+                ticket.complete(true);
+                return CaptureAdmission::Queued;
+            }
+            if active.len() >= LIMIT {
+                ticket.complete(true);
+                return CaptureAdmission::AtCapacity;
+            }
+            active.insert(key);
+        }
+        let slot = CaptureSlot {
+            service: self.clone(),
+            key,
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            let upstream = match upstream {
+                Some(upstream) => upstream,
+                None => state.upstream(mode, aid, true).await,
+            };
+            if let Upstream::Loaded(snapshot) = upstream.as_ref() {
+                state.capture(mode, aid, snapshot, slot, ticket).await;
+            } else {
+                // No database mutation was started.
+                drop(slot);
+                ticket.complete(true);
+            }
+        });
+        CaptureAdmission::Queued
+    }
+
+    async fn capture(
+        self: &Arc<Self>,
+        mode: Mode,
+        aid: i64,
+        snapshot: &Fetched,
+        slot: CaptureSlot,
+        ticket: Ticket,
+    ) {
         if snapshot.version <= 0 {
+            drop(slot);
+            ticket.complete(true);
             return;
         }
-        let Ok(Ok(_permit)) =
+        let Ok(Ok(permit)) =
             tokio::time::timeout(Duration::from_secs(2), self.writes.clone().acquire_owned()).await
         else {
+            // Already admitted, but never received a permit to write.
+            drop(slot);
+            ticket.complete(false);
             return;
         };
         let raw = snapshot.source.clone();
@@ -214,10 +300,16 @@ impl Service {
             aid,
             expected: snapshot.version,
         };
-        let persisted =
-            tokio::task::spawn_blocking(move || tracked_profile_sync::sync_raw(&job, &raw).is_ok())
-                .await
-                .unwrap_or(false);
+        let persisted = tokio::task::spawn_blocking(move || {
+            let result = tracked_profile_sync::capture_for_web(&job, &raw);
+            let persisted = result.is_ok();
+            drop(permit);
+            drop(slot);
+            ticket.complete(result.unwrap_or(false));
+            persisted
+        })
+        .await
+        .unwrap_or(false);
         if persisted {
             self.schedule_mode_risk(mode, aid);
         }
@@ -261,11 +353,7 @@ impl Service {
             Mode::Regular => "refresh",
             Mode::Pve => "pve-refresh",
         };
-        self.background(aid, kind, 0, move |state| async move {
-            if let Upstream::Loaded(loaded) = state.upstream(mode, aid, true).await.as_ref() {
-                state.capture(mode, aid, loaded).await;
-            }
-        });
+        self.schedule_capture(mode, aid, kind, 0, None);
     }
 
     pub(crate) async fn profile(
@@ -328,12 +416,26 @@ impl Service {
                 let body = self
                     .render(aid, &stats, profile, current.aids.clone(), Value::Null)
                     .await;
-                let publish = upstream.clone();
-                self.background(aid, "capture", current.version, move |state| async move {
-                    if let Upstream::Loaded(loaded) = publish.as_ref() {
-                        state.capture(Mode::Regular, aid, loaded).await;
+                if matches!(
+                    self.schedule_capture(
+                        Mode::Regular,
+                        aid,
+                        "capture",
+                        current.version,
+                        Some(upstream.clone())
+                    ),
+                    CaptureAdmission::Closing | CaptureAdmission::AtCapacity
+                ) {
+                    if let Some(old) = saved.as_ref() {
+                        return self.saved_reply(aid, old, force).await;
                     }
-                });
+                    return Reply {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        data: json!({"error":"Profile capture temporarily unavailable","identity":identity}),
+                        public: false,
+                        source: "upstream",
+                    };
+                }
                 Reply::success(
                     json!({"profile":original,"stats":stats,"achievementIds":current.aids,
                     "profileUpdatedAt":updated_at,"identity":identity,"risk":body["viewModel"]["risk"],
@@ -512,7 +614,21 @@ impl Service {
                 let timestamp = tarkov_profile_parser::number(&profile["updated"]).unwrap_or(0.0);
                 stats["profileUpdatedAt"] = json!(timestamp);
                 let capture = match loaded.parsed["pveDecision"]["state"].as_str() {
-                    Some("store") if loaded.version > 0 => "queued",
+                    Some("store") if loaded.version > 0 => match self.schedule_capture(
+                        Mode::Pve,
+                        aid,
+                        "pve-capture",
+                        loaded.version,
+                        Some(upstream.clone()),
+                    ) {
+                        CaptureAdmission::Queued => "queued",
+                        CaptureAdmission::AtCapacity | CaptureAdmission::Closing => {
+                            if let Some(saved) = saved.as_ref() {
+                                return self.saved_pve(aid, saved, force, allow_stale).await;
+                            }
+                            return unavailable();
+                        }
+                    },
                     Some("skipped_before_cutoff") => "skipped_before_cutoff",
                     Some("skipped_missing_skill_date") => "skipped_missing_skill_date",
                     _ => return unavailable(),
@@ -522,19 +638,6 @@ impl Service {
                 } else {
                     Value::Null
                 };
-                if capture == "queued" {
-                    let upstream = upstream.clone();
-                    self.background(
-                        aid,
-                        "pve-capture",
-                        loaded.version,
-                        move |state| async move {
-                            if let Upstream::Loaded(loaded) = upstream.as_ref() {
-                                state.capture(Mode::Pve, aid, loaded).await;
-                            }
-                        },
-                    );
-                }
                 self.pve_reply(
                     aid,
                     force,
