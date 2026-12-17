@@ -1,12 +1,16 @@
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
-use std::{env, sync::mpsc, thread};
-use tokio::sync::oneshot;
+use std::{env, sync::Arc, thread};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS statistics_response_cache(cache_key TEXT PRIMARY KEY,payload_json TEXT NOT NULL,generated_at INTEGER NOT NULL,payload_bytes INTEGER NOT NULL)";
 enum Command {
     Read(String, oneshot::Sender<Option<Value>>),
     Write(String, Value, i64, oneshot::Sender<()>),
+    SealCacheWrites(
+        u64,
+        oneshot::Sender<Result<CacheWriteReceipt, CacheWriteSealError>>,
+    ),
     Event(Value),
     ArenaVersion(oneshot::Sender<u64>),
     AchievementBaseline(String, i64, oneshot::Sender<Option<AchievementRead>>),
@@ -55,9 +59,29 @@ pub struct Publication {
     pub stale: bool,
     pub payload: Value,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CacheWriteReceipt {
+    pub(crate) accepted: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CacheWriteSealError {
+    ActorUnavailable,
+    Incomplete {
+        accepted: u64,
+        finished: u64,
+        failed: u64,
+        writer_closed: bool,
+    },
+}
+#[derive(Default)]
+struct CacheAdmission {
+    sealed: bool,
+    accepted: u64,
+}
 #[derive(Clone)]
 pub struct Storage {
-    sender: mpsc::SyncSender<Command>,
+    sender: mpsc::Sender<Command>,
+    cache_admission: Arc<Mutex<CacheAdmission>>,
 }
 struct State {
     cache_path: String,
@@ -173,6 +197,18 @@ impl State {
             *slot = Some(db);
         }
         Ok(slot.as_mut().unwrap())
+    }
+    fn close_cache_writer(&mut self) -> bool {
+        let Some(writer) = self.writer.take() else {
+            return true;
+        };
+        match writer.close() {
+            Ok(()) => true,
+            Err((writer, _)) => {
+                self.writer = Some(writer);
+                false
+            }
+        }
     }
     fn read(&mut self, key: &str) -> Option<Value> {
         if !self.enabled {
@@ -388,22 +424,43 @@ impl State {
 }
 impl Storage {
     pub fn start() -> Self {
-        let (sender, receiver) = mpsc::sync_channel(128);
+        Self::start_inner(128, State::from_env)
+    }
+    fn start_inner(capacity: usize, initialize: impl FnOnce() -> State + Send + 'static) -> Self {
+        let (sender, mut receiver) = mpsc::channel(capacity);
         thread::Builder::new()
             .name("rust-api-storage".into())
             .spawn(move || {
-                let mut state = State::from_env();
+                let mut state = initialize();
                 let mut retry_analytics = std::time::Instant::now();
-                while let Ok(command) = receiver.recv() {
+                let mut finished = 0_u64;
+                let mut failed = 0_u64;
+                while let Some(command) = receiver.blocking_recv() {
                     match command {
                         Command::Read(key, reply) => {
                             let _ = reply.send(state.read(&key));
                         }
                         Command::Write(key, value, at, reply) => {
                             if state.write(&key, &value, at).is_err() {
+                                failed += 1;
                                 eprintln!("Rust statistics cache write unavailable");
                             }
+                            finished += 1;
                             let _ = reply.send(());
+                        }
+                        Command::SealCacheWrites(accepted, reply) => {
+                            let writer_closed = state.close_cache_writer();
+                            let result = if writer_closed && finished == accepted && failed == 0 {
+                                Ok(CacheWriteReceipt { accepted })
+                            } else {
+                                Err(CacheWriteSealError::Incomplete {
+                                    accepted,
+                                    finished,
+                                    failed,
+                                    writer_closed,
+                                })
+                            };
+                            let _ = reply.send(result);
                         }
                         Command::ArenaVersion(reply) => {
                             let _ = reply.send(state.arena_version());
@@ -446,7 +503,10 @@ impl Storage {
                 }
             })
             .expect("storage thread must start");
-        Self { sender }
+        Self {
+            sender,
+            cache_admission: Arc::new(Mutex::new(CacheAdmission::default())),
+        }
     }
     pub async fn read(&self, key: String) -> Option<Value> {
         let (reply, answer) = oneshot::channel();
@@ -455,13 +515,47 @@ impl Storage {
     }
     pub async fn write(&self, key: String, value: Value, at: i64) {
         let (reply, answer) = oneshot::channel();
-        if self
-            .sender
-            .try_send(Command::Write(key, value, at, reply))
-            .is_ok()
-        {
+        let queued = {
+            let mut gate = self.cache_admission.lock().await;
+            if let Some(accepted) = gate.accepted.checked_add(1)
+                && !gate.sealed
+                && self
+                    .sender
+                    .try_send(Command::Write(key, value, at, reply))
+                    .is_ok()
+            {
+                gate.accepted = accepted;
+                true
+            } else {
+                false
+            }
+        };
+        if queued {
             let _ = answer.await;
         }
+    }
+    /// Permanently stop admitting cache writes for this actor. Only an Ok receipt
+    /// certifies that all admitted attempts settled without error and the actor's
+    /// cache writer connection closed. Intentional cache no-ops count as settled.
+    /// Errors are cumulative since actor start; other writers to the DB are out of scope.
+    /// Cancellation after closing the gate does not reopen it. A new caller can
+    /// await another receipt for the same cut; it does not retry the writes.
+    pub(crate) async fn seal_cache_writes(&self) -> Result<CacheWriteReceipt, CacheWriteSealError> {
+        let accepted = {
+            let mut gate = self.cache_admission.lock().await;
+            gate.sealed = true;
+            gate.accepted
+        };
+        // No Write can enter after the cut. Backpressure on the shared FIFO
+        // delays this command, rather than silently dropping the barrier.
+        let (reply, answer) = oneshot::channel();
+        self.sender
+            .send(Command::SealCacheWrites(accepted, reply))
+            .await
+            .map_err(|_| CacheWriteSealError::ActorUnavailable)?;
+        answer
+            .await
+            .map_err(|_| CacheWriteSealError::ActorUnavailable)?
     }
     pub async fn arena_version(&self) -> u64 {
         let (reply, answer) = oneshot::channel();
@@ -555,7 +649,7 @@ fn sql_number(value: rusqlite::types::ValueRef<'_>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn state() -> State {
+    pub(super) fn state() -> State {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = env::temp_dir().join(format!(
             "rust-api-cache-{}-{}-{}.db",
@@ -990,6 +1084,157 @@ mod arena_tests {
         ] {
             let value = state.publication(scope, "standard:median:all", 11).unwrap();
             assert_eq!(value.payload["count"], count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_write_seal_tests {
+    use super::{tests::state, *};
+    use serde_json::json;
+    use std::{
+        future::{Future, poll_fn},
+        pin::Pin,
+        task::Poll,
+        time::Duration,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    async fn bounded<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(LIMIT, future)
+            .await
+            .expect("fixture must finish")
+    }
+
+    async fn pending(mut future: Pin<&mut impl Future>) {
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn cache_seal_waits_behind_full_queue_and_other_commands_continue() {
+        let mut fixture = state();
+        let db_path = fixture.cache_path.clone();
+        let analytics_path = std::path::Path::new(&db_path).with_extension("analytics.db");
+        fixture.analytics_path = analytics_path.to_string_lossy().into();
+        let (unblock, wait) = std::sync::mpsc::channel();
+        let storage = Storage::start_inner(2, move || {
+            wait.recv_timeout(LIMIT).unwrap();
+            fixture
+        });
+        let mut one = std::pin::pin!(storage.write("one".into(), json!(1), 1));
+        let mut two = std::pin::pin!(storage.write("two".into(), json!(2), 2));
+        pending(one.as_mut()).await;
+        pending(two.as_mut()).await;
+        bounded(storage.write("full".into(), json!(3), 3)).await;
+        let mut seal = std::pin::pin!(storage.seal_cache_writes());
+        pending(seal.as_mut()).await;
+        unblock.send(()).unwrap();
+        bounded(one).await;
+        bounded(two).await;
+        assert_eq!(bounded(seal).await, Ok(CacheWriteReceipt { accepted: 2 }));
+        // There were no other connections. Closing the last writable handle
+        // must finish SQLite's WAL cleanup before the actor acknowledges.
+        assert!(std::path::Path::new(&db_path).is_file());
+        assert!(!std::path::Path::new(&format!("{db_path}-wal")).exists());
+        bounded(storage.write("late".into(), json!(4), 4)).await;
+        assert_eq!(bounded(storage.read("one".into())).await, Some(json!(1)));
+        assert_eq!(bounded(storage.read("two".into())).await, Some(json!(2)));
+        assert_eq!(bounded(storage.read("full".into())).await, None);
+        assert_eq!(bounded(storage.read("late".into())).await, None);
+        let mode = crate::reference::Mode::Regular;
+        bounded(storage.write_reference(mode, json!({"fixture":1}))).await;
+        assert_eq!(
+            bounded(storage.read_reference(mode)).await,
+            Some(json!({"fixture":1}))
+        );
+        storage.event(json!({"operation":"player_search","at":1,"outcome":"success","status":200,"total_ms":1}));
+        // A read queued after the event witnesses that the same actor ran it.
+        assert_eq!(bounded(storage.read("one".into())).await, Some(json!(1)));
+        let db =
+            Connection::open_with_flags(analytics_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            db.query_row::<i64, _, _>("SELECT COUNT(*) FROM request_events", [], |row| row.get(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_seal_does_not_reopen_admission() {
+        let fixture = state();
+        let (unblock, wait) = std::sync::mpsc::channel();
+        let storage = Storage::start_inner(1, move || {
+            wait.recv_timeout(LIMIT).unwrap();
+            fixture
+        });
+        let mut one = std::pin::pin!(storage.write("one".into(), json!(1), 1));
+        pending(one.as_mut()).await;
+        let mut seal = Box::pin(storage.seal_cache_writes());
+        pending(seal.as_mut()).await;
+        drop(seal);
+        unblock.send(()).unwrap();
+        bounded(one).await;
+        bounded(storage.clone().write("late".into(), json!(2), 2)).await;
+        assert_eq!(
+            bounded(storage.seal_cache_writes()).await,
+            Ok(CacheWriteReceipt { accepted: 1 })
+        );
+        assert_eq!(bounded(storage.read("late".into())).await, None);
+    }
+
+    #[tokio::test]
+    async fn partial_sqlite_failure_cannot_be_reported_as_success() {
+        let fixture = state();
+        let db = Connection::open(&fixture.cache_path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        // INSERT completes. Deliberately make the subsequent eviction fail.
+        db.execute_batch("INSERT INTO statistics_response_cache VALUES('sentinel','0',0,70000000);
+          CREATE TRIGGER forbid_evict BEFORE DELETE ON statistics_response_cache BEGIN SELECT RAISE(ABORT,'fixture');END;").unwrap();
+        drop(db);
+        let storage = Storage::start_inner(2, move || fixture);
+        bounded(storage.write("partial".into(), json!(1), 1)).await;
+        assert_eq!(
+            bounded(storage.seal_cache_writes()).await,
+            Err(CacheWriteSealError::Incomplete {
+                accepted: 1,
+                finished: 1,
+                failed: 1,
+                writer_closed: true,
+            })
+        );
+        assert_eq!(
+            bounded(storage.read("partial".into())).await,
+            Some(json!(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_panic_loses_receipt_in_both_channel_states() {
+        for capacity in [1, 2] {
+            let (crash, wait) = std::sync::mpsc::channel();
+            let storage = Storage::start_inner(capacity, move || {
+                wait.recv_timeout(LIMIT).unwrap();
+                panic!("fixture storage panic");
+            });
+            let mut one = std::pin::pin!(storage.write("one".into(), json!(1), 1));
+            pending(one.as_mut()).await;
+            let mut seal = std::pin::pin!(storage.seal_cache_writes());
+            pending(seal.as_mut()).await;
+            crash.send(()).unwrap();
+            assert_eq!(
+                bounded(seal).await,
+                Err(CacheWriteSealError::ActorUnavailable)
+            );
+            assert_eq!(
+                bounded(storage.seal_cache_writes()).await,
+                Err(CacheWriteSealError::ActorUnavailable)
+            );
+            bounded(one).await;
         }
     }
 }

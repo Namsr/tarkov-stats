@@ -771,6 +771,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let storage = storage::Storage::start();
+    let shutdown_storage = storage.clone();
     let config = config::Config::from_env();
     let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
@@ -1288,12 +1289,20 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             signal_worker.shutdown();
         })
         .await?;
-    let (seasonal_done, persistent_done, arena_done, favorites_capture_done, favorites_write_done) = tokio::join!(
+    let (
+        seasonal_done,
+        persistent_done,
+        arena_done,
+        favorites_capture_done,
+        favorites_write_done,
+        cache_done,
+    ) = tokio::join!(
         flush_profile_capture(seasonal_drain, "seasonal_capture_drain_v1"),
         flush_profile_capture(persistent_drain, "persistent_profile_capture_drain_v1"),
         flush_profile_capture(arena_drain, "arena_profile_write_drain_v1"),
         flush_profile_capture(favorites_capture, "favorites_stats_capture_drain_v1"),
         flush_profile_capture(Some(favorites_write), "favorites_account_write_drain_v1"),
+        flush_statistics_cache(&shutdown_storage),
     );
     worker.stop().await;
     if seasonal_done
@@ -1301,10 +1310,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         && arena_done
         && favorites_capture_done
         && favorites_write_done
+        && cache_done
     {
         Ok(())
     } else {
-        Err("Profile capture drain timed out".into())
+        Err("Rust write drain did not complete".into())
     }
 }
 
@@ -1317,6 +1327,38 @@ async fn flush_profile_capture(drain: Option<seasonal_capture_drain::Drain>, eve
         }
         Err(_) => {
             log_json(&json!({"event":event,"drained":false}));
+            false
+        }
+    }
+}
+async fn flush_statistics_cache(storage: &storage::Storage) -> bool {
+    use storage::CacheWriteSealError;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        storage.seal_cache_writes(),
+    )
+    .await
+    {
+        Ok(Ok(receipt)) => {
+            log_json(&json!({"event":"statistics_cache_drain_v1","drained":true,
+                "accepted":receipt.accepted,"incomplete":0,"writerClosed":true}));
+            true
+        }
+        Ok(Err(CacheWriteSealError::Incomplete {
+            accepted,
+            finished,
+            failed,
+            writer_closed,
+        })) => {
+            let closed = writer_closed && accepted == finished;
+            log_json(
+                &json!({"event":"statistics_cache_drain_v1","drained":closed,
+                "accepted":accepted,"finished":finished,"incomplete":failed,"writerClosed":writer_closed}),
+            );
+            closed
+        }
+        Ok(Err(CacheWriteSealError::ActorUnavailable)) | Err(_) => {
+            log_json(&json!({"event":"statistics_cache_drain_v1","drained":false}));
             false
         }
     }
