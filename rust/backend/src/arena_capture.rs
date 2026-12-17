@@ -74,6 +74,12 @@ fn job() -> AnyResult<Job> {
     })
 }
 pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
+    store_with_receipt(job, bytes).map(|(result, _)| result)
+}
+
+/// Preserve the public capture result even when the follow-up dirty marker
+/// fails. The separate bit witnesses the writes for shutdown, not API success.
+pub(crate) fn store_with_receipt(job: &Job, bytes: &[u8]) -> AnyResult<(Value, bool)> {
     let mut raw: Value =
         serde_json::from_slice(bytes).map_err(|_| "invalid raw Arena profile JSON")?;
     if tarkov_profile_parser::number(&raw["aid"]) != Some(job.aid as f64)
@@ -86,7 +92,7 @@ pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
     }
     let observed = tarkov_profile_parser::profile_updated_at(&raw["updated"]);
     let Some(observed) = observed.filter(|n| *n >= job.expected - 1000) else {
-        return Ok(json!({"state":"stale","actualUpdatedAt":observed}));
+        return Ok((json!({"state":"stale","actualUpdatedAt":observed}), true));
     };
     let version = observed.max(job.expected);
     raw["updated"] = json!(version);
@@ -116,11 +122,17 @@ pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
         |r| r.get(0),
     )?;
     if excluded {
-        return Ok(json!({"state":"excluded","profileUpdatedAt":version}));
+        return Ok((
+            json!({"state":"excluded","profileUpdatedAt":version}),
+            tx.rollback().is_ok(),
+        ));
     }
     let state = stored_profile_publication::publish_arena_locked(&tx, &input, job.at)?;
     if state == "population_limit" {
-        return Ok(json!({"state":state,"profileUpdatedAt":version}));
+        return Ok((
+            json!({"state":state,"profileUpdatedAt":version}),
+            tx.rollback().is_ok(),
+        ));
     }
     let mut rows = Summary {
         aid: job.aid,
@@ -129,13 +141,13 @@ pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
     };
     arena_normalized_writer::write_rows(&tx, &parsed, job.at, &mut rows)?;
     tx.commit()?;
-    if rows.current_rows > 0 || rows.history_rows > 0 {
-        tracked_profile_sync::mark_average_dirty("arena", job.at);
-    }
-    Ok(
+    let complete = (rows.current_rows == 0 && rows.history_rows == 0)
+        || tracked_profile_sync::mark_average_dirty("arena", job.at);
+    Ok((
         json!({"state":state,"profileUpdatedAt":version,"schemaVersion":parsed["stats"]["arenaProfile"]["parserVersion"],
         "currentRows":rows.current_rows,"historyRows":rows.history_rows}),
-    )
+        complete,
+    ))
 }
 fn execute() -> AnyResult<Value> {
     let job = job()?;

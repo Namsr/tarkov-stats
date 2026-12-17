@@ -957,6 +957,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let arena_drain = arena_profile.then(seasonal_capture_drain::Drain::new);
     let seasonal_drain = seasonal_profile.then(seasonal_capture_drain::Drain::new);
     let persistent_drain =
         (regular_profile || pve_profile).then(seasonal_capture_drain::Drain::new);
@@ -974,7 +975,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         });
         app.merge(arena_profile_http::router(
             state.clone(),
-            arena_profile,
+            arena_drain.clone(),
             regular_profile,
             pve_profile,
             regular,
@@ -1261,21 +1262,26 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let signal_worker = worker.clone();
     let signal_seasonal = seasonal_drain.clone();
     let signal_persistent = persistent_drain.clone();
+    let signal_arena = arena_drain.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            for drain in [signal_seasonal, signal_persistent].into_iter().flatten() {
+            for drain in [signal_seasonal, signal_persistent, signal_arena]
+                .into_iter()
+                .flatten()
+            {
                 drain.close();
             }
             signal_worker.shutdown();
         })
         .await?;
-    let (seasonal_done, persistent_done) = tokio::join!(
+    let (seasonal_done, persistent_done, arena_done) = tokio::join!(
         flush_profile_capture(seasonal_drain, "seasonal_capture_drain_v1"),
         flush_profile_capture(persistent_drain, "persistent_profile_capture_drain_v1"),
+        flush_profile_capture(arena_drain, "arena_profile_write_drain_v1"),
     );
     worker.stop().await;
-    if seasonal_done && persistent_done {
+    if seasonal_done && persistent_done && arena_done {
         Ok(())
     } else {
         Err("Profile capture drain timed out".into())

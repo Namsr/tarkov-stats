@@ -7,6 +7,7 @@ use crate::{
     leaderboard::preview::rating,
     now_ms,
     progression_timeline::stats_json,
+    seasonal_capture_drain::Drain,
     tarkov_profile_parser,
     tracked_profile_sync::{self, Profile},
     tracked_pve_http::{Source, configured_path},
@@ -35,7 +36,7 @@ type Flights = HashMap<(i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
 type RiskFlights = HashMap<(i64, i64), watch::Receiver<Option<Arc<Value>>>>;
 struct Service {
     app: Arc<App>,
-    arena_enabled: bool,
+    arena_write_drain: Option<Drain>,
     regular_enabled: bool,
     pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
@@ -93,7 +94,7 @@ impl Reply {
 }
 pub(crate) fn router(
     app: Arc<App>,
-    arena_enabled: bool,
+    arena_write_drain: Option<Drain>,
     regular_enabled: bool,
     pve_enabled: bool,
     regular: Option<Arc<crate::regular_profile_http::Service>>,
@@ -109,7 +110,7 @@ pub(crate) fn router(
         .route("/api/player/profile/", any(http::trailing))
         .with_state(Arc::new(Service {
             app,
-            arena_enabled,
+            arena_write_drain,
             regular_enabled,
             pve_enabled,
             regular,
@@ -234,25 +235,33 @@ async fn fetch_and_capture(state: &Arc<Service>, aid: i64, force: bool) -> Upstr
         return Upstream::Unavailable;
     };
     let path = state.db.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let job = arena_capture::Job {
-            db: path.clone(),
-            aid,
-            expected,
-            at: now_ms(),
-            lease: None,
-        };
-        let outcome = arena_capture::store(&job, raw.get().as_bytes()).ok()?;
-        if !matches!(outcome["state"].as_str(), Some("updated" | "unchanged")) {
-            return None;
-        }
-        stored(&path, aid).ok().filter(|read| read.arena.is_some())
-    })
-    .await
-    .ok()
-    .flatten();
-    match result {
+    let Some(result) = state.arena_write_drain.as_ref().and_then(|drain| {
+        drain.spawn(move |reply| {
+            let _permit = permit;
+            let job = arena_capture::Job {
+                db: path.clone(),
+                aid,
+                expected,
+                at: now_ms(),
+                lease: None,
+            };
+            let (saved, complete) =
+                match arena_capture::store_with_receipt(&job, raw.get().as_bytes()) {
+                    Ok((outcome, complete)) => (
+                        matches!(outcome["state"].as_str(), Some("updated" | "unchanged"))
+                            .then(|| stored(&path, aid).ok().filter(|read| read.arena.is_some()))
+                            .flatten(),
+                        complete,
+                    ),
+                    Err(_) => (None, false),
+                };
+            let _ = reply.send(saved);
+            complete
+        })
+    }) else {
+        return Upstream::Unavailable;
+    };
+    match result.await.ok().flatten() {
         Some(saved) => Upstream::Loaded { raw: data, saved },
         None => Upstream::Unavailable,
     }
@@ -291,6 +300,15 @@ async fn upstream(state: &Arc<Service>, aid: i64, force: bool) -> Arc<Upstream> 
 fn revision(arena: &Value) -> i64 {
     arena["profileUpdatedAt"].as_f64().unwrap_or_default() as i64
 }
+async fn persist_risk(drain: &Drain, target: PathBuf, saved: Value) {
+    if let Some(done) = drain.spawn(move |reply| {
+        let complete = arena_risk_native::publish(&target, &saved).is_ok();
+        let _ = reply.send(());
+        complete
+    }) {
+        let _ = done.await;
+    }
+}
 async fn risk_once(state: &Arc<Service>, aid: i64, version: i64) -> Value {
     let Ok(result) = state
         .app
@@ -304,10 +322,11 @@ async fn risk_once(state: &Arc<Service>, aid: i64, version: i64) -> Value {
     if risk["version"]["upstream"].as_f64() != Some(version as f64) {
         return Value::Null;
     }
-    let target = state.db.clone();
-    // Display stays available if a currently valid verdict cannot be saved.
-    let saved = risk.clone();
-    let _ = tokio::task::spawn_blocking(move || arena_risk_native::publish(&target, &saved)).await;
+    // Display stays available if a currently valid verdict cannot be saved
+    // or write admission is closed during shutdown.
+    if let Some(drain) = &state.arena_write_drain {
+        persist_risk(drain, state.db.clone(), risk.clone()).await;
+    }
     risk
 }
 async fn compute_risk(state: &Arc<Service>, aid: i64, version: i64) -> Value {
@@ -555,7 +574,9 @@ async fn respond(
     }) {
         let wait = get("wait") == Some("1");
         match mode {
-            "arena" if state.arena_enabled => profile(&state, aid, force, wait, &mut phases).await,
+            "arena" if state.arena_write_drain.is_some() => {
+                profile(&state, aid, force, wait, &mut phases).await
+            }
             "regular" if state.regular_enabled && state.regular.is_some() => {
                 state
                     .regular
@@ -627,4 +648,113 @@ async fn respond(
         HeaderValue::from_str(&timing.join(", ")).expect("numeric time"),
     );
     response
+}
+
+#[cfg(test)]
+mod arena_write_drain_tests {
+    use super::*;
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_secs(2);
+    struct RiskFixture(PathBuf);
+    impl RiskFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "arena-drain-risk-{}-{}-{}.db",
+                std::process::id(),
+                now_ms(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,upstream_version INTEGER,parser_version INTEGER);
+                CREATE TABLE arena_risk_evaluations(aid INTEGER PRIMARY KEY,upstream_version INTEGER,parser_version INTEGER,evaluated_at INTEGER,risk_json TEXT);").unwrap();
+            db.execute(
+                "INSERT INTO arena_mode_stats VALUES(1,'overall',10,?)",
+                [arena::PARSER_VERSION as i64],
+            )
+            .unwrap();
+            Self(path)
+        }
+        fn count(&self) -> i64 {
+            Connection::open(&self.0)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM arena_risk_evaluations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        }
+    }
+    impl Drop for RiskFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn risk() -> Value {
+        json!({"aid":1,"version":{"upstream":10,"parser":arena::PARSER_VERSION},"freshness":{"evaluatedAt":11}})
+    }
+
+    #[tokio::test]
+    async fn closed_arena_risk_gate_never_publishes_a_computed_result() {
+        let fixture = RiskFixture::new();
+        let drain = Drain::new();
+        drain.close();
+        persist_risk(&drain, fixture.0.clone(), risk()).await;
+        assert_eq!(timeout(LIMIT, drain.wait()).await.unwrap(), 0);
+        assert_eq!(fixture.count(), 0);
+    }
+
+    #[test]
+    fn admitted_arena_risk_outlives_its_cancelled_waiter() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fixture = RiskFixture::new();
+            let drain = Drain::new();
+            let (release, hold) = std::sync::mpsc::channel();
+            let (running, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                running.send(()).unwrap();
+                hold.recv_timeout(LIMIT).unwrap();
+            });
+            timeout(LIMIT, ready).await.unwrap().unwrap();
+            let mut publish = Box::pin(persist_risk(&drain, fixture.0.clone(), risk()));
+            // Put the actual writer behind a paused blocking-thread slot.
+            poll_fn(|cx| {
+                assert!(publish.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(publish);
+            drain.close();
+            assert!(
+                timeout(Duration::from_millis(20), drain.wait())
+                    .await
+                    .is_err()
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(timeout(LIMIT, drain.wait()).await.unwrap(), 0);
+            assert_eq!(fixture.count(), 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn arena_risk_sqlite_failure_is_incomplete_not_a_successful_drain() {
+        let fixture = RiskFixture::new();
+        Connection::open(&fixture.0).unwrap().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON arena_risk_evaluations BEGIN SELECT RAISE(ABORT,'fixture');END;").unwrap();
+        let drain = Drain::new();
+        persist_risk(&drain, fixture.0.clone(), risk()).await;
+        drain.close();
+        assert_eq!(timeout(LIMIT, drain.wait()).await.unwrap(), 1);
+        assert_eq!(fixture.count(), 0);
+    }
 }
