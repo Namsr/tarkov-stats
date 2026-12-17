@@ -1007,7 +1007,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(donation_payment::router());
-    let app = app.merge(auth_entry::router()?);
+    let favorites_capture = favorites::capture_drain();
+    let favorites_write = seasonal_capture_drain::Drain::new();
+    let app = app.merge(auth_entry::router(
+        favorites_capture.clone(),
+        favorites_write.clone(),
+    )?);
     let app = app.merge(showcase_admin::router());
     let app = app.merge(progression_timeline::legacy::router(
         config.clone(),
@@ -1263,25 +1268,40 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let signal_seasonal = seasonal_drain.clone();
     let signal_persistent = persistent_drain.clone();
     let signal_arena = arena_drain.clone();
+    let signal_favorites_capture = favorites_capture.clone();
+    let signal_favorites_write = favorites_write.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            for drain in [signal_seasonal, signal_persistent, signal_arena]
-                .into_iter()
-                .flatten()
+            for drain in [
+                signal_seasonal,
+                signal_persistent,
+                signal_arena,
+                signal_favorites_capture,
+            ]
+            .into_iter()
+            .flatten()
             {
                 drain.close();
             }
+            signal_favorites_write.close();
             signal_worker.shutdown();
         })
         .await?;
-    let (seasonal_done, persistent_done, arena_done) = tokio::join!(
+    let (seasonal_done, persistent_done, arena_done, favorites_capture_done, favorites_write_done) = tokio::join!(
         flush_profile_capture(seasonal_drain, "seasonal_capture_drain_v1"),
         flush_profile_capture(persistent_drain, "persistent_profile_capture_drain_v1"),
         flush_profile_capture(arena_drain, "arena_profile_write_drain_v1"),
+        flush_profile_capture(favorites_capture, "favorites_stats_capture_drain_v1"),
+        flush_profile_capture(Some(favorites_write), "favorites_account_write_drain_v1"),
     );
     worker.stop().await;
-    if seasonal_done && persistent_done && arena_done {
+    if seasonal_done
+        && persistent_done
+        && arena_done
+        && favorites_capture_done
+        && favorites_write_done
+    {
         Ok(())
     } else {
         Err("Profile capture drain timed out".into())

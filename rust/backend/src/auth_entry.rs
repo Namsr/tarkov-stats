@@ -1,4 +1,4 @@
-use crate::http;
+use crate::{http, seasonal_capture_drain::Drain};
 use axum::{
     Json, Router,
     extract::State,
@@ -173,7 +173,10 @@ async fn logout_options() -> Response {
     response
 }
 
-pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
+pub(crate) fn router(
+    favorites_capture: Option<Drain>,
+    favorites_write: Drain,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let config = EntryAuth::new();
     Ok(Router::new()
         .route(
@@ -192,5 +195,5 @@ pub fn router() -> Result<Router, Box<dyn std::error::Error>> {
         .route("/api/auth/logout/", any(http::trailing))
         .with_state(config.clone())
         .merge(crate::auth_callback::router(config)?)
-        .merge(crate::favorites::router()))
+        .merge(crate::favorites::router(favorites_capture, favorites_write)))
 }
