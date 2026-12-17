@@ -1,16 +1,16 @@
 use crate::{
     now_ms,
-    pve_feed::{self, Lease},
+    pve_feed::{self, CAPTURE_FAILURE, CURRENT_PUBLICATION_UNCONFIRMED, Lease},
     snapshot_normalization::Mode,
     tarkov_profile_parser::Level,
     tarkov_xp_reference,
-    tracked_profile_sync::{self, Job, Profile},
+    tracked_profile_sync::{self, CaptureStage, Job, Profile},
     tracked_pve_http::Source,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
-use std::{borrow::Cow, env, error::Error, path::PathBuf, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, env, error::Error, path::PathBuf, time::Duration};
 use tokio::time::{self, Instant};
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
@@ -33,9 +33,30 @@ pub(crate) struct Summary {
     stale: usize,
     pub(crate) skipped: usize,
     errors: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    capture_failures: BTreeMap<CaptureStage, CaptureCounts>,
     superseded: usize,
     pub(crate) stop_reason: Option<&'static str>,
     pub(crate) duration_ms: u128,
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureCounts {
+    sqlite: BTreeMap<i32, usize>,
+    without_code: usize,
+    overflow: usize,
+}
+impl CaptureCounts {
+    fn record(&mut self, code: Option<i32>) {
+        // Bound last_summary even if SQLite returns unexpected extended codes.
+        match code {
+            None => self.without_code += 1,
+            Some(code) if self.sqlite.len() < 8 || self.sqlite.contains_key(&code) => {
+                *self.sqlite.entry(code).or_default() += 1;
+            }
+            Some(_) => self.overflow += 1,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 struct Work {
@@ -47,6 +68,7 @@ struct Outcome {
     http_status: u16,
     message: Option<Cow<'static, str>>,
     stale_version: Option<i64>,
+    capture_failure: Option<(CaptureStage, Option<i32>)>,
 }
 impl Outcome {
     fn new(status: &'static str, http_status: u16, message: Option<&'static str>) -> Self {
@@ -55,6 +77,7 @@ impl Outcome {
             http_status,
             message: message.map(Cow::Borrowed),
             stale_version: None,
+            capture_failure: None,
         }
     }
     fn expired(target: i64, actual: i64) -> Self {
@@ -65,10 +88,55 @@ impl Outcome {
                 "upstream profile version {actual} is older than expired target {target}"
             ))),
             stale_version: Some(actual),
+            capture_failure: None,
         }
     }
     fn error(message: &'static str) -> Self {
         Self::new("error", 503, Some(message))
+    }
+    fn capture_error(stage: CaptureStage, error: &(dyn Error + 'static)) -> Self {
+        let code = match error.downcast_ref::<rusqlite::Error>() {
+            Some(
+                rusqlite::Error::SqliteFailure(e, _)
+                | rusqlite::Error::SqlInputError { error: e, .. },
+            ) => Some(e.extended_code),
+            _ => None,
+        };
+        Self {
+            capture_failure: Some((stage, code)),
+            ..Self::error(CAPTURE_FAILURE)
+        }
+    }
+    fn is_uncategorized_503(&self) -> bool {
+        self.status == "error" && self.http_status == 503 && self.capture_failure.is_none()
+    }
+}
+impl Summary {
+    pub(crate) fn capture_failure_event(&self, mode: Mode) -> Option<Value> {
+        if self.capture_failures.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "event": "persistent_profile_capture_failures",
+            "mode": mode.as_str(),
+            "captureFailures": self.capture_failures,
+        }))
+    }
+
+    fn saved(&mut self, outcome: &Outcome) {
+        match outcome.status {
+            _ if outcome.stale_version.is_some() => self.stale += 1,
+            "completed" => self.completed += 1,
+            "not_found" => self.not_found += 1,
+            "stale" => self.stale += 1,
+            "skipped" => self.skipped += 1,
+            _ => {
+                self.errors += 1;
+                if let Some((stage, code)) = outcome.capture_failure {
+                    self.capture_failures.entry(stage).or_default().record(code);
+                }
+            }
+        }
     }
 }
 enum Attempt {
@@ -152,12 +220,13 @@ fn next(db: &Connection, run_id: &str, count: usize, mode: Mode) -> rusqlite::Re
         } else {
             ""
         };
+        let settled = pve_feed::capture_settled(mode, "q");
         let query = format!("SELECT q.aid,q.feed_updated_at FROM {prefix}_profile_sync_queue q
           INDEXED BY idx_{prefix}_profile_sync_queue_{index}
           WHERE q.status IN ('pending','error') AND COALESCE(q.last_run_id,'')<>?1 {stale}
           AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=q.aid)
-          AND NOT EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{prefix}'
-            AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at)
+          AND NOT ({settled} AND EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{prefix}'
+            AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at))
           {condition} ORDER BY {sort} LIMIT 1");
         let row = db
             .prepare_cached(&query)?
@@ -206,7 +275,8 @@ fn save(
     lease: &mut Lease,
     work: Work,
     attempts: usize,
-    outcome: Outcome,
+    outcome: &Outcome,
+    current_unconfirmed: bool,
     mode: Mode,
 ) -> AnyResult<bool> {
     let tx = lease
@@ -224,13 +294,22 @@ fn save(
     } else {
         ""
     };
+    let uncategorized = outcome.is_uncategorized_503();
+    // UPDATE expressions read the old row: keep its capture witness on later
+    // terminal 503s without changing the new Outcome (and its summary).
     let sql=format!("UPDATE {prefix}_profile_sync_queue SET status=?1,attempts=attempts+?2,
-        http_status=?3,error=?4,last_run_id=?5,updated_at=?6 {stale}
+        http_status=?3,error=CASE WHEN {uncategorized} AND status='error'
+          AND error IN ('{CAPTURE_FAILURE}', '{CURRENT_PUBLICATION_UNCONFIRMED}')
+          THEN '{CURRENT_PUBLICATION_UNCONFIRMED}' ELSE ?4 END,last_run_id=?5,updated_at=?6 {stale}
         WHERE aid=?7 AND feed_updated_at=?8 AND status IN ('pending','error') {active}
           AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid={prefix}_profile_sync_queue.aid)");
     let now = now_ms();
     let attempts = attempts as i64;
-    let message = outcome.message.as_deref();
+    let message = if uncategorized && current_unconfirmed {
+        Some(CURRENT_PUBLICATION_UNCONFIRMED)
+    } else {
+        outcome.message.as_deref()
+    };
     let args = params![
         outcome.status,
         attempts,
@@ -335,15 +414,15 @@ async fn attempt(
         aid: work.aid,
         expected: work.version,
     };
-    let applied = match levels.as_deref() {
-        Some(table) => tracked_profile_sync::sync_raw_with_levels(&job, &raw, table),
-        None => tracked_profile_sync::sync_raw(&job, &raw),
-    };
-    let value = match applied {
+    let table = levels
+        .as_deref()
+        .unwrap_or_else(|| tarkov_xp_reference::fallback());
+    let value = match tracked_profile_sync::capture_raw(&job, &raw, table) {
         Ok(value) => value,
-        Err(_) => {
-            return Ok(Attempt::Deferred(Outcome::error(
-                "public profile capture failed",
+        Err((stage, error)) => {
+            return Ok(Attempt::Deferred(Outcome::capture_error(
+                stage,
+                error.as_ref(),
             )));
         }
     };
@@ -396,6 +475,7 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
             break;
         };
         summary.attempted += 1;
+        let mut current_unconfirmed = false;
         for retry in 1..=config.attempts {
             if next_fetch >= until || Instant::now() >= until {
                 summary.stop_reason = Some("max_run_ms");
@@ -437,6 +517,8 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
                         return Ok(());
                     }
                     if retry < config.attempts {
+                        current_unconfirmed |=
+                            matches!(outcome.capture_failure, Some((CaptureStage::Current, _)));
                         let backoff = Duration::from_millis((1000u64 << (retry - 1)).min(30_000));
                         next_fetch = next_fetch.max(now + backoff);
                         continue;
@@ -444,21 +526,17 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
                     outcome
                 }
             };
-            let status = if outcome.stale_version.is_some() {
-                "stale"
-            } else {
-                outcome.status
-            };
-            if !save(lease, work, retry, outcome, config.mode)? {
+            if !save(
+                lease,
+                work,
+                retry,
+                &outcome,
+                current_unconfirmed,
+                config.mode,
+            )? {
                 summary.superseded += 1;
             } else {
-                match status {
-                    "completed" => summary.completed += 1,
-                    "not_found" => summary.not_found += 1,
-                    "stale" => summary.stale += 1,
-                    "skipped" => summary.skipped += 1,
-                    _ => summary.errors += 1,
-                }
+                summary.saved(&outcome);
             }
             break;
         }
@@ -538,5 +616,216 @@ fn run_mode(mode: Mode) -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_uncategorized_503s_keep_a_publication_witness() {
+        let source = Outcome::error("public profile source failed");
+        let timeout = Outcome::error("public profile source timed out");
+        let capture = Outcome::capture_error(CaptureStage::Current, &std::io::Error::other("test"));
+        let stale = Outcome::expired(200, 100);
+        let pve_stale = Outcome::new("stale", 409, None);
+        let missing = Outcome::new("not_found", 404, None);
+        let completed = Outcome::new("completed", 200, None);
+        let skipped = Outcome::new("skipped", 200, Some("skipped_missing_skill_date"));
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);")
+                .unwrap();
+            let mut lease = Lease::get_mode(db, now_ms(), mode).unwrap();
+            let queue = format!("{}_profile_sync_queue", mode.as_str());
+            let work = Work {
+                aid: 91,
+                version: 200,
+            };
+            for (old, earlier_current, outcome, expected) in [
+                (
+                    Some(CAPTURE_FAILURE),
+                    false,
+                    &source,
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                ),
+                (
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                    false,
+                    &timeout,
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                ),
+                (Some("unknown"), false, &source, source.message.as_deref()),
+                (None, false, &source, source.message.as_deref()),
+                (None, true, &timeout, Some(CURRENT_PUBLICATION_UNCONFIRMED)),
+                (
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                    true,
+                    &capture,
+                    Some(CAPTURE_FAILURE),
+                ),
+                (
+                    Some(CAPTURE_FAILURE),
+                    true,
+                    &stale,
+                    stale.message.as_deref(),
+                ),
+                (Some(CAPTURE_FAILURE), true, &pve_stale, None),
+                (Some(CAPTURE_FAILURE), true, &missing, None),
+                (Some(CAPTURE_FAILURE), true, &completed, None),
+                (
+                    Some(CAPTURE_FAILURE),
+                    true,
+                    &skipped,
+                    skipped.message.as_deref(),
+                ),
+            ] {
+                if matches!(mode, Mode::Regular) && matches!(outcome.status, "stale" | "skipped") {
+                    continue;
+                }
+                lease
+                    .db
+                    .execute(&format!("DELETE FROM {queue}"), [])
+                    .unwrap();
+                lease
+                    .db
+                    .execute(
+                        &format!(
+                    "INSERT INTO {queue}(aid,feed_updated_at,status,attempts,error,updated_at)
+                     VALUES(?1,?2,?3,1,?4,0)"),
+                        params![
+                            work.aid,
+                            work.version,
+                            if old.is_some() { "error" } else { "pending" },
+                            old
+                        ],
+                    )
+                    .unwrap();
+                assert!(save(&mut lease, work, 2, outcome, earlier_current, mode).unwrap());
+                let saved: (String, u16, Option<String>, i64) = lease
+                    .db
+                    .query_row(
+                        &format!("SELECT status,http_status,error,attempts FROM {queue}"),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (saved.0.as_str(), saved.1, saved.2.as_deref(), saved.3),
+                    (outcome.status, outcome.http_status, expected, 3)
+                );
+                let mut summary = Summary::default();
+                summary.saved(outcome);
+                assert_eq!(
+                    summary.capture_failure_event(mode).is_some(),
+                    outcome.capture_failure.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_retries_both_markers_but_not_an_unmarked_history_match() {
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            let prefix = mode.as_str();
+            let queue = format!("{prefix}_profile_sync_queue");
+            db.execute_batch(&format!("
+                CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER);
+                CREATE TABLE mode_players(mode TEXT,aid INTEGER,profile_updated_at INTEGER,PRIMARY KEY(mode,aid));
+                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                ATTACH ':memory:' AS progression_sync;
+                CREATE TABLE progression_sync.progression_snapshots(mode TEXT,cycle_id TEXT,
+                   aid INTEGER,profile_updated_at INTEGER);
+                CREATE TABLE {queue}(aid INTEGER PRIMARY KEY,feed_updated_at INTEGER,status TEXT,error TEXT,
+                   last_run_id TEXT,updated_at INTEGER,stale_version INTEGER);
+                CREATE INDEX idx_{prefix}_profile_sync_queue_fresh ON {queue}(feed_updated_at DESC,aid) WHERE status='pending';
+                CREATE INDEX idx_{prefix}_profile_sync_queue_debt ON {queue}(updated_at,aid) WHERE status IN ('pending','error');
+                INSERT INTO progression_sync.progression_snapshots VALUES
+                   ('{prefix}','persistent',1,200),('{prefix}','persistent',2,200),('{prefix}','persistent',3,200);
+                INSERT INTO players VALUES(1,199),(2,199),(3,199);
+                INSERT INTO mode_players VALUES('pve',1,199),('pve',2,199),('pve',3,199),('arena',2,220);"
+            )).unwrap();
+            let insert = format!("INSERT INTO {queue} VALUES(?1,200,'error',?2,'old',?1,NULL)");
+            for (aid, error) in [
+                (1, CAPTURE_FAILURE),
+                (2, CURRENT_PUBLICATION_UNCONFIRMED),
+                (3, "unknown"),
+            ] {
+                db.execute(&insert, params![aid, error]).unwrap();
+            }
+            for aid in [1, 2] {
+                assert_eq!(next(&db, "this", 0, mode).unwrap().unwrap().aid, aid);
+                db.execute(
+                    &format!("UPDATE {queue} SET last_run_id='this' WHERE aid=?1"),
+                    [aid],
+                )
+                .unwrap();
+            }
+            assert!(next(&db, "this", 0, mode).unwrap().is_none());
+            db.execute_batch("UPDATE players SET profile_updated_at=200 WHERE aid=1;
+                              UPDATE mode_players SET profile_updated_at=200 WHERE mode='pve' AND aid=1;").unwrap();
+            assert_eq!(next(&db, "later", 0, mode).unwrap().unwrap().aid, 2);
+        }
+    }
+
+    #[test]
+    fn saved_capture_errors_only_report_stages_and_numeric_codes() {
+        let mut summary = Summary::default();
+        summary.saved(&Outcome::expired(20, 10));
+        summary.saved(&Outcome::error("public profile source failed"));
+        assert!(json!(summary).get("captureFailures").is_none());
+        assert!(summary.capture_failure_event(Mode::Regular).is_none());
+        assert!(summary.capture_failure_event(Mode::Pve).is_none());
+
+        let sql = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1811),
+            Some("sensitive trigger detail".into()),
+        );
+        let failure = Outcome::capture_error(CaptureStage::Current, &sql);
+        assert_eq!(failure.http_status, 503);
+        assert_eq!(
+            failure.message.as_deref(),
+            Some("public profile capture failed")
+        );
+        summary.saved(&failure);
+        summary.saved(&failure);
+        summary.saved(&Outcome::capture_error(
+            CaptureStage::Payload,
+            &std::io::Error::other("private detail"),
+        ));
+        assert_eq!((summary.stale, summary.errors), (1, 4));
+        assert_eq!(
+            json!(summary)["captureFailures"],
+            json!({
+                "current":{"sqlite":{"1811":2},"withoutCode":0,"overflow":0},
+                "payload":{"sqlite":{},"withoutCode":1,"overflow":0}
+            })
+        );
+        for mode in [Mode::Regular, Mode::Pve] {
+            assert_eq!(
+                summary.capture_failure_event(mode),
+                Some(json!({
+                    "event":"persistent_profile_capture_failures",
+                    "mode":mode.as_str(),
+                    "captureFailures":json!(summary)["captureFailures"],
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn capture_codes_are_bounded_without_losing_counts() {
+        let mut counts = CaptureCounts::default();
+        for code in 1..=50 {
+            counts.record(Some(code));
+        }
+        counts.record(Some(1));
+        counts.record(None);
+        assert_eq!(counts.sqlite.len(), 8);
+        assert_eq!(counts.sqlite[&1], 2);
+        assert_eq!((counts.overflow, counts.without_code), (42, 1));
     }
 }

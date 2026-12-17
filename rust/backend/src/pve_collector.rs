@@ -8,7 +8,13 @@ use crate::{
 };
 use rusqlite::TransactionBehavior;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, error::Error, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    error::Error,
+    io::{self, Write},
+    time::Duration,
+};
 use tokio::time::{self, Instant};
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
@@ -172,6 +178,10 @@ fn snapshot_report(
     }
     pve_feed::set_mode_meta(&tx, "last_summary", &result.to_string(), mode)?;
     tx.commit()?;
+    // The nightly runner consumes stdout; stderr preserves counts across rounds.
+    if let Some(event) = outcomes.capture_failure_event(mode) {
+        let _ = writeln!(io::stderr().lock(), "{event}");
+    }
     Ok(result)
 }
 async fn run_job(config: Settings) -> AnyResult<Value> {

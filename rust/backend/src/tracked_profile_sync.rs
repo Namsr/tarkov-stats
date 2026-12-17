@@ -215,39 +215,69 @@ pub(crate) fn sync_raw_with_levels(
     raw: &RawValue,
     levels: &[tarkov_profile_parser::Level],
 ) -> Result<Value, Box<dyn Error>> {
+    capture_raw(job, raw, levels).map_err(|(_, error)| error)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CaptureStage {
+    Payload,
+    Paths,
+    History,
+    Current,
+}
+
+// Keep the original error intact: CLI and HTTP callers downcast SQLite errors.
+type CaptureResult = Result<Value, (CaptureStage, Box<dyn Error>)>;
+
+pub(crate) fn capture_raw(
+    job: &Job,
+    raw: &RawValue,
+    levels: &[tarkov_profile_parser::Level],
+) -> CaptureResult {
     let source = serde_json::to_vec(&Payload {
         profile: raw,
         levels,
-    })?;
-    sync_with_receipt(job, &source)
+    })
+    .map_err(|e| (CaptureStage::Payload, e.into()))?;
+    capture(job, &source)
 }
 pub(crate) fn sync_with_receipt(job: &Job, source: &[u8]) -> Result<Value, Box<dyn Error>> {
+    capture(job, source).map_err(|(_, error)| error)
+}
+fn capture(job: &Job, source: &[u8]) -> CaptureResult {
     let candidate = snapshot_upstream::prepare_with_levels(
         source,
         job.aid,
         job.mode,
         job.expected,
         tarkov_xp_reference::fallback(),
-    )?;
+    )
+    .map_err(|e| (CaptureStage::Payload, e.into()))?;
     let snapshot = match candidate {
         Prepared::Snapshot(snapshot) => snapshot,
         Prepared::Unchanged(output) => return Ok(output),
     };
-    let history = fs::canonicalize(&job.progression)?;
-    let players = fs::canonicalize(&job.players)?;
+    let history =
+        fs::canonicalize(&job.progression).map_err(|e| (CaptureStage::Paths, e.into()))?;
+    let players = fs::canonicalize(&job.players).map_err(|e| (CaptureStage::Paths, e.into()))?;
     if history == players {
-        return Err("history and current players must be separate databases".into());
+        return Err((
+            CaptureStage::Paths,
+            "history and current players must be separate databases".into(),
+        ));
     }
     // Keep the existing history-first ordering. The two files may use WAL:
     // don't pretend both commits are atomic. Retrying is safe after either failure.
-    let saved = snapshot_capture::run_input(&history, job.mode, &snapshot)?;
+    let saved = snapshot_capture::run_input(&history, job.mode, &snapshot)
+        .map_err(|e| (CaptureStage::History, e))?;
     let is_new = saved["inserted"] == true;
     let published =
         stored_profile_publication::write(&players, job.mode, &snapshot, snapshot.captured_at);
     if is_new {
         mark_average_dirty(job.mode.as_str(), snapshot.captured_at);
     }
-    let published = published?;
+    let published = published.map_err(|e| (CaptureStage::Current, e))?;
     let state = if is_new {
         json!("updated")
     } else {
@@ -358,6 +388,61 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    #[test]
+    fn capture_stages_preserve_results_and_original_errors() {
+        let dir = env::temp_dir().join(format!("capture-{}-{}", std::process::id(), fresh_nonce()));
+        let job = Job {
+            progression: dir.join("history.db"),
+            players: dir.join("players.db"),
+            mode: Mode::Regular,
+            aid: 91,
+            expected: 1_800_000_000_000,
+        };
+        let levels = tarkov_xp_reference::fallback();
+        let invalid = RawValue::from_string("{}".into()).unwrap();
+        let (stage, err) = capture_raw(&job, &invalid, levels).unwrap_err();
+        assert_eq!(stage, CaptureStage::Payload);
+        assert_eq!(err.to_string(), "public profile identity mismatch");
+        assert_eq!(
+            sync_raw(&job, &invalid).unwrap_err().to_string(),
+            err.to_string()
+        );
+
+        let stale =
+            RawValue::from_string(r#"{"aid":91,"info":{},"updated":1700000000}"#.into()).unwrap();
+        let result = capture_raw(&job, &stale, levels).unwrap();
+        assert_eq!(
+            result,
+            json!({"state":"stale","actualUpdatedAt":1_700_000_000_000i64})
+        );
+        assert_eq!(sync_raw(&job, &stale).unwrap(), result);
+
+        let raw = RawValue::from_string(r#"{"aid":91,"info":{"nickname":"Test","side":"Usec","experience":64000},"updated":1800000000}"#.into()).unwrap();
+        assert_eq!(
+            capture_raw(&job, &raw, levels).unwrap_err().0,
+            CaptureStage::Paths
+        );
+        assert!(sync_raw(&job, &raw).unwrap_err().is::<std::io::Error>());
+        fs::create_dir(&dir).unwrap();
+        fs::File::create_new(&job.players).unwrap();
+        let lock = Connection::open(&job.progression).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (stage, err) = capture_raw(&job, &raw, levels).unwrap_err();
+        let original = sync_raw(&job, &raw).unwrap_err();
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(stage, CaptureStage::History);
+        for error in [err, original] {
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .unwrap()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+        }
+    }
+
     async fn local(response: &'static str) -> (String, tokio::task::JoinHandle<()>) {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
