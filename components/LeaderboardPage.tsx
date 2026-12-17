@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import LeaderboardTable from "@/components/LeaderboardTable";
 import { LeaderboardPreviewProvider } from "@/components/LeaderboardPreview";
@@ -52,11 +51,13 @@ function queryCycle(value: string | null): string | null {
   return cycle || null;
 }
 
-export default function LeaderboardPage() {
+export default function LeaderboardPage({ searchParams, push }: {
+  searchParams: Pick<URLSearchParams, "get">;
+  push: (href: string) => void;
+}) {
   const { lang, t } = useI18n();
   const tRef = useRef(t);
   useEffect(() => { tRef.current = t; }, [t]);
-  const searchParams = useSearchParams();
   const mode = queryMode(searchParams.get("mode"));
   const arenaMode = queryArenaMode(searchParams.get("arenaMode"));
   const arenaPeriod = searchParams.get("arenaPeriod") === "before-pve" ? "before-pve" : "after-pve";
@@ -170,7 +171,7 @@ export default function LeaderboardPage() {
     const nextAid = next.aid === undefined ? aid : next.aid;
     if (nextAid != null) params.set("aid", String(nextAid));
     const url = `/leaderboard?${params}`;
-    window.history.pushState(null, "", url);
+    push(url);
   }
 
   function changeMode(nextMode: LeaderboardMode) {

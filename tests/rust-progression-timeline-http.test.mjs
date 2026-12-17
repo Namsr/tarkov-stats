@@ -190,6 +190,15 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
     compare(await request(backend.base, query), await request(reference.base, query), query);
   }
 
+  await t.test("concurrent cold timelines from distinct profiles match the TypeScript response", async () => {
+    const queries = Array.from({ length: 12 }, (_, i) =>
+      `mode=pve&cycle=persistent&aid=${i + 10}${i % 2 ? "&view=home" : ""}`);
+    const burst = await Promise.all(queries.map(query => request(backend.base, query)));
+    for (const [i, query] of queries.entries()) {
+      compare(burst[i], await request(reference.base, query), query);
+    }
+  });
+
   const mixed = "mode=regular&cycle=persistent&aid=2";
   const corrupt = await request(backend.base, mixed);
   compare(corrupt, await request(reference.base, mixed), "corrupt gzip checksum");
@@ -262,4 +271,37 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   const rolledBack = await request(reference.base, cacheQuery);
   compare(rolledBack, fresh, "TypeScript restores fresh Rust row");
   assert.equal(rolledBack.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
+
+  await t.test("compressed full bodies follow the immutable payload across revisions", async () => {
+    const query = "mode=pve&cycle=persistent&aid=1";
+    const first = await request(backend.base, query, "br");
+    const repeated = await request(backend.base, query, "br");
+    assert.equal(first.headers.get("content-encoding"), "br");
+    assert.equal(repeated.headers.get("content-encoding"), "br");
+    assert.equal(repeated.headers.get("x-statistics-generated-at"), first.headers.get("x-statistics-generated-at"));
+    assert.deepEqual(repeated.body, first.body);
+    const experience = first.body.metrics.xp.player.at(-1).value;
+    db.exec("UPDATE progression_snapshots SET experience=experience+17 WHERE mode='pve' AND aid=1 AND pmc_raids=30");
+    const limit = Date.now() + 5000;
+    let result;
+    do {
+      result = await request(backend.base, query, "br");
+      if (result.headers.get("x-statistics-stale") === "0") break;
+      assert.deepEqual(result.body, first.body);
+      await delay(10);
+    } while (Date.now() < limit);
+    assert.equal(result.headers.get("x-statistics-stale"), "0");
+    assert.equal(result.headers.get("content-encoding"), "br");
+    assert.equal(result.body.metrics.xp.player.at(-1).value, experience + 17);
+  });
+
+  await t.test("compact route reads snapshots independently of full interval storage", async () => {
+    const query = "mode=regular&cycle=persistent&aid=25";
+    const expected = await request(reference.base, `${query}&view=home`);
+    assert.equal(expected.status, 200);
+    db.exec("DROP TABLE progression_intervals");
+    compare(await request(backend.base, `${query}&view=home`), expected, "compact route without intervals");
+    assert.equal((await request(backend.base, query.replace("aid=25", "aid=26"))).status, 503);
+  });
+
 });

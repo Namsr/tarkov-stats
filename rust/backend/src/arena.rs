@@ -324,7 +324,7 @@ impl Limiter {
 pub struct ArenaService {
     cache: Cache,
     storage: Storage,
-    publication_enabled: bool,
+    pub(crate) publication_enabled: bool,
     trusted_header: String,
     limiter: Arc<Mutex<Limiter>>,
 }

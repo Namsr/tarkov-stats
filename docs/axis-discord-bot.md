@@ -120,6 +120,39 @@ For local use, add `AXIS_DISCORD_API_BASE_URL=http://127.0.0.1:3000` and
 `AXIS_DISCORD_STATE_PATH=./data/axis-discord.db` to `.env.discord`. Outside the
 local host or Compose network, use HTTPS for the website API.
 
+## Build the standalone worker for staging
+
+From a clean source checkout, use BuildKit:
+
+```sh
+node scripts/lock-axis-discord.mjs
+docker build -f Dockerfile.axis-discord -t tarkovstats-axis-discord:staging .
+```
+
+The standalone image uses Node 22 and only the bot's locked Discord.js
+dependency tree, bot sources and shared translations. Its build runs a smoke
+check with networking disabled, no Discord login and a disposable SQLite
+database. No .env file, production database or Next.js output is needed.
+Use a trusted Node 22 Alpine digest through the `NODE_IMAGE` build argument
+when an exact base image is required.
+
+The AXIS Discord staging workflow builds and checks the image without pushing
+it. A manual run on `main` also keeps the verified Docker archive and its
+SHA-256 checksum as a GitHub Actions artifact. A pull request never uploads
+the image.
+
+After a deliberate root Discord dependency update, regenerate the staging
+lock with `node scripts/lock-axis-discord.mjs --write` and review the diff.
+Update the exact version in the standalone package manifest first if the
+root Discord.js version changed.
+
+This build does not switch any service to the standalone image. Routing to the
+native submission endpoint remains a separate deployment step.
+`AXIS_DISCORD_API_BASE_URL` supports a configured HTTPS target (or loopback
+HTTP in local tests). The existing Compose service still uses
+`http://web:3000`; do not remove that target or change the worker volume as part
+of this build.
+
 ## Run on the existing VPS
 
 The normal production build includes the worker and its dependencies. The

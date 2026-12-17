@@ -8,6 +8,7 @@ import { NextRequest } from "next/server.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+import { assertLanguageResponse, languageCases } from "./fixtures/public-http-contracts.mjs";
 
 const clientModules = ["/lib/i18n/context.tsx", "/components/NotFoundPage.tsx", "/components/LanguageToggle.tsx"];
 const requestModule = "data:text/javascript,let state;export const setRequest=(value)=>{state=value};export const headers=async()=>state.headers;export const cookies=async()=>new Map([['lang',{value:state.lang}]])";
@@ -107,5 +108,14 @@ test("public domains supply their language default until the visitor picks a lan
   ]) {
     setRequest({ headers: new Headers({ host, "accept-language": accept }), lang });
     assert.equal(await resolveLang(), expected, host);
+  }
+});
+
+test("Next language cookie and redirects match the shared public HTTP contract", async () => {
+  const { GET } = await import("../app/api/language/route.ts");
+  for (const expected of languageCases) {
+    const { path, headers } = expected;
+    const response = GET(new NextRequest("https://" + headers.host + path, { headers }));
+    await assertLanguageResponse(response, expected);
   }
 });

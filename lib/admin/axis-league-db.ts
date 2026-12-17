@@ -976,11 +976,6 @@ export function createAxisLeagueStore(db: SqliteDatabase) {
         updatedAt: row?.updated_at ?? null, available: row?.payload != null,
         stale: Boolean(row?.last_error) || (row?.updated_at != null && now - row.updated_at > AXIS_REFRESH_MS * 2) };
     },
-    claimHistoryRefresh(page: number, now = Date.now()): boolean {
-      db.prepare("INSERT OR IGNORE INTO axis_history_pages(page) VALUES(?)").run(page);
-      return db.prepare("UPDATE axis_history_pages SET attempted_at = ? WHERE page = ? AND attempted_at <= ?")
-        .run(now, page, now - AXIS_REFRESH_MS).changes === 1;
-    },
     publishHistory(data: AxisHistoryPage, now = Date.now()) {
       db.prepare(`INSERT INTO axis_history_pages(page, payload, updated_at) VALUES(?, ?, ?)
         ON CONFLICT(page) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at, last_error = 0`)

@@ -416,7 +416,9 @@ test("restoring comparison only updates local history and explicit or stale Seas
   assert.ok(start > 0 && end > start);
   const body = source.slice(start + "  useEffect(() => {".length, end);
   const run = new Function("searchParams", "seasonalCycleId", "scope", "primaryAid", "secondaryAid",
-    "readComparisonSelection", "comparisonSelectionParams", "comparisonScopeFromSearchParams", "saveComparisonSelection", "window", body);
+    "readComparisonSelection", "comparisonSelectionParams", "comparisonScopeFromSearchParams", "saveComparisonSelection", "replace", body);
+  assert.match(await readFile("app/compare/next-client.tsx", "utf8"), /if \(restore\) window\.history\.replaceState/);
+  assert.match(await readFile("browser-client/compare.tsx", "utf8"), /useBrowserQuery\("replace"\)/);
   const regular = { mode: "regular", cycleId: "persistent", arenaMode: null };
   const saved = { scope: regular, primary: 42, secondary: 43 };
   const restore = (query, stored, cycle = null) => {
@@ -429,10 +431,10 @@ test("restoring comparison only updates local history and explicit or stale Seas
       params.has("vs") ? Number(params.get("vs")) : null,
       () => { reads++; return stored; }, selectionStore.comparisonSelectionParams,
       comparisonScopeFromSearchParams, selection => writes.push(selection),
-      { history: { replaceState: (...args) => history.push(args) } });
+      (...args) => history.push(args));
     return { history, writes, reads };
   };
-  assert.deepEqual(restore("", saved), { history: [[null, "", "/compare?mode=regular&aid=42&vs=43"]], writes: [], reads: 1 });
+  assert.deepEqual(restore("", saved), { history: [["/compare?mode=regular&aid=42&vs=43", true]], writes: [], reads: 1 });
   assert.deepEqual(restore("", null), { history: [], writes: [], reads: 1 });
   assert.deepEqual(restore("mode=pve&aid=99", saved), { history: [], writes: [{ scope: { mode: "pve", cycleId: "persistent", arenaMode: null }, primary: 99, secondary: null }], reads: 0 });
   const stale = { ...saved, scope: { mode: "seasonal", cycleId: "old-season", arenaMode: null } };

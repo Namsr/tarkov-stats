@@ -195,7 +195,7 @@ test("mode-scoped profile responses carry identity and keep optional summaries a
   );
   assert.match(
     profileRouteSource,
-    /NextResponse\.json\(\s*\{ error: "Rate limit exceeded" \},\s*\{ status: 429/,
+    /NextResponse\.json\(\s*\{ error: "Rate limit exceeded", retryAfter \},\s*\{ status: 429/,
   );
   const parsedAidAt = profileRouteSource.indexOf('const aid = parsePlayerId(requestedAid ?? "")');
   const profileLimitAt = profileRouteSource.indexOf('getRateLimitHeaders(ip, { bucket: "profile", max: 120 })');

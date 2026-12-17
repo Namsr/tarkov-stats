@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 
 test("the Regular profile overview retains known zeroes and safely omits missing snapshot values", async () => {
@@ -38,6 +38,48 @@ function sliceDeclaration(source, start, end) {
   assert.ok(to > from, `${JSON.stringify(end)} is missing after ${JSON.stringify(start)}`);
   return source.slice(from, to);
 }
+
+test("sparse Regular and PvE profile cards keep missing counts distinct from zero", async () => {
+  const source = await readFile("components/RegularPlayer.tsx", "utf8");
+  const messages = JSON.parse(await readFile("lib/i18n/messages.json", "utf8"));
+  const helper = source.includes("function formatStoredCount(")
+    ? sliceDeclaration(source, "function formatStoredCount(", "function ProfileActions(") : "";
+  const raid = sliceDeclaration(source, "  const raidStats:", "  // MissingInAction");
+  const progression = sliceDeclaration(source, "  const progressionStats:", "  const skills:");
+  const overview = sliceDeclaration(source, "    const regularOverviewCards", "    const regularStatistics");
+  const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const coreStats:");
+  const { profileCards, regularProfileCards, regularProfileOverview } = await import("../lib/regular-profile-overview.ts");
+  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview", "profileCards",
+    stripTypeScriptTypes(helper + visibility + raid + progression + overview) +
+      "\nreturn [...raidStats, ...progressionStats, ...regularOverviewCards];");
+  const counters = {
+    totalKills: "player.totalKills", killedPmc: "player.pmcKills", deaths: "player.deaths",
+    experience: "player.experience", hoursPlayed: "metric.hours",
+  };
+  for (const lang of ["en", "ru"]) {
+    const t = (key) => messages[lang][key];
+    const valueFor = (cards, field) => cards.find(({ label }) => label === t(counters[field]))?.value;
+    for (const mode of ["regular", "pve"]) {
+      const shown = Object.keys(counters);
+      const renderCards = (stats) => render(stats, mode, lang, t, regularProfileCards, regularProfileOverview, profileCards);
+      for (const absent of [{}, ...[null, NaN, Infinity, "1234"].map((value) =>
+        Object.fromEntries(shown.map((field) => [field, value])))]) {
+        const cards = renderCards({ nickname: "StoredPlayer", ...absent });
+        for (const field of shown) assert.equal(valueFor(cards, field), t("common.notAvailable"), field);
+      }
+      const zeros = renderCards(Object.fromEntries(shown.map((key) => [key, 0])));
+      for (const field of shown) assert.equal(valueFor(zeros, field), field === "hoursPlayed" ? 0 : (0).toLocaleString(), field);
+      const value = 12345.6;
+      const present = Object.fromEntries(shown.map((key) => [key, value]));
+      const formatted = renderCards(present);
+      for (const field of shown) assert.equal(valueFor(formatted, field),
+        field === "hoursPlayed" ? value.toLocaleString(lang, { maximumFractionDigits: 0 }) : value.toLocaleString(), field);
+      const unknownPvp = renderCards({ ...present, pvpStatsKnown: false });
+      assert.equal(valueFor(unknownPvp, "killedPmc"), t("common.notAvailable"));
+      assert.equal(valueFor(unknownPvp, "totalKills"), value.toLocaleString());
+    }
+  }
+});
 
 test("regular risk polling skips stale scores, verifies identity, and stops after unmount", async () => {
   const source = await readFile("components/RegularPlayer.tsx", "utf8");
@@ -597,7 +639,7 @@ test("profile achievements use sortable desktop columns and readable mobile card
 });
 
 test("average profiles always reuse the responsive profile achievements section", async () => {
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const breakdown = await readFile("components/AchievementBreakdown.tsx", "utf8");
   const achievements = await readFile("components/ProfileAchievements.tsx", "utf8");
   const route = await readFile("app/api/average/achievements/route.ts", "utf8");
@@ -920,7 +962,7 @@ test("the FAQ dialog takes focus, traps Tab behind an inert page, and gives it b
 });
 
 test("average statistic switch keeps URL state and masks stale portrait values", async () => {
-  const source = await readFile("app/average/page.tsx", "utf8");
+  const source = await readFile("components/AveragePage.tsx", "utf8");
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
   const styles = await readFile("app/globals.css", "utf8");
   const segmented = await readFile("components/SegmentedRadio.tsx", "utf8");
@@ -950,7 +992,7 @@ test("active navigation links go back only for an unmodified click at their dest
   const helper = await readFile("lib/active-link.ts", "utf8");
   const header = await readFile("components/SiteHeader.tsx", "utf8");
   const compare = await readFile("components/AverageNavButton.tsx", "utf8");
-  const averagePage = await readFile("app/average/page.tsx", "utf8");
+  const averagePage = await readFile("components/AveragePage.tsx", "utf8");
   const modes = await readFile("components/ProfileModeSwitch.tsx", "utf8");
 
   const primary = {
@@ -1008,7 +1050,7 @@ test("active navigation links go back only for an unmodified click at their dest
 });
 
 test("regular average period switch keeps URL state and masks stale responses", async () => {
-  const source = await readFile("app/average/page.tsx", "utf8");
+  const source = await readFile("components/AveragePage.tsx", "utf8");
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
 
   assert.match(source, /mode === "regular" && searchParams\.get\("period"\) === "90d"/);
@@ -1173,7 +1215,7 @@ test("unknown regular PvP stats are not rendered or scored as zero", async () =>
 
   assert.match(profile, /const pvpStatsKnown = stats\.pvpStatsKnown !== false/);
   assert.match(profile, /pvpStatsKnown \? stats\.pmcKdRatio : t\("common\.notAvailable"\)/);
-  assert.match(profile, /pvpStatsKnown \? stats\.killedPmc\.toLocaleString\(lang\) : t\("common\.notAvailable"\)/);
+  assert.match(profile, /pvpStatsKnown \? formatStoredCount\(stats\.killedPmc, t\("common\.notAvailable"\)\) : t\("common\.notAvailable"\)/);
   assert.match(profile, /regularProfileCards\(regularProfileOverview\(stats\), t, lang\)/);
   // The overview formatter decides whether to include a unit.
   const shell = await readFile("components/ProfileShell.tsx", "utf8");
@@ -1379,7 +1421,7 @@ test("progression uses revision-aware five-hour bundle and timeline caches", asy
 
 test("regular average mounts median raid progression and cumulative tooltips include XP level", async () => {
   const canonical = await readFile("app/average/[mode]/page.tsx", "utf8");
-  const average = await readFile("app/average/page.tsx", "utf8");
+  const average = await readFile("components/AveragePage.tsx", "utf8");
   const progression = await readFile("components/RegularAverageProgression.tsx", "utf8");
   const chart = await readFile("components/SeasonalProgressionChart.tsx", "utf8");
   const route = await readFile("app/api/progression/average/route.ts", "utf8");
@@ -1422,7 +1464,7 @@ test("average dashboard publishes standard variants outside the web process and 
   const average = await readFile("app/api/average/route.ts", "utf8");
   const seasonal = await readFile("app/api/seasonal/average/route.ts", "utf8");
   const progression = await readFile("app/api/progression/average/route.ts", "utf8");
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const warmer = await readFile("scripts/warm-average-cache.mjs", "utf8");
   const dockerfile = await readFile("Dockerfile", "utf8");
   const startup = await readFile("scripts/start-web.mjs", "utf8");
@@ -1533,7 +1575,7 @@ test("PvE profiles use the persistent shell and mode-scoped UI data", async () =
 });
 
 test("PvE averages include the persistent progression charts", async () => {
-  const page = await readFile("app/average/page.tsx", "utf8");
+  const page = await readFile("components/AveragePage.tsx", "utf8");
   const route = await readFile("app/average/[mode]/page.tsx", "utf8");
   const averageProgression = await readFile("components/RegularAverageProgression.tsx", "utf8");
   const chart = await readFile("components/SeasonalProgressionChart.tsx", "utf8");

@@ -105,6 +105,12 @@ function viewModelAchievementItems(viewModel: ProfileCollectionsViewModel | null
   return null;
 }
 
+function formatStoredCount(value: unknown, unavailable: string, options?: Intl.NumberFormatOptions): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString(undefined, options)
+    : unavailable;
+}
+
 function ProfileActions({
   aid,
   mode,
@@ -484,13 +490,13 @@ function LegacyPlayer({
         ];
 
   const raidStats: { label: string; value: string | number; suffix?: string }[] = [
-    { label: t("player.totalRaids"), value: stats.totalRaids.toLocaleString(lang) },
-    { label: t("player.pmcRaids"), value: stats.pmcRaids.toLocaleString(lang) },
-    { label: t("player.scavRaids"), value: stats.scavRaids.toLocaleString(lang) },
-    { label: t("player.kdAll"), value: profileNumber(stats.kdRatio, lang, 2, t("common.notAvailable")) },
-    { label: t("player.totalKills"), value: stats.totalKills.toLocaleString(lang) },
-    { label: t("player.pmcKills"), value: pvpStatsKnown ? stats.killedPmc.toLocaleString(lang) : t("common.notAvailable") },
-    { label: t("player.deaths"), value: stats.deaths.toLocaleString(lang) },
+    { label: t("player.totalRaids"), value: stats.totalRaids },
+    { label: t("player.pmcRaids"), value: stats.pmcRaids },
+    { label: t("player.scavRaids"), value: stats.scavRaids },
+    { label: t("player.kdAll"), value: stats.kdRatio },
+    { label: t("player.totalKills"), value: formatStoredCount(stats.totalKills, t("common.notAvailable")) },
+    { label: t("player.pmcKills"), value: pvpStatsKnown ? formatStoredCount(stats.killedPmc, t("common.notAvailable")) : t("common.notAvailable") },
+    { label: t("player.deaths"), value: formatStoredCount(stats.deaths, t("common.notAvailable")) },
     { label: t("player.runThroughs"), value: stats.runThrough },
     { label: t("player.outcome.killed"), value: stats.pmcExitKilled },
     { label: t("player.outcome.left"), value: stats.pmcExitLeft },
@@ -506,7 +512,7 @@ function LegacyPlayer({
     { label: t("player.level"), value: stats.level },
     { label: t("player.prestige"), value: stats.prestige },
     { label: t("player.achievements"), value: stats.achievementsCount },
-    { label: t("player.experience"), value: stats.experience.toLocaleString(lang) },
+    { label: t("player.experience"), value: formatStoredCount(stats.experience, t("common.notAvailable")) },
   ];
 
   const skills: SkillEntry[] = profile?.skills?.Common ?? [];
@@ -584,9 +590,9 @@ function LegacyPlayer({
         activity={<ProfileActivity aid={Number(aid)} mode={mode} updatedAt={profileUpdatedAt} onCheck={refreshProfile} />}
         lastPlayed={<ProfileLastPlayed value={lastPlayedAt} />}
         notes={mode === "pve" ? [
-          <span key="kills">{t("player.totalKills")} {stats.totalKills.toLocaleString(lang)} · {t("player.deaths")} {stats.deaths.toLocaleString(lang)}</span>,
-          <span key="raids">{t("player.totalRaids")} {stats.totalRaids.toLocaleString(lang)}</span>,
-          t("profile.raidSplit", { pmc: stats.pmcRaids.toLocaleString(lang), scav: stats.scavRaids.toLocaleString(lang) }),
+          <span key="kills">{t("player.totalKills")} {profileNumber(stats.totalKills, lang, 0, t("common.notAvailable"))} · {t("player.deaths")} {profileNumber(stats.deaths, lang, 0, t("common.notAvailable"))}</span>,
+          <span key="raids">{t("player.totalRaids")} {profileNumber(stats.totalRaids, lang, 0, t("common.notAvailable"))}</span>,
+          t("profile.raidSplit", { pmc: profileNumber(stats.pmcRaids, lang, 0, t("common.notAvailable")), scav: profileNumber(stats.scavRaids, lang, 0, t("common.notAvailable")) }),
           t("profile.lifetime"),
         ] : benchmarks.notes(regularProfileOverview(stats).pmcKdRatio, stats.scavRaids)}
         overviewCards={regularOverviewCards}

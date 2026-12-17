@@ -1,0 +1,29 @@
+[Unit]
+Description=TarkovStats staging native web (%i)
+StartLimitIntervalSec=40s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=ts-stage-web
+Group=ts-stage-web
+LoadCredential=role.env:/etc/tarkovstats-native-daemons/web.env
+ExecStart=/usr/bin/python3 -I -B /opt/tarkovstats-native-daemons/launch.py web %i
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+ReadWritePaths=/var/lib/tarkovstats-native-daemons/web

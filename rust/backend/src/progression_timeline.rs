@@ -1,12 +1,13 @@
 mod details;
 mod encoding;
 mod interval;
+pub(crate) mod legacy;
 pub(crate) mod population;
 mod series;
 mod service;
 mod static_risk;
 #[path = "../../shared/stats_json.rs"]
-mod stats_json;
+pub(crate) mod stats_json;
 mod storage;
 
 use serde_json::{Map, Value, json};
@@ -188,6 +189,7 @@ pub fn full(
     }))
 }
 
+#[cfg(test)]
 pub fn home(timeline: &Value) -> Value {
     let mut metrics = Map::new();
     for key in ["xp", "pvp_kd", "survival"] {

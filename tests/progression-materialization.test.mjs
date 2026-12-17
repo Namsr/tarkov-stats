@@ -13,6 +13,7 @@ import { buildProgressionMetricSeries } from '../lib/seasonal/progression.ts';
 import { retrySqliteBusy } from '../lib/sqlite-busy-retry.ts';
 import { rustBackendBinary } from './fixtures/rust-seasonal-http.mjs';
 import { encodeStorageJson } from '../lib/storage-json.ts';
+import { removeClosedFixture } from './fixtures/remove-closed-fixture.mjs';
 
 function seed(db, mode='regular', cycle='persistent') {
   initializeSeasonalSchema(db);
@@ -461,6 +462,32 @@ test('native daily aggregates match the TS rows and the resulting population pub
   }
 });
 
+function seedLegacyTimestampControls(db) {
+  const legacy = {
+    3: ["é", "e\u0301", "_fixture", "a", "А", "Ё", "Я", "Z", "-a", " a ",
+      { id: "hex", unlockedAt: " 0x5265c01 " }, { id: "binary", unlockedAt: "0b1" },
+      { id: "octal", unlockedAt: "0o1" }, { id: "array", unlockedAt: [["86400001"]] },
+      { id: "bool", unlockedAt: true },
+      { id: "_fixture", unlockedAt: null }, { id: "_fixture", unlockedAt: "86400001.9" },
+      { id: "_fixture", unlockedAt: 172800001 }],
+    4: [{ id: "invalid-bool-array", unlockedAt: [true] }],
+    5: [{ id: "invalid-blank", unlockedAt: "\uFEFF " }],
+    6: [{ id: "invalid-array", unlockedAt: [1, 2] }],
+  };
+  const put = db.prepare(`UPDATE progression_snapshots SET achievements=?
+    WHERE mode='seasonal' AND cycle_id='s1' AND profile_updated_at=3 AND aid=?`);
+  for (const [aid, value] of Object.entries(legacy)) put.run(JSON.stringify(value), Number(aid));
+}
+
+function assertLegacyTimestampBaseline(withLegacy) {
+  const names = withLegacy.achievementBaseline.achievements.map(row => row.id);
+  assert.ok(names.indexOf("é") < names.indexOf("e\u0301"), "equivalent strings preserve first insertion order");
+  assert.ok(!names.some(name => name.startsWith("invalid-")));
+  const fixture = withLegacy.achievementBaseline.achievements.find(row => row.id === "_fixture");
+  assert.equal(fixture.timestampOwners, 1);
+  assert.equal(fixture.unlockDayP20, 1);
+}
+
 test('scheduled population generation matches the native writer across all scopes', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'progression-writer-parity-'));
   const referencePath = join(directory, 'reference.db');
@@ -508,7 +535,12 @@ test('scheduled population generation matches the native writer across all scope
     assert.ok(payload(reference, 'seasonal', 's1').achievementBaseline.achievements[0].timestampOwners);
     assert.equal(payload(reference, 'seasonal', 's2').average, null);
 
-    if (process.env.RUST_PROGRESSION_POPULATION_PARITY !== '1') return;
+    if (process.env.RUST_PROGRESSION_POPULATION_PARITY !== '1') {
+      seedLegacyTimestampControls(reference);
+      materializeSqlitePopulationSnapshot(reference, 'seasonal', 's1', now + 1);
+      assertLegacyTimestampBaseline(payload(reference, 'seasonal', 's1'));
+      return;
+    }
     assert.match(new Intl.Collator().resolvedOptions().locale, /^(?:en|ru)(?:-|$)/i);
     process.env.RUST_API_BIN = rustAggregateBinary;
     native = new DatabaseSync(nativePath);
@@ -544,18 +576,54 @@ test('scheduled population generation matches the native writer across all scope
       native.exec("ROLLBACK");
     }
     native.exec("DROP TRIGGER reject_native_promotion");
-    const legacy = `UPDATE progression_snapshots SET achievements='["_fixture","a"]'
-      WHERE mode='regular' AND profile_updated_at=3 AND aid=3`;
-    native.exec(legacy);
-    reference.exec(legacy);
-    assert.deepEqual(await publish(native, 'regular', 'persistent', now + 1),
-      materializeSqlitePopulationSnapshot(reference, 'regular', 'persistent', now + 1));
-    assert.deepEqual(payload(native), payload(reference));
+    seedLegacyTimestampControls(native);
+    seedLegacyTimestampControls(reference);
+    const noFallback = new Proxy({}, { get() { assert.fail("native publication must not use the TypeScript database"); } });
+    const nativeRun = await publish(noFallback, 'seasonal', 's1', now + 1);
+    assert.deepEqual(nativeRun, materializeSqlitePopulationSnapshot(reference, 'seasonal', 's1', now + 1));
+    const withLegacy = payload(native, 'seasonal', 's1');
+    assert.deepEqual(withLegacy, payload(reference, 'seasonal', 's1'));
+    assertLegacyTimestampBaseline(withLegacy);
   } finally {
     if (previousBackend === undefined) delete process.env.RUST_API_BIN;
     else process.env.RUST_API_BIN = previousBackend;
     native?.close();
     reference.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('an explicit native population refusal leaves the last generation intact', { timeout: 15_000 }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'progression-native-refusal-'));
+  t.after(() => removeClosedFixture(t, directory));
+  const file = join(directory, 'progression.db');
+  const db = new DatabaseSync(file);
+  const before = { RUST_API_BIN: process.env.RUST_API_BIN, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  try {
+    seed(db);
+    materializeSqlitePopulationSnapshot(db, 'regular', 'persistent', 10);
+    const reads = () => ({
+      current: db.prepare('SELECT * FROM progression_population_current').all(),
+      generations: db.prepare('SELECT * FROM progression_population_generations').all(),
+    });
+    const retained = reads();
+    assert.equal(retained.current.length, 1);
+    assert.equal(retained.generations.length, 1);
+    // Use this same Node executable as a portable synthetic CLI that refuses
+    // before ever opening the fixture. The real wrapper must not fall through.
+    process.env.RUST_API_BIN = process.execPath;
+    const refuse = 'await new Promise(r=>process.stdout.write(JSON.stringify({fallback:true}),r));process.exit(0)';
+    process.env.NODE_OPTIONS = `--import=data:text/javascript,${encodeURIComponent(refuse)}`;
+    const publish = nativePopulationPublisher(file, { signal: AbortSignal.timeout(10_000) });
+    const noFallback = new Proxy({}, { get() { assert.fail('native refusal must not call the legacy calculation'); } });
+    await assert.rejects(publish(noFallback, 'regular', 'persistent', 11),
+      /Rust progression population declined the source; previous publication retained/);
+    assert.deepEqual(reads(), retained);
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    db.close();
   }
 });

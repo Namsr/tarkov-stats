@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 
 # Native pilot is a separate process; the runtime contains no Rust toolchain.
 FROM rust:1.98.1-alpine AS rust-builder
@@ -13,7 +12,11 @@ ARG TARGETARCH
 RUN rustup target add wasm32-unknown-unknown
 WORKDIR /native
 COPY rust/ui/ ./rust/ui/
+COPY rust/leaderboard-wasm/ ./rust/leaderboard-wasm/
+COPY rust/shared/ ./rust/shared/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
+RUN cargo build --release --locked --target wasm32-unknown-unknown --manifest-path rust/leaderboard-wasm/Cargo.toml
 RUN cargo build --release --locked --manifest-path rust/ui/Cargo.toml --target wasm32-unknown-unknown --features hydrate
 # Official static musl CLI; version matches the locked wasm-bindgen dependency.
 RUN set -eu; case "$TARGETARCH" in \
@@ -30,10 +33,37 @@ RUN set -eu; case "$TARGETARCH" in \
 FROM rust-builder AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
+COPY rust/axis-probability/ ./rust/axis-probability/
 COPY rust/shared/ ./rust/shared/
 COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
+COPY lib/project-links.json ./lib/project-links.json
+# Fixed compile-time brand assets for the opt-in native document shell.
+COPY app/favicon.ico app/icon.svg ./app/
+COPY public/tarkovstats-logo.svg ./public/tarkovstats-logo.svg
+COPY public/support/qr/btc-bitcoin.png \
+     public/support/qr/eth-ethereum-erc20.png \
+     public/support/qr/usdt-ethereum-erc20.png \
+     public/support/qr/usdt-ton.png \
+     ./public/support/qr/
 RUN cargo build --release --locked --manifest-path rust/backend/Cargo.toml
+
+# Independent API target. BuildKit skips both the web and WASM build graphs.
+FROM alpine:3.23 AS rust-api
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$SOURCE_REVISION
+# The Unix worker launcher needs nice even when no Node supervisor is present.
+RUN apk add --no-cache ca-certificates coreutils && mkdir /data && chown 1001:1001 /data
+COPY --from=rust-api-builder /native/rust/backend/target/release/tarkov-backend /app/tarkov-backend
+COPY --from=rust-builder /build/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
+WORKDIR /app
+ENV RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
+    SQLITE_PATH=/data/players.db BANS_SQLITE_PATH=/data/bans.db \
+    PROGRESSION_SQLITE_PATH=/data/progression.db ADMIN_ANALYTICS_SQLITE_PATH=/data/admin-analytics.db \
+    AVERAGE_PUBLICATION_SQLITE_PATH=/data/average-publications.db LEADERBOARD_SQLITE_PATH=/data/leaderboards.db
+USER 1001:1001
+EXPOSE 3001
+ENTRYPOINT ["/app/tarkov-backend"]
 
 # ---------- 1. Установка зависимостей ----------
 FROM node:22-alpine AS deps
@@ -61,10 +91,16 @@ LABEL org.opencontainers.image.revision=$SOURCE_REVISION
 LABEL org.tarkovstats.rust-http="seasonal-v1"
 LABEL org.tarkovstats.rust-home-showcase="v1"
 LABEL org.tarkovstats.rust-home-coverage="v1"
+LABEL org.tarkovstats.rust-leaderboard-reads="v1"
+LABEL org.tarkovstats.rust-player-search="v1"
 LABEL org.tarkovstats.rust-arena-ui="v1"
+LABEL org.tarkovstats.rust-baseline-api="v1"
+LABEL org.tarkovstats.rust-player-risk-api="v1"
 LABEL org.tarkovstats.rust-arena-cohort-api="v1"
+LABEL org.tarkovstats.rust-arena-batch-api="v1"
 LABEL org.tarkovstats.rust-population-api="v1"
 LABEL org.tarkovstats.rust-seasonal-population-api="v1"
+LABEL org.tarkovstats.rust-axis-statistics="v1"
 LABEL org.tarkovstats.rust-progression-timeline="v1"
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
@@ -81,6 +117,8 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-cohort-worker ./rust/cohort-worker/target/release/tarkov-cohort-worker
+COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-leaderboard ./rust/cohort-worker/target/release/tarkov-leaderboard
+COPY --from=rust-ui-builder --chown=nextjs:nodejs /native/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm ./rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
 COPY --from=rust-api-builder --chown=nextjs:nodejs /native/rust/backend/target/release/tarkov-backend ./rust/backend/target/release/tarkov-backend
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-player-index.mjs ./scripts/sync-player-index.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-pve-index.mjs ./scripts/sync-pve-index.mjs
@@ -114,6 +152,8 @@ COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-progression-p
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-achievement-tempo.mjs ./scripts/materialize-achievement-tempo.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-average-publications.mjs ./scripts/materialize-average-publications.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/materialize-leaderboards.mjs ./scripts/materialize-leaderboards.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/leaderboard-native.mjs ./scripts/leaderboard-native.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/leaderboard-native-reference.mjs ./scripts/leaderboard-native-reference.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/backfill-leaderboard-exact-fields.mjs ./scripts/backfill-leaderboard-exact-fields.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/warmup-leaderboard-profiles.mjs ./scripts/warmup-leaderboard-profiles.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/ts-alias-loader.mjs ./scripts/ts-alias-loader.mjs

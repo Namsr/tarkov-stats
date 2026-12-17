@@ -1,5 +1,7 @@
+mod achievement_publication;
 mod arena;
 mod baseline;
+mod nickname_index;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
@@ -311,8 +313,10 @@ fn read_population(
         "pmc_kd_ratio"
     };
     // Match the existing covering-index read, avoiding profile JSON/table lookups.
+    // In both persistent queries put the range before eligibility: bundled SQLite
+    // otherwise seeks from hours > 0 instead of the tighter hours >= ? bound.
     let sql = format!(
-        "SELECT hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level FROM {table} INDEXED BY {index} WHERE {eligible}{range_sql}"
+        "SELECT hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level FROM {table} INDEXED BY {index} WHERE 1{range_sql} AND {eligible}"
     );
     let mut statement = db.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = statement
@@ -418,7 +422,7 @@ fn selected_percent(db: &Connection, input: &Input, cutoff: i64) -> Result<Optio
     // the threshold; a sparse request still scans the widest window once.
     let other = PERCENTAGES.len() - 1;
     let sql = format!(
-        "SELECT CASE{cases} ELSE {other} END FROM {table} INDEXED BY {index} WHERE {eligible}{broad}"
+        "SELECT CASE{cases} ELSE {other} END FROM {table} INDEXED BY {index} WHERE 1{broad} AND {eligible}"
     );
     let mut statement = db.prepare_cached(&sql).map_err(|error| error.to_string())?;
     let mut rows = statement
@@ -722,6 +726,27 @@ impl Databases {
         self.progression_raw()
     }
 }
+// Next sends one metric-series job shape. Reuse the native HTTP jobs so
+// the two entry points cannot drift in their bucket math or schema checks.
+fn metric_series_job(job: &mut Job) -> Result<(), String> {
+    let [input] = job.args.as_slice() else {
+        return Err("Expected one metric series input".into());
+    };
+    match input["mode"].as_str() {
+        Some("seasonal") => job.kind = "seasonal_metrics".into(),
+        Some(mode @ ("regular" | "pve")) if input["cycleId"] == "persistent" => {
+            job.kind = "persistent_metrics".into();
+            job.mode = mode.into();
+            job.args = vec![input["statistic"].clone(), input["period"].clone()];
+        }
+        _ => return Err("Invalid metric series identity".into()),
+    }
+    Ok(())
+}
+
+#[path = "../../shared/native_worker_contract.rs"]
+mod worker_contract;
+
 fn handle(frame: &[u8], databases: &mut Databases) -> Value {
     let raw: Value = match serde_json::from_slice(frame) {
         Ok(value) => value,
@@ -734,11 +759,30 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         if request.version != 1 || request.id == 0 || request.id > 9_007_199_254_740_991 {
             return Err("Unsupported protocol version or request ID".into());
         }
-        let job = &request.args[0];
+        let [mut job] = request.args;
+        if job.kind == "average_metrics" {
+            metric_series_job(&mut job)?;
+        }
+        let job = &job;
         match job.kind.as_str() {
+            "native_worker_contract" if job.args.len() == 1 && job.args[0].as_u64() == Some(1) => {
+                Ok(json!(worker_contract::NATIVE_WORKER_CONTRACT))
+            }
             "persistent" => {
                 let input = Input::parse(job)?;
                 compute(databases.players()?, &input)
+            }
+            "achievement_publication" if job.args.is_empty() => {
+                achievement_publication::calculate(databases.players()?, &job.mode)
+            }
+            "nickname_index_batch" => nickname_index::batch(databases, &job.args),
+            "nickname_index" => {
+                let db = if job.mode == "seasonal" {
+                    databases.progression_raw()?
+                } else {
+                    databases.players()?
+                };
+                nickname_index::read(db, &job.mode, &job.args)
             }
             "baseline" => {
                 let query = baseline::Query::parse(&job.mode, &job.args)?;
@@ -760,12 +804,14 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "seasonal_achievement_baseline" => {
                 seasonal_achievement_baseline::read(databases.progression_raw()?, &job.args)
             }
+            "stored_pvp_snapshot_v2" => persistent_snapshot::stored_pvp(databases, &job.args),
             "persistent_snapshot" => {
                 let Some(input) = persistent_snapshot::read(databases, job)? else {
                     return Ok(Value::Null);
                 };
                 compute(databases.population(input.mode.as_str())?, &input)
             }
+            "arena_risk" => arena::risk(databases.arena()?, &job.args),
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
                 let Ok(db) = databases.arena() else {
@@ -773,12 +819,16 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 };
                 arena::cohort(db, &input)
             }
+            "arena_publication" if job.args.is_empty() => arena::publication(databases.arena()?),
             "arena_population" => {
                 let input = arena::parse_average(&job.args)?;
                 let Ok(db) = databases.arena() else {
                     return Ok(Value::Null);
                 };
                 arena::average(db, &input)
+            }
+            "persistent_publication" => {
+                population::publication(databases.population(&job.mode)?, &job.mode, &job.args)
             }
             "persistent_average" => {
                 let input = population::parse_average(&job.mode, &job.args)?;
@@ -801,6 +851,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                     .map_err(|error| error.to_string())?
                     .as_millis() as f64;
                 population::compute_metrics(db, &input, now)
+            }
+            "seasonal_publication" => {
+                seasonal_population::publication(databases.seasonal_population()?, &job.args)
             }
             "seasonal_average" => {
                 let input = seasonal_population::parse(&job.args, false)?;
@@ -962,6 +1015,31 @@ mod tests {
         let population = read_population(&db, &input(), 50, Some(10)).unwrap();
         assert_eq!(population.n, 21);
         assert_eq!(selected_percent(&db, &input(), 200).unwrap(), None);
+    }
+
+    #[test]
+    fn persistent_ranges_seek_past_the_low_hours_prefix() {
+        let mut db = database();
+        db.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<2069)
+             INSERT INTO players(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT i, CASE WHEN i<2050 THEN 1 WHEN i<2060 THEN 90 ELSE 110 END, 100, 1, 100 FROM ids;
+             INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT 'pve',aid,hours,pmc_raids,pvp_stats_known,profile_updated_at FROM players;",
+        )
+        .unwrap();
+        // Both plans report a covering index. Interrupt a scan of 2,048 irrelevant
+        // rows, but allow ample VM steps to seek and read the 20 boundary peers.
+        db.progress_handler(10_000, Some(|| true)).unwrap();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            let percent = selected_percent(&db, &input, 50).unwrap();
+            assert_eq!(percent, Some(10));
+            let population = read_population(&db, &input, 50, percent).unwrap();
+            assert_eq!(population.n, 20);
+            let hours = population.hours.unwrap();
+            assert_eq!((hours.min, hours.max), (90.0, 110.0));
+        }
     }
 
     #[test]

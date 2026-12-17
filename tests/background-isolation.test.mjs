@@ -145,7 +145,7 @@ test("CI selector consumes NUL-delimited paths and writes only boolean step outp
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("workflow keeps scoped tests, full fallback and cached image validation wired to the selector", async () => {
+test("workflow keeps scoped tests, full fallback and bundled image validation wired to the selector", async () => {
   const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
@@ -182,8 +182,12 @@ test("workflow keeps scoped tests, full fallback and cached image validation wir
   assert.equal(workflow.match(/echo "\$DIGEST  web.tar.gz" \| sha256sum --check/g)?.length, 2);
   assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
-  assert.match(workflow, /cache-from: type=gha,scope=vps-image/);
-  assert.match(workflow, /load: true/);
+  assert.doesNotMatch(workflow, /docker\/setup-buildx-action/);
+  const productionImage = workflow.match(/- name: Build the production image\n([\s\S]*?)(?=\n      - )/);
+  assert.ok(productionImage);
+  assert.match(productionImage[1], /uses: docker\/build-push-action@/);
+  assert.match(productionImage[1], /load: true\s+platforms: linux\/amd64/);
+  assert.doesNotMatch(productionImage[1], /cache-(?:from|to):.*type=gha/);
   assert.match(workflow, /name: Verify the runtime image\s+run:/);
 });
 
@@ -411,6 +415,7 @@ test("daily refresh remains sequential and tries progression and achievement tem
       case "$*" in
         *AVERAGE_MATERIALIZE_ONCE*) echo "average:$*"; return 9;;
         *PROGRESSION_MATERIALIZE_ONCE*) echo "progression:$*"; return 0;;
+        *"tarkov-backend materialize-achievement-tempo") echo "tempo:$*"; return 0;;
         *materialize-achievement-tempo.mjs*) echo "tempo:$*"; return 0;;
         *) return 88;;
       esac
@@ -419,10 +424,13 @@ test("daily refresh remains sequential and tries progression and achievement tem
     const succeeds = mock.replace("return 9", "return 0");
     const aggregateFlag = "RUST_PROGRESSION_AGGREGATES_ENABLED";
     const writerFlag = "RUST_PROGRESSION_POPULATION_WRITER_ENABLED";
+    const tempoFlag = "RUST_ACHIEVEMENT_TEMPO_WRITER_ENABLED";
     for (const [name, setup, expected, flags] of [
       ["average-failure", mock, 1, {}],
-      ["tempo-failure", succeeds.replace('echo "tempo:$*"; return 0', 'echo "tempo:$*"; return 7'), 1, {}],
+      ["tempo-failure", succeeds.replace('materialize-achievement-tempo.mjs*) echo "tempo:$*"; return 0', 'materialize-achievement-tempo.mjs*) echo "tempo:$*"; return 7'), 1, {}],
       ["success-default", succeeds, 0, {}],
+      ["success-native-tempo", succeeds, 0, { [tempoFlag]: "true" }],
+      ["failed-native-tempo", succeeds.replace('materialize-achievement-tempo") echo "tempo:$*"; return 0', 'materialize-achievement-tempo") echo "tempo:$*"; return 7'), 1, { [tempoFlag]: "true" }],
       ["success-rust-aggregates", succeeds, 0, { [aggregateFlag]: "true" }],
       ["success-rust-writer", succeeds, 0, { [writerFlag]: "true" }],
       ["success-both-rust", succeeds, 0, { [aggregateFlag]: "true", [writerFlag]: "true" }],
@@ -430,13 +438,15 @@ test("daily refresh remains sequential and tries progression and achievement tem
       const file = join(dir, `${name}.sh`);
       await writeFile(file, setup + source.replaceAll("/usr/local/sbin/tarkovstats-run-background", "runner"));
       const env = { ...process.env };
-      for (const flag of [aggregateFlag, writerFlag]) delete env[flag];
+      for (const flag of [aggregateFlag, writerFlag, tempoFlag]) delete env[flag];
       Object.assign(env, flags);
       const result = spawnSync(shell, [file], { env, encoding: "utf8", timeout: 10_000 });
       assert.ifError(result.error);
       assert.equal(result.status, expected, result.stderr);
       const lines = result.stdout.trim().split(/\r?\n/);
       assert.deepEqual(lines.map(line => line.split(":")[0]), ["average", "progression", "tempo"]);
+      assert.ok(lines[2].endsWith(flags[tempoFlag] === "true"
+        ? "tarkov-backend materialize-achievement-tempo" : "scripts/materialize-achievement-tempo.mjs"));
       const serviceSeparator = lines[1].indexOf(" worker ");
       assert.ok(serviceSeparator > 0, "progression runner must select the worker service");
       const composeOptions = lines[1].slice(0, serviceSeparator);

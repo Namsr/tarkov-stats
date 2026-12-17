@@ -1,0 +1,29 @@
+[Unit]
+Description=TarkovStats staging native admission (%i)
+StartLimitIntervalSec=40s
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=ts-stage-admission
+Group=ts-stage-admission
+LoadCredential=role.env:/etc/tarkovstats-native-daemons/admission.env
+ExecStart=/usr/bin/python3 -I -B /opt/tarkovstats-native-daemons/launch.py admission %i
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+InaccessiblePaths=/var/lib/tarkovstats-native-daemons

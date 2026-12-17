@@ -11,8 +11,8 @@ export function rustBackendBinary() {
     `tarkov-backend${process.platform === "win32" ? ".exe" : ""}`);
 }
 
-export async function startRustBackend(env = {}) {
-  const child = spawn(rustBackendBinary(), [], { env: { ...process.env, RUST_API_BIND: "127.0.0.1:0", ...env },
+export async function startRustBackend(env = {}, binary = rustBackendBinary()) {
+  const child = spawn(binary, [], { env: { ...process.env, RUST_API_BIND: "127.0.0.1:0", ...env },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let logs = "";
   let stopped = false;

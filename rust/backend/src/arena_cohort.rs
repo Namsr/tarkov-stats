@@ -1,3 +1,5 @@
+mod persistent;
+
 use crate::{
     arena::{MODES, PARSER_VERSION, normalize_zero, number},
     config,
@@ -13,16 +15,54 @@ use axum::{
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
 
-pub fn router(state: Arc<App>) -> Router {
-    Router::new()
+#[derive(Clone)]
+struct Dispatcher {
+    app: Arc<App>,
+    arena_enabled: bool,
+    persistent: Option<Arc<persistent::Service>>,
+}
+pub fn router(
+    app: Arc<App>,
+    arena_enabled: bool,
+    persistent_enabled: bool,
+) -> Result<Router, reqwest::Error> {
+    let persistent = if persistent_enabled {
+        Some(Arc::new(persistent::Service::new(app.clone())?))
+    } else {
+        None
+    };
+    Ok(Router::new()
         .route(
             "/api/average/cohort",
-            get(cohort)
+            get(dispatch)
                 .options(http::options)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/average/cohort/", any(http::trailing))
-        .with_state(state)
+        .with_state(Dispatcher {
+            app,
+            arena_enabled,
+            persistent,
+        }))
+}
+async fn dispatch(
+    State(state): State<Dispatcher>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = raw.as_deref().unwrap_or("");
+    let mode = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "mode")
+        .map(|(_, value)| value);
+    if mode.as_deref() != Some("arena")
+        && let Some(persistent) = state.persistent
+    {
+        return persistent::respond(persistent, query, &headers).await;
+    }
+    if !state.arena_enabled {
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND);
+    }
+    cohort(State(state.app), RawQuery(raw), headers).await
 }
 
 pub fn valid_result(value: &Value, args: &Value) -> bool {
@@ -31,6 +71,24 @@ pub fn valid_result(value: &Value, args: &Value) -> bool {
             && value["aid"].as_i64() == args[0].as_i64()
             && value["mode"].as_str() == args[1].as_str()
             && value["statistic"].as_str() == args[2].as_str())
+}
+
+pub(crate) async fn load(
+    app: &App,
+    aid: i64,
+    mode: &str,
+    statistic: &str,
+    version: u64,
+) -> Result<crate::cache::Loaded, crate::compute::Failure> {
+    let key = format!("cohort:arena:{aid}:{mode}:{statistic}:{version}");
+    // Match the durable cache key shared by both legacy Arena GET handlers.
+    let fallback = json!([
+        PARSER_VERSION,
+        format!("cohort:arena:{aid}:{mode}:{statistic}:0")
+    ])
+    .to_string();
+    let job = json!({"kind":"arena","args":[aid,mode,statistic]});
+    app.cache.load(key, fallback, job, crate::now_ms()).await
 }
 
 async fn cohort(
@@ -100,16 +158,8 @@ async fn cohort(
 
     timing.aid = Some(aid);
     let version = app.storage.arena_version().await;
-    let key = format!("cohort:arena:{aid}:{mode}:{statistic}:{version}");
-    // Match the durable cache key shared by both legacy Arena GET handlers.
-    let fallback = json!([
-        PARSER_VERSION,
-        format!("cohort:arena:{aid}:{mode}:{statistic}:0")
-    ])
-    .to_string();
-    let job = json!({"kind":"arena","args":[aid,mode,statistic]});
     let started = Instant::now();
-    let loaded = app.cache.load(key, fallback, job, crate::now_ms()).await;
+    let loaded = load(&app, aid, mode, statistic, version).await;
     let report = Report {
         storage: Some("sqlite"),
         cohort_ms: Some(started.elapsed().as_millis() as u64),
@@ -151,7 +201,7 @@ async fn cohort(
                 },
                 body,
                 true,
-                Some(&info),
+                Some((info.stale, info.generated_at)),
             )
         }
         Err(error) => {

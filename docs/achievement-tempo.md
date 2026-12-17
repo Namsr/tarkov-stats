@@ -115,3 +115,24 @@ event participants and confirmed cases from matching periods. The old ban archiv
 does not supply enough modern prestige transitions to calibrate this signal.
 Manual bans chosen using these same speed measurements must not be reused as
 independent evidence of accuracy.
+
+### Native scheduled writer
+
+The default daily command is unchanged. Set
+`RUST_ACHIEVEMENT_TEMPO_WRITER_ENABLED=true` in the daily publication runner's
+environment to select the image's `tarkov-backend materialize-achievement-tempo`
+command. The selector affects only this publication. A Rust failure exits
+nonzero and never invokes the Node writer; reset the selector to `false` for a
+manual rollback. Keep the existing separate output file. Both writers use
+version 2 of the same SQLite publication, so no migration or HTTP UI change
+is needed. No player capture or public risk scoring runs in this command.
+
+### Native admin reader
+
+The standalone Axum backend also serves the private
+`GET /api/admin/achievement-tempo` route. It consumes either writer's
+version 2 publication, rechecks the ban/exclusion revision, and computes
+individual ranks without saving anything or calling Node. Missing or invalid
+files fail closed; an oversized publication is reported as unavailable. Both
+the route and the legacy reader return only aggregates, limited examples and
+the requested player's review. Existing site routing is not changed here.

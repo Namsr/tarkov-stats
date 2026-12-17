@@ -401,3 +401,55 @@ test("Rust coverage HTTP matches the TypeScript readers and keeps the configured
     await response.body?.cancel();
   } finally { await defaultBackend.stop(); }
 });
+
+test("native coverage sampler preserves the TS generation across index delays and rollback", {
+  skip: !process.env.RUST_BACKEND_BIN && !existsSync(rustBackendBinary()) && "build the Rust backend to test native sampling",
+  timeout: 20_000,
+}, async () => {
+  await counterFixture(async ({ progression, paths, setTotal }) => {
+    const nativePath = join(directory, "native-counter-writer.db");
+    const native = new DatabaseSync(nativePath);
+    // Both databases describe the same independent Seasonal and persistent
+    // authorities; only the writer's home counter state differs.
+    for (const target of [paths.PROGRESSION_SQLITE_PATH,nativePath]) {
+      writeMeta([["row_count",25],["synced_at",startsAt]],"seasonal_player_index_meta",target,"cycle-1");
+    }
+    const nativeEnv = { ...process.env, PROGRESSION_SQLITE_PATH:nativePath };
+    const call = (stamp, override = {}) => execFileSync(rustBackendBinary(),
+      ["sample-home-coverage","--once","--at-ms",String(stamp)], {env:{ ...nativeEnv,...override },encoding:"utf8",timeout:4000,stdio:"pipe"});
+    const report = db => db.prepare("SELECT * FROM home_coverage_counter_state").all();
+    const daily = db => db.prepare("SELECT * FROM home_coverage_daily ORDER BY day_start").all();
+    try {
+      for (const [day, delay, count] of [
+        [0,1000,100],[0,20_000,100],
+        [1,1000,100],[1,60_000,124],[1,80_000,126],
+        [2,60_000,105],[3,12_000,105],[5,140_000,14],
+      ]) {
+        setTotal(count);
+        const stamp = at(day,delay);
+        assert.deepEqual(JSON.parse(call(stamp)),await captureHomeCounter(stamp));
+        assert.deepEqual(report(native),report(progression));
+        assert.deepEqual(daily(native),daily(progression));
+      }
+      const baseline = report(native);
+      const samples = daily(native);
+      assert.throws(() => call(at(5,139_000)),/observation clock moved backwards/);
+      const missing = join(directory,"no-native-authority.db");
+      assert.throws(() => call(at(5,145_000),{SQLITE_PATH:missing}),/profile coverage unavailable/);
+      assert.equal(existsSync(missing),false);
+      native.exec("BEGIN IMMEDIATE");
+      try { assert.throws(() => call(at(5,150_000)),/locked/); }
+      finally { native.exec("ROLLBACK"); }
+      assert.deepEqual(report(native),baseline);
+      assert.deepEqual(daily(native),samples);
+      const runtime = await startRustBackend({
+        ...nativeEnv, HOME_COVERAGE_API_UPSTREAM:"web:3001", NODE_ENV:"production",
+      });
+      try {
+        const response = await fetch(runtime.base + "/api/home/coverage");
+        assert.equal(response.status,200);
+        assert.deepEqual((await response.json()).counter,JSON.parse(call(at(5,150_000))));
+      } finally { await runtime.stop(); }
+    } finally { native.close(); }
+  });
+});

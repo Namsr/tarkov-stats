@@ -7,6 +7,7 @@ import {
   type PersistentProgressionMode,
 } from "@/lib/regular-progression";
 import { raidBucket } from "@/lib/seasonal/progression";
+import { readNativeStoredPvpSnapshot } from "./stored-pvp-worker.ts";
 import { retrySqliteStore } from "./sqlite-busy-retry.ts";
 import { decodeStorageJson, encodeStorageJsonForWrite } from "./storage-json.ts";
 export { seedPveProgressionBaselines, type PveProgressionSeedResult } from "./pve-progression-seed-core.ts";
@@ -188,6 +189,9 @@ export async function readSeasonalOverview(aid: number, cycleId: string) {
 
 /** Optional first-render data from an already initialized database. */
 export async function readLatestRegularSnapshot(aid: number, mode: PersistentProgressionMode = "regular"): Promise<ProgressionSnapshot | null> {
+  if (mode === "regular" && process.env.STORED_PVP_PROFILE_BACKEND === "rust") {
+    return readNativeStoredPvpSnapshot(aid).catch(() => null);
+  }
   let db: DatabaseSync | undefined;
   try {
     const { DatabaseSync } = await import("node:sqlite");

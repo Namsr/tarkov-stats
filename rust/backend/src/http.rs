@@ -1,5 +1,5 @@
 use crate::{
-    cache::{Cache, Loaded},
+    cache::Cache,
     config::{self, Config},
     storage::Storage,
 };
@@ -17,6 +17,7 @@ pub struct App {
     pub config: Config,
     pub cache: Cache,
     pub storage: Storage,
+    pub(crate) profile_reads: Arc<crate::tracked_profile_sync::PublicReads>,
 }
 pub(crate) struct Timing {
     mode: &'static str,
@@ -77,7 +78,7 @@ impl Timing {
         report: Report,
         body: Value,
         no_store: bool,
-        cache: Option<&Loaded>,
+        cache: Option<(bool, f64)>,
     ) -> Response {
         let stage = if report.outcome == "success" {
             None
@@ -158,16 +159,16 @@ impl Timing {
                 .headers_mut()
                 .insert("cache-control", HeaderValue::from_static("no-store"));
         }
-        if let Some(cache) = cache {
+        if let Some((stale, generated_at)) = cache {
             response.headers_mut().insert(
                 "x-statistics-stale",
-                HeaderValue::from_static(if cache.stale { "1" } else { "0" }),
+                HeaderValue::from_static(if stale { "1" } else { "0" }),
             );
             response.headers_mut().insert(
                 "x-statistics-generated-at",
-                HeaderValue::from_str(&cache.generated_at.to_string()).expect("finite generation"),
+                HeaderValue::from_str(&generated_at.to_string()).expect("finite generation"),
             );
-            if cache.stale {
+            if stale {
                 response
                     .headers_mut()
                     .insert("retry-after", HeaderValue::from_static("5"));
@@ -278,7 +279,7 @@ pub async fn cohort(
                 },
                 result,
                 true,
-                Some(&loaded),
+                Some((loaded.stale, loaded.generated_at)),
             )
         }
         Err(error) => {
@@ -335,22 +336,64 @@ pub fn secure(routes: axum::Router) -> axum::Router {
 pub async fn security(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let early_redirect = matches!(
         request.uri().path(),
-        "/api/seasonal/cohort/"
+        "/api/player/search/"
+            | "/api/seasonal/cohort/"
             | "/api/home/showcase/"
+            | "/api/axis-league/"
+            | "/api/axis-league/history/"
+            | "/api/axis-league/player/"
+            | "/api/axis-league/match-submission/"
+            | "/api/integrations/discord/axis-submission/"
+            | "/api/axis-league/profiles/"
+            | "/api/admin/axis-league/"
+            | "/api/admin/axis-league/editors/"
+            | "/api/admin/axis-league/ocr-context/"
+            | "/api/admin/axis-league/match-review/"
             | "/api/home/coverage/"
+            | "/api/language/"
             | "/api/average/"
+            | "/api/community-reports/"
             | "/api/average/cohort/"
+            | "/api/average/cohort/batch/"
             | "/api/average/metrics/"
+            | "/api/support/"
+            | "/api/player/portrait/"
+            | "/api/axis-league/match-photo/"
             | "/api/progression/average/"
+            | "/api/support/payment/"
+            | "/api/support/qr/"
+            | "/api/pageview/"
+            | "/api/admin/showcase/"
+            | "/api/operator/pve/profile-sync/"
+            | "/api/operator/profile-refresh/sync/"
             | "/api/progression/timeline/"
+            | "/api/admin/archive/"
+            | "/api/admin/health-signal/"
+            | "/api/admin/system-metrics/"
             | "/api/average/achievements/"
+            | "/api/performance/"
             | "/population/arena/"
             | "/average/arena/"
+            | "/.well-known/security.txt/"
+            | "/api/security-txt/"
+            | "/api/auth/google/callback/"
+            | "/api/admin/support/"
+            | "/api/auth/google/"
+            | "/api/auth/logout/"
+            | "/api/auth/me/"
+            | "/api/favorites/"
+    );
+    let operator_status = matches!(
+        request.uri().path(),
+        "/api/operator/seasonal/status"
+            | "/api/operator/seasonal/status/"
+            | "/api/operator/community-reviews"
+            | "/api/operator/community-reviews/"
     );
     let mut response = next.run(request).await;
     // Next normalizes this path before application/global Next headers run.
     // The public proxy still applies its existing HSTS policy.
-    if early_redirect && response.status() == StatusCode::PERMANENT_REDIRECT {
+    if (early_redirect || operator_status) && response.status() == StatusCode::PERMANENT_REDIRECT {
         return response;
     }
     let dev = std::env::var("NODE_ENV").as_deref() == Ok("development");
@@ -363,13 +406,30 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         ("content-security-policy", csp.as_str()),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "strict-origin-when-cross-origin"),
+        (
+            "referrer-policy",
+            if operator_status {
+                "no-referrer"
+            } else {
+                "strict-origin-when-cross-origin"
+            },
+        ),
         (
             "permissions-policy",
             "camera=(), microphone=(), geolocation=(), interest-cohort=()",
         ),
         ("x-dns-prefetch-control", "on"),
     ] {
+        // The global default may not relax an explicitly stricter
+        // policy chosen by a private route.
+        if key == "referrer-policy"
+            && response
+                .headers()
+                .get(key)
+                .is_some_and(|value| value == "no-referrer")
+        {
+            continue;
+        }
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static(key),
             HeaderValue::from_str(value).expect("static security header"),

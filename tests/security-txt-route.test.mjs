@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { assertSecurityDocument, DEFAULT_SECURITY_CONTACT, securityContacts } from "./fixtures/public-http-contracts.mjs";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -11,7 +12,7 @@ registerHooks({
 
 const { GET } = await import("../app/api/security-txt/route.ts");
 
-const DEFAULT_CONTACT = "Contact: mailto:namsrr@protonmail.com";
+const DEFAULT_CONTACT = `Contact: mailto:${DEFAULT_SECURITY_CONTACT}`;
 
 function setContact(value) {
   if (value === undefined) delete process.env.SECURITY_TXT_CONTACT;
@@ -66,4 +67,14 @@ test("security.txt does not repeat the mailto prefix", async (t) => {
   assert.equal(await contactLine(), "Contact: mailto:security@example.com");
   setContact("MAILTO:  security@example.com");
   assert.equal(await contactLine(), "Contact: mailto:security@example.com");
+});
+
+test("Next security.txt matches the shared public document fixtures", async t => {
+  restoreContact(t);
+  for (const [raw, address, legacy = raw] of securityContacts) {
+    // The original parity check used the empty legacy input for Rust's
+    // extra malformed-contact defense. Keep that reference case separate.
+    setContact(legacy);
+    await assertSecurityDocument(await GET(), address);
+  }
 });
