@@ -54,22 +54,6 @@ function intervalMetrics(row: IntervalRow) {
   };
 }
 
-export function scoreIntervals(rows: IntervalRow[]): ScoreUpdate[] {
-  const byBucket = new Map<number, IntervalRow[]>();
-  for (const row of rows) {
-    const bucket = raidBucket(Number(row.dimension_raids));
-    const values = byBucket.get(bucket) ?? [];
-    values.push(row);
-    byBucket.set(bucket, values);
-  }
-  const updates: ScoreUpdate[] = [];
-  for (const rowsInBucket of byBucket.values()) {
-    const score = intervalScorer(rowsInBucket);
-    for (const row of rowsInBucket) updates.push(score(row));
-  }
-  return updates;
-}
-
 function intervalScorer(rowsInBucket: Iterable<IntervalRow>): (row: IntervalRow) => ScoreUpdate {
   const latest = new Map<number, IntervalRow>();
   for (const row of rowsInBucket) {

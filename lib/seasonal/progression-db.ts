@@ -1,4 +1,4 @@
-import { buildProgressionMetricSeries, buildProgressionPopulationMetric, PROGRESSION_KINDS, queryPersistentProgressionAverage, queryProgressionSeriesBundle, type DailyRow, type ProgressionRequest } from "./progression.ts";
+import { buildProgressionMetricSeries, buildProgressionPopulationMetric, PROGRESSION_KINDS, queryProgressionSeriesBundle, type DailyRow, type ProgressionRequest } from "./progression.ts";
 import { buildSequentialIntervals, DAY_MS, percentile20 } from "./analytics.ts";
 import { loadSeasonalCycleConfig } from "./config.ts";
 import { initializeSeasonalSchema, upsertSqliteSeasonCycle, parseSeasonalAchievementUnlocks } from "./storage.ts";
@@ -10,7 +10,6 @@ import { buildPublishedProgressionAverage } from "./progression-average-publicat
 import { decodeStorageJson } from "../storage-json.ts";
 import type { ParsedPlayerStats } from "../../types/tarkov";
 import type {
-  ProgressionAverageResponse,
   ProgressionKind,
   ProgressionMetricKey,
   ProgressionMetricSeries,
@@ -1160,20 +1159,5 @@ export async function getProgressionTimelineRevisions(
   } catch (error) {
     console.warn("progression timeline revisions unavailable: " + (error as Error).message);
     return { personalRevision: 0, populationGeneration: 0 };
-  }
-}
-
-export async function getRegularProgressionAverage(): Promise<ProgressionAverageResponse | null> {
-  return getPersistentProgressionAverage("regular");
-}
-
-export async function getPersistentProgressionAverage(
-  mode: Extract<import("../../types/seasonal").ProgressionMode, "regular" | "pve">,
-): Promise<ProgressionAverageResponse | null> {
-  try {
-    return queryPersistentProgressionAverage(await getSqliteProgressionDatabase(), mode);
-  } catch (error) {
-    console.warn("persistent progression average unavailable: " + (error as Error).message);
-    return null;
   }
 }
