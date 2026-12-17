@@ -186,7 +186,7 @@ jobs:
       - if: needs.scope.outputs.full == 'true'
         run: tar -xf ui.tar
       - name: Install the Rust pilot toolchain
-        if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true')
+        if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true')
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
@@ -215,6 +215,9 @@ jobs:
       - name: Run the affected homepage counter tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.home_counter == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/public-index-coverage.test.ts tests/home-showcase-mode.test.mjs
+      - name: Build the Rust backend for the affected AXIS tests
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.axis_seasons == 'true'
+        run: npm run rust:backend:build
       - name: Run the affected AXIS season and shared store tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.axis_seasons == 'true'
         run: >-
