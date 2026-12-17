@@ -1,12 +1,6 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
 // @ts-ignore Node's strip-types test runner requires the explicit extension.
-import { loadSeasonalCycleConfig } from "./config.ts";
-// @ts-ignore Node's strip-types test runner requires the explicit extension.
-import { buildSeasonalAverageSeries, LIFETIME_BAND_DISTRIBUTION_SQL, lifetimeBandDistribution, progressionDailySql, SEASONAL_POPULATION_SQL, seasonalPopulationArgs, seasonalPopulationSummary, type DailyRow, type LifetimeBandCountRow, type SeasonalPopulationRow } from "./progression.ts";
-// @ts-ignore Node's strip-types test runner requires the explicit extension.
-import { initializeSeasonalSchema, upsertSqliteSeasonCycle } from "./storage.ts";
-// @ts-ignore Node's strip-types test runner requires the explicit extension.
-import type { ProgressionKind, SeasonalAverageResponse } from "../../types/seasonal.ts";
+import { initializeSeasonalSchema } from "./storage.ts";
 import type { AveragePeriod, AverageStatistic } from "../db";
 // @ts-ignore Node's strip-types test runner requires the explicit extension.
 import { resolveY, AVERAGE_OVERLAY_METRICS } from "../metrics.ts";
@@ -759,58 +753,3 @@ export async function getSeasonalRiskBaseline(
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let database: any = null;
-
-const KINDS = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
-
-export async function getSeasonalAverageQuery(): Promise<
-  ((cycleId: string, now?: number) => Promise<SeasonalAverageResponse | null>) | null
-> {
-  try {
-    const configuredCycle = loadSeasonalCycleConfig();
-    if (!database) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const sqlite = (await import("node:sqlite" as string)) as any;
-      const opened = new sqlite.DatabaseSync(
-        process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db"
-      );
-      try {
-        initializeSeasonalSchema(opened);
-      } catch (error) {
-        try { opened.close(); } catch { /* already closed */ }
-        throw error;
-      }
-      database = opened;
-    }
-    if (configuredCycle) upsertSqliteSeasonCycle(database, configuredCycle);
-    return async (cycleId, now = Date.now()) => {
-      const cycle = database.prepare(
-        "SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?"
-      ).get(cycleId) as { starts_at: number } | undefined;
-      if (!cycle) return null;
-      const population = database.prepare(SEASONAL_POPULATION_SQL)
-        .get(...seasonalPopulationArgs(cycleId, now)) as SeasonalPopulationRow | undefined;
-      const distribution = lifetimeBandDistribution(
-        database.prepare(LIFETIME_BAND_DISTRIBUTION_SQL).all("seasonal", cycleId) as LifetimeBandCountRow[]
-      );
-      const series = Object.fromEntries(KINDS.map((kind) => [
-        kind,
-        buildSeasonalAverageSeries(
-          database.prepare(progressionDailySql(kind))
-            .all("seasonal", cycleId, "seasonal", cycleId, -1) as DailyRow[],
-          Number(cycle.starts_at),
-          kind,
-          distribution,
-        ),
-      ])) as SeasonalAverageResponse["series"];
-      return {
-        mode: "seasonal",
-        cycleId,
-        population: seasonalPopulationSummary(population, distribution),
-        series,
-      };
-    };
-  } catch (error) {
-    console.warn("seasonal average query unavailable: " + (error as Error).message);
-    return null;
-  }
-}
