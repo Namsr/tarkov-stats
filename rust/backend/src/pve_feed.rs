@@ -56,10 +56,13 @@ const UPSERT: &str = "INSERT INTO {mode}_profile_sync_queue
   ON CONFLICT(aid) DO UPDATE SET feed_updated_at=MAX(feed_updated_at,excluded.feed_updated_at),
     status='pending',attempts=0,http_status=NULL,error=NULL,last_run_id=NULL,updated_at=excluded.updated_at{stale}
   WHERE excluded.feed_updated_at>feed_updated_at OR (status='completed' AND ?4<feed_updated_at)";
+pub(crate) const CAPTURE_FAILURE: &str = "public profile capture failed";
+pub(crate) const CURRENT_PUBLICATION_UNCONFIRMED: &str = "current profile publication unconfirmed";
 const COMPLETE: &str = "UPDATE {mode}_profile_sync_queue SET status='completed',error=NULL,http_status=NULL,updated_at=?1{stale}
   WHERE (status<>'completed' OR error IS NOT NULL) AND EXISTS(
   SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{mode}' AND s.cycle_id='persistent'
-    AND s.aid={mode}_profile_sync_queue.aid AND s.profile_updated_at>={mode}_profile_sync_queue.feed_updated_at)";
+    AND s.aid={mode}_profile_sync_queue.aid AND s.profile_updated_at>={mode}_profile_sync_queue.feed_updated_at)
+  AND {settled}";
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Counts {
@@ -495,6 +498,18 @@ fn tracked_players(mode: Mode) -> (&'static str, &'static str) {
     }
 }
 
+pub(crate) fn capture_settled(mode: Mode, queue: &str) -> String {
+    let (table, scope) = tracked_players(mode);
+    // History is committed before current publication. Only a saved local capture
+    // failure needs both witnesses. Keep normal history-only admissions unchanged.
+    format!(
+        "CASE WHEN {queue}.status='error' AND {queue}.error IN
+         ('{CAPTURE_FAILURE}', '{CURRENT_PUBLICATION_UNCONFIRMED}') THEN EXISTS(
+         SELECT 1 FROM {table} p WHERE {scope} AND p.aid={queue}.aid
+         AND p.profile_updated_at>={queue}.feed_updated_at) ELSE 1 END"
+    )
+}
+
 fn tracked(db: &Connection, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked>> {
     let (table, scope) = tracked_players(mode);
     let name = mode.as_str();
@@ -659,8 +674,12 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
         ),
         [],
     )?;
+    let queue = format!("{name}_profile_sync_queue");
     tx.execute(
-        &COMPLETE.replace("{mode}", name).replace("{stale}", stale),
+        &COMPLETE
+            .replace("{mode}", name)
+            .replace("{stale}", stale)
+            .replace("{settled}", &capture_settled(mode, &queue)),
         [changed],
     )?;
     let day = (changed + MOSCOW).div_euclid(DAY) * DAY - MOSCOW;
@@ -920,6 +939,68 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             assert_eq!(rows, [(3, "pending".to_string())]);
+        }
+    }
+
+    #[test]
+    fn not_modified_needs_a_current_witness_for_saved_capture_errors_only() {
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            let v = CUTOFF + 1000;
+            db.execute_batch(&format!("
+                ATTACH ':memory:' AS progression_sync;
+                CREATE TABLE players(aid INTEGER PRIMARY KEY, profile_updated_at INTEGER);
+                CREATE TABLE mode_players(mode TEXT, aid INTEGER, profile_updated_at INTEGER, PRIMARY KEY(mode,aid));
+                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                CREATE TABLE progression_sync.progression_snapshots(mode TEXT, cycle_id TEXT, aid INTEGER, profile_updated_at INTEGER);
+                INSERT INTO players VALUES(1,{v}),(2,{v}),(3,{v}),(4,{v});
+                INSERT INTO mode_players VALUES ('pve',1,{v}),('pve',2,{v}),('pve',3,{v}),('pve',4,{v}),('arena',2,{v}+1);
+                INSERT INTO progression_sync.progression_snapshots
+                SELECT '{}','persistent',aid,{v}+1 FROM players;", mode.as_str()
+            )).unwrap();
+            let mut lease = Lease::get_mode(db, now_ms(), mode).unwrap();
+            let queue = format!("{}_profile_sync_queue", mode.as_str());
+            for (aid, status, error) in [
+                (1, "error", Some(CAPTURE_FAILURE)),
+                (2, "error", Some(CURRENT_PUBLICATION_UNCONFIRMED)),
+                (3, "error", Some("unknown")),
+                (4, "completed", None),
+            ] {
+                lease.db.execute(&format!(
+                    "INSERT INTO {queue}(aid,feed_updated_at,status,error,updated_at) VALUES(?1,?2,?3,?4,0)"
+                ),params![aid,v+1,status,error]).unwrap();
+            }
+            let reconcile = |lease: &mut Lease| {
+                apply(
+                    lease,
+                    Feed {
+                        validators: Validators::default(),
+                        body: None,
+                    },
+                    now_ms(),
+                    true,
+                )
+                .unwrap();
+                let mut query = lease
+                    .db
+                    .prepare(&format!("SELECT status FROM {queue} ORDER BY aid"))
+                    .unwrap();
+                query
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                reconcile(&mut lease),
+                ["error", "error", "completed", "completed"]
+            );
+            lease.db.execute_batch("UPDATE players SET profile_updated_at=profile_updated_at+1 WHERE aid IN (1,2);
+                UPDATE mode_players SET profile_updated_at=profile_updated_at+1 WHERE mode='pve' AND aid IN (1,2);").unwrap();
+            assert_eq!(
+                reconcile(&mut lease),
+                ["completed", "completed", "completed", "completed"]
+            );
         }
     }
 

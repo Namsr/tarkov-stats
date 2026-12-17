@@ -1,6 +1,6 @@
 use crate::{
     now_ms,
-    pve_feed::{self, Lease},
+    pve_feed::{self, CAPTURE_FAILURE, CURRENT_PUBLICATION_UNCONFIRMED, Lease},
     snapshot_normalization::Mode,
     tarkov_profile_parser::Level,
     tarkov_xp_reference,
@@ -104,8 +104,11 @@ impl Outcome {
         };
         Self {
             capture_failure: Some((stage, code)),
-            ..Self::error("public profile capture failed")
+            ..Self::error(CAPTURE_FAILURE)
         }
+    }
+    fn is_uncategorized_503(&self) -> bool {
+        self.status == "error" && self.http_status == 503 && self.capture_failure.is_none()
     }
 }
 impl Summary {
@@ -217,12 +220,13 @@ fn next(db: &Connection, run_id: &str, count: usize, mode: Mode) -> rusqlite::Re
         } else {
             ""
         };
+        let settled = pve_feed::capture_settled(mode, "q");
         let query = format!("SELECT q.aid,q.feed_updated_at FROM {prefix}_profile_sync_queue q
           INDEXED BY idx_{prefix}_profile_sync_queue_{index}
           WHERE q.status IN ('pending','error') AND COALESCE(q.last_run_id,'')<>?1 {stale}
           AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=q.aid)
-          AND NOT EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{prefix}'
-            AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at)
+          AND NOT ({settled} AND EXISTS (SELECT 1 FROM progression_sync.progression_snapshots s WHERE s.mode='{prefix}'
+            AND s.cycle_id='persistent' AND s.aid=q.aid AND s.profile_updated_at>=q.feed_updated_at))
           {condition} ORDER BY {sort} LIMIT 1");
         let row = db
             .prepare_cached(&query)?
@@ -272,6 +276,7 @@ fn save(
     work: Work,
     attempts: usize,
     outcome: &Outcome,
+    current_unconfirmed: bool,
     mode: Mode,
 ) -> AnyResult<bool> {
     let tx = lease
@@ -289,13 +294,22 @@ fn save(
     } else {
         ""
     };
+    let uncategorized = outcome.is_uncategorized_503();
+    // UPDATE expressions read the old row: keep its capture witness on later
+    // terminal 503s without changing the new Outcome (and its summary).
     let sql=format!("UPDATE {prefix}_profile_sync_queue SET status=?1,attempts=attempts+?2,
-        http_status=?3,error=?4,last_run_id=?5,updated_at=?6 {stale}
+        http_status=?3,error=CASE WHEN {uncategorized} AND status='error'
+          AND error IN ('{CAPTURE_FAILURE}', '{CURRENT_PUBLICATION_UNCONFIRMED}')
+          THEN '{CURRENT_PUBLICATION_UNCONFIRMED}' ELSE ?4 END,last_run_id=?5,updated_at=?6 {stale}
         WHERE aid=?7 AND feed_updated_at=?8 AND status IN ('pending','error') {active}
           AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid={prefix}_profile_sync_queue.aid)");
     let now = now_ms();
     let attempts = attempts as i64;
-    let message = outcome.message.as_deref();
+    let message = if uncategorized && current_unconfirmed {
+        Some(CURRENT_PUBLICATION_UNCONFIRMED)
+    } else {
+        outcome.message.as_deref()
+    };
     let args = params![
         outcome.status,
         attempts,
@@ -461,6 +475,7 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
             break;
         };
         summary.attempted += 1;
+        let mut current_unconfirmed = false;
         for retry in 1..=config.attempts {
             if next_fetch >= until || Instant::now() >= until {
                 summary.stop_reason = Some("max_run_ms");
@@ -502,6 +517,8 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
                         return Ok(());
                     }
                     if retry < config.attempts {
+                        current_unconfirmed |=
+                            matches!(outcome.capture_failure, Some((CaptureStage::Current, _)));
                         let backoff = Duration::from_millis((1000u64 << (retry - 1)).min(30_000));
                         next_fetch = next_fetch.max(now + backoff);
                         continue;
@@ -509,7 +526,14 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
                     outcome
                 }
             };
-            if !save(lease, work, retry, &outcome, config.mode)? {
+            if !save(
+                lease,
+                work,
+                retry,
+                &outcome,
+                current_unconfirmed,
+                config.mode,
+            )? {
                 summary.superseded += 1;
             } else {
                 summary.saved(&outcome);
@@ -599,6 +623,153 @@ fn run_mode(mode: Mode) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_uncategorized_503s_keep_a_publication_witness() {
+        let source = Outcome::error("public profile source failed");
+        let timeout = Outcome::error("public profile source timed out");
+        let capture = Outcome::capture_error(CaptureStage::Current, &std::io::Error::other("test"));
+        let stale = Outcome::expired(200, 100);
+        let pve_stale = Outcome::new("stale", 409, None);
+        let missing = Outcome::new("not_found", 404, None);
+        let completed = Outcome::new("completed", 200, None);
+        let skipped = Outcome::new("skipped", 200, Some("skipped_missing_skill_date"));
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);")
+                .unwrap();
+            let mut lease = Lease::get_mode(db, now_ms(), mode).unwrap();
+            let queue = format!("{}_profile_sync_queue", mode.as_str());
+            let work = Work {
+                aid: 91,
+                version: 200,
+            };
+            for (old, earlier_current, outcome, expected) in [
+                (
+                    Some(CAPTURE_FAILURE),
+                    false,
+                    &source,
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                ),
+                (
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                    false,
+                    &timeout,
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                ),
+                (Some("unknown"), false, &source, source.message.as_deref()),
+                (None, false, &source, source.message.as_deref()),
+                (None, true, &timeout, Some(CURRENT_PUBLICATION_UNCONFIRMED)),
+                (
+                    Some(CURRENT_PUBLICATION_UNCONFIRMED),
+                    true,
+                    &capture,
+                    Some(CAPTURE_FAILURE),
+                ),
+                (
+                    Some(CAPTURE_FAILURE),
+                    true,
+                    &stale,
+                    stale.message.as_deref(),
+                ),
+                (Some(CAPTURE_FAILURE), true, &pve_stale, None),
+                (Some(CAPTURE_FAILURE), true, &missing, None),
+                (Some(CAPTURE_FAILURE), true, &completed, None),
+                (
+                    Some(CAPTURE_FAILURE),
+                    true,
+                    &skipped,
+                    skipped.message.as_deref(),
+                ),
+            ] {
+                if matches!(mode, Mode::Regular) && matches!(outcome.status, "stale" | "skipped") {
+                    continue;
+                }
+                lease
+                    .db
+                    .execute(&format!("DELETE FROM {queue}"), [])
+                    .unwrap();
+                lease
+                    .db
+                    .execute(
+                        &format!(
+                    "INSERT INTO {queue}(aid,feed_updated_at,status,attempts,error,updated_at)
+                     VALUES(?1,?2,?3,1,?4,0)"),
+                        params![
+                            work.aid,
+                            work.version,
+                            if old.is_some() { "error" } else { "pending" },
+                            old
+                        ],
+                    )
+                    .unwrap();
+                assert!(save(&mut lease, work, 2, outcome, earlier_current, mode).unwrap());
+                let saved: (String, u16, Option<String>, i64) = lease
+                    .db
+                    .query_row(
+                        &format!("SELECT status,http_status,error,attempts FROM {queue}"),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (saved.0.as_str(), saved.1, saved.2.as_deref(), saved.3),
+                    (outcome.status, outcome.http_status, expected, 3)
+                );
+                let mut summary = Summary::default();
+                summary.saved(outcome);
+                assert_eq!(
+                    summary.capture_failure_event(mode).is_some(),
+                    outcome.capture_failure.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_retries_both_markers_but_not_an_unmarked_history_match() {
+        for mode in [Mode::Regular, Mode::Pve] {
+            let db = Connection::open_in_memory().unwrap();
+            let prefix = mode.as_str();
+            let queue = format!("{prefix}_profile_sync_queue");
+            db.execute_batch(&format!("
+                CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER);
+                CREATE TABLE mode_players(mode TEXT,aid INTEGER,profile_updated_at INTEGER,PRIMARY KEY(mode,aid));
+                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                ATTACH ':memory:' AS progression_sync;
+                CREATE TABLE progression_sync.progression_snapshots(mode TEXT,cycle_id TEXT,
+                   aid INTEGER,profile_updated_at INTEGER);
+                CREATE TABLE {queue}(aid INTEGER PRIMARY KEY,feed_updated_at INTEGER,status TEXT,error TEXT,
+                   last_run_id TEXT,updated_at INTEGER,stale_version INTEGER);
+                CREATE INDEX idx_{prefix}_profile_sync_queue_fresh ON {queue}(feed_updated_at DESC,aid) WHERE status='pending';
+                CREATE INDEX idx_{prefix}_profile_sync_queue_debt ON {queue}(updated_at,aid) WHERE status IN ('pending','error');
+                INSERT INTO progression_sync.progression_snapshots VALUES
+                   ('{prefix}','persistent',1,200),('{prefix}','persistent',2,200),('{prefix}','persistent',3,200);
+                INSERT INTO players VALUES(1,199),(2,199),(3,199);
+                INSERT INTO mode_players VALUES('pve',1,199),('pve',2,199),('pve',3,199),('arena',2,220);"
+            )).unwrap();
+            let insert = format!("INSERT INTO {queue} VALUES(?1,200,'error',?2,'old',?1,NULL)");
+            for (aid, error) in [
+                (1, CAPTURE_FAILURE),
+                (2, CURRENT_PUBLICATION_UNCONFIRMED),
+                (3, "unknown"),
+            ] {
+                db.execute(&insert, params![aid, error]).unwrap();
+            }
+            for aid in [1, 2] {
+                assert_eq!(next(&db, "this", 0, mode).unwrap().unwrap().aid, aid);
+                db.execute(
+                    &format!("UPDATE {queue} SET last_run_id='this' WHERE aid=?1"),
+                    [aid],
+                )
+                .unwrap();
+            }
+            assert!(next(&db, "this", 0, mode).unwrap().is_none());
+            db.execute_batch("UPDATE players SET profile_updated_at=200 WHERE aid=1;
+                              UPDATE mode_players SET profile_updated_at=200 WHERE mode='pve' AND aid=1;").unwrap();
+            assert_eq!(next(&db, "later", 0, mode).unwrap().unwrap().aid, 2);
+        }
+    }
 
     #[test]
     fn saved_capture_errors_only_report_stages_and_numeric_codes() {
