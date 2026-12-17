@@ -6,8 +6,10 @@ use crate::{
     http::App,
     now_ms, player_risk, profile_enrichment,
     reference::Reference,
-    seasonal_capture, seasonal_lifecycle, seasonal_manual_capture, seasonal_operator,
-    seasonal_portrait, seasonal_reader, seasonal_risk_sql, seasonal_scanner_prep, seasonal_wire,
+    seasonal_capture,
+    seasonal_capture_drain::Drain,
+    seasonal_lifecycle, seasonal_manual_capture, seasonal_operator, seasonal_portrait,
+    seasonal_reader, seasonal_risk_sql, seasonal_scanner_prep, seasonal_wire,
     tracked_profile_sync::{self, Profile},
     tracked_pve_http::{Source, configured_path},
 };
@@ -24,6 +26,17 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 
 const LIMIT: usize = 16;
+type BackgroundKey = (String, i64, &'static str);
+struct LifecycleSlot<'a> {
+    keys: &'a Mutex<HashSet<BackgroundKey>>,
+    key: BackgroundKey,
+}
+impl Drop for LifecycleSlot<'_> {
+    fn drop(&mut self) {
+        self.keys.lock().unwrap().remove(&self.key);
+    }
+}
+
 type Flights = HashMap<(String, i64, bool), watch::Receiver<Option<Arc<Upstream>>>>;
 pub(crate) struct Service {
     app: Arc<App>,
@@ -34,10 +47,11 @@ pub(crate) struct Service {
     owners: seasonal_risk_sql::OwnerCache,
     reads: Arc<Semaphore>,
     writes: Arc<Semaphore>,
+    capture_drain: Drain,
     fetch: Arc<Semaphore>,
     risk: Arc<Semaphore>,
     flights: Mutex<Flights>,
-    background: Mutex<HashSet<(String, i64, &'static str)>>,
+    background: Mutex<HashSet<BackgroundKey>>,
 }
 enum Upstream {
     Missing,
@@ -52,6 +66,11 @@ enum Capture {
     Missing,
     Invalid,
     Unavailable,
+}
+struct AfterCapture {
+    inserted: bool,
+    nickname: Option<String>,
+    read_ok: bool,
 }
 struct Complete {
     profile: Value,
@@ -89,9 +108,9 @@ fn update_lifecycle(
     nickname: &str,
     inserted: bool,
     at: i64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     if scope_config(cycle).is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let mut db = Connection::open_with_flags(
         history,
@@ -124,10 +143,10 @@ fn update_lifecycle(
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 impl Service {
-    pub(crate) fn new(app: Arc<App>, reference: Reference) -> Arc<Self> {
+    pub(crate) fn new(app: Arc<App>, reference: Reference, capture_drain: Drain) -> Arc<Self> {
         Arc::new(Self {
             app,
             reference,
@@ -140,6 +159,7 @@ impl Service {
             owners: Default::default(),
             reads: Arc::new(Semaphore::new(8)),
             writes: Arc::new(Semaphore::new(2)),
+            capture_drain,
             fetch: Arc::new(Semaphore::new(4)),
             risk: Arc::new(Semaphore::new(1)),
             flights: Mutex::default(),
@@ -248,37 +268,60 @@ impl Service {
         });
     }
 
-    fn lifecycle(
-        self: &Arc<Self>,
+    fn reserve_lifecycle(
+        &self,
         cycle: &str,
         aid: i64,
-        profile: &Value,
-        capture: &Value,
-        at: i64,
-    ) {
-        let Some(nickname) = profile["nickname"].as_str().map(str::to_owned) else {
-            return;
-        };
-        let inserted = capture["inserted"] == true;
-        self.task(cycle, aid, "lifecycle", move |state, cycle| async move {
-            let Ok(Ok(permit)) =
-                tokio::time::timeout(Duration::from_secs(2), state.writes.clone().acquire_owned())
-                    .await
-            else {
-                return;
-            };
-            let history = state.history.clone();
-            let players = state.players.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if inserted {
-                    tracked_profile_sync::mark_average_dirty(&format!("seasonal:{cycle}"), at);
-                }
-                let _ = update_lifecycle(&history, &players, &cycle, aid, &nickname, inserted, at);
-            })
-            .await;
-        });
+        after: Option<&AfterCapture>,
+    ) -> Option<LifecycleSlot<'_>> {
+        after?.nickname.as_ref()?;
+        let key = (cycle.to_owned(), aid, "lifecycle");
+        let mut active = self.background.lock().unwrap();
+        if active.len() >= LIMIT || !active.insert(key.clone()) {
+            return None;
+        }
+        Some(LifecycleSlot {
+            keys: &self.background,
+            key,
+        })
     }
+
+    fn complete_capture(
+        &self,
+        cycle: &str,
+        aid: i64,
+        after: Option<AfterCapture>,
+        slot: Option<LifecycleSlot<'_>>,
+        at: i64,
+    ) -> bool {
+        let Some(after) = after else {
+            return true;
+        };
+        // A committed history change must mark the average even if a following
+        // read failed or found a newer version. Do not publish stale lifecycle
+        // data when that read does not justify it.
+        let dirty = !after.inserted
+            || tracked_profile_sync::mark_average_dirty(&format!("seasonal:{cycle}"), at);
+        let Some(nickname) = after.nickname else {
+            return dirty && after.read_ok && !after.inserted;
+        };
+        let Some(_slot) = slot else {
+            // Existing duplicate/limit behavior is not a repair guarantee.
+            return dirty && !after.inserted;
+        };
+        let applied = update_lifecycle(
+            &self.history,
+            &self.players,
+            cycle,
+            aid,
+            &nickname,
+            after.inserted,
+            at,
+        )
+        .unwrap_or(false);
+        dirty && applied
+    }
+
     fn schedule_risk(self: &Arc<Self>, cycle: &str, aid: i64) {
         self.task(cycle, aid, "risk", move |state, cycle| async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -308,45 +351,73 @@ impl Service {
         else {
             return Capture::Unavailable;
         };
-        let path = self.history.clone();
+        let state = self.clone();
         let cycle = cycle.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let Some(reply) = self.capture_drain.spawn(move |send| {
             let _permit = permit;
-            let Some(options) = scope_config(&cycle)
-                .and_then(|conf| seasonal_manual_capture::options(&cycle, &conf))
-            else {
-                return Capture::Unavailable;
-            };
-            let Upstream::Loaded(document) = upstream.as_ref() else {
-                return Capture::Unavailable;
-            };
-            let mut parsed = match seasonal_wire::parse(document, &options) {
-                Ok(data) => data["profile"].clone(),
-                Err(("no_completed_raids", _)) => return Capture::Missing,
-                Err(_) => return Capture::Invalid,
-            };
-            if parsed["aid"].as_i64() != Some(aid) {
-                return Capture::Wrong;
-            }
-            let stored = seasonal_capture::store(&path, document, &options, aid, 1, at, None).ok();
-            let Some(record) = stored.filter(|v| v["ok"] == true) else {
-                return Capture::Unavailable;
-            };
-            let Ok(saved) = seasonal_reader::job(&path, &cycle, aid) else {
-                return Capture::Unavailable;
-            };
-            if saved.is_null() {
-                return Capture::Unavailable;
-            }
-            if version(&saved) > version(&parsed) && saved["confirmedBanned"] != true {
-                return Capture::Loaded(saved, json!({"inserted":false,"status":"stored"}));
-            }
-            parsed["lifetimePvpHours"] = saved["lifetimePvpHours"].clone();
-            parsed["pvpEnrichment"] = saved["pvpEnrichment"].clone();
-            Capture::Loaded(parsed, record["capture"].clone())
-        })
-        .await
-        .unwrap_or(Capture::Unavailable)
+            let (result, after) = state.capture_blocking(&cycle, aid, upstream.as_ref(), at);
+            let slot = state.reserve_lifecycle(&cycle, aid, after.as_ref());
+            let _ = send.send(result);
+            state.complete_capture(&cycle, aid, after, slot, at)
+        }) else {
+            return Capture::Unavailable;
+        };
+        reply.await.unwrap_or(Capture::Unavailable)
+    }
+
+    fn capture_blocking(
+        &self,
+        cycle: &str,
+        aid: i64,
+        upstream: &Upstream,
+        at: i64,
+    ) -> (Capture, Option<AfterCapture>) {
+        let Some(options) =
+            scope_config(cycle).and_then(|conf| seasonal_manual_capture::options(cycle, &conf))
+        else {
+            return (Capture::Unavailable, None);
+        };
+        let Upstream::Loaded(document) = upstream else {
+            return (Capture::Unavailable, None);
+        };
+        let mut parsed = match seasonal_wire::parse(document, &options) {
+            Ok(data) => data["profile"].clone(),
+            Err(("no_completed_raids", _)) => return (Capture::Missing, None),
+            Err(_) => return (Capture::Invalid, None),
+        };
+        if parsed["aid"].as_i64() != Some(aid) {
+            return (Capture::Wrong, None);
+        }
+        let stored =
+            seasonal_capture::store(&self.history, document, &options, aid, 1, at, None).ok();
+        let Some(record) = stored.filter(|v| v["ok"] == true) else {
+            return (Capture::Unavailable, None);
+        };
+        let mut after = AfterCapture {
+            inserted: record["capture"]["inserted"] == true,
+            nickname: None,
+            read_ok: false,
+        };
+        let Ok(saved) = seasonal_reader::job(&self.history, cycle, aid) else {
+            return (Capture::Unavailable, Some(after));
+        };
+        if saved.is_null() {
+            return (Capture::Unavailable, Some(after));
+        }
+        after.read_ok = true;
+        if version(&saved) > version(&parsed) && saved["confirmedBanned"] != true {
+            return (
+                Capture::Loaded(saved, json!({"inserted":false,"status":"stored"})),
+                Some(after),
+            );
+        }
+        after.nickname = parsed["nickname"].as_str().map(str::to_owned);
+        parsed["lifetimePvpHours"] = saved["lifetimePvpHours"].clone();
+        parsed["pvpEnrichment"] = saved["pvpEnrichment"].clone();
+        (
+            Capture::Loaded(parsed, record["capture"].clone()),
+            Some(after),
+        )
     }
 
     async fn saved(
@@ -358,8 +429,9 @@ impl Service {
         allow_stale: bool,
     ) -> Reply {
         let capture = if profile["snapshotCount"].as_i64() == Some(0) {
-            let path = self.history.clone();
+            let state = self.clone();
             let active = cycle.to_owned();
+            let nickname = profile["nickname"].as_str().map(str::to_owned);
             let at = now_ms();
             match tokio::time::timeout(
                 Duration::from_millis(250),
@@ -367,17 +439,27 @@ impl Service {
             )
             .await
             {
-                Ok(Ok(permit)) => tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    scope_config(&active)?;
-                    seasonal_capture::repair_initial(&path, &active, aid, at)
-                        .ok()
-                        .flatten()
-                })
-                .await
-                .ok()
-                .flatten()
-                .inspect(|capture| self.lifecycle(cycle, aid, &profile, capture, at)),
+                Ok(Ok(permit)) => {
+                    match self.capture_drain.spawn(move |send| {
+                        let _permit = permit;
+                        let capture = scope_config(&active).and_then(|_| {
+                            seasonal_capture::repair_initial(&state.history, &active, aid, at)
+                                .ok()
+                                .flatten()
+                        });
+                        let after = capture.as_ref().map(|record| AfterCapture {
+                            inserted: record["inserted"] == true,
+                            nickname,
+                            read_ok: true,
+                        });
+                        let slot = state.reserve_lifecycle(&active, aid, after.as_ref());
+                        let _ = send.send(capture);
+                        state.complete_capture(&active, aid, after, slot, at)
+                    }) {
+                        Some(reply) => reply.await.ok().flatten(),
+                        None => None,
+                    }
+                }
                 _ => None,
             }
         } else {
@@ -438,9 +520,6 @@ impl Service {
                         } else {
                             "upstream"
                         };
-                        if source == "upstream" {
-                            self.lifecycle(cycle, aid, &profile, &capture, at);
-                        }
                         return self
                             .render(
                                 cycle,

@@ -84,6 +84,7 @@ mod regular_risk_sql;
 mod search;
 mod seasonal_ban;
 mod seasonal_capture;
+mod seasonal_capture_drain;
 mod seasonal_collector;
 mod seasonal_feed;
 mod seasonal_helper;
@@ -956,12 +957,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let regular_profile = env::var("RUST_REGULAR_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let pve_profile = env::var("RUST_PVE_PROFILE_API_ENABLED").as_deref() == Ok("true");
     let seasonal_profile = env::var("RUST_SEASONAL_PROFILE_API_ENABLED").as_deref() == Ok("true");
+    let seasonal_drain = seasonal_profile.then(seasonal_capture_drain::Drain::new);
     let app = if arena_profile || regular_profile || pve_profile || seasonal_profile {
         let regular = (regular_profile || pve_profile).then(|| {
             regular_profile_http::Service::new(state.clone(), worker.clone(), reference.clone())
         });
-        let seasonal =
-            seasonal_profile.then(|| seasonal_profile_http::Service::new(state.clone(), reference));
+        let seasonal = seasonal_drain.as_ref().map(|drain| {
+            seasonal_profile_http::Service::new(state.clone(), reference, drain.clone())
+        });
         app.merge(arena_profile_http::router(
             state.clone(),
             arena_profile,
@@ -1249,14 +1252,34 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     log_json(&json!({"event":"rust_api_ready","address":listener.local_addr()?.to_string()}));
     let signal_worker = worker.clone();
+    let signal_seasonal = seasonal_drain.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            if let Some(drain) = signal_seasonal {
+                drain.close();
+            }
             signal_worker.shutdown();
         })
         .await?;
+    let seasonal_result = if let Some(drain) = seasonal_drain {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), drain.wait()).await {
+            Ok(incomplete) => {
+                log_json(
+                    &json!({"event":"seasonal_capture_drain_v1","drained":true,"incomplete":incomplete}),
+                );
+                Ok(())
+            }
+            Err(_) => {
+                log_json(&json!({"event":"seasonal_capture_drain_v1","drained":false}));
+                Err("Seasonal capture drain timed out")
+            }
+        }
+    } else {
+        Ok(())
+    };
     worker.stop().await;
-    Ok(())
+    seasonal_result.map_err(Into::into)
 }
 mod operator_status;
 
