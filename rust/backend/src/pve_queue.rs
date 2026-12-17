@@ -4,13 +4,13 @@ use crate::{
     snapshot_normalization::Mode,
     tarkov_profile_parser::Level,
     tarkov_xp_reference,
-    tracked_profile_sync::{self, Job, Profile},
+    tracked_profile_sync::{self, CaptureStage, Job, Profile},
     tracked_pve_http::Source,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
-use std::{borrow::Cow, env, error::Error, path::PathBuf, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, env, error::Error, path::PathBuf, time::Duration};
 use tokio::time::{self, Instant};
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
@@ -33,9 +33,30 @@ pub(crate) struct Summary {
     stale: usize,
     pub(crate) skipped: usize,
     errors: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    capture_failures: BTreeMap<CaptureStage, CaptureCounts>,
     superseded: usize,
     pub(crate) stop_reason: Option<&'static str>,
     pub(crate) duration_ms: u128,
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureCounts {
+    sqlite: BTreeMap<i32, usize>,
+    without_code: usize,
+    overflow: usize,
+}
+impl CaptureCounts {
+    fn record(&mut self, code: Option<i32>) {
+        // Bound last_summary even if SQLite returns unexpected extended codes.
+        match code {
+            None => self.without_code += 1,
+            Some(code) if self.sqlite.len() < 8 || self.sqlite.contains_key(&code) => {
+                *self.sqlite.entry(code).or_default() += 1;
+            }
+            Some(_) => self.overflow += 1,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 struct Work {
@@ -47,6 +68,7 @@ struct Outcome {
     http_status: u16,
     message: Option<Cow<'static, str>>,
     stale_version: Option<i64>,
+    capture_failure: Option<(CaptureStage, Option<i32>)>,
 }
 impl Outcome {
     fn new(status: &'static str, http_status: u16, message: Option<&'static str>) -> Self {
@@ -55,6 +77,7 @@ impl Outcome {
             http_status,
             message: message.map(Cow::Borrowed),
             stale_version: None,
+            capture_failure: None,
         }
     }
     fn expired(target: i64, actual: i64) -> Self {
@@ -65,10 +88,52 @@ impl Outcome {
                 "upstream profile version {actual} is older than expired target {target}"
             ))),
             stale_version: Some(actual),
+            capture_failure: None,
         }
     }
     fn error(message: &'static str) -> Self {
         Self::new("error", 503, Some(message))
+    }
+    fn capture_error(stage: CaptureStage, error: &(dyn Error + 'static)) -> Self {
+        let code = match error.downcast_ref::<rusqlite::Error>() {
+            Some(
+                rusqlite::Error::SqliteFailure(e, _)
+                | rusqlite::Error::SqlInputError { error: e, .. },
+            ) => Some(e.extended_code),
+            _ => None,
+        };
+        Self {
+            capture_failure: Some((stage, code)),
+            ..Self::error("public profile capture failed")
+        }
+    }
+}
+impl Summary {
+    pub(crate) fn capture_failure_event(&self, mode: Mode) -> Option<Value> {
+        if self.capture_failures.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "event": "persistent_profile_capture_failures",
+            "mode": mode.as_str(),
+            "captureFailures": self.capture_failures,
+        }))
+    }
+
+    fn saved(&mut self, outcome: &Outcome) {
+        match outcome.status {
+            _ if outcome.stale_version.is_some() => self.stale += 1,
+            "completed" => self.completed += 1,
+            "not_found" => self.not_found += 1,
+            "stale" => self.stale += 1,
+            "skipped" => self.skipped += 1,
+            _ => {
+                self.errors += 1;
+                if let Some((stage, code)) = outcome.capture_failure {
+                    self.capture_failures.entry(stage).or_default().record(code);
+                }
+            }
+        }
     }
 }
 enum Attempt {
@@ -206,7 +271,7 @@ fn save(
     lease: &mut Lease,
     work: Work,
     attempts: usize,
-    outcome: Outcome,
+    outcome: &Outcome,
     mode: Mode,
 ) -> AnyResult<bool> {
     let tx = lease
@@ -335,15 +400,15 @@ async fn attempt(
         aid: work.aid,
         expected: work.version,
     };
-    let applied = match levels.as_deref() {
-        Some(table) => tracked_profile_sync::sync_raw_with_levels(&job, &raw, table),
-        None => tracked_profile_sync::sync_raw(&job, &raw),
-    };
-    let value = match applied {
+    let table = levels
+        .as_deref()
+        .unwrap_or_else(|| tarkov_xp_reference::fallback());
+    let value = match tracked_profile_sync::capture_raw(&job, &raw, table) {
         Ok(value) => value,
-        Err(_) => {
-            return Ok(Attempt::Deferred(Outcome::error(
-                "public profile capture failed",
+        Err((stage, error)) => {
+            return Ok(Attempt::Deferred(Outcome::capture_error(
+                stage,
+                error.as_ref(),
             )));
         }
     };
@@ -444,21 +509,10 @@ CREATE INDEX IF NOT EXISTS idx_{prefix}_profile_sync_queue_debt ON {prefix}_prof
                     outcome
                 }
             };
-            let status = if outcome.stale_version.is_some() {
-                "stale"
-            } else {
-                outcome.status
-            };
-            if !save(lease, work, retry, outcome, config.mode)? {
+            if !save(lease, work, retry, &outcome, config.mode)? {
                 summary.superseded += 1;
             } else {
-                match status {
-                    "completed" => summary.completed += 1,
-                    "not_found" => summary.not_found += 1,
-                    "stale" => summary.stale += 1,
-                    "skipped" => summary.skipped += 1,
-                    _ => summary.errors += 1,
-                }
+                summary.saved(&outcome);
             }
             break;
         }
@@ -538,5 +592,69 @@ fn run_mode(mode: Mode) -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn saved_capture_errors_only_report_stages_and_numeric_codes() {
+        let mut summary = Summary::default();
+        summary.saved(&Outcome::expired(20, 10));
+        summary.saved(&Outcome::error("public profile source failed"));
+        assert!(json!(summary).get("captureFailures").is_none());
+        assert!(summary.capture_failure_event(Mode::Regular).is_none());
+        assert!(summary.capture_failure_event(Mode::Pve).is_none());
+
+        let sql = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1811),
+            Some("sensitive trigger detail".into()),
+        );
+        let failure = Outcome::capture_error(CaptureStage::Current, &sql);
+        assert_eq!(failure.http_status, 503);
+        assert_eq!(
+            failure.message.as_deref(),
+            Some("public profile capture failed")
+        );
+        summary.saved(&failure);
+        summary.saved(&failure);
+        summary.saved(&Outcome::capture_error(
+            CaptureStage::Payload,
+            &std::io::Error::other("private detail"),
+        ));
+        assert_eq!((summary.stale, summary.errors), (1, 4));
+        assert_eq!(
+            json!(summary)["captureFailures"],
+            json!({
+                "current":{"sqlite":{"1811":2},"withoutCode":0,"overflow":0},
+                "payload":{"sqlite":{},"withoutCode":1,"overflow":0}
+            })
+        );
+        for mode in [Mode::Regular, Mode::Pve] {
+            assert_eq!(
+                summary.capture_failure_event(mode),
+                Some(json!({
+                    "event":"persistent_profile_capture_failures",
+                    "mode":mode.as_str(),
+                    "captureFailures":json!(summary)["captureFailures"],
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn capture_codes_are_bounded_without_losing_counts() {
+        let mut counts = CaptureCounts::default();
+        for code in 1..=50 {
+            counts.record(Some(code));
+        }
+        counts.record(Some(1));
+        counts.record(None);
+        assert_eq!(counts.sqlite.len(), 8);
+        assert_eq!(counts.sqlite[&1], 2);
+        assert_eq!((counts.overflow, counts.without_code), (42, 1));
     }
 }
