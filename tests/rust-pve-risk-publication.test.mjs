@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -15,10 +15,11 @@ test("native PvE risk computes the legacy score on the same saved profile and pu
     try { rmSync(fixture.directory, { recursive: true, force: true }); } catch { /* Windows TS handles */ }
   });
   const { getStore } = await import("../lib/db.ts");
-  const { evaluateAndStoreRisk } = await import("../lib/admin/risk-service.ts");
-  const { getModerationStore, getRiskEvaluation } = await import("../lib/admin/moderation-db.ts");
+  const { createSqliteModerationStore, getRiskEvaluation } = await import("../lib/admin/moderation-db.ts");
   const { scoreCheater } = await import("../lib/cheater-score.ts");
-  const moderation = await getModerationStore();
+  const schema = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH);
+  try { createSqliteModerationStore(schema, { attachExternal: false }); }
+  finally { schema.close(); }
   const pve = await getStore("pve");
   const aid = 9292;
   const revision = 1710000000000;
@@ -72,20 +73,24 @@ test("native PvE risk computes the legacy score on the same saved profile and pu
   check(dry.risk, estimated);
   assert.equal(await getRiskEvaluation({ aid, mode: "pve", cycleId: "persistent" }), null);
 
-  // The actual TypeScript production service (not just the formula) is a second oracle.
-  const oracle = await evaluateAndStoreRisk({ aid, mode: "pve", stats, achievementIds: [id], evaluatedAt: at });
+  // Let the production TS service release its cached SQLite connections before
+  // the native process updates the same rollback-journal database.
+  const output = join(fixture.directory, "oracle.json");
+  await promisify(execFile)(process.execPath, [
+    "--experimental-strip-types", "tests/fixtures/pve-risk-oracle.mjs",
+    JSON.stringify({ aid, mode: "pve", stats, achievementIds: [id], evaluatedAt: at }), output,
+  ]);
+  const oracle = JSON.parse(readFileSync(output, "utf8"));
   check(dry.risk, oracle);
-  moderation.saveRisk({ aid, mode: "regular", cycleId: "persistent", score: 11, tier: "low",
-    factors: [], scoreVersion: 4, profileUpdatedAt: revision, evaluatedAt: at });
   const saved = await exec([aid, at + 1, "--publish"]);
   assert.equal(saved.published, true);
+  assert.equal((await exec([aid, at, "--publish"])).state, "retained");
   const published = await getRiskEvaluation({ aid, mode: "pve", cycleId: "persistent" });
   assert.equal(published.evaluatedAt, at + 1);
   assert.equal(published.scoreVersion, 2);
   assert.equal(published.profileUpdatedAt, revision);
   assert.equal(published.score, oracle.score);
   assert.equal((await getRiskEvaluation({ aid, mode: "regular", cycleId: "persistent" })).score, 11);
-  assert.equal((await exec([aid, at, "--publish"])).state, "retained");
   assert.equal((await exec([9191, at, "--publish"])).state, "missing");
   const missing = join(fixture.directory, "not-created.db");
   await assert.rejects(exec([aid, at + 2, "--publish"], { ADMIN_ANALYTICS_SQLITE_PATH: missing }), /unavailable/);
