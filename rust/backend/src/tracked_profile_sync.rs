@@ -244,7 +244,7 @@ pub(crate) fn capture_raw(
     capture_raw_with_dirty(job, raw, levels).map(|(output, _)| output)
 }
 
-fn capture_raw_with_dirty(
+pub(crate) fn capture_raw_with_dirty(
     job: &Job,
     raw: &RawValue,
     levels: &[tarkov_profile_parser::Level],

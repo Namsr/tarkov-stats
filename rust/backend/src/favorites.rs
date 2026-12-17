@@ -5,6 +5,7 @@ use crate::{
     auth_callback::{cookie, signing_key},
     auth_me::verify,
     config, http,
+    seasonal_capture_drain::Drain,
 };
 use axum::{
     Json, Router,
@@ -43,6 +44,7 @@ struct Favorites {
     trusted: String,
     rate: Mutex<Limiter>,
     pending: Arc<Semaphore>,
+    writes: Drain,
     stats: Option<stats::Enrichment>,
 }
 #[derive(Clone, Serialize)]
@@ -378,14 +380,26 @@ async fn route(State(state): State<Arc<Favorites>>, request: Request) -> Respons
     let Ok(permit) = state.pending.clone().try_acquire_owned() else {
         return unavailable();
     };
-    tokio::task::spawn_blocking(move || {
+    let reading = matches!(operation, Operation::List(_));
+    let writes = state.writes.clone();
+    let run = move || {
         let _permit = permit;
         work(&state.db, &sub, operation)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_else(unavailable)
+    };
+    let result = if reading {
+        tokio::task::spawn_blocking(run).await.ok()
+    } else {
+        let Some(reply) = writes.spawn(move |send| {
+            let result = run();
+            let complete = result.is_ok();
+            let _ = send.send(result);
+            complete
+        }) else {
+            return unavailable();
+        };
+        reply.await.ok()
+    };
+    result.and_then(Result::ok).unwrap_or_else(unavailable)
 }
 async fn options() -> Response {
     let mut res = StatusCode::NO_CONTENT.into_response();
@@ -395,7 +409,11 @@ async fn options() -> Response {
     );
     res
 }
-pub(crate) fn router() -> Router {
+pub(crate) fn capture_drain() -> Option<Drain> {
+    (env::var("RUST_FAVORITE_STATS_API_ENABLED").as_deref() == Ok("true")).then(Drain::new)
+}
+
+pub(crate) fn router(capture: Option<Drain>, writes: Drain) -> Router {
     let db = env::var_os("SQLITE_PATH")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -406,8 +424,8 @@ pub(crate) fn router() -> Router {
         trusted: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
         rate: Mutex::default(),
         pending: Arc::new(Semaphore::new(8)),
-        stats: (env::var("RUST_FAVORITE_STATS_API_ENABLED").as_deref() == Ok("true"))
-            .then(stats::Enrichment::new),
+        writes,
+        stats: capture.map(stats::Enrichment::new),
     };
     let mut routes = Router::new()
         .route(

@@ -9,6 +9,7 @@ use crate::{
     leaderboard::preview::persistent::latest,
     now_ms,
     progression_timeline::stats_json,
+    seasonal_capture_drain::Drain,
     snapshot_normalization::Mode,
     tarkov_profile_parser, tarkov_xp_reference,
     tracked_profile_sync::{self, Profile},
@@ -29,7 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 const BUDGET: Duration = Duration::from_secs(10);
 struct Levels {
@@ -43,9 +44,10 @@ pub(super) struct Enrichment {
     rate: Mutex<Limiter>,
     gate: Arc<Semaphore>,
     persist_gate: Arc<Semaphore>,
+    drain: Drain,
 }
 impl Enrichment {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(drain: Drain) -> Self {
         Self {
             source: Source::connect(),
             progression: configured_path(
@@ -56,7 +58,22 @@ impl Enrichment {
             rate: Mutex::default(),
             gate: Arc::new(Semaphore::new(4)),
             persist_gate: Arc::new(Semaphore::new(8)),
+            drain,
         }
+    }
+    // The existing HTTP budget may drop the receiver while a blocking
+    // mutation is running. Keep its ticket inside the blocking job.
+    fn persist<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> (T, bool) + Send + 'static,
+    ) -> Option<oneshot::Receiver<T>> {
+        let permit = self.persist_gate.clone().try_acquire_owned().ok()?;
+        self.drain.spawn(move |reply| {
+            let (value, confirmed) = run();
+            drop(permit);
+            let _ = reply.send(value);
+            confirmed
+        })
     }
     async fn levels(&self, source: &Source) -> Arc<[tarkov_profile_parser::Level]> {
         let mut cached = self.levels.lock().await;
@@ -125,24 +142,56 @@ fn saved(state: &Favorites, sub: &str) -> Option<(Vec<Favorite>, Vec<Value>)> {
         .collect();
     Some((list, rows))
 }
-fn update_name(state: &Favorites, sub: &str, favorite: &Favorite, name: &str) {
+fn update_name(state: &Favorites, sub: &str, favorite: &Favorite, name: &str) -> bool {
     if name.is_empty() || favorite.nickname.as_deref() == Some(name) {
-        return;
+        return true;
     }
-    if let Ok(db) = open(&state.db, true) {
-        let _ = db.execute(
-            "UPDATE favorites SET nickname=?1 WHERE user_sub=?2 AND aid=?3 AND mode=?4
+    open(&state.db, true)
+        .and_then(|db| {
+            db.execute(
+                "UPDATE favorites SET nickname=?1 WHERE user_sub=?2 AND aid=?3 AND mode=?4
             AND cycle_id=?5 AND created_at=?6",
-            params![
-                name,
-                sub,
-                favorite.aid,
-                favorite.mode,
-                favorite.cycle_id,
-                favorite.created_at
-            ],
-        );
+                params![
+                    name,
+                    sub,
+                    favorite.aid,
+                    favorite.mode,
+                    favorite.cycle_id,
+                    favorite.created_at
+                ],
+            )
+        })
+        .is_ok()
+}
+fn save_arena(
+    state: &Favorites,
+    sub: &str,
+    favorite: &Favorite,
+    bytes: &[u8],
+    expected: i64,
+) -> (Option<Value>, bool) {
+    let job = arena_capture::Job {
+        db: state.db.clone(),
+        aid: favorite.aid,
+        expected,
+        at: now_ms(),
+        lease: None,
+    };
+    let Ok((result, dirty_confirmed)) = arena_capture::store_with_receipt(&job, bytes) else {
+        return (None, false);
+    };
+    if !matches!(result["state"].as_str(), Some("updated" | "unchanged")) {
+        return (None, dirty_confirmed);
     }
+    let Ok(Some(profile)) =
+        open(&state.db, false).and_then(|db| arena_profile_read::read(&db, favorite.aid))
+    else {
+        return (None, false);
+    };
+    let confirmed = profile["nickname"]
+        .as_str()
+        .is_none_or(|name| update_name(state, sub, favorite, name));
+    (Some(profile), dirty_confirmed && confirmed)
 }
 struct Work<'a> {
     state: Arc<Favorites>,
@@ -204,32 +253,30 @@ impl Work<'_> {
             // atomic capture may finish after the response budget expires.
             self.data.lock().unwrap()[i]["stats"] = stats;
         }
-        let Ok(permit) = service.persist_gate.clone().try_acquire_owned() else {
-            return;
-        };
         let version = tarkov_profile_parser::profile_updated_at(&profile["updated"]);
+        let progression = service.progression.clone();
         let state = self.state.clone();
         let sub = self.sub.clone();
         let item = item.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if let Some(expected) = version
-                && let Some(service) = state.stats.as_ref()
-            {
+        let Some(task) = service.persist(move || {
+            let capture_confirmed = version.is_none_or(|expected| {
                 let job = tracked_profile_sync::Job {
-                    progression: service.progression.clone(),
+                    progression,
                     players: state.db.clone(),
                     mode: Mode::Regular,
                     aid: item.aid,
                     expected,
                 };
-                let _ = tracked_profile_sync::sync_raw_with_levels(&job, &raw, &levels);
-            }
-            if let Some(name) = name.as_deref() {
-                update_name(&state, &sub, &item, name);
-            }
-            name
-        });
+                tracked_profile_sync::capture_raw_with_dirty(&job, &raw, &levels)
+                    .is_ok_and(|(_, dirty)| dirty)
+            });
+            let name_confirmed = name
+                .as_deref()
+                .is_none_or(|name| update_name(&state, &sub, &item, name));
+            (name, capture_confirmed && name_confirmed)
+        }) else {
+            return;
+        };
         if let Ok(Some(name)) = task.await {
             self.data.lock().unwrap()[i]["nickname"] = json!(name);
         }
@@ -249,35 +296,15 @@ impl Work<'_> {
         let Some(service) = self.state.stats.as_ref() else {
             return;
         };
-        let Ok(permit) = service.persist_gate.clone().try_acquire_owned() else {
-            return;
-        };
         let state = self.state.clone();
         let sub = self.sub.clone();
         let favorite = item.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let job = arena_capture::Job {
-                db: state.db.clone(),
-                aid: favorite.aid,
-                expected,
-                at: now_ms(),
-                lease: None,
-            };
-            let result = arena_capture::store(&job, raw.get().as_bytes()).ok()?;
-            if !matches!(result["state"].as_str(), Some("updated" | "unchanged")) {
-                return None;
-            }
-            let db = open(&state.db, false).ok()?;
-            let profile = arena_profile_read::read(&db, favorite.aid).ok().flatten()?;
-            if let Some(name) = profile["nickname"].as_str() {
-                update_name(&state, &sub, &favorite, name);
-            }
-            Some(profile)
-        })
-        .await
-        .ok()
-        .flatten();
+        let Some(task) = service
+            .persist(move || save_arena(&state, &sub, &favorite, raw.get().as_bytes(), expected))
+        else {
+            return;
+        };
+        let saved = task.await.ok().flatten();
         if let Some(profile) = saved {
             let mut rows = self.data.lock().unwrap();
             let mut row = json!(item);
@@ -359,4 +386,42 @@ pub(super) async fn respond(
         );
     }
     response(StatusCode::OK, json!({"favorites":rows}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn detached_writer_keeps_the_favorites_ticket() {
+        let drain = Drain::new();
+        let service = Enrichment::new(drain.clone());
+        let (admitted, started) = oneshot::channel();
+        let (release, paused) = mpsc::channel();
+        let reply = service
+            .persist(move || {
+                admitted.send(()).unwrap();
+                ((), paused.recv_timeout(Duration::from_secs(5)).is_ok())
+            })
+            .unwrap();
+        timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(reply);
+        drain.close();
+        assert!(service.persist(|| ((), true)).is_none());
+        assert!(
+            timeout(Duration::from_millis(30), drain.wait())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), drain.wait()).await.unwrap(),
+            0
+        );
+    }
 }
