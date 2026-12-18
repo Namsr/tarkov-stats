@@ -1,14 +1,40 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
 export function rustBackendBinary() {
   return process.env.RUST_BACKEND_BIN || resolve("rust/backend/target/release",
     `tarkov-backend${process.platform === "win32" ? ".exe" : ""}`);
+}
+
+// Explicit debug-fixture opt-in only. Ordinary CI does not set this flag.
+export function nativeProfileFixtureBinary() {
+  if (process.env.PVE_SYNC_HTTP_FIXTURE !== "1") return null;
+  const direct = process.env.RUST_BACKEND_TEST_BINARY;
+  const nested = process.env.RUST_BACKEND_BIN;
+  if (direct && nested) {
+    assert.equal(resolve(direct), resolve(nested), "profile fixture binaries must match");
+  }
+  return direct || nested ? resolve(direct || nested) : null;
+}
+
+export async function verifyProfileFixtureOrigin(binary, missingDb, env) {
+  await access(binary);
+  // The stock combined collector checks debug-only fixture origin before opening
+  // its lease or sending HTTP. A release binary rejects the deliberately absent
+  // SQLite path instead (open RW without CREATE), so cannot reach upstream.
+  await assert.rejects(promisify(execFile)(binary,
+    ["sync-seasonal-profiles", missingDb, missingDb], {
+      env: { ...env, RUST_PVE_SYNC_TEST_ORIGIN: "not-a-fixture-origin" },
+      timeout: 4000,
+    }), error => error.code === 1 && error.killed === false &&
+      /Seasonal profile collector failed: Seasonal public source unavailable/.test(error.stderr));
 }
 
 export async function startRustBackend(env = {}, binary = rustBackendBinary()) {
