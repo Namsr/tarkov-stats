@@ -261,6 +261,10 @@ pub(crate) fn run() -> i32 {
         [flag] if flag == "--synthetic-legacy-self-check" => {
             (legacy::check(), "SEASONAL_KNOWN_LEGACY_SCHEMA_SYNTHETIC_OK")
         }
+        [flag] if flag == "--synthetic-missing-risk-self-check" => (
+            legacy::check_missing_risk_seed(),
+            "SEASONAL_MISSING_RISK_SEED_SYNTHETIC_OK",
+        ),
         _ => {
             eprintln!("init-seasonal-schema requires a synthetic self-check mode");
             return 2;

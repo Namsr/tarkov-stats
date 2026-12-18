@@ -206,6 +206,70 @@ pub(super) fn migrate_persisted_fixture_and_check_rows(db: &mut Connection) -> R
     tx.commit()
 }
 
+fn repair_seed_under_exact_schema(
+    tx: &Transaction<'_>,
+    cold: &super::SchemaContract,
+) -> Result<bool> {
+    let observed = schema_excluding_known_optional_index(tx)?.ok_or(Error::InvalidQuery)?;
+    if &observed != cold && fingerprint(&observed)? != AFTER {
+        return Err(Error::InvalidQuery);
+    }
+    let revision = tx
+        .query_row(
+            "SELECT revision FROM risk_population_revisions WHERE scope='seasonal'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    match revision {
+        Some(value) if value >= 1 => return Ok(false),
+        Some(_) => return Err(Error::InvalidQuery),
+        None => {}
+    }
+    // Exact tables and all trigger bodies are already present. Repair only the
+    // missing Seasonal seed as the legacy initializer does, not another scope.
+    if tx.execute(
+        "INSERT OR IGNORE INTO risk_population_revisions VALUES ('seasonal', 0)",
+        [],
+    )? != 1
+        || tx.execute(
+            "UPDATE risk_population_revisions SET revision=revision+1 WHERE scope='seasonal'",
+            [],
+        )? != 1
+        || risk_revision(tx)? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(true)
+}
+
+fn canonical_cold_schema() -> Result<super::SchemaContract> {
+    let mut reference = Connection::open_in_memory()?;
+    super::initialize_empty(&mut reference)?;
+    schema_contract(&reference)
+}
+
+fn repair_seed_in_synthetic(db: &mut Connection) -> Result<bool> {
+    let cold = canonical_cold_schema()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let repaired = repair_seed_under_exact_schema(&tx, &cold)?;
+    tx.commit()?;
+    Ok(repaired)
+}
+
+pub(super) fn check_missing_risk_seed() -> Result<()> {
+    let mut db = synthetic_legacy()?;
+    migrate_synthetic(&mut db)?;
+    db.execute(
+        "DELETE FROM risk_population_revisions WHERE scope='seasonal'",
+        [],
+    )?;
+    if !repair_seed_in_synthetic(&mut db)? || repair_seed_in_synthetic(&mut db)? {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
+}
+
 pub(super) fn check() -> Result<()> {
     let mut synthetic = synthetic_legacy()?;
     migrate_synthetic(&mut synthetic)?;
@@ -356,6 +420,78 @@ mod tests {
             CREATE INDEX idx_player_profiles_seasonal_metrics ON player_profiles(aid);",
         )?;
         assert!(super::super::verify_without_writes(&db, &expected).is_err());
+        Ok(())
+    }
+    #[test]
+    fn risk_seed_repair_preserves_other_scope_and_optional_index_on_both_shapes() -> Result<()> {
+        let mut cold = Connection::open_in_memory()?;
+        super::super::initialize_empty(&mut cold)?;
+        let mut modern = synthetic_legacy()?;
+        migrate_synthetic(&mut modern)?;
+        for db in [&mut cold, &mut modern] {
+            db.execute_batch(include_str!("seasonal_legacy_cohort_index.sql"))?;
+            db.execute_batch(
+                "INSERT INTO risk_population_revisions VALUES ('regular', 71);
+                 DELETE FROM risk_population_revisions WHERE scope='seasonal';",
+            )?;
+            let shape = schema_contract(db)?;
+            let counts_before = counts(db)?;
+            assert!(repair_seed_in_synthetic(db)?);
+            assert_eq!(risk_revision(db)?, 1);
+            assert_eq!(schema_contract(db)?, shape);
+            assert_eq!(counts(db)?, counts_before);
+            let regular: i64 = db.query_row(
+                "SELECT revision FROM risk_population_revisions WHERE scope='regular'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(regular, 71);
+            let changes: i64 = db.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            assert!(!repair_seed_in_synthetic(db)?);
+            assert_eq!(
+                db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?,
+                changes
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn risk_seed_repair_is_atomic_and_refuses_unknown_trigger_body() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        super::super::initialize_empty(&mut db)?;
+        let cold = canonical_cold_schema()?;
+        db.execute(
+            "DELETE FROM risk_population_revisions WHERE scope='seasonal'",
+            [],
+        )?;
+        {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert!(repair_seed_under_exact_schema(&tx, &cold)?);
+            assert_eq!(risk_revision(&tx)?, 1);
+        }
+        assert!(risk_revision(&db).is_err());
+        db.execute_batch(
+            "DROP TRIGGER risk_seasonal_season_cycles_insert;
+             CREATE TRIGGER risk_seasonal_season_cycles_insert AFTER INSERT ON season_cycles
+             BEGIN SELECT 42; END;",
+        )?;
+        assert!(repair_seed_in_synthetic(&mut db).is_err());
+        assert!(risk_revision(&db).is_err());
+        Ok(())
+    }
+    #[test]
+    fn risk_seed_repair_refuses_existing_corrupt_revision_without_writes() -> Result<()> {
+        for value in ["0", "-1", "'invalid'", "1.5"] {
+            let mut db = Connection::open_in_memory()?;
+            super::super::initialize_empty(&mut db)?;
+            db.execute_batch(&format!(
+                "UPDATE risk_population_revisions SET revision={value} WHERE scope='seasonal';"
+            ))?;
+            let writes = db.total_changes();
+            assert!(repair_seed_in_synthetic(&mut db).is_err());
+            assert_eq!(db.total_changes(), writes);
+        }
         Ok(())
     }
 }
