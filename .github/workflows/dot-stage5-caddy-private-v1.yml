@@ -1,0 +1,26 @@
+name: Disposable Stage 5 Caddy bridge exercise
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-stage5-caddy-private-v1.yml'
+      - '.github/fixtures/dot-stage5-caddy-private-v1/**'
+permissions:
+  contents: read
+jobs:
+  synthetic-stage5-caddy:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.pull_request.draft &&
+      github.run_attempt == '1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.event.pull_request.head.ref == 'dot-ci-stage5-caddy-private-v1' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: /bin/bash .github/fixtures/dot-stage5-caddy-private-v1/acquire-stage5-caddy-ci-v2.sh --one-draft-stage5-nicless-test
