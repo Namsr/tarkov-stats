@@ -45,6 +45,7 @@ mod caddy_topology;
 mod community_reports;
 mod compute;
 mod config;
+mod daily_aggregate_schema;
 mod donation_payment;
 mod favorites_schema;
 mod helper_reviews;
@@ -161,6 +162,10 @@ mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-daily-aggregate-schema"))
+    {
+        std::process::exit(daily_aggregate_schema::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
