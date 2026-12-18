@@ -6,6 +6,7 @@ on:
       - 'tests/synthetic-systemd-return.sh'
       - 'tests/synthetic-owner-authority.py'
       - 'tests/synthetic-profile-oneshot-pid1.py'
+      - 'tests/synthetic-profile-scheduled-pid1.py'
 permissions:
   contents: read
 jobs:
@@ -21,5 +22,5 @@ jobs:
       - name: Stop and verify synthetic unit cleanup
         if: always()
         run: sudo -n /usr/bin/env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" /usr/bin/timeout --signal=TERM --kill-after=5s 50s /bin/bash tests/synthetic-systemd-return.sh --cleanup
-      - name: Verify isolated typed one-shot lifecycle
-        run: sudo -n /usr/bin/env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" /usr/bin/timeout --signal=TERM --kill-after=8s 50s /usr/bin/python3 -I -B tests/synthetic-profile-oneshot-pid1.py
+      - name: Verify isolated scheduled lifecycle
+        run: sudo -n /usr/bin/env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" /usr/bin/timeout --signal=TERM --kill-after=8s 50s /usr/bin/python3 -I -B tests/synthetic-profile-scheduled-pid1.py
