@@ -43,7 +43,7 @@ test("native Seasonal risk publishes only active cycle from the same seasonal sa
   f.seasonalDb.prepare("UPDATE season_cycles SET starts_at=? WHERE cycle_id=?").run(start,cycleId);
   f.seasonalDb.prepare("INSERT INTO excluded_players(aid,reason,created_at) VALUES(?,?,?)").run(101,"test-only",now);
   const { getSeasonalStore } = await import("../lib/seasonal/storage.ts");
-  const { evaluateAndStoreSeasonalRisk } = await import("../lib/admin/risk-service.ts");
+  const { evaluateAndStoreRisk, seasonalRiskInput } = await import("../lib/admin/risk-service.ts");
   const { getModerationStore, getRiskEvaluation } = await import("../lib/admin/moderation-db.ts");
   const moderation = await getModerationStore();
   const identity={aid,mode:"seasonal",cycleId};
@@ -55,7 +55,7 @@ test("native Seasonal risk publishes only active cycle from the same seasonal sa
   const dry=await call([cycleId,aid,now]);
   assert.equal(dry.published,false);
   assert.equal(await getRiskEvaluation(identity),null);
-  const oracle=await evaluateAndStoreSeasonalRisk(subject,now);
+  const oracle=await evaluateAndStoreRisk(seasonalRiskInput(subject,now));
   assert.equal(oracle.sampleN,33);
   function parity(actual,expected) {
     assert.equal(actual.score,expected.score);

@@ -221,10 +221,3 @@ export function seasonalRiskInput(
     evaluatedAt,
   };
 }
-
-export async function evaluateAndStoreSeasonalRisk(
-  profile: SeasonalProfile,
-  evaluatedAt?: number,
-): Promise<CheaterScoreResult> {
-  return evaluateAndStoreRisk(seasonalRiskInput(profile, evaluatedAt));
-}
