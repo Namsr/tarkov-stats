@@ -596,6 +596,109 @@ fn seasonal_index_url(configured: &str) -> Result<Url> {
     )?)
 }
 
+fn gzip_encoding(headers: &header::HeaderMap) -> Result<bool> {
+    match headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+    {
+        "identity" => Ok(false),
+        "gzip" => Ok(true),
+        _ => Err("unsupported index content encoding".into()),
+    }
+}
+
+async fn spool_index(
+    path: &Path,
+    response: &mut reqwest::Response,
+    gzip: bool,
+    until: Instant,
+) -> Result<Input> {
+    let mut spool = Spool::create(path)?;
+    let file = spool.file.as_mut().expect("open index spool");
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await? {
+        size = size.saturating_add(chunk.len() as u64);
+        if size > SPOOLED_MAX_BYTES {
+            return Err("index download exceeds 512 MiB".into());
+        }
+        check_deadline(until)?;
+        file.write_all(&chunk)?;
+    }
+    check_deadline(until)?;
+    Ok(Input::Disk { spool, gzip })
+}
+
+async fn regular_download(
+    request: reqwest::RequestBuilder,
+    path: &Path,
+    until: Instant,
+) -> Result<(reqwest::Response, Option<Input>)> {
+    let mut delay = Duration::from_secs(1);
+    for attempt in 0..3 {
+        check_deadline(until)?;
+        let clone = request
+            .try_clone()
+            .ok_or("nickname request cannot be retried")?;
+        let (result, transient) = match tokio::time::timeout_at(until.into(), clone.send()).await? {
+            Ok(mut response) => {
+                let retry_status = matches!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ) && !response.headers().contains_key(header::RETRY_AFTER);
+                if response.status().is_success() {
+                    let gzip = gzip_encoding(response.headers())?;
+                    let input = tokio::time::timeout_at(
+                        until.into(),
+                        spool_index(path, &mut response, gzip, until),
+                    )
+                    .await?;
+                    // Response::chunk wraps wire frame failures as Decode. The spool
+                    // has no decoding; malformed JSON/gzip errors occur in publish.
+                    let transient = matches!(&input, Err(error) if error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|error| error.is_decode()));
+                    (input.map(|input| (response, Some(input))), transient)
+                } else {
+                    if !retry_status
+                        || attempt == 2
+                        || until.saturating_duration_since(Instant::now()) <= delay
+                    {
+                        return Ok((response, None));
+                    }
+                    (
+                        Err(
+                            format!("index download failed: HTTP {}", response.status().as_u16())
+                                .into(),
+                        ),
+                        true,
+                    )
+                }
+            }
+            Err(error) => {
+                let transient = error.is_connect();
+                (Err(Box::<dyn Error>::from(error)), transient)
+            }
+        };
+        match result {
+            Err(_)
+                if transient
+                    && attempt < 2
+                    && until.saturating_duration_since(Instant::now()) > delay =>
+            {
+                // All transient attempts stop before parsing or opening a SQLite writer.
+                // A failed spool is dropped before retry; the absolute deadline never moves.
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("third download attempt must return")
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
@@ -696,7 +799,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let origin = url.origin();
-    let client = reqwest::Client::builder()
+    let client_builder = reqwest::Client::builder()
         .user_agent("tarkovstats.ru")
         .timeout(REQUEST_BUDGET)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -708,8 +811,13 @@ pub async fn run(args: &[String]) -> Result<Value> {
             } else {
                 attempt.stop()
             }
-        }))
-        .build()?;
+        }));
+    let client = if mode == "regular" {
+        client_builder.retry(reqwest::retry::never())
+    } else {
+        client_builder
+    }
+    .build()?;
     let idx = Index::new(mode, cycle);
     let mut request_url = url.clone();
     if idx.cycle.is_some() {
@@ -743,7 +851,11 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
         }
     }
-    let mut response = request.send().await?;
+    let (mut response, regular_input) = if idx.regular() {
+        regular_download(request, &path, request_until).await?
+    } else {
+        (request.send().await?, None)
+    };
     check_deadline(request_until)?;
     if response.status() == StatusCode::NOT_MODIFIED {
         if !conditional {
@@ -775,30 +887,11 @@ pub async fn run(args: &[String]) -> Result<Value> {
         return Err(format!("index download failed: HTTP {}", response.status().as_u16()).into());
     }
     let headers = response.headers().clone();
-    let wire_encoding = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("identity");
-    if !matches!(wire_encoding, "identity" | "gzip") {
-        return Err("unsupported index content encoding".into());
-    }
-    let input = if idx.regular() || idx.cycle.is_some() {
-        let mut spool = Spool::create(&path)?;
-        let file = spool.file.as_mut().expect("open index spool");
-        let mut size = 0u64;
-        while let Some(chunk) = response.chunk().await? {
-            size = size.saturating_add(chunk.len() as u64);
-            if size > SPOOLED_MAX_BYTES {
-                return Err("index download exceeds 512 MiB".into());
-            }
-            check_deadline(request_until)?;
-            file.write_all(&chunk)?;
-        }
-        check_deadline(request_until)?;
-        Input::Disk {
-            spool,
-            gzip: wire_encoding == "gzip",
-        }
+    let gzip = gzip_encoding(&headers)?;
+    let input = if let Some(input) = regular_input {
+        input
+    } else if idx.cycle.is_some() {
+        spool_index(&path, &mut response, gzip, request_until).await?
     } else {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -809,7 +902,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
             bytes.extend_from_slice(&chunk);
         }
         check_deadline(request_until)?;
-        if wire_encoding == "gzip" {
+        if gzip {
             let mut decoded = Vec::new();
             MultiGzDecoder::new(bytes.as_slice())
                 .take(MAX_BYTES as u64 + 1)

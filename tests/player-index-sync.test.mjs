@@ -221,3 +221,76 @@ test("Rust Regular sync streams a disk-spooled index and matches Node while pres
     ["idx_player_index_nickname_lower", "idx_player_index_previous_nickname_lower"]);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM sqlite_schema WHERE name LIKE '%pve_player_index%'").get().n, 0);
 });
+
+test("Rust Regular retries only transient pre-write failures within one invocation", { timeout: 20000 }, async (t) => {
+  const { rustBackendBinary } = await import("./fixtures/rust-seasonal-http.mjs");
+  const { readdirSync } = await import("node:fs");
+  const directory = await mkdtemp(join(tmpdir(), "rust-regular-retry-"));
+  const file = join(directory, "players.db");
+  let scenario = "seed";
+  let calls = [];
+  const names = (name) => JSON.stringify({ 1: name, 2: "Second", 3: "Third", 4: "Fourth" });
+  const server = createServer((request, response) => {
+    calls.push(request.headers["if-none-match"] ?? null);
+    if (scenario === "retry-503-then-304" && calls.length === 2) {
+      response.writeHead(304).end();
+    } else if (scenario === "retry-503-then-304" || scenario === "always-503" ||
+               scenario === "retry-after") {
+      response.writeHead(503, scenario === "retry-after" ? { "retry-after": "120" } : {}).end();
+    } else if (scenario === "404" || scenario === "429") {
+      response.writeHead(Number(scenario)).end();
+    } else if (scenario === "partial-then-good" && calls.length === 1) {
+      response.writeHead(200, { etag: '"discarded"', "content-length": 200 });
+      response.write('{"1":"Cut');
+      setTimeout(() => response.destroy(), 8);
+    } else if (scenario === "malformed") {
+      response.writeHead(200, { etag: '"malformed"' }).end('{"1":');
+    } else if (scenario === "too-few") {
+      response.writeHead(200, { etag: '"truncate"' }).end('{"1":"Tiny"}');
+    } else {
+      const first = scenario === "seed";
+      response.writeHead(200, { etag: first ? '"old"' : '"new"' }).end(names(first ? "OldName" : "NewName"));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const url = "http://127.0.0.1:" + server.address().port + "/profile/index.json";
+  const run = async (label, ...args) => {
+    scenario = label;
+    calls = [];
+    const { stdout } = await execFileAsync(rustBackendBinary(), ["sync-nickname-index", "regular", ...args], {
+      env: { ...process.env, SQLITE_PATH: file, PLAYER_INDEX_URL: url, SQLITE_TMPDIR: directory },
+      timeout: 6000,
+    });
+    return JSON.parse(stdout);
+  };
+  await run("seed");
+  const db = new DatabaseSync(file);
+  const witness = () => ({
+    row: db.prepare("SELECT nickname FROM player_index WHERE aid=1").get().nickname,
+    etag: db.prepare("SELECT value FROM player_index_meta WHERE key='etag'").get().value,
+    commits: db.prepare("SELECT status FROM test_publication_commit ORDER BY rowid").all().map(row => row.status),
+  });
+  try {
+    db.exec(`CREATE TABLE test_publication_commit(status TEXT);
+       CREATE TRIGGER test_publication_commit AFTER UPDATE ON player_index_meta WHEN NEW.key='last_status'
+       BEGIN INSERT INTO test_publication_commit VALUES(NEW.value); END;`);
+    assert.equal((await run("retry-503-then-304")).unchanged, true);
+    assert.deepEqual(calls, ['"old"', '"old"']);
+    assert.deepEqual(witness(), { row: "OldName", etag: '"old"', commits: ["unchanged"] });
+    assert.equal((await run("partial-then-good", "--force")).inserted, 4);
+    assert.deepEqual(calls, [null, null]);
+    assert.deepEqual(witness(), { row: "NewName", etag: '"new"', commits: ["unchanged", "updated"] });
+    assert.equal(db.prepare("SELECT nickname FROM player_index_previous WHERE aid=1").get().nickname, "OldName");
+    for (const [label, expectedCalls] of [["always-503", 3], ["retry-after", 1], ["404", 1], ["429", 1], ["malformed", 1], ["too-few", 1]]) {
+      await assert.rejects(run(label, "--force"));
+      assert.deepEqual(calls, Array(expectedCalls).fill(null), label);
+      assert.deepEqual(witness(), { row: "NewName", etag: '"new"', commits: ["unchanged", "updated"] });
+      assert.ok(!readdirSync(directory).some(name => name.endsWith(".part")));
+    }
+  } finally { db.close(); }
+});
