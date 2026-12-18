@@ -82,6 +82,7 @@ mod regular_profile_http;
 mod regular_risk;
 mod regular_risk_sql;
 mod search;
+mod seasonal_average_backfill;
 mod seasonal_ban;
 mod seasonal_capture;
 mod seasonal_capture_drain;
@@ -574,6 +575,9 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("manage-seasonal-refresh")) {
         std::process::exit(seasonal_refresh_state::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("backfill-seasonal-average")) {
+        std::process::exit(seasonal_average_backfill::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("associate-seasonal-pvp")) {
         std::process::exit(seasonal_linked::run());
