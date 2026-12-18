@@ -276,9 +276,34 @@ impl Cache {
         accept: impl Fn(&Value, bool) -> bool + Send + Sync + 'static,
         factory: impl Future<Output = Result<Computed, Failure>> + Send + 'static,
     ) -> Result<Loaded<Arc<Value>>, Failure> {
+        self.load_shared_prepared(key, fallback, now, ttl_ms, accept, None, factory)
+            .await
+    }
+
+    /// Keep a compact value between requests, without changing SQLite's saved
+    /// value or its validation. Only a route that accepts the compact value uses this.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cache identity, validation, and prepared representation are explicit"
+    )]
+    pub(crate) async fn load_shared_prepared(
+        &self,
+        key: String,
+        fallback: String,
+        now: i64,
+        ttl_ms: f64,
+        accept: impl Fn(&Value, bool) -> bool + Send + Sync + 'static,
+        prepare: Option<fn(&Value) -> Value>,
+        factory: impl Future<Output = Result<Computed, Failure>> + Send + 'static,
+    ) -> Result<Loaded<Arc<Value>>, Failure> {
         let accept = Arc::new(accept);
         let identity = format!("statistics-v1:{fallback}");
-        let (entry, created) = self.entry(&identity);
+        let memory_key = if prepare.is_some() {
+            format!("wire:{identity}")
+        } else {
+            identity.clone()
+        };
+        let (entry, created) = self.entry(&memory_key);
         if created {
             // The restoration itself must survive one HTTP consumer disconnecting.
             let target = entry.clone();
@@ -288,12 +313,15 @@ impl Cache {
             let accept = accept.clone();
             tokio::spawn(async move {
                 if let Some(value) = storage.read(identity).await
-                    && let Ok(saved) = serde_json::from_value::<Saved>(value)
+                    && let Ok(mut saved) = serde_json::from_value::<Saved>(value)
                     && !saved.value.is_null()
                     && saved.generated_at.is_finite()
                     && saved.expires_at.is_finite()
                     && accept(&saved.value, true)
                 {
+                    if let Some(prepare) = prepare {
+                        saved.value = Arc::new(prepare(&saved.value));
+                    }
                     let mut state = target.state.lock().unwrap();
                     state.bytes = serde_json::to_vec(&saved).map_or(0, |v| v.len());
                     state.saved = Some(saved);
@@ -352,29 +380,54 @@ impl Cache {
             let started = Instant::now();
             let job_key = key.clone();
             tokio::spawn(async move {
-                let result = factory.await.map(|computed| SharedComputation {
+                let mut result = factory.await.map(|computed| SharedComputation {
                     value: Arc::new(computed.value),
                     queue_ms: computed.queue_ms,
                     worker_ms: computed.worker_ms,
                 });
-                match &result {
+                match &mut result {
                     Ok(result) => {
                         let accepted = accept(&result.value, false);
+                        if !accepted && prepare.is_some() {
+                            // A prepared caller must never receive a raw Value
+                            // (notably a raw String) as validated wire data.
+                            let mut state = target.state.lock().unwrap();
+                            if state
+                                .pending
+                                .as_ref()
+                                .is_some_and(|pending| pending.id == id)
+                            {
+                                state.pending = None;
+                                state.retry_at = now + 5000.0;
+                            }
+                            sender.send_replace(Some(Err(Failure {
+                                reason: "protocol",
+                                message: "Invalid prepared response".into(),
+                            })));
+                            return;
+                        }
                         if accepted {
                             let generated_at = now + started.elapsed().as_millis() as f64;
-                            let saved = Saved {
+                            let durable = Saved {
                                 key: job_key,
                                 value: result.value.clone(),
                                 generated_at,
                                 expires_at: generated_at + ttl_ms,
                             };
-                            if cache.publish(&identity, &target, id, &saved) {
+                            if let Some(prepare) = prepare {
+                                result.value = Arc::new(prepare(&durable.value));
+                            }
+                            let saved = Saved {
+                                value: result.value.clone(),
+                                ..durable.clone()
+                            };
+                            if cache.publish(&memory_key, &target, id, &saved) {
                                 cache.bound();
                                 cache
                                     .storage
                                     .write(
                                         identity,
-                                        serde_json::to_value(&saved).expect("Saved JSON"),
+                                        serde_json::to_value(&durable).expect("Saved JSON"),
                                         now as i64,
                                     )
                                     .await;

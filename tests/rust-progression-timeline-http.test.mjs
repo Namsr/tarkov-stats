@@ -250,10 +250,25 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   }
   assert.equal(saved().key, revisionKey());
   backend = await startRustBackend({ PROGRESSION_TIMELINE_API_UPSTREAM: "web:3001" });
-  const restored = await request(backend.base, cacheQuery);
-  compare(restored, savedByTs, "Rust restores fresh TypeScript row");
-  assert.equal(restored.headers.get("x-statistics-stale"), "0");
-  assert.equal(restored.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
+  let restored;
+  // A test that can recompute the same JSON would not prove old-row restoration.
+  db.exec("ALTER TABLE player_profiles RENAME TO inaccessible_player_profiles");
+  try {
+    restored = await request(backend.base, cacheQuery);
+    compare(restored, savedByTs, "Rust restores fresh TypeScript row without the source");
+    assert.equal(restored.headers.get("x-statistics-stale"), "0");
+    assert.equal(restored.headers.get("x-statistics-generated-at"), String(saved().generatedAt));
+    const getBytes = async (encoding) => {
+      const response = await fetch(backend.base + canonical + "?" + cacheQuery,
+        { headers: { "accept-encoding": encoding }, signal: AbortSignal.timeout(3000) });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-encoding"), encoding === "br" ? "br" : null);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    assert.deepEqual(await getBytes("br"), await getBytes("identity"));
+  } finally {
+    db.exec("ALTER TABLE inaccessible_player_profiles RENAME TO player_profiles");
+  }
 
   db.exec("UPDATE progression_snapshots SET experience=experience+11 WHERE mode='pve' AND aid=2 AND pmc_raids=30");
   const stale = await request(backend.base, cacheQuery);
@@ -264,6 +279,7 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   const deadline = Date.now() + 5000;
   while (saved().key !== nextKey && Date.now() < deadline) await delay(10);
   assert.equal(saved().key, nextKey);
+  assert.equal(saved().value.timeline.identity.aid, 2, "durable cache must retain the old nested shape");
   const fresh = await request(backend.base, cacheQuery);
   assert.equal(fresh.headers.get("x-statistics-stale"), "0");
   assert.equal(fresh.body.metrics.xp.player.at(-1).value, restored.body.metrics.xp.player.at(-1).value + 11);
