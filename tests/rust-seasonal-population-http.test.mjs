@@ -149,7 +149,7 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
     for (const [i, path] of PATHS.entries()) await compare(path, i === 0 ? "cycle=wrong" : "mode=seasonal&cycle=wrong", 404, a, b);
   });
   await t.test("cycle trimming and strict metric extras and duplicates match TS", async () => {
-    for (const q of ["", "cycle=", "cycle=other", `${average}&cycle=${CYCLE}`, `${average}&statistic=`, `${average}&period=`, `${average}&dimension=bad`, `${average}&min=NaN`, `${average}&min=4&max=3`]) await compare(PATHS[0], q, 400);
+    for (const q of ["", "cycle=", "cycle=other", "cycle=persistent", `${average}&cycle=${CYCLE}`, `${average}&statistic=`, `${average}&period=`, `${average}&dimension=bad`, `${average}&min=NaN`, `${average}&min=4&max=3`]) await compare(PATHS[0], q, 400);
     for (const q of ["mode=seasonal", "mode=seasonal&cycle=other", `${seasonal}&cycle=${CYCLE}`, `${seasonal}&metric=players`, `${seasonal}&mode=seasonal`, `${seasonal}&statistic=median&statistic=median`, `${seasonal}&period=`, `${seasonal}&extra=1`]) await compare(PATHS[1], q, 400);
     for (const path of PATHS.slice(2)) for (const q of ["mode=seasonal", "mode=seasonal&cycle=other", `${seasonal}&cycle=${CYCLE}`, `mode=seasonal&cycle=%20${CYCLE}%20`]) await compare(path, q, 400);
     assert.equal((await compare(PATHS[0], `cycle=%20${CYCLE}%20`, 200)).body.cycleId, CYCLE);
