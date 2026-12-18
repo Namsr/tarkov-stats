@@ -158,6 +158,54 @@ fn migrate_synthetic(db: &mut Connection) -> Result<()> {
     tx.commit()
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn seeded_before_for_persisted_fixture() -> Result<Connection> {
+    synthetic_legacy()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn migrate_persisted_fixture_and_check_rows(db: &mut Connection) -> Result<()> {
+    fn read_retained(db: &Connection) -> Result<Vec<Vec<String>>> {
+        // Project only business rows that must survive exactly; nullable-portrait
+        // and derived backfill fields must instead follow the legacy migration.
+        let statements = [
+            "SELECT json_array(id,mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,pmc_raids,stats_json) FROM progression_snapshots ORDER BY id",
+            "SELECT json_array(id,mode,cycle_id,aid,from_snapshot_id,to_snapshot_id) FROM progression_intervals ORDER BY id",
+            "SELECT json_array(mode,cycle_id,aid,nickname,experience,pmc_raids,linked_pvp_achievements) FROM player_profiles ORDER BY mode,cycle_id,aid",
+            "SELECT json_array(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract) FROM season_cycles ORDER BY cycle_id",
+        ];
+        let mut out = Vec::new();
+        for sql in statements {
+            let mut stmt = db.prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            out.push(rows.collect::<Result<Vec<_>>>()?);
+        }
+        Ok(out)
+    }
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if fingerprint(&schema_contract(&tx)?)? != BEFORE {
+        return Err(Error::InvalidQuery);
+    }
+    let before = read_retained(&tx)?;
+    stage_verified_legacy(&tx)?;
+    let structure_ok: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    let highwater: i64 = tx.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name='progression_snapshots'",
+        [],
+        |r| r.get(0),
+    )?;
+    if before != read_retained(&tx)?
+        || !current_variant_without_writes(&tx)?
+        || structure_ok != "ok"
+        || highwater != 300
+        || risk_revision(&tx)? != 90
+    {
+        return Err(Error::InvalidQuery);
+    }
+    tx.commit()
+}
+
 pub(super) fn check() -> Result<()> {
     let mut synthetic = synthetic_legacy()?;
     migrate_synthetic(&mut synthetic)?;

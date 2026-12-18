@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
+import { promisify } from "node:util";
+import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({resolve(specifier,context,nextResolve) {
@@ -41,10 +43,23 @@ test("Axum provides the old Seasonal three-kind contract with full rollout, cach
     const previous=process.env[key];process.env[key]=value;
     t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
   }
-  db=new DatabaseSync(file("progression"));
-  const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
+  if(process.platform==="linux"){
+    const exec=promisify(execFile);
+    const {stdout:migrated}=await exec(rustBackendBinary(),
+      ["init-seasonal-schema","--synthetic-export-migrated-sqlite"],
+      {env:{PATH:""},timeout:10_000,encoding:"buffer",maxBuffer:2*1024*1024});
+    assert.ok(migrated.subarray(0,16).equals(Buffer.from("SQLite format 3\0")));
+    writeFileSync(file("progression"),migrated,{flag:"wx",mode:0o600});
+    db=new DatabaseSync(file("progression"));
+    assert.deepEqual(db.prepare("SELECT id,prestige FROM progression_snapshots WHERE cycle_id='fixture' AND mode='seasonal' ORDER BY id").all()
+      .map(({id,prestige})=>[id,prestige]),[[3,null],[9,null]]);
+    assert.equal(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='progression_snapshots'").get().seq,300);
+  }else{
+    db=new DatabaseSync(file("progression"));
+    const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
+    initializeSeasonalSchema(db);
+  }
   const {getProgressionBundleQuery}=await import("../lib/seasonal/progression-db.ts");
-  initializeSeasonalSchema(db);
   db.prepare("INSERT INTO season_cycles(mode,cycle_id,starts_at,enabled) VALUES(?,?,?,1)").run(mode,cycleId,start);
   const profile=db.prepare("INSERT INTO player_profiles(mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,lifetime_pvp_hours,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
   const snapshot=db.prepare("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,series_id,level,experience,pmc_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,stats_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");

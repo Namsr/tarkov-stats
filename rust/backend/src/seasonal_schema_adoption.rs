@@ -66,7 +66,9 @@ fn cold_self_check() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn export_cold_fixture() -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn export_synthetic_fixture(
+    migrated_legacy: bool,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
     use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
     use std::io::Read;
     use std::os::{
@@ -92,6 +94,18 @@ fn export_cold_fixture() -> std::result::Result<Vec<u8>, Box<dyn std::error::Err
         }
         fn child(&self) -> PathBuf {
             PathBuf::from(format!("/proc/self/fd/{}/cold.db", self.held.as_raw_fd()))
+        }
+        fn only_fixture_leaf(&self) -> std::io::Result<bool> {
+            let owned = self.child();
+            let Some(parent) = owned.parent() else {
+                return Ok(false);
+            };
+            let mut entries = fs::read_dir(parent)?;
+            Ok(entries
+                .next()
+                .transpose()?
+                .is_some_and(|e| e.file_name() == "cold.db")
+                && entries.next().transpose()?.is_none())
         }
     }
     impl Drop for FixtureDir {
@@ -151,12 +165,40 @@ fn export_cold_fixture() -> std::result::Result<Vec<u8>, Box<dyn std::error::Err
 
     // Both the descriptor and the sole path are confined inside a retained private directory.
     let result = (|| -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut db = Connection::open_in_memory()?;
-        initialize_empty(&mut db)?;
-        db.execute(
+        let source = if migrated_legacy {
+            legacy::seeded_before_for_persisted_fixture()?
+        } else {
+            let mut cold = Connection::open_in_memory()?;
+            initialize_empty(&mut cold)?;
+            cold
+        };
+        source.execute(
             "VACUUM INTO ?1",
             [file.to_str().ok_or("invalid synthetic fixture path")?],
         )?;
+        drop(source);
+        if migrated_legacy {
+            let named_file = temp.path.join("cold.db");
+            let named_before = fs::symlink_metadata(&named_file)?;
+            if !temp.current()?
+                || !temp.only_fixture_leaf()?
+                || !same(&first, &named_before)
+                || named_before.nlink() != 1
+            {
+                return Err("staged legacy fixture identity changed".into());
+            }
+            let mut staged = Connection::open_with_flags(
+                &named_file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            legacy::migrate_persisted_fixture_and_check_rows(&mut staged)?;
+            staged.close().map_err(|(_, error)| error)?;
+            if !temp.only_fixture_leaf()? {
+                return Err("staged legacy fixture retained an unexpected sidecar".into());
+            }
+        }
         let named = fs::symlink_metadata(&file)?;
         let out = pinned_output.metadata()?;
         if !temp.current()? || !same(&out, &named) || !same(&first, &out) || out.nlink() != 1 {
@@ -183,9 +225,11 @@ fn export_cold_fixture() -> std::result::Result<Vec<u8>, Box<dyn std::error::Err
 }
 
 #[cfg(target_os = "linux")]
-fn emit_cold_fixture() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn emit_synthetic_fixture(
+    migrated_legacy: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
-    let bytes = export_cold_fixture()?;
+    let bytes = export_synthetic_fixture(migrated_legacy)?;
     let mut out = std::io::stdout().lock();
     out.write_all(&bytes)?;
     out.flush()?;
@@ -199,8 +243,10 @@ mod legacy {
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
     #[cfg(target_os = "linux")]
-    if matches!(args.as_slice(), [flag] if flag == "--synthetic-export-sqlite") {
-        return match emit_cold_fixture() {
+    if matches!(args.as_slice(), [flag] if flag == "--synthetic-export-sqlite" || flag == "--synthetic-export-migrated-sqlite")
+    {
+        let migrated = args[0] == "--synthetic-export-migrated-sqlite";
+        return match emit_synthetic_fixture(migrated) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("seasonal synthetic fixture export failed: {error}");
