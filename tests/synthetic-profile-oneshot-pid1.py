@@ -22,7 +22,7 @@ def pid_start(pid,cgroup):
  need(s.startswith(str(pid)+' (') and ') ' in s)
  v=s.rsplit(') ',1)[1].split()
  need(len(v)>=20 and v[0] not in ('Z','X') and v[19].isdigit())
- with open(f'/proc/{pid}/cgroup',encoding='ascii') as f:need(f.read(4096)==f'0::{cgroup}\\n')
+ with open(f'/proc/{pid}/cgroup',encoding='ascii') as f:need(f.read(4096)==(f'0::{cgroup}'+chr(10)))
  return int(v[19])
 def row(job):
  ret=q('a(usssoo)','call',DEST,PATH,DEST+'.Manager','ListJobs')
