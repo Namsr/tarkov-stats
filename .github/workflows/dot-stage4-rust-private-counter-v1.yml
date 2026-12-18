@@ -1,0 +1,29 @@
+name: Disposable Stage 4 causal Rust night counter repair
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-stage4-rust-private-counter-v1.yml'
+      - '.github/fixtures/dot-ci-stage4-rust-private-counter-v1/**'
+permissions:
+  contents: read
+jobs:
+  synthetic-stage4-rust:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.pull_request.draft &&
+      github.run_attempt == '1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-rust-private-counter-v1' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: /bin/bash .github/fixtures/dot-ci-stage4-rust-private-counter-v1/acquire-stage4-integrated-ci-counter-v1.sh --one-draft-stage4-integrated-night
