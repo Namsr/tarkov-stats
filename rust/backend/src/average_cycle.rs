@@ -95,6 +95,7 @@ fn run_job(
     progression: &Path,
     dest: &Path,
     worker: &Path,
+    after_complete_night: bool,
 ) -> Result<(Value, i32), Failure> {
     if !players.is_file()
         || !dest.is_file()
@@ -130,7 +131,7 @@ fn run_job(
             deferred = true;
             break;
         }
-        if !state(dest, &scope)?.due(now) {
+        if !after_complete_night && !state(dest, &scope)?.due(now) {
             outcomes.push(json!({"scope":scope,"status":"skipped"}));
             continue;
         }
@@ -163,7 +164,7 @@ fn run_job(
 }
 pub(crate) fn run() -> i32 {
     let mut args = std::env::args_os().skip(2);
-    let (Some(players), Some(progression), Some(dest), Some(worker), None) = (
+    let (Some(players), Some(progression), Some(dest), Some(worker), mode) = (
         args.next(),
         args.next(),
         args.next(),
@@ -175,11 +176,17 @@ pub(crate) fn run() -> i32 {
         );
         return 2;
     };
+    let after_complete_night = match mode.as_deref() {
+        None => false,
+        Some(v) if v == "--after-complete-night" && args.next().is_none() => true,
+        _ => return 2,
+    };
     match run_job(
         Path::new(&players),
         Path::new(&progression),
         Path::new(&dest),
         Path::new(&worker),
+        after_complete_night,
     ) {
         Ok((v, status)) => {
             println!("{v}");
