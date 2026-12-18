@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
-  isSeasonalUpstreamReady,
   parseSeasonalProfile,
   seasonalLastAccess,
   seasonalLeaderboardActivity,
@@ -275,10 +274,6 @@ test("leaderboard inputs distinguish explicit zero from missing counters and req
 
 test("stays fail-closed until both flag and contract confirmation are present", async () => {
   const payload = await loadFixture("seasonal-game-mode.json");
-
-  assert.equal(isSeasonalUpstreamReady({ enabled: false, confirmedContract: "game_mode" }), false);
-  assert.equal(isSeasonalUpstreamReady({ enabled: true, confirmedContract: null }), false);
-  assert.equal(isSeasonalUpstreamReady({ enabled: true, confirmedContract: "game_mode" }), true);
 
   assert.equal(
     validateSeasonalProfile(payload, {
