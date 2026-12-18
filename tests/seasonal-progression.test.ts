@@ -12,7 +12,7 @@ import {
   buildProgressionSeries,
   parseProgressionRequest,
   parseSeasonalAverageRequest,
-  queryProgressionSeries,
+  queryProgressionSeriesBundle,
   raidBucket,
   SEASONAL_POPULATION_SQL,
   seasonalPopulationArgs,
@@ -61,9 +61,9 @@ test("cumulative query keeps exact player snapshots and emits an adaptive popula
     insertSnapshot.run(aid, start + 1_000, start + 1_000, start + 1_000, "2026-01-01", aid * 10, 1);
     insertSnapshot.run(aid, start + 2_000, start + 2_000, start + 2_000, "2026-01-01", aid * 10 + 1, 2);
   }
-  const result = queryProgressionSeries(db, {
-    mode: "seasonal", cycleId: "s1", aid: 1, kind: "cumulative",
-  });
+  const result = queryProgressionSeriesBundle(db, {
+    mode: "seasonal", cycleId: "s1", aid: 1,
+  })?.cumulative;
   assert.ok(result);
   assert.deepEqual(result.player.map((point) => point.value), [10, 11]);
   assert.deepEqual(result.player.map((point) => point.pmcRaids), [1, 2]);
@@ -132,9 +132,9 @@ test("overall XP uses all non-banned profiles with a valid snapshot", () => {
   }
   for (let aid = 101; aid <= 108; aid += 1) profile.run(aid, start, start, 10, 0, start, start, 0);
 
-  const result = queryProgressionSeries(db, {
-    mode: "seasonal", cycleId: "s1", aid: 1, kind: "cumulative",
-  });
+  const result = queryProgressionSeriesBundle(db, {
+    mode: "seasonal", cycleId: "s1", aid: 1,
+  })?.cumulative;
   assert.ok(result);
   assert.equal(result.overall[0].value, 505);
   assert.equal(result.overall[0].n, 100);

@@ -270,19 +270,6 @@ function dailyRows(db: SqliteDatabase, input: ProgressionRequest): DailyRow[] {
     .all(mode, input.cycleId, mode, input.cycleId, input.aid) as DailyRow[];
 }
 
-export function queryProgressionSeries(db: SqliteDatabase, input: ProgressionRequest): ProgressionSeriesResponse | null {
-  const mode = input.mode;
-  const cycle = mode === "seasonal"
-    ? db.prepare("SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?").get(input.cycleId) as { starts_at: number } | undefined
-    : db.prepare("SELECT MIN(profile_updated_at) AS starts_at FROM progression_snapshots WHERE mode = ? AND cycle_id = ?")
-      .get(mode, input.cycleId) as { starts_at: number | null } | undefined;
-  if (!cycle?.starts_at) return null;
-  return buildProgressionSeries(
-    dailyRows(db, input),
-    input,
-  );
-}
-
 export function queryProgressionSeriesBundle(
   db: SqliteDatabase,
   identity: Omit<ProgressionRequest, "kind">,
