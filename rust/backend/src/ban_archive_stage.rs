@@ -182,3 +182,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ban_archive_transaction_tests.rs"]
+mod transaction_tests;
