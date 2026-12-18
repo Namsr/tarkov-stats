@@ -69,6 +69,7 @@ mod progression;
 mod progression_aggregates;
 mod progression_pending;
 mod progression_publication_cycle;
+mod progression_snapshot_schema;
 mod progression_timeline;
 mod publication_nightly;
 mod pve_collector;
@@ -161,6 +162,11 @@ mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
 fn main() {
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("init-progression-snapshot-schema"))
+    {
+        std::process::exit(progression_snapshot_schema::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
