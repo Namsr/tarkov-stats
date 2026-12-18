@@ -1,0 +1,24 @@
+name: Disposable Netplan Noble rehearsal
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-netplan-noble-rehearsal.yml'
+      - '.github/fixtures/dot-netplan-rehearsal/**'
+permissions:
+  contents: read
+jobs:
+  synthetic-netplan:
+    if: >-
+      github.event.pull_request.number == 842 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.ref == 'dot-ci-systemd-v4-f73c3e66' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: /bin/bash .github/fixtures/dot-netplan-rehearsal/acquire-rehearsal-forward-v1.sh --one-draft-netplan-rehearsal
