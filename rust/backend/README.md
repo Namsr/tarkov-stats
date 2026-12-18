@@ -428,6 +428,25 @@ from the existing public player index. Candidate/task changes and cursor
 advance are atomic for each page. This does not automatically claim work,
 switch the JSON collector, or schedule the manual scanner.
 
+**backfill-seasonal-average** is a manual native counterpart for an initialized
+Seasonal store; no timer, unit, Compose command or npm alias selects it. It reads
+the same cycle/date/contract settings as the legacy operator script and the
+existing `PROGRESSION_SQLITE_PATH` (or `PROGRESSION_DB_PATH`) and `SQLITE_PATH`.
+`SEASONAL_BACKFILL_LIMIT` is a whole-number row limit; zero or unset selects
+all eligible rows. In one transaction it queues both profile and linked PvP
+tasks, preserves active leases, and copies only verified stored Regular
+hours/achievement IDs under the existing version gate. It does not initialize
+a new schema, create profiles or snapshots, or change panel/discovery state.
+
+Optional `SEASONAL_BACKFILL_FETCH=true` uses the existing authenticated
+Seasonal operator path only after the commit, with the same configured base
+(or Regular base fallback) and minimum secret length. Use a known HTTPS or
+approved internal HTTP origin. The native client does not use proxies or follow
+redirects and each request is bounded; 2xx/409 counts as completed. Queue work
+remains committed if an HTTP request fails. An HTTP success is proof only of
+the configured endpoint's result, not of which backend served it. The previous
+script remains available for setup and compatibility until separately retired.
+
 Standalone Axum **POST /api/operator/seasonal/run** handles authenticated
 manual scanner claims and outcomes. It leaves the confirmed JSON feed in
 sole control when that mode is enabled. Atomic lease checks protect active
