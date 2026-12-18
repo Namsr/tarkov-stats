@@ -198,11 +198,6 @@ export function seasonalPopulationSummary(
   };
 }
 
-export function parseSeasonalAverageRequest(params: URLSearchParams): string | null {
-  if ([...params.keys()].some((key) => key !== "cycle") || params.getAll("cycle").length !== 1) return null;
-  return parseCycleForMode(params.get("cycle"), "seasonal");
-}
-
 export function raidBucket(raids: number): number {
   return raids > 0
     ? Math.ceil(raids / PROGRESSION_BASE_RAID_STEP) * PROGRESSION_BASE_RAID_STEP
