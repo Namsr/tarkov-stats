@@ -340,27 +340,3 @@ export function refreshSqliteProgressionAggregates(
     db.exec("DROP TABLE IF EXISTS temp.progression_score_stage");
   }
 }
-
-export function refreshSqliteSeasonalAggregates(db: SqliteDatabase, cycleId: string, targetBucket?: number) {
-  return refreshSqliteProgressionAggregates(db, "seasonal", cycleId, targetBucket);
-}
-
-export async function refreshSeasonalDailyAggregates(cycleId: string, targetBucket?: number) {
-  const sqlite = (await import("node:sqlite" as string)) as { DatabaseSync: new (path: string) => SqliteDatabase };
-  const db = new sqlite.DatabaseSync(process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db");
-  try { return refreshSqliteSeasonalAggregates(db, cycleId, targetBucket); } finally { db.close(); }
-}
-
-export async function refreshProgressionAfterCapture(
-  mode: ProgressionMode,
-  cycleId: string,
-  pmcRaids: number,
-  options: { force?: boolean } = {},
-) {
-  const bucket = raidBucket(pmcRaids);
-  if (bucket <= 0 && !options.force) return { intervals: 0, aggregates: 0, generation: 0 };
-  if (mode === "seasonal") return refreshSeasonalDailyAggregates(cycleId, bucket > 0 ? bucket : 0);
-  const sqlite = (await import("node:sqlite" as string)) as { DatabaseSync: new (path: string) => SqliteDatabase };
-  const db = new sqlite.DatabaseSync(process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db");
-  try { return refreshSqliteProgressionAggregates(db, mode, cycleId, bucket > 0 ? bucket : 0); } finally { db.close(); }
-}
