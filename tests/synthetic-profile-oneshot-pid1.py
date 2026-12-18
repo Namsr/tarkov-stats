@@ -55,7 +55,7 @@ def snapshot(job,prev=None):
  c=v('s','ControlGroup');need(c=='/system.slice/'+UNIT)
  pid=v('u','MainPID');need(type(pid)is int and pid>1)
  cmds=v('a(sasasttttuii)','ExecStartEx')
- need(len(cmds)==1 and len(cmds[0])==10 and cmds[0][:3]==[WRAPPER,[WRAPPER],[]] and cmds[0][7]==pid)
+ need(len(cmds)==1 and len(cmds[0])==10 and cmds[0][:3]==['/bin/sh',['/bin/sh',WRAPPER],[]] and cmds[0][7]==pid)
  need(v('a(sb)','EnvironmentFiles')==[] and v('as','UnsetEnvironment')==[] and v('as','PassEnvironment')==[])
  for k in ('ExecCondition','ExecStartPre','ExecStartPost','ExecStop','ExecStopPost'):
   need(v('a(sasbttttuii)',k)==[])
@@ -109,7 +109,7 @@ Type=oneshot
 RemainAfterExit=yes
 Restart=no
 Slice=system.slice
-ExecStart=/run/example-synthetic-profile-once/actor.sh
+ExecStart=/bin/sh /run/example-synthetic-profile-once/actor.sh
 Environment=FIXTURE_MODE=proof
 TimeoutStartSec=30s
 TimeoutStopSec=3s
@@ -118,6 +118,7 @@ KillMode=control-group
  actor="""#!/bin/sh
 set -eu
 d=/run/example-synthetic-profile-once
+: > "$d/actor-entered"
 [ "${FIXTURE_MODE:-}" = proof ]
 printf '%s\\n' "${INVOCATION_ID:?}" > "$d/invocation"
 n=0
@@ -138,6 +139,10 @@ done
   need(os.geteuid()==0 and os.path.realpath('/proc/1/exe').endswith('/systemd'))
   need(os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted')
   need(re.fullmatch(r'[1-9][0-9]{0,20}',os.environ.get('GITHUB_RUN_ID','')) and re.fullmatch(r'[1-9][0-9]{0,8}',os.environ.get('GITHUB_RUN_ATTEMPT','')))
+  executable=os.path.realpath('/bin/sh')
+  need(executable in ('/usr/bin/dash','/bin/dash','/usr/bin/bash','/bin/bash'))
+  shell_stat=os.stat(executable,follow_symlinks=False)
+  need(stat.S_ISREG(shell_stat.st_mode) and shell_stat.st_uid==0 and not shell_stat.st_mode&0o022 and bool(shell_stat.st_mode&0o100))
   vacancy()
   os.mkdir(root,0o700);made_dir=True
   create(root+'/actor.sh',actor,0o755)
@@ -162,7 +167,15 @@ done
     if first_failure is None:first_failure=why
     last_failure=why
     time.sleep(.10)
-  if got is None:raise Hold('no typed snapshot: first='+str(first_failure)+' last='+str(last_failure))
+  if got is None:
+   exact=q('o','call',DEST,PATH,DEST+'.Manager','GetUnit','s',UNIT)
+   need(type(exact)is list and len(exact)==1 and re.fullmatch(PATH+'/unit/[A-Za-z0-9_]+',exact[0]))
+   def prop(s,k):return q(s,'get-property',DEST,exact[0],DEST+'.Service',k)
+   result=prop('s','Result'); code=prop('i','ExecMainCode'); status=prop('i','ExecMainStatus')
+   need(re.fullmatch('[a-z-]{1,35}',result) and type(code)is int and type(status)is int)
+   raise Hold('no typed snapshot: first='+str(first_failure)+' last='+str(last_failure)+
+              ' actorEntered='+str(os.path.isfile(root+'/actor-entered'))+
+              ' manager='+str((result,code,status)))
   need(got['unitSha256']==hashlib.sha256(unit_text.encode()).hexdigest())
   want=hashlib.sha256(json.dumps(['FIXTURE_MODE=proof'],separators=(',',':')).encode()).hexdigest()
   need(got['environmentSha256']==want)
@@ -198,7 +211,7 @@ done
    clean(lambda:os.unlink(FRAGMENT))
    clean(lambda:run('/usr/bin/systemctl','daemon-reload'))
   if made_dir:
-   for leaf in ('allow','invocation','actor.sh'):
+   for leaf in ('allow','invocation','actor-entered','actor.sh'):
     def drop():
      try:os.unlink(root+'/'+leaf)
      except FileNotFoundError:pass
