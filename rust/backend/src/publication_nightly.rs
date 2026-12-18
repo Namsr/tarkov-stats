@@ -97,12 +97,86 @@ fn baseline_success_requires_both_modes_and_a_completed_backfill() {
         assert!(!Kind::Baselines.valid(&malformed));
     }
 }
+fn fresh_scope_report(
+    kind: Kind,
+    report: &Value,
+    started_at: i64,
+    expected: &[(&str, String)],
+) -> bool {
+    if !matches!(kind, Kind::Averages | Kind::Progression) {
+        return kind.valid(report);
+    }
+    let Some(rows) = report["scopes"].as_array() else {
+        return false;
+    };
+    if rows.len() != expected.len() || rows.is_empty() {
+        return false;
+    }
+    rows.iter().zip(expected).all(|(row, (scope, cycle))| {
+        let exact = match kind {
+            Kind::Averages if *scope == "seasonal" => row["scope"] == format!("seasonal:{cycle}"),
+            Kind::Averages => row["scope"] == *scope,
+            Kind::Progression => row["mode"] == *scope && row["cycleId"] == cycle.as_str(),
+            _ => false,
+        };
+        let current = &row["publication"];
+        exact
+            && row["status"] == "published"
+            && current["generation"].as_i64().is_some_and(|v| v > 0)
+            && current["generatedAt"]
+                .as_i64()
+                .is_some_and(|at| at >= started_at)
+    })
+}
+
+#[test]
+fn explicit_night_requires_fresh_published_exact_scopes() {
+    let row = |scope: &str| {
+        json!({"scope":scope,"status":"published",
+               "publication":{"generation":2,"generatedAt":100}})
+    };
+    let expected = [
+        ("regular", "".into()),
+        ("pve", "".into()),
+        ("arena", "".into()),
+        ("seasonal", "fixture".into()),
+    ];
+    let fresh = json!({"scopes":[row("regular"),row("pve"),row("arena"),row("seasonal:fixture")]});
+    assert!(fresh_scope_report(Kind::Averages, &fresh, 100, &expected));
+    assert!(!fresh_scope_report(Kind::Averages, &fresh, 101, &expected));
+    let mut skipped = fresh.clone();
+    skipped["scopes"][1]["status"] = json!("skipped");
+    assert!(!fresh_scope_report(
+        Kind::Averages,
+        &skipped,
+        100,
+        &expected
+    ));
+    let mut wrong_season = fresh.clone();
+    wrong_season["scopes"][3] = row("seasonal:other");
+    assert!(!fresh_scope_report(
+        Kind::Averages,
+        &wrong_season,
+        100,
+        &expected
+    ));
+    let mut missing = fresh;
+    missing["scopes"].as_array_mut().unwrap().pop();
+    assert!(!fresh_scope_report(
+        Kind::Averages,
+        &missing,
+        100,
+        &expected
+    ));
+}
+
 async fn publish(
     bin: &Path,
     paths: &[&OsStr; 4],
     tempo: Option<&OsStr>,
     deadline: i64,
     stop: watch::Receiver<bool>,
+    after_complete_night: bool,
 ) -> Result<(Value, i32), Failure> {
     let [players, progression, averages, worker] = paths;
     let mut reports = Vec::new();
@@ -116,13 +190,37 @@ async fn publish(
     });
     // Only the pinned no-Tempo role takes ownership of the baseline pass
     // formerly embedded in the legacy progression startup.
-    let phases = if tempo.is_none() {
-        [Kind::Averages, Kind::Baselines, Kind::Progression]
+    let phases: &[Kind] = if after_complete_night {
+        &[Kind::Averages, Kind::Progression]
+    } else if tempo.is_none() {
+        &[Kind::Averages, Kind::Baselines, Kind::Progression]
     } else {
-        [Kind::Averages, Kind::Progression, Kind::Tempo]
+        &[Kind::Averages, Kind::Progression, Kind::Tempo]
     };
-    for kind in phases {
-        let args = match kind {
+    let mut full_averages = Vec::new();
+    let mut full_progression = Vec::new();
+    if after_complete_night {
+        full_averages = vec![
+            ("regular", String::new()),
+            ("pve", String::new()),
+            ("arena", String::new()),
+        ];
+        let conf = crate::config::Config::from_env();
+        if let Some(cycle) = conf.leaderboard_cycle() {
+            full_averages.push(("seasonal", cycle.to_owned()));
+        } else if env::var("SEASONAL_ENABLED").as_deref() == Ok("true") {
+            return Err("enabled Seasonal night scope is invalid".into());
+        }
+        full_progression =
+            crate::progression_publication_cycle::expected_run_scopes(Path::new(progression))?;
+    }
+    for &kind in phases {
+        let expected = if matches!(kind, Kind::Averages) {
+            &full_averages
+        } else {
+            &full_progression
+        };
+        let mut args = match kind {
             Kind::Averages => vec![
                 OsStr::new("materialize-average-due"),
                 players,
@@ -139,10 +237,14 @@ async fn publish(
             Kind::Progression => vec![OsStr::new("materialize-progression-due"), progression],
             Kind::Tempo => vec![OsStr::new("materialize-achievement-tempo")],
         };
+        if after_complete_night && matches!(kind, Kind::Averages | Kind::Progression) {
+            args.push(OsStr::new("--after-complete-night"));
+        }
         let vars = match (kind, tempo_vars.as_ref()) {
             (Kind::Tempo, Some(vars)) => vars.as_slice(),
             _ => &[],
         };
+        let started_at = crate::now_ms();
         let result = phase(bin, &args, deadline, vars, stop.clone()).await;
         let (status, report) = match result {
             Ok(result) if result.stopped => {
@@ -155,7 +257,14 @@ async fn publish(
                     .push(json!({"phase":kind.name(),"status":"deadline","report":result.report}));
                 return Ok((json!({"ok":false,"reason":"deadline","phases":reports}), 75));
             }
-            Ok(result) if result.success() && kind.valid(&result.report) => {
+            Ok(result)
+                if result.success()
+                    && if after_complete_night {
+                        fresh_scope_report(kind, &result.report, started_at, expected)
+                    } else {
+                        kind.valid(&result.report)
+                    } =>
+            {
                 ("completed", result.report)
             }
             Ok(result)
@@ -176,6 +285,9 @@ async fn publish(
             }
         };
         reports.push(json!({"phase":kind.name(),"status":status,"report":report}));
+        if after_complete_night && (failed || deferred) {
+            break;
+        }
     }
     let code = if failed {
         1
@@ -228,9 +340,16 @@ fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), F
 }
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = env::args_os().skip(2).collect();
-    let (players, progression, averages, tempo, worker) = match args.as_slice() {
+    let (players, progression, averages, tempo, worker, after_complete_night) = match args
+        .as_slice()
+    {
+        [mode, role, players, progression, averages, worker]
+            if mode == "--after-complete-night" && role == "--without-tempo" =>
+        {
+            (players, progression, averages, None, worker, true)
+        }
         [role, players, progression, averages, worker] if role == "--without-tempo" => {
-            (players, progression, averages, None, worker)
+            (players, progression, averages, None, worker, false)
         }
         [players, progression, averages, tempo, worker] => (
             players,
@@ -238,6 +357,7 @@ pub(crate) fn run() -> i32 {
             averages,
             Some(tempo.as_os_str()),
             worker,
+            false,
         ),
         _ => {
             eprintln!(
@@ -278,6 +398,7 @@ pub(crate) fn run() -> i32 {
                 tempo,
                 deadline,
                 stop,
+                after_complete_night,
             )
             .await;
             task.abort();
