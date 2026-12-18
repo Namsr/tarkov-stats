@@ -531,10 +531,6 @@ export function queryPersistentProgressionAverage(
   return { mode, cycleId, axis: "pmc_raids", series };
 }
 
-export function queryRegularProgressionAverage(db: SqliteDatabase): ProgressionAverageResponse {
-  return queryPersistentProgressionAverage(db, "regular");
-}
-
 export function buildProgressionSeries(
   sourceRows: DailyRow[],
   input: ProgressionRequest,

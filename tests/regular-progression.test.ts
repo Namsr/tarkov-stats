@@ -24,7 +24,6 @@ import {
   queryPersistentProgressionAverage,
   queryProgressionSeriesBundle,
   queryProgressionSeries,
-  queryRegularProgressionAverage,
 } from "../lib/seasonal/progression.ts";
 
 const day = 86_400_000;
@@ -527,7 +526,7 @@ test("regular average progression exposes the median PvP raid series without a t
   }
   materializeRegularProgression(db);
 
-  const result = queryRegularProgressionAverage(db);
+  const result = queryPersistentProgressionAverage(db, "regular");
   assert.equal(result.mode, "regular");
   assert.equal(result.cycleId, "persistent");
   assert.equal(result.axis, "pmc_raids");
