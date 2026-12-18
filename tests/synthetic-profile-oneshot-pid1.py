@@ -1,5 +1,5 @@
 """Read-only typed receipt for the distinct manual profile-only service."""
-import hashlib,json,os,re,stat,subprocess
+import hashlib,json,os,re,stat,subprocess,sys
 
 UNIT='example-synthetic-profile-oneshot.service'
 WRAPPER='/run/example-synthetic-profile-once/actor.sh'
@@ -10,7 +10,7 @@ FRAGMENT='/run/systemd/system/'+UNIT
 HEX=re.compile('[0-9a-f]{32}\\Z')
 class Hold(RuntimeError):pass
 def need(x):
- if not x:raise Hold('manual profile actor changed')
+ if not x:raise Hold('typed predicate line '+str(sys._getframe(1).f_lineno))
 def q(signature,*a):
  p=subprocess.run(BASE+list(a),capture_output=True,timeout=3,check=True)
  need(not p.stderr and len(p.stdout)<=65536)
@@ -147,7 +147,7 @@ done
   raw=q('o','call',DEST,PATH,DEST+'.Manager','StartUnit','ss',UNIT,'fail')
   need(type(raw)is list and len(raw)==1)
   job=raw[0];end=time.monotonic()+10
-  got=None
+  got=None; first_failure=None; last_failure=None
   while time.monotonic()<end:
    try:
     with open(root+'/invocation',encoding='ascii') as i: inv=i.read(80).strip()
@@ -155,8 +155,14 @@ done
     need(sample['invocation']==inv)
     got=sample
     break
-   except (OSError,Hold,subprocess.SubprocessError):time.sleep(.10)
-  need(got is not None)
+   except (OSError,Hold,subprocess.SubprocessError) as err:
+    if isinstance(err,Hold):why=str(err)
+    elif isinstance(err,subprocess.CalledProcessError):why='busctl '+str(err.cmd[-1])+':'+str(err.returncode)
+    else:why=type(err).__name__
+    if first_failure is None:first_failure=why
+    last_failure=why
+    time.sleep(.10)
+  if got is None:raise Hold('no typed snapshot: first='+str(first_failure)+' last='+str(last_failure))
   need(got['unitSha256']==hashlib.sha256(unit_text.encode()).hexdigest())
   want=hashlib.sha256(json.dumps(['FIXTURE_MODE=proof'],separators=(',',':')).encode()).hexdigest()
   need(got['environmentSha256']==want)
@@ -169,8 +175,10 @@ done
   while time.monotonic()<end:
    try:
     if terminal(path,got['invocation'],got['boot']):done=True;break
-   except (Hold,subprocess.SubprocessError):time.sleep(.10)
-  need(done)
+   except (Hold,subprocess.SubprocessError) as err:
+    last_failure=str(err) if isinstance(err,Hold) else type(err).__name__
+    time.sleep(.10)
+  if not done:raise Hold('no terminal: '+str(last_failure))
   try:terminal(path,'f'*32,got['boot'])
   except Hold:pass
   else:raise Hold('stale terminal accepted')
