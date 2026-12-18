@@ -7,7 +7,7 @@ import test from "node:test";
 import { rustCohortBinary, DAY_MS } from "./fixtures/rust-cohort-data.mjs";
 import { createSeasonalPopulationFixture, seasonalPopulationRows, assertSeasonalPopulationParity, SEASONAL_TEST_CYCLE } from "./fixtures/rust-seasonal-population-data.mjs";
 const { CohortComputeWorker } = await import("../lib/cohort-worker.ts");
-const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
+import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 async function stop(worker) {
   const children = [...new Set([...worker.children.values(), worker.child].filter(Boolean))];
   const closed = children.map(child => {
@@ -124,7 +124,20 @@ test("Seasonal population matches real TS SQLite latest-snapshot math and metric
     const missing = new CohortComputeWorker({ executable: binary });
     try { assert.deepEqual(await missing.compute({ kind: "seasonal_average", args: [input()] }), { available: false, result: null }); assert.equal(await missing.compute({ kind: "seasonal_metrics", args: [input()] }), null); assert.equal(existsSync(path), false);
       writeFileSync(path, ""); assert.equal((await missing.compute({ kind: "seasonal_average", args: [input()] })).available, false);
-      const db = new DatabaseSync(path); initializeSeasonalSchema(db); db.close(); assert.equal((await missing.compute({ kind: "seasonal_average", args: [input()] })).available, true); assert.equal((await missing.compute({ kind: "seasonal_metrics", args: [input()] })).mode, "seasonal");
+      if (process.platform === "linux") {
+        const exported = spawnSync(rustBackendBinary(), ["init-seasonal-schema", "--synthetic-export-sqlite"], {
+          env: { PATH: "" }, maxBuffer: 8 * 1024 * 1024, timeout: 10_000,
+        });
+        assert.ifError(exported.error);
+        assert.equal(exported.status, 0, exported.stderr.toString("utf8"));
+        assert.equal(exported.stdout.subarray(0, 16).toString("binary"), "SQLite format 3\0");
+        writeFileSync(path, exported.stdout, { flag: "r+" });
+      } else {
+        const { initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
+        const db = new DatabaseSync(path);
+        try { initializeSeasonalSchema(db); } finally { db.close(); }
+      }
+      assert.equal((await missing.compute({ kind: "seasonal_average", args: [input()] })).available, true); assert.equal((await missing.compute({ kind: "seasonal_metrics", args: [input()] })).mode, "seasonal");
     } finally { await stop(missing); process.env.PROGRESSION_SQLITE_PATH = old; }
     await average();
   });
