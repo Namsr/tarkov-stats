@@ -55,6 +55,15 @@ test("native-only players core serves a cold worker and real PvE publisher, resp
   try {
     assert.equal(db.prepare("SELECT nickname FROM pve_players WHERE aid=?").get(aid).nickname, "Native core");
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_players").get().n, 0);
+    for (const name of ["player_index", "pve_player_index", "arena_player_index"]) {
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${name}`).get().n, 0);
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${name}_meta`).get().n, 0);
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_risk_evaluations").get().n, 0);
+    assert.throws(() => db.exec("INSERT INTO arena_player_index VALUES ('pve',42,'x','x',1)"), /CHECK constraint/);
+    assert.throws(() => db.exec("INSERT INTO arena_mode_stats(aid,arena_mode,upstream_version,parser_version,raw_json,fetched_at) VALUES(42,'pve',1,1,'{}',1)"), /CHECK constraint/);
     assert.throws(() => db.exec("INSERT INTO mode_players(mode,aid,fetched_at,stats_json) VALUES('regular',42,1,'{}')"), /CHECK constraint/);
     assert.equal(peers("pve"), 1);
     db.prepare("INSERT INTO excluded_players(aid,reason,created_at) VALUES(?,'fixture',?)").run(aid, updated);
@@ -161,7 +170,10 @@ test("fresh native core DDL matches the exact legacy core initialized in a separ
       // The risk-owner publisher owns its auxiliary index, not core storage.
       return db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema
         WHERE type IN ('table','index','view') AND name != 'idx_players_risk_identity'
-          AND tbl_name IN ('players','mode_players','excluded_players','pve_players','arena_players')
+          AND tbl_name IN ('players','mode_players','excluded_players','pve_players','arena_players',
+            'player_index','player_index_meta','pve_player_index','pve_player_index_meta',
+            'arena_player_index','arena_player_index_meta','arena_mode_stats',
+            'arena_mode_stats_history','arena_risk_evaluations')
         ORDER BY name`).all().map(row => ({ ...row,
         sql: row.sql?.replace(/\s*([(),])\s*/g, "$1").replace(/\s+/g, " ").trim() ?? null,
       }));
