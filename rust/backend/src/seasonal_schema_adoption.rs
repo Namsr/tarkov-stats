@@ -22,7 +22,9 @@ fn initialize_empty(db: &mut Connection) -> Result<()> {
     tx.commit()
 }
 
-fn schema_contract(db: &Connection) -> Result<BTreeMap<String, (String, String, String)>> {
+type SchemaContract = BTreeMap<String, (String, String, String)>;
+
+fn schema_contract(db: &Connection) -> Result<SchemaContract> {
     let mut query = db.prepare(
         "SELECT name, type, tbl_name, sql FROM main.sqlite_schema
          WHERE name NOT GLOB 'sqlite_*' ORDER BY name",
@@ -34,7 +36,8 @@ fn schema_contract(db: &Connection) -> Result<BTreeMap<String, (String, String, 
 }
 
 fn verify_without_writes(db: &Connection, expected: &Connection) -> Result<()> {
-    if schema_contract(db)? != schema_contract(expected)? {
+    let observed = legacy::schema_excluding_known_optional_index(db)?.ok_or(Error::InvalidQuery)?;
+    if observed != schema_contract(expected)? {
         return Err(Error::InvalidQuery);
     }
     let risk: Option<i64> = db.query_row(
@@ -62,19 +65,31 @@ fn cold_self_check() -> Result<()> {
     Ok(())
 }
 
+mod legacy {
+    include!("seasonal_schema_legacy.rs");
+}
+
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
-    if !matches!(args.as_slice(), [flag] if flag == "--synthetic-self-check") {
-        eprintln!("init-seasonal-schema requires --synthetic-self-check");
-        return 2;
-    }
-    match cold_self_check() {
+    let (result, marker) = match args.as_slice() {
+        [flag] if flag == "--synthetic-self-check" => {
+            (cold_self_check(), "SEASONAL_FULL_COLD_SCHEMA_SYNTHETIC_OK")
+        }
+        [flag] if flag == "--synthetic-legacy-self-check" => {
+            (legacy::check(), "SEASONAL_KNOWN_LEGACY_SCHEMA_SYNTHETIC_OK")
+        }
+        _ => {
+            eprintln!("init-seasonal-schema requires a synthetic self-check mode");
+            return 2;
+        }
+    };
+    match result {
         Ok(()) => {
-            println!("SEASONAL_FULL_COLD_SCHEMA_SYNTHETIC_OK");
+            println!("{marker}");
             0
         }
         Err(error) => {
-            eprintln!("seasonal cold schema self-check failed: {error}");
+            eprintln!("seasonal schema self-check failed: {error}");
             1
         }
     }
