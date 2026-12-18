@@ -41,7 +41,6 @@ test("one native night runs real collectors and their legacy-parser replay under
   });
   const players=join(dir,"players.db"),progression=join(dir,"progression.db"),checkpoint=join(dir,"state.json"),lock=join(dir,"lock");
   process.env.SQLITE_PATH=players;process.env.PROGRESSION_SQLITE_PATH=progression;process.env.BANS_SQLITE_PATH=join(dir,"bans.db");
-  const { getStore }=await import("../lib/db.ts");
   const binary = fixtureBinary;
   if (process.platform === "linux") {
     const { stdout } = await exec(binary, ["init-seasonal-schema", "--synthetic-export-sqlite"], {
@@ -74,7 +73,33 @@ test("one native night runs real collectors and their legacy-parser replay under
     if(address.pathname==="/regular/items")return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:1000}]}}));
     res.writeHead(404).end();
   });
-  assert.ok(await getStore("regular"));
+  if (process.platform === "linux") {
+    // Both inputs are fresh synthetic files owned by this case. Use the same
+    // staged Rust command, not a TS bootstrap or ad hoc CREATE TABLE fixture.
+    assert.equal(existsSync(players), false);
+    const initialized = await exec(binary, ["init-players-core-schema", players], {
+      env: { PATH: "", NODE_ENV: "test" }, timeout: 10_000,
+    });
+    assert.equal(initialized.stdout, "");
+    // New synthetic source and no prior publication destination or cursor.
+    // Reuse the audited Rust installer, not a second schema implementation.
+    const installJournal = async () => JSON.parse((await exec(binary,
+      ["install-leaderboard-profile-journal", players], {
+        env: { PATH: "", NODE_ENV: "test" }, timeout: 10_000,
+      })).stdout);
+    const firstJournal = await installJournal();
+    assert.equal(firstJournal.journalCreated, true);
+    assert.equal(firstJournal.journalRevision, 1);
+    assert.equal(firstJournal.fullRebuildRequired, true);
+    const repeatedJournal = await installJournal();
+    assert.deepEqual(repeatedJournal, {
+      journalCreated: false, indexChanged: false, updatedTriggers: [],
+      journalRevision: 1, fullRebuildRequired: false,
+    });
+  } else {
+    const { getStore }=await import("../lib/db.ts");
+    assert.ok(await getStore("regular"));
+  }
   current=new DatabaseSync(players);
   if (process.platform === "linux") {
     history.prepare(`INSERT INTO season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract)
@@ -86,6 +111,11 @@ test("one native night runs real collectors and their legacy-parser replay under
     upsertSqliteSeasonCycle(history,{cycleId,mode:"seasonal",startsAt:started,endsAt:null,enabled:true,upstreamContract:"direct_profile"});
   }
   current.prepare("INSERT INTO players(aid,nickname,side,profile_updated_at,fetched_at) VALUES(981,'Old','USEC',?,?)").run(ts,ts);
+  const journalRevision = () => current.prepare(
+    "SELECT revision FROM leaderboard_profile_changes WHERE mode='regular' AND aid=981"
+  ).get()?.revision ?? 0;
+  const beforeReplayJournal = journalRevision();
+  assert.equal(beforeReplayJournal, 1);
   history.prepare("INSERT INTO progression_snapshots(aid,profile_updated_at,upstream_updated_at,captured_at,local_date,stats_json) "+
     "VALUES(981,?,?,?,'2026-01-01',?)").run(ts,ts,ts,'{"pvpStatsParserVersion":1}');
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
@@ -124,6 +154,7 @@ test("one native night runs real collectors and their legacy-parser replay under
   assert.ok(calls.slice(completeStart).includes("/pvp-season/updated.json"), "the complete run reached the real Seasonal collector");
   assert.equal(history.prepare("SELECT COUNT(*) AS n FROM seasonal_profile_sync_lease").get().n,0);
   assert.equal(complete.legacyParserRefresh.processed,1);
+  assert.ok(journalRevision() > beforeReplayJournal, "real Regular change advanced the installed profile journal");
   assert.equal(JSON.parse(readFileSync(checkpoint,"utf8")).modes.regular.completed,1);
   assert.equal(existsSync(lock),false);
   assert.equal(calls.filter(path=>path==="/profile/981.json").length,1);
