@@ -56,9 +56,12 @@ test("native-only players core serves a cold worker and real PvE publisher, resp
     assert.equal(db.prepare("SELECT nickname FROM pve_players WHERE aid=?").get(aid).nickname, "Native core");
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_players").get().n, 0);
     for (const name of ["player_index", "pve_player_index", "arena_player_index"]) {
-      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${name}`).get().n, 0);
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${name}`).get().n, name === "pve_player_index" ? 1 : 0);
       assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${name}_meta`).get().n, 0);
     }
+    const indexed = db.prepare("SELECT aid, nickname FROM pve_player_index WHERE mode='pve'").get();
+    assert.equal(indexed.aid, aid);
+    assert.equal(indexed.nickname, "Native core");
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats").get().n, 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_mode_stats_history").get().n, 0);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM arena_risk_evaluations").get().n, 0);
