@@ -467,29 +467,6 @@ function metricStatisticSql(
   );
 }
 
-// Self-contained trimmed mean for a single playtime range. Unlike
-// metricStatisticSql(), this query derives n inside the same statement, which keeps
-// the trim window consistent even while the background importer is adding
-// players. It is used for the final, already-pooled histogram bins.
-function histogramAvgSql(column: string, where: string): string {
-  if (!AVG_COLS.includes(column) || !/^[a-z_]+$/.test(column)) {
-    throw new Error(`invalid metric column: ${column}`);
-  }
-  return (
-    `WITH ranked AS (` +
-    `SELECT COALESCE(${column}, 0) AS v, ` +
-    `ROW_NUMBER() OVER (ORDER BY COALESCE(${column}, 0)) AS rn, ` +
-    `COUNT(*) OVER () AS n ` +
-    `FROM players ${where}` +
-    `), trimmed AS (` +
-    `SELECT v, rn, n, ` +
-    `CASE WHEN n >= ${MIN_N_FOR_TRIM} THEN CAST(n * ${TRIM_FRACTION} AS INTEGER) ELSE 0 END AS off ` +
-    `FROM ranked` +
-    `) ` +
-    `SELECT AVG(v) AS a FROM trimmed WHERE rn > off AND rn <= n - off`
-  );
-}
-
 // Окно обрезки для выборки размера n: смещение хвоста и сколько строк взять из
 // середины. Возвращает trim=false (off=0) для малой выборки — тогда считаем
 // обычное среднее по всему диапазону.
@@ -1092,13 +1069,6 @@ export interface CohortResult {
   averages: Record<RadarMetric, CohortMetric>;
 }
 
-export interface HistogramRange {
-  /** Inclusive lower playtime bound. */
-  lo: number;
-  /** Exclusive upper playtime bound; null means open-ended. */
-  hi: number | null;
-}
-
 /** Playtime baseline for a single achievement across the whole sample. */
 export interface AchievementStat {
   hoursOwners?: number;
@@ -1204,16 +1174,6 @@ export interface PlayerStore {
     period?: AveragePeriod,
     playerMetrics?: ComparisonCohortPlayerMetrics,
   ): Promise<ComparisonCohortResult>;
-  /**
-   * Trimmed mean of one metric for each final display range. The range count is
-   * derived inside each SQL statement so concurrent imports cannot skew which
-   * rows are trimmed.
-   */
-  histogramAverages(
-    column: string,
-    ranges: readonly HistogramRange[],
-    period?: AveragePeriod,
-  ): Promise<(number | null)[]>;
   /**
    * Per-achievement playtime baseline over the whole sample: owner count plus
    * the mean/std of owner playtime, for rarity and early-unlock z-scores.
@@ -1738,20 +1698,6 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
           playerMetrics,
           readFirst: async (sql, params) => db.prepare(sql).get(...params) as Record<string, unknown> | null,
           readAll: async (sql, params) => db.prepare(sql).all(...params) as Record<string, unknown>[],
-        });
-      },
-      async histogramAverages(column, ranges, period = "all") {
-        return ranges.map((range) => {
-          const { where: rangeWhere, params } = legacyHoursRangeClause(range.lo, range.hi);
-          const where = eligibleMetricWhere(
-            mode,
-            column,
-            averagePeriodWhere(period, rangeWhere),
-          );
-          const row = db.prepare(histogramAvgSql(column, where)).get(...params) as
-            | { a: number | null }
-            | undefined;
-          return row?.a == null ? null : Number(row.a);
         });
       },
       async achievementRiskBaseline(ownedIds, excludeAid) {
