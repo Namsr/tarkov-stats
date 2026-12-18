@@ -69,6 +69,7 @@ fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     // Cold collectors require their saved index directories and Arena materialized
     // rows before any feed is fetched. New/empty staged files only; no warm DDL.
     db.execute_batch(include_str!("players_core_nightly_schema.sql"))?;
+    db.execute_batch(include_str!("players_core_regular_risk_cold.sql"))?;
     Ok(())
 }
 

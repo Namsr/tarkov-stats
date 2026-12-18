@@ -184,3 +184,61 @@ test("fresh native core DDL matches the exact legacy core initialized in a separ
   };
   assert.deepEqual(schema(native), schema(legacy));
 });
+
+test("cold Rust players accepts changing Regular profiles and rolls back a late owner write error", t => {
+  const file = join(fixture(t), "regular-players.db");
+  const ready = init(file);
+  assert.equal(ready.status, 0, ready.stderr);
+  const aid = 42, firstVersion = 1_800_000_000_000;
+  const publish = (nickname, owner, version) => {
+    const profile = {
+      aid, updated: version, info: { nickname, side: "Usec", experience: 30400 },
+      pmcStats: { eft: { totalInGameTime: 360000, overAllCounters: { Items: [
+        { Key: ["Sessions", "Pmc"], Value: 20 },
+        { Key: ["Deaths"], Value: 2 },
+      ] } } },
+      achievements: { [owner]: version - 1 },
+    };
+    return run(rustBackendBinary(), ["publish-public-profile", file, "regular", String(aid), String(version)],
+      { input: JSON.stringify({ profile, capturedAt: version + 1 }) });
+  };
+  const db = new DatabaseSync(file);
+  try {
+    const snapshot = () => ({
+      player: db.prepare("SELECT nickname,profile_updated_at FROM players WHERE aid=?").get(aid),
+      owners: db.prepare("SELECT ach_id FROM regular_risk_achievement_owners WHERE aid=? ORDER BY ach_id").all(aid)
+        .map(({ ach_id }) => ach_id),
+      revisions: db.prepare("SELECT ach_id,revision FROM regular_risk_owner_revisions ORDER BY ach_id").all(),
+      generation: db.prepare("SELECT revision FROM risk_population_revisions WHERE scope='regular'").get().revision,
+      index: db.prepare("SELECT nickname FROM player_index WHERE aid=?").get(aid),
+    });
+    assert.equal(snapshot().generation, 1);
+    const first = publish("Fixture One", "old-fixture", firstVersion);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(JSON.parse(first.stdout).state, "updated");
+    const saved = snapshot();
+    assert.equal(saved.player.nickname, "Fixture One");
+    assert.deepEqual(saved.owners, ["old-fixture"]);
+    assert.ok(saved.generation > 1);
+    const second = publish("Fixture Two", "new-fixture", firstVersion + 1000);
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(JSON.parse(second.stdout).state, "updated");
+    const changed = snapshot();
+    assert.equal(changed.player.nickname, "Fixture Two");
+    assert.equal(changed.player.profile_updated_at, firstVersion + 1000);
+    assert.equal(changed.index.nickname, "Fixture Two");
+    assert.deepEqual(changed.owners, ["new-fixture"]);
+    assert.deepEqual(changed.revisions.map(({ ach_id }) => ach_id), ["new-fixture", "old-fixture"]);
+    assert.ok(changed.generation > saved.generation);
+
+    // The real CLI has upserted players and removed previous owners before
+    // this controlled new-owner failure. Those writes may not escape rollback.
+    db.exec(`CREATE TRIGGER fixture_reject_new_owner BEFORE INSERT ON regular_risk_achievement_owners
+      WHEN NEW.ach_id = 'abort-fixture'
+      BEGIN SELECT RAISE(ABORT, 'controlled owner write failure'); END;`);
+    const aborted = publish("Fixture Abort", "abort-fixture", firstVersion + 2000);
+    assert.equal(aborted.status, 1, aborted.stderr);
+    assert.match(aborted.stderr, /controlled owner write failure/);
+    assert.deepEqual(snapshot(), changed);
+  } finally { db.close(); }
+});
