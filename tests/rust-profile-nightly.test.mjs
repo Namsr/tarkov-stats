@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { nativeProfileFixtureBinary, verifyProfileFixtureOrigin } from "./fixtures/rust-seasonal-http.mjs";
 import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 registerHooks({
@@ -20,9 +20,10 @@ registerHooks({
   },
 });
 const exec=promisify(execFile);
+const fixtureBinary = nativeProfileFixtureBinary();
 
 test("one native night runs real collectors and their legacy-parser replay under the same deadline",{
-  skip:process.env.PVE_SYNC_HTTP_FIXTURE!=="1"&&"debug backend and controlled HTTP fixture required",
+  skip:!fixtureBinary&&"debug backend and controlled HTTP fixture required",
   timeout:30_000,
 },async(t)=>{
   const dir=mkdtempSync(join(tmpdir(),"rust-profile-night-"));
@@ -41,8 +42,15 @@ test("one native night runs real collectors and their legacy-parser replay under
   const players=join(dir,"players.db"),progression=join(dir,"progression.db"),checkpoint=join(dir,"state.json"),lock=join(dir,"lock");
   process.env.SQLITE_PATH=players;process.env.PROGRESSION_SQLITE_PATH=progression;process.env.BANS_SQLITE_PATH=join(dir,"bans.db");
   const { getStore }=await import("../lib/db.ts");
-  const { createSqliteProgressionStore }=await import("../lib/progression-db.ts");
-  const { upsertSqliteSeasonCycle }=await import("../lib/seasonal/storage.ts");
+  const binary = fixtureBinary;
+  if (process.platform === "linux") {
+    const { stdout } = await exec(binary, ["init-seasonal-schema", "--synthetic-export-sqlite"], {
+      env: { PATH: "", NODE_ENV: "test" },
+      encoding: "buffer", maxBuffer: 8 * 1024 * 1024, timeout: 10_000,
+    });
+    assert.equal(stdout.subarray(0, 16).toString("binary"), "SQLite format 3\0");
+    writeFileSync(progression, stdout, { flag: "wx", mode: 0o600 });
+  }
   history=new DatabaseSync(progression);
   const ts=Math.floor(Date.now()/1000)*1000-60_000,started=ts-86_400_000,cycleId="night-cycle";
   const raw={aid:981,updated:ts,info:{nickname:"Legacy fixture",side:"Usec",experience:30400},
@@ -67,8 +75,16 @@ test("one native night runs real collectors and their legacy-parser replay under
     res.writeHead(404).end();
   });
   assert.ok(await getStore("regular"));
-  current=new DatabaseSync(players);createSqliteProgressionStore(history);
-  upsertSqliteSeasonCycle(history,{cycleId,mode:"seasonal",startsAt:started,endsAt:null,enabled:true,upstreamContract:"direct_profile"});
+  current=new DatabaseSync(players);
+  if (process.platform === "linux") {
+    history.prepare(`INSERT INTO season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract)
+      VALUES('seasonal',?,?,NULL,1,'direct_profile')`).run(cycleId, started);
+  } else {
+    const { createSqliteProgressionStore }=await import("../lib/progression-db.ts");
+    const { upsertSqliteSeasonCycle }=await import("../lib/seasonal/storage.ts");
+    createSqliteProgressionStore(history);
+    upsertSqliteSeasonCycle(history,{cycleId,mode:"seasonal",startsAt:started,endsAt:null,enabled:true,upstreamContract:"direct_profile"});
+  }
   current.prepare("INSERT INTO players(aid,nickname,side,profile_updated_at,fetched_at) VALUES(981,'Old','USEC',?,?)").run(ts,ts);
   history.prepare("INSERT INTO progression_snapshots(aid,profile_updated_at,upstream_updated_at,captured_at,local_date,stats_json) "+
     "VALUES(981,?,?,?,'2026-01-01',?)").run(ts,ts,ts,'{"pvpStatsParserVersion":1}');
@@ -82,8 +98,9 @@ test("one native night runs real collectors and their legacy-parser replay under
     SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/{mode}/{aid}.json",
     SEASONAL_PROFILE_UPDATED_URL:"https://players.tarkov.dev/{mode}/updated.json",
     SEASONAL_PROFILE_INDEX_URL:"https://players.tarkov.dev/{mode}/index.json"};
+  await verifyProfileFixtureOrigin(binary, join(dir, "never-create-origin-check.db"), env);
   const args=["run-native-profile-night",players,progression,checkpoint,lock];
-  const run=remaining=>exec(rustBackendBinary(),args,{env:{...env,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+remaining)},timeout:15_000,encoding:"utf8"})
+  const run=remaining=>exec(binary,args,{env:{...env,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+remaining)},timeout:15_000,encoding:"utf8"})
     .then(({stdout})=>JSON.parse(stdout));
   const short=await run(20_000);
   assert.equal(short.ok,true);
@@ -91,15 +108,21 @@ test("one native night runs real collectors and their legacy-parser replay under
   assert.equal(existsSync(checkpoint),false);
   assert.ok(!calls.includes("/profile/981.json"));
   fail=true;
+  const failedStart = calls.length;
   await assert.rejects(run(7500),error=>{
     const report=JSON.parse(error.stdout);
     return error.code===75&&!report.ok&&report.phase==="collectors"&&report.legacyParserRefresh==="not_run";
   });
   assert.equal(existsSync(checkpoint),false);
+  assert.ok(calls.slice(failedStart).includes("/pve/updated.json"), "the failed run reached the injected PvE failure");
   fail=false;
+  const completeStart = calls.length;
   const complete=await run(120_000);
   assert.equal(complete.ok,true);
   assert.equal(complete.collectors.collectorsComplete,true);
+  assert.equal(complete.collectors.modes.seasonal.complete, true);
+  assert.ok(calls.slice(completeStart).includes("/pvp-season/updated.json"), "the complete run reached the real Seasonal collector");
+  assert.equal(history.prepare("SELECT COUNT(*) AS n FROM seasonal_profile_sync_lease").get().n,0);
   assert.equal(complete.legacyParserRefresh.processed,1);
   assert.equal(JSON.parse(readFileSync(checkpoint,"utf8")).modes.regular.completed,1);
   assert.equal(existsSync(lock),false);
@@ -107,7 +130,7 @@ test("one native night runs real collectors and their legacy-parser replay under
   assert.equal(history.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='regular' AND aid=981").get().n,1);
   hold=true;
   const pending=new Promise(resolve=>{onHold=resolve;});
-  const child=spawn(rustBackendBinary(),args,
+  const child=spawn(binary,args,
     {env:{...env,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+120_000)},stdio:["ignore","pipe","pipe"]});
   let stdout="",stderr="";
   child.stdout.setEncoding("utf8").on("data",chunk=>{stdout+=chunk;});
