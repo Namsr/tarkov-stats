@@ -65,12 +65,149 @@ fn cold_self_check() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn export_cold_fixture() -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+    use std::io::Read;
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    };
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn same(a: &Metadata, b: &Metadata) -> bool {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    struct FixtureDir {
+        path: PathBuf,
+        held: File,
+        armed: bool,
+    }
+    impl FixtureDir {
+        fn current(&self) -> std::io::Result<bool> {
+            let held = self.held.metadata()?;
+            let named = fs::symlink_metadata(&self.path)?;
+            Ok(same(&held, &named) && named.is_dir() && named.mode() & 0o777 == 0o700)
+        }
+        fn child(&self) -> PathBuf {
+            PathBuf::from(format!("/proc/self/fd/{}/cold.db", self.held.as_raw_fd()))
+        }
+    }
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            if self.armed
+                && self.current().unwrap_or(false)
+                && fs::symlink_metadata(self.child())
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                let _ = fs::remove_dir(&self.path);
+            }
+        }
+    }
+
+    let root = Path::new("/tmp");
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() || root_meta.uid() != 0 || root_meta.mode() & 0o1000 == 0 {
+        return Err("synthetic fixture needs the fixed sticky system temp directory".into());
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = root.join(format!(
+        "tarkovstats-cold-synthetic-{}-{stamp}",
+        std::process::id()
+    ));
+    DirBuilder::new().mode(0o700).create(&path)?;
+    let held = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&path)?;
+    let mut temp = FixtureDir {
+        path,
+        held,
+        armed: true,
+    };
+    if !temp.current()? {
+        return Err("synthetic fixture parent identity changed".into());
+    }
+    let file = temp.child();
+    let pinned_output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .read(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&file)?;
+    let first = pinned_output.metadata()?;
+    let parent = temp.held.metadata()?;
+    if !temp.current()?
+        || !same(&first, &fs::symlink_metadata(&file)?)
+        || !first.is_file()
+        || first.nlink() != 1
+        || first.mode() & 0o777 != 0o600
+        || first.uid() != parent.uid()
+    {
+        return Err("invalid synthetic fixture file identity".into());
+    }
+
+    // Both the descriptor and the sole path are confined inside a retained private directory.
+    let result = (|| -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut db = Connection::open_in_memory()?;
+        initialize_empty(&mut db)?;
+        db.execute(
+            "VACUUM INTO ?1",
+            [file.to_str().ok_or("invalid synthetic fixture path")?],
+        )?;
+        let named = fs::symlink_metadata(&file)?;
+        let out = pinned_output.metadata()?;
+        if !temp.current()? || !same(&out, &named) || !same(&first, &out) || out.nlink() != 1 {
+            return Err("synthetic fixture output identity changed".into());
+        }
+        let mut bytes = Vec::new();
+        (&pinned_output)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 2 * 1024 * 1024 || !bytes.starts_with(b"SQLite format 3\0") {
+            return Err("unexpected synthetic SQLite bytes".into());
+        }
+        Ok(bytes)
+    })();
+    let named = fs::symlink_metadata(&file)?;
+    if !temp.current()? || !same(&first, &named) || named.nlink() != 1 {
+        return Err("synthetic fixture cleanup identity changed".into());
+    }
+    drop(pinned_output);
+    fs::remove_file(&file)?;
+    fs::remove_dir(&temp.path)?;
+    temp.armed = false;
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn emit_cold_fixture() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let bytes = export_cold_fixture()?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
 mod legacy {
     include!("seasonal_schema_legacy.rs");
 }
 
 pub(crate) fn run() -> i32 {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
+    #[cfg(target_os = "linux")]
+    if matches!(args.as_slice(), [flag] if flag == "--synthetic-export-sqlite") {
+        return match emit_cold_fixture() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("seasonal synthetic fixture export failed: {error}");
+                1
+            }
+        };
+    }
     let (result, marker) = match args.as_slice() {
         [flag] if flag == "--synthetic-self-check" => {
             (cold_self_check(), "SEASONAL_FULL_COLD_SCHEMA_SYNTHETIC_OK")
