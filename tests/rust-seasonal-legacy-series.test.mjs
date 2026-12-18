@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,16 +22,28 @@ registerHooks({resolve(specifier,context,nextResolve) {
 
 test("native Seasonal legacy cumulative/tempo/form keep stored scores, history resets and expanding playtime cohorts", {timeout:45_000},async(t)=>{
   const {queryProgressionSeries}=await import("../lib/seasonal/progression.ts");
-  const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-series-"));
   t.after(()=>removeClosedFixture(t,dir));
   const file=join(dir,"progression.db");
-  const db=new DatabaseSync(file);
+  let db;
   const exec=promisify(execFile);
   const cycleId="synthetic-winter",mode="seasonal",day=86_400_000;
   const start=Date.UTC(2026,10,5);
   try{
-    initializeSeasonalSchema(db);
+    if (process.platform === "linux") {
+      const {stdout:fixture}=await exec(rustBackendBinary(),
+        ["init-seasonal-schema","--synthetic-export-sqlite"],{
+          env:{PATH:""},timeout:10_000,encoding:"buffer",maxBuffer:2*1024*1024,
+        });
+      assert.ok(fixture.subarray(0,16).equals(Buffer.from("SQLite format 3\0")));
+      writeFileSync(file,fixture,{flag:"wx",mode:0o600});
+      db=new DatabaseSync(file);
+    } else {
+      // Keep the existing fixture setup on OSes without the guarded Linux exporter.
+      const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
+      db=new DatabaseSync(file);
+      initializeSeasonalSchema(db);
+    }
     db.prepare("INSERT INTO season_cycles(mode,cycle_id,starts_at,enabled) VALUES(?,?,?,1)").run(mode,cycleId,start);
     const profile=db.prepare("INSERT INTO player_profiles(mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,lifetime_pvp_hours,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at,confirmed_banned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     const snapshot=db.prepare("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,series_id,level,experience,pmc_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
@@ -69,5 +81,5 @@ test("native Seasonal legacy cumulative/tempo/form keep stored scores, history r
       }
     }
     assert.equal(db.prepare("PRAGMA data_version").get().data_version,version);
-  }finally{db.close();}
+  }finally{db?.close();}
 });

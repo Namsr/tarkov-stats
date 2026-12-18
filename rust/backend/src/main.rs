@@ -103,6 +103,7 @@ mod seasonal_risk_owners;
 mod seasonal_risk_sql;
 mod seasonal_scanner_prep;
 mod seasonal_scanner_run;
+mod seasonal_schema_adoption;
 mod seasonal_wire;
 mod security_contact;
 mod showcase;
@@ -161,6 +162,9 @@ mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-seasonal-schema")) {
+        std::process::exit(seasonal_schema_adoption::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
