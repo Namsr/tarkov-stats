@@ -23,7 +23,6 @@ import {
   parseProgressionRequest,
   queryPersistentProgressionAverage,
   queryProgressionSeriesBundle,
-  queryProgressionSeries,
   queryRegularProgressionAverage,
 } from "../lib/seasonal/progression.ts";
 
@@ -315,7 +314,8 @@ test("banned persistent accounts keep personal history without entering the aver
     assert.equal(Number(db.prepare("SELECT confirmed_banned FROM player_profiles WHERE aid = 42").get().confirmed_banned), 1);
     assert.equal((await store.recordSnapshot(snapshot(42, 2 * day, 20_000))).status, "progression");
     assert.equal((await store.history(42)).length, 2);
-    const result = queryProgressionSeries(db, { mode, cycleId: "persistent", aid: 42, kind: "cumulative" });
+    const result = queryProgressionSeriesBundle(db, { mode, cycleId: "persistent", aid: 42 })?.cumulative;
+    assert.ok(result);
     assert.deepEqual(result.player.map((point) => point.value), [20_000]);
     assert.deepEqual(result.overall.map((point) => point.value), [100]);
     assert.equal(result.overall[0].n, 100);
@@ -352,9 +352,9 @@ test("regular backfill is idempotent, classifies counters, and unlocks after two
     snapshot_count: 4, progression_eligible: 1,
   });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM progression_intervals").get().n, 3);
-  const result = queryProgressionSeries(db, {
-    mode: "regular", cycleId: "persistent", aid: 42, kind: "tempo",
-  });
+  const result = queryProgressionSeriesBundle(db, {
+    mode: "regular", cycleId: "persistent", aid: 42,
+  })?.tempo;
   assert.ok(result);
   assert.equal(result.identity.mode, "regular");
   assert.equal(result.axis, "pmc_raids");
@@ -451,9 +451,9 @@ test("persistent captures isolate equal AIDs by mode and reject PvE duplicates a
       WHERE aid = 42 ORDER BY mode`).all().map((row) => ({ ...row })),
     [{ mode: "pve", pmc_raids: 6 }, { mode: "regular", pmc_raids: 1 }],
   );
-  assert.equal(queryProgressionSeries(db, {
-    mode: "pve", cycleId: "persistent", aid: 42, kind: "cumulative",
-  })?.identity.mode, "pve");
+  assert.equal(queryProgressionSeriesBundle(db, {
+    mode: "pve", cycleId: "persistent", aid: 42,
+  })?.cumulative.identity.mode, "pve");
   const revisions = db.prepare(`SELECT mode, revision FROM progression_personal_revisions
     WHERE aid = 42 ORDER BY mode`).all().map((row) => ({ ...row }));
   assert.deepEqual(revisions.map((row) => row.mode), ["pve", "regular"]);
