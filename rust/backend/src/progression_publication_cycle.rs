@@ -58,6 +58,9 @@ fn scope_config(db: &Connection) -> Result<Vec<(&'static str, String)>, Failure>
     }
     Ok(list)
 }
+pub(super) fn expected_run_scopes(path: &Path) -> Result<Vec<(&'static str, String)>, Failure> {
+    scope_config(&read(path)?)
+}
 fn due(db: &Connection, mode: &str, cycle: &str, now: i64) -> Result<bool, Failure> {
     let current = db
         .query_row(
@@ -74,7 +77,7 @@ fn due(db: &Connection, mode: &str, cycle: &str, now: i64) -> Result<bool, Failu
         kind.as_deref() != Some("object") || !(0..INTERVAL).contains(&now.saturating_sub(generated))
     }))
 }
-fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
+fn run_job(path: &Path, after_complete_night: bool) -> Result<(Value, i32), Failure> {
     let db = read(path)?;
     let scopes = scope_config(&db)?;
     let label = path.to_str().ok_or("unsupported progression SQLite path")?;
@@ -82,7 +85,7 @@ fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
     let mut outcomes = Vec::new();
     let (mut failed, mut deferred) = (false, false);
     for (mode, cycle) in scopes {
-        if !due(&db, mode, &cycle, now)? {
+        if !after_complete_night && !due(&db, mode, &cycle, now)? {
             outcomes.push(json!({"mode":mode,"cycleId":cycle,"status":"skipped"}));
             continue;
         }
@@ -156,11 +159,16 @@ fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
 }
 pub(crate) fn run() -> i32 {
     let mut args = std::env::args_os().skip(2);
-    let (Some(path), None) = (args.next(), args.next()) else {
+    let Some(path) = args.next() else {
         eprintln!("materialize-progression-due EXISTING_PROGRESSION_SQLITE");
         return 2;
     };
-    match run_job(Path::new(&path)) {
+    let after_complete_night = match args.next().as_deref() {
+        None => false,
+        Some(v) if v == "--after-complete-night" && args.next().is_none() => true,
+        _ => return 2,
+    };
+    match run_job(Path::new(&path), after_complete_night) {
         Ok((v, status)) => {
             println!("{v}");
             status

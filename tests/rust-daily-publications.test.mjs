@@ -13,7 +13,7 @@ import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
 
 const exec=promisify(execFile);
 
-test("native daily job publishes all three families and isolates an average-worker outage", {timeout:90_000},async(t)=>{
+test("native daily job publishes all three families and isolates an average-worker outage", {timeout:120_000},async(t)=>{
   const worker=rustCohortBinary();
   const fixture=await createSeasonalPopulationFixture("rust-daily-publications-");
   t.after(()=>fixture.cleanup());
@@ -39,6 +39,48 @@ test("native daily job publishes all three families and isolates an average-work
     assert.ok(fixture.seasonalDb.prepare("SELECT COUNT(*) AS n FROM progression_population_current").get().n>=2);
     tempoDb=new DatabaseSync(tempo,{readOnly:true});
     assert.ok(tempoDb.prepare("SELECT COUNT(*) AS n FROM achievement_tempo_publications").get().n>=1);
+    await t.test("explicit completed night advances all current generations without waiting for due ages", async()=>{
+      const readAverages=()=>avg.prepare("SELECT scope,generation FROM average_publication_current ORDER BY scope").all();
+      const readProgression=()=>fixture.seasonalDb.prepare(
+        "SELECT mode,cycle_id,generation FROM progression_population_current ORDER BY mode,cycle_id"
+      ).all();
+      const manual=(bin=worker)=>exec(rustBackendBinary(),[
+        "run-native-publications","--after-complete-night","--without-tempo",players,progression,average,bin,
+      ],{env:settings,encoding:"utf8",timeout:20_000}).then(({stdout})=>JSON.parse(stdout));
+      const a=readAverages(),p=readProgression();
+      const periodic=await run();
+      assert.ok(periodic.phases.slice(0,2).every(phase=>phase.report.scopes.every(row=>row.status==="skipped")));
+      assert.deepEqual(readAverages(),a);
+      assert.deepEqual(readProgression(),p);
+      const baselineRows=fixture.playersDb.prepare("SELECT name FROM sqlite_schema WHERE name='achievement_baseline_publications'").all();
+      const fresh=await manual();
+      assert.equal(fresh.ok,true);
+      assert.deepEqual(fresh.phases.map(phase=>[phase.phase,phase.status]),[["averages","completed"],["progression","completed"]]);
+      assert.deepEqual(fresh.omitted,["achievementTempo"]);
+      const nextA=readAverages(),nextP=readProgression();
+      assert.equal(nextA.length,4);
+      assert.equal(nextP.length,3);
+      assert.equal(nextA.length,a.length);
+      assert.equal(nextP.length,p.length);
+      for(const [i,row] of nextA.entries()){
+        assert.equal(row.scope,a[i].scope);
+        assert.ok(row.generation>a[i].generation);
+        assert.equal(fresh.phases[0].report.scopes.find(r=>r.scope===row.scope).publication.generation,row.generation);
+      }
+      for(const [i,row] of nextP.entries()){
+        assert.equal(row.mode,p[i].mode);
+        assert.equal(row.cycle_id,p[i].cycle_id);
+        assert.ok(row.generation>p[i].generation);
+        assert.equal(fresh.phases[1].report.scopes.find(r=>r.mode===row.mode&&r.cycleId===row.cycle_id).publication.generation,row.generation);
+      }
+      assert.deepEqual(fixture.playersDb.prepare("SELECT name FROM sqlite_schema WHERE name='achievement_baseline_publications'").all(),baselineRows);
+      await assert.rejects(manual(join(fixture.directory,"missing-manual-worker")),error=>{
+        const stopped=JSON.parse(error.stdout);
+        return error.code===1 && !stopped.ok && stopped.phases.length===1 && stopped.phases[0].phase==="averages";
+      });
+      assert.deepEqual(readAverages(),nextA);
+      assert.deepEqual(readProgression(),nextP);
+    });
     const previous=avg.prepare("SELECT * FROM average_publication_payloads WHERE scope='regular' ORDER BY generation,variant").all();
     const old=now-7*60*60_000;
     avg.prepare("UPDATE average_publication_current SET generated_at=? WHERE scope='regular'").run(old);
