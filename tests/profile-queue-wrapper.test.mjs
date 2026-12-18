@@ -288,7 +288,7 @@ test('only a successful worker disables recovery; a failed run leaves the timer 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-async function dailyCycle({ indexSeconds = 300, profileSeconds = 18000, failures = [] } = {}) {
+async function dailyCycle({ indexSeconds = 300, profileSeconds = 18000, failures = [], native = false, ready = true } = {}) {
   const source = await readFile('ops/daily-cycle.sh', 'utf8');
   const directory = await mkdtemp(join(tmpdir(), 'daily-cycle-'));
   const midnight = Date.UTC(2026, 9, 7, 21) / 1000;
@@ -296,7 +296,9 @@ async function dailyCycle({ indexSeconds = 300, profileSeconds = 18000, failures
     const mock = `
 clock=${midnight}
 date() {
-  if [ "$*" = +%s ]; then
+  if [ "$*" = +%F ]; then
+    printf '%s\\n' 2026-10-08
+  elif [ "$*" = +%s ]; then
     printf '%s\\n' "$clock"
   else
     [ "$TZ" = Europe/Moscow ] || return 92
@@ -305,7 +307,12 @@ date() {
   fi
 }
 sleep() { clock=$((clock + $1)); }
+timeout() { shift; "$@"; }
+curl() { printf '%s\\n' '{"service":"rust-api","status":"ok"}' '200'; }
 systemctl() {
+  case "$1" in
+    list-units) ${ready ? 'printf \'%s\\n\' \'tarkovstats-native-runtime@rust-site.service loaded active running\'' : ':'}; return 0;;
+  esac
   [ "$1" = start ] || return 90
   started=$clock
   case "$2" in
@@ -321,7 +328,7 @@ systemctl() {
     const file = join(directory, 'cycle.sh');
     await writeFile(file, source.replace('cycle_day=$(TZ=Europe/Moscow date +%F)',
       `${mock}\ncycle_day=2026-10-08`));
-    const result = spawnSync(shell, [file], { encoding: 'utf8', timeout: 10_000 });
+    const result = spawnSync(shell, native ? [file, '--require-native-site'] : [file], { encoding: 'utf8', timeout: 10_000 });
     assert.ifError(result.error);
     const calls = [...result.stdout.matchAll(/^CALL (\S+) (\d+) (\d+)$/gm)].map(([, unit, start, end]) =>
       ({ unit, start: Number(start) - midnight, end: Number(end) - midnight }));
@@ -331,6 +338,16 @@ systemctl() {
 
 const dailyUnits = ['player-index-sync', 'seasonal-index-sync', 'pve-index-sync', 'arena-index-sync',
   'profile-queue', 'leaderboard-materialize', 'publications'].map(name => `tarkovstats-${name}.service`);
+
+test('native daily cycle never starts a writer before the existing site is ready', async () => {
+  const blocked = await dailyCycle({ native: true, ready: false });
+  assert.equal(blocked.status, 75, blocked.stderr);
+  assert.deepEqual(blocked.calls, []);
+  assert.match(blocked.stderr, /rust_site_not_ready_no_writers_started/);
+  const admitted = await dailyCycle({ native: true });
+  assert.equal(admitted.status, 0, admitted.stderr);
+  assert.deepEqual(admitted.calls.map(call => call.unit), dailyUnits);
+});
 
 test('one daily cycle completes all indexes before the 02:00 shared scan and publications', async () => {
   const result = await dailyCycle();
@@ -380,6 +397,10 @@ test('daily cycle units retain importer protection, one daily activation and chi
   const service = await readFile('ops/systemd/tarkovstats-daily-cycle.service', 'utf8');
   const timer = await readFile('ops/systemd/tarkovstats-daily-cycle.timer', 'utf8');
   assert.match(service, /^ExecStart=\/usr\/local\/sbin\/tarkovstats-daily-cycle$/m);
+  const native = await readFile('ops/systemd/tarkovstats-daily-cycle.service.d/95-require-native-rust-site.conf', 'utf8');
+  assert.match(native, /^ExecStart=$/m);
+  assert.match(native, /^ExecStart=\/usr\/local\/sbin\/tarkovstats-daily-cycle --require-native-site$/m);
+
   assert.match(service, /ExecCondition=.*tarkovstats-public-profile-importer/);
   assert.match(service, /^Restart=no$/m);
   assert.doesNotMatch(service, /^ExecStart=.*flock/m, 'a parent writer lock would deadlock every child');
