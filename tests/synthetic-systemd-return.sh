@@ -7,7 +7,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 p="synthetic-return-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 d="/run/$p"
 u=/run/systemd/system
-units=("$p-rust.service" "$p-grant.service" "$p-controller.service" "$p-recovery.service" "$p-recovery.timer")
+units=("$p-rust.service" "$p-grant.service" "$p-controller.service" "$p-recovery.service" "$p-recovery.timer" "$p-engine.service" "$p-admission.service")
 if [[ ${1:-} == --cleanup ]]; then
   # The same job created this exact root-only prefix, never follow a link.
   [[ ! -L $d ]]
@@ -32,7 +32,7 @@ if [[ ${1:-} == --cleanup ]]; then
     for x in "${existing[@]}"; do rm -- "$u/$x"; done
     timeout 6s systemctl daemon-reload
   fi
-  rm -f -- "$d/ready" "$d/grant" "$d/dispatched"
+  rm -f -- "$d/ready" "$d/grant" "$d/dispatched" "$d/roles.json" "$d/authority.py"
   rm -- "$d/creator"
   rmdir -- "$d"
   exit 0
@@ -42,7 +42,31 @@ for x in "${units[@]}"; do [[ ! -e $u/$x && ! -L $u/$x ]]; done
 umask 077
 mkdir -m 700 -- "$d"
 printf '%s\n' "$p" > "$d/creator"
+/usr/bin/python3 -I -B tests/synthetic-owner-authority.py --test
+install -m 0600 tests/synthetic-owner-authority.py "$d/authority.py"
+printf '%s\n' '{"o":"stopped","w":"healthy","e":"ready","foreign_writers":0}' > "$d/roles.json"
+cat > "$u/$p-engine.service" <<UNIT
+[Service]
+Type=oneshot
+RemainAfterExit=true
+TimeoutStopSec=3s
+ExecStart=/usr/bin/true
+UNIT
+cat > "$u/$p-admission.service" <<UNIT
+[Unit]
+After=$p-engine.service
+BindsTo=$p-engine.service
+[Service]
+Type=oneshot
+RemainAfterExit=true
+TimeoutStopSec=3s
+ExecStart=/usr/bin/true
+UNIT
 cat > "$u/$p-rust.service" <<UNIT
+[Unit]
+Requires=$p-admission.service
+BindsTo=$p-admission.service $p-engine.service
+After=$p-admission.service $p-engine.service
 [Service]
 TimeoutStopSec=3s
 Type=oneshot
@@ -59,7 +83,7 @@ TimeoutStopSec=3s
 Type=oneshot
 RemainAfterExit=true
 ExecStart=/usr/bin/test -f $d/ready
-ExecStart=/usr/bin/touch $d/grant
+ExecStart=/usr/bin/python3 -I -B $d/authority.py $d
 UNIT
 cat > "$u/$p-controller.service" <<UNIT
 [Service]
@@ -98,6 +122,7 @@ systemctl kill --signal=KILL "$p-controller.service"
 recovery_complete() {
   local received actual_invocation controller_result
   [[ -f $d/ready && -f $d/grant ]] || return 1
+  [[ $(<"$d/grant") == synthetic-grant-v1 ]] || return 1
   received=$(timeout 2s systemctl show "$p-recovery.service" \
     --property=ActiveState,SubState,InvocationID,Result) || return 1
   grep -Fxq 'ActiveState=active' <<<"$received" || return 1
