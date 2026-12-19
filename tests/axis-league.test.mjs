@@ -128,19 +128,18 @@ test("manual KDA stays with a match and Discord identity across refreshes, renam
   let db = createAxisLeagueStore(sql);
   const match = seasonMatch(100, AXIS_CURRENT_SEASON_START + 1);
   const snapshot = { matches: [match], page: 1, pages: 1, total: 1 };
-  db.publishArchive(snapshot); db.publishHistory(snapshot);
+  db.publishArchive(snapshot);
   const kda = { kills: 12, deaths: 0, assists: 3 };
   db.setMatchStats(100, [{ discordId: "1", kda, expected: null }]);
   match.teams[0].players[0].name = "Renamed";
-  db.publishArchive(snapshot); db.publishHistory(snapshot);
+  db.publishArchive(snapshot);
   db = createAxisLeagueStore(sql);
-  assert.deepEqual(db.readHistory(1).matches[0].teams[0].players[0].kda, kda);
   assert.deepEqual(db.readSeasonHistory(1, "current").matches[0].teams[0].players[0].kda, kda);
   assert.equal(db.readSeasonHistory(1, "all").matches[0].teams[0].players[1].kda, null);
   db.setMatchStats(100, [{ discordId: "1", kda: null, expected: kda }]);
-  assert.equal(db.readHistory(1).matches[0].teams[0].players[0].kda, null);
+  assert.equal(db.readMatchHistory(100).matches[0].teams[0].players[0].kda, null);
   db.setMatchStats(100, [{ discordId: "1", kda: { kills: 0, deaths: 0, assists: 0 }, expected: null }]);
-  assert.deepEqual(db.readHistory(1).matches[0].teams[0].players[0].kda, { kills: 0, deaths: 0, assists: 0 });
+  assert.deepEqual(db.readMatchHistory(100).matches[0].teams[0].players[0].kda, { kills: 0, deaths: 0, assists: 0 });
 });
 
 test("standings sum saved KDA across current-season completed matches and track edits by Discord ID", (t) => {
@@ -154,7 +153,7 @@ test("standings sum saved KDA across current-season completed matches and track 
   matches[28].winner = null; // No result.
   const drawn = seasonMatch(33, AXIS_CURRENT_SEASON_START + 33); drawn.winner = -2; matches.push(drawn);
   const snapshot = { page: 1, pages: 2, total: matches.length, matches };
-  db.publishArchive(snapshot); db.publishHistory(snapshot);
+  db.publishArchive(snapshot);
   const kda = { kills: 12, deaths: 3, assists: 5 }, zero = { kills: 0, deaths: 0, assists: 0 };
   const second = { kills: 8, deaths: 4, assists: 2 };
   for (const [number, stats] of [[1, kda], [2, zero], [27, second], [28, kda], [29, kda], [30, kda], [31, kda], [32, kda], [33, { kills: 3, deaths: 1, assists: 4 }]]) {
@@ -162,7 +161,7 @@ test("standings sum saved KDA across current-season completed matches and track 
   }
   db.setMatchStats(1, [{ discordId: "3", kda: zero, expected: null }]);
   // Reimports and overlapping history pages cannot duplicate saved match totals.
-  db.publishArchive(snapshot); db.publishHistory({ ...snapshot, page: 2 });
+  db.publishArchive({ ...snapshot, page: 2 });
   db = createAxisLeagueStore(sql);
   const stats = () => db.read().players.find(player => player.id === "1").combatStats;
   assert.deepEqual(stats(), { kills: 23, deaths: 8, assists: 11, matches: 4 });
@@ -183,12 +182,17 @@ test("standings sum saved KDA across current-season completed matches and track 
 });
 
 test("KDA batches reject stale edits atomically and cannot edit people outside a match", (t) => {
-  const db = store(t); const match = seasonMatch(1, AXIS_CURRENT_SEASON_START + 1);
-  db.publishHistory({ matches: [match], page: 1, pages: 1, total: 1 });
+  const sql = new DatabaseSync(":memory:"); t.after(() => sql.close());
+  const db = createAxisLeagueStore(sql); const match = seasonMatch(1, AXIS_CURRENT_SEASON_START + 1);
+  // A pre-archive database can still contain the only roster for a historical match.
+  sql.prepare("INSERT INTO axis_history_pages(page,payload,updated_at) VALUES(?,?,?)")
+    .run(1, JSON.stringify({ matches: [match], page: 1, pages: 1, total: 1 }), 1000);
+  assert.equal(db.readMatchHistory(1).matches.length, 0);
   const kda = { kills: 3, deaths: 1, assists: 2 };
   db.setMatchStats(1, [{ discordId: "1", kda, expected: null }]);
   assert.throws(() => db.setMatchStats(1, [{ discordId: "2", kda, expected: null }, { discordId: "1", kda: null, expected: null }]), AxisKdaConflict);
-  assert.equal(db.readHistory(1).matches[0].teams[0].players[1].kda, null);
+  const persisted = sql.prepare("SELECT discord_id,kills,deaths,assists FROM axis_match_kda WHERE match_number=1").all();
+  assert.deepEqual(persisted.map((entry) => ({ ...entry })), [{ discord_id: "1", ...kda }]);
   assert.throws(() => db.setMatchStats(1, [{ discordId: "999", kda, expected: null }]), RangeError);
   assert.throws(() => db.setMatchStats(99, [{ discordId: "1", kda, expected: null }]), RangeError);
   for (const invalid of [-1, 1.5, 10000, "2", null]) assert.throws(() => parseAxisKdaChanges([{ discordId: "1", kda: { ...kda, deaths: invalid }, expected: null }]), TypeError);
@@ -200,21 +204,20 @@ test("round scores persist with match KDA and stale score updates cannot partial
   const db = store(t); const match = seasonMatch(55, AXIS_CURRENT_SEASON_START + 1);
   match.teams.push({ name: "Team B", players: [] });
   const snapshot = { matches: [match], page: 1, pages: 1, total: 1 };
-  db.publishArchive(snapshot); db.publishHistory(snapshot);
+  db.publishArchive(snapshot);
   const kda = { kills: 7, deaths: 3, assists: 2 };
   const score = { a: 7, b: 5 };
   db.setMatchStats(55, [{ discordId: "1", kda, expected: null }], { score, expected: null });
-  db.publishArchive(snapshot); db.publishHistory(snapshot);
+  db.publishArchive(snapshot);
   assert.deepEqual(db.readSeasonHistory(1, "current").matches[0].rounds, score);
-  assert.deepEqual(db.readHistory(1).matches[0].rounds, score);
   assert.throws(() => db.setMatchStats(55, [{ discordId: "2", kda, expected: null }], { score: { a: 1, b: 0 }, expected: null }), AxisKdaConflict);
-  assert.equal(db.readHistory(1).matches[0].teams[0].players[1].kda, null);
+  assert.equal(db.readMatchHistory(55).matches[0].teams[0].players[1].kda, null);
   for (const a of [-1, 1.5, 10000, "7"]) assert.throws(() => db.setMatchStats(55, [], { score: { a, b: 0 }, expected: score }), TypeError);
   db.setMatchStats(55, [], { score: { a: 0, b: 0 }, expected: score });
-  assert.deepEqual(db.readHistory(1).matches[0].rounds, { a: 0, b: 0 });
+  assert.deepEqual(db.readMatchHistory(55).matches[0].rounds, { a: 0, b: 0 });
   db.setMatchStats(55, [], { score: null, expected: { a: 0, b: 0 } });
-  assert.equal(db.readHistory(1).matches[0].rounds, null);
-  assert.deepEqual(db.readHistory(1).matches[0].teams[0].players[0].kda, kda);
+  assert.equal(db.readMatchHistory(55).matches[0].rounds, null);
+  assert.deepEqual(db.readMatchHistory(55).matches[0].teams[0].players[0].kda, kda);
 });
 
 test("seasons require a mass returning-player reset and preserve the confirmed Moscow boundary", () => {
@@ -713,13 +716,13 @@ test("history snapshots use current admin links even after a player leaves the s
   const db = store(t);
   db.publish(parseAxisPage(page()).players);
   db.setProfile(row().id, { aid: 12345, mode: "arena" });
-  db.publishHistory(parseAxisHistory(historyPage(), 1), 1000);
+  db.publishArchive(parseAxisHistory(historyPage(), 1), 1000);
   db.publish([]);
-  const read = db.readHistory(1, 1000);
+  const read = db.readSeasonHistory(1, "all", 1000);
   assert.equal(read.matches[0].teams[0].players[0].name, "Old name");
   assert.deepEqual(read.matches[0].teams[0].players[0].profile, { aid: 12345, mode: "arena" });
   assert.equal(read.stale, false);
-  assert.equal(db.readHistory(1, 1000 + AXIS_REFRESH_MS * 2 + 1).stale, true);
+  assert.equal(db.readSeasonHistory(1, "all", 1000 + AXIS_REFRESH_MS * 2 + 1).stale, true);
 });
 
 test("concurrent archive refreshes share one request and retain saved data on failure", async (t) => {
@@ -967,8 +970,6 @@ test("old editor tables gain Google names and atomic match attribution that surv
   assert.deepEqual(reopened.listKdaEditors().map(row => ({ ...row })), [{ subject: actor.sub, name: actor.name }]);
   assert.deepEqual(reopened.readMatchHistory(10).matches[0].edited, edit);
   assert.deepEqual(reopened.readSeasonHistory(1, "current").matches[0].edited, edit);
-  saved.publishHistory({ page: 1, pages: 1, total: 1, matches: [match] });
-  assert.deepEqual(reopened.readHistory(1).matches[0].edited, edit);
   db.exec("CREATE TRIGGER fail_attribution BEFORE UPDATE ON axis_match_edits BEGIN SELECT RAISE(ABORT,'write failed'); END");
   assert.throws(() => reopened.setMatchStats(10, [{ discordId: "123", expected: null, kda: { kills: 9, deaths: 1, assists: 4 } }], { expected: { a: 7, b: 3 }, score: { a: 8, b: 4 } }, undefined, { sub: "other", name: "Other" }), /write failed/);
   const rolledBack = reopened.readMatchHistory(10).matches[0];
