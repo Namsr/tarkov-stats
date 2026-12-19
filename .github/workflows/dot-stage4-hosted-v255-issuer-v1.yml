@@ -1,0 +1,62 @@
+name: Disposable Stage 4 hosted systemd v255 supervisor handoff
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-stage4-hosted-v255-issuer-v1.yml'
+      - '.github/fixtures/dot-ci-stage4-hosted-v255-issuer-v1/**'
+permissions:
+  contents: read
+jobs:
+  exact-receiver-after-issuer:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.pull_request.draft &&
+      github.run_attempt == '1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-hosted-v255-issuer-v1' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        fault: [before, rename, after]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Test the exact protected handoff with only fixture receipt output
+        shell: bash
+        env:
+          FIXTURE_MODE: ${{ matrix.fault }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          LAB_PY_SHA256: ecec5ef500b43b9e0a1cbff95a16ae013683a99dc20b87415f5218307fc57582
+        run: |
+          set -euo pipefail
+          [[ $RUNNER_ENVIRONMENT == github-hosted && $GITHUB_EVENT_NAME == pull_request && $GITHUB_RUN_ATTEMPT == 1 ]]
+          [[ $GITHUB_REPOSITORY == Namsr/tarkov-stats && $FIXTURE_MODE =~ ^(before|rename|after)$ ]]
+          [[ $(/usr/bin/git rev-parse HEAD) == "$EXPECTED_HEAD" ]]
+          fixture="$PWD/.github/fixtures/dot-ci-stage4-hosted-v255-issuer-v1"
+          [[ $(/usr/bin/stat -f -c %T /sys/fs/cgroup) == cgroup2fs ]]
+          [[ $(/usr/bin/cat /proc/1/comm) == systemd && -S /run/dbus/system_bus_socket ]]
+          [[ $(/usr/bin/systemd --version | /usr/bin/head -1) == 'systemd 255 '* ]]
+          /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C \
+            RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=Namsr/tarkov-stats GITHUB_EVENT_NAME=pull_request GITHUB_RUN_ATTEMPT=1 \
+            REVIEWED_GITHUB_LANE=one-disposable-hosted-v255-lab/v1 LAB_PY_SHA256="$LAB_PY_SHA256" \
+            /usr/bin/timeout --kill-after=3s 95s /usr/bin/python3 -I -B -c '
+          import hashlib,os,sys
+          raw=sys.stdin.buffer.read(32769)
+          assert 0<len(raw)<=32768 and hashlib.sha256(raw).hexdigest()==os.environ["LAB_PY_SHA256"]
+          ns={"__name__":"fixed_hosted_fixture_entry","VERIFIED_HOSTED_LAB_BYTES":raw}
+          exec(compile(raw,"reviewed_disposable_supervisor_lab","exec"),ns)
+          try:
+              ns["main"](sys.argv[1:])
+          except Exception as fault:
+              ns["fixture_error"]("driver",fault)
+              print("STAGE4_REAL_V255_DRIVER_HOLD",flush=True)
+              raise SystemExit(75) from None
+          ' prepare "$FIXTURE_MODE" "$fixture" < "$fixture/lab.py"
