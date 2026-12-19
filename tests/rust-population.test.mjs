@@ -98,7 +98,19 @@ test("native persistent population and metric batches match actual TS SQLite cal
   });
   await t.test("recency uses profile_updated_at not last_played_at and metadata version is not metric eligibility", async () => {
     fixture.clear(); const now=Date.now();for(const mode of ["regular","pve"])fixture.seed([{aid:1,hours:100,pmc_raids:100,pvp_stats_known:1,pvp_stats_version:0,pmc_kd_ratio:2,killed_pmc:3,profile_updated_at:now-DAY_MS},{aid:2,hours:200,pmc_raids:200,pvp_stats_known:0,pmc_kd_ratio:100,killed_pmc:100,profile_updated_at:now-DAY_MS},{aid:3,hours:300,pmc_raids:300,profile_updated_at:now-100*DAY_MS,last_played_at:now},{aid:4,hours:400,pmc_raids:400,profile_updated_at:null,last_played_at:now}],mode,now);
-    for(const mode of ["regular","pve"]){const body=await average(mode,{period:"90d"});assert.equal(body.total,2);assert.equal(body.metricCounts.killed_pmc,1);assert.equal(body.averages.killed_pmc,3);assert.equal(body.metricCounts.pmc_kd_ratio,1);await average(mode,{period:"all"});await metrics(mode,"median","90d");}
+    for (const mode of ["regular", "pve"]) {
+      const body = await average(mode, { period: "90d" });
+      assert.equal(body.total, 2);
+      assert.deepEqual(body.brackets, [
+        { bracket_key: "100-150", n: 1, sum: 0 },
+        { bracket_key: "200-250", n: 1, sum: 0 },
+      ]);
+      assert.equal(body.metricCounts.killed_pmc, 1);
+      assert.equal(body.averages.killed_pmc, 3);
+      assert.equal(body.metricCounts.pmc_kd_ratio, 1);
+      await average(mode, { period: "all" });
+      await metrics(mode, "median", "90d");
+    }
   });
   await t.test("failed malformed jobs do not poison the reused process or the other job kind", async () => {
     for(const job of [{kind:"persistent_average",mode:"arena",args:args()},{kind:"persistent_average",mode:"pve",args:args({dimension:"bad"})},{kind:"persistent_average",mode:"pve",args:args({min:-1})},{kind:"persistent_average",mode:"pve",args:args({min:5,max:1})},{kind:"persistent_average",mode:"pve",args:args().slice(0,-1)},{kind:"persistent_metrics",mode:"pve",args:["bad","all"]},{kind:"persistent_metrics",mode:"pve",args:["median","all","extra"]}])await assert.rejects(worker.compute(job));

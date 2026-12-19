@@ -337,21 +337,6 @@ function eligibleMetricWhere(
     ? appendCondition(populated, "pvp_stats_known = 1")
     : populated;
 }
-// Per-playtime-bracket aggregate: player count plus, optionally, the SUM of a
-// chosen metric column (so the caller can derive a weighted average per bracket
-// when adjacent brackets are merged). `column` is whitelisted by the caller and
-// re-checked here — column names cannot be bound parameters, so it is inlined.
-function aggSql(column: string | null, where = ""): string {
-  if (column != null && !/^[a-z_]+$/.test(column)) {
-    throw new Error(`invalid metric column: ${column}`);
-  }
-  const sumExpr = column ? `COALESCE(SUM(${column}), 0)` : "0";
-  return (
-    `SELECT bracket_key, COUNT(*) AS n, ${sumExpr} AS s ` +
-    `FROM players ${where} GROUP BY bracket_key ORDER BY MIN(hours)`
-  );
-}
-
 function bucketAggSql(
   dimension: RangeDimension,
   column: string | null,
@@ -396,10 +381,6 @@ function bucketAggSql(
     `SELECT ${loExpr} AS lo, ${hiExpr} AS hi, COUNT(*) AS n, ${sumExpr} AS s ` +
     `FROM players ${where} GROUP BY ${loExpr}, ${hiExpr} ORDER BY lo`
   );
-}
-
-function toBracketAggs(rows: { bracket_key: string; n: number; s: number }[]): BracketAgg[] {
-  return rows.map((r) => ({ bracket_key: r.bracket_key, n: Number(r.n), sum: Number(r.s) }));
 }
 
 function toBucketAggs(rows: { lo: number; hi: number | null; n: number; s: number }[]): BucketAgg[] {
@@ -1136,11 +1117,6 @@ export interface PlayerStore {
     statistic?: AverageStatistic,
     period?: AveragePeriod,
   ): Promise<AverageRow | null>;
-  /**
-   * Player count per playtime bracket. When `column` is given, also returns the
-   * SUM of that column per bracket so a per-bracket average can be computed.
-   */
-  bracketAggregate(column: string | null, period?: AveragePeriod): Promise<BracketAgg[]>;
   /** Full distribution for the chosen range dimension. */
   bucketAggregate(
     dimension: RangeDimension,
@@ -1547,11 +1523,6 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
           rawDb.exec("ROLLBACK");
           throw error;
         }
-      },
-      async bracketAggregate(column, period = "all") {
-        const where = eligibleMetricWhere(mode, column ?? "", averagePeriodWhere(period, ""));
-        const rows = db.prepare(aggSql(column, where)).all() as { bracket_key: string; n: number; s: number }[];
-        return toBracketAggs(rows);
       },
       async bucketAggregate(dimension, column, period = "all", statistic = "trimmed_mean") {
         const where = eligibleMetricWhere(mode, column ?? "", averagePeriodWhere(period, ""));

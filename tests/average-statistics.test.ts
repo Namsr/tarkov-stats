@@ -947,7 +947,7 @@ test("regular 90d period filters every average distribution and cohort query", a
   assert.equal((await store.averages(range(0, 9999), "median", "90d")).n, 1);
   assert.equal((await store.bucketAggregate("hours", null, "90d")).reduce((n, bucket) => n + bucket.n, 0), 1);
   assert.equal((await store.bucketAggregate("pmc_raids", null, "90d")).reduce((n, bucket) => n + bucket.n, 0), 1);
-  assert.equal((await store.bracketAggregate(null, "90d")).reduce((n, bracket) => n + bracket.n, 0), 1);
+  assert.equal(await store.populationCount("90d"), 1);
 
   reset();
   for (let aid = 1; aid <= 40; aid += 1) {
