@@ -1,0 +1,24 @@
+name: Isolated Stage4 web handoff mechanism
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    if: github.repository == 'Namsr/tarkov-stats' && github.run_attempt == '1' && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot-ci-stage4-web-pid1-engine-v1' && github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run disposable mechanism
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]]
+          d=.github/fixtures/dot-stage4-web-pid1-engine-v1
+          sudo -n /usr/bin/env -i PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_HEAD_REF="$GITHUB_HEAD_REF" GITHUB_BASE_REF="$GITHUB_BASE_REF" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GOROOT_1_26_X64="${GOROOT_1_26_X64:?preinstalled Go 1.26 missing}" TS_DISPOSABLE_HOSTED_LAB=yes /bin/bash "$d/stage4-web-engine-lab.sh" "$d/held-fixture-bus.py"
