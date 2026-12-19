@@ -47,6 +47,7 @@ mod compute;
 mod config;
 mod donation_payment;
 mod favorites_schema;
+mod axis_worker_db_init;
 mod helper_reviews;
 mod home_coverage;
 mod home_coverage_sampler;
@@ -504,6 +505,9 @@ fn main() {
             }
         }
         return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-axis-worker-db")) {
+        std::process::exit(axis_worker_db_init::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
         match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
