@@ -1,7 +1,6 @@
 import { expandNearbyCohort, quantile, SCORE_PRELIMINARY_SAMPLE_N, trimmedMean } from "./analytics.ts";
 import type {
   ProgressionKind,
-  ProgressionAverageResponse,
   ProgressionPoint,
   ProgressionMode,
   ProgressionMetricKey,
@@ -493,24 +492,6 @@ export function buildSeasonalAverageSeries(
     confidence: latest?.confidence ?? 0,
     freshnessAt: maxFreshness(rows),
   };
-}
-
-export function queryPersistentProgressionAverage(
-  db: SqliteDatabase,
-  mode: Extract<ProgressionMode, "regular" | "pve"> = "regular",
-): ProgressionAverageResponse {
-  const cycleId = "persistent";
-  const kinds = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
-  const series = Object.fromEntries(kinds.map((kind) => [
-    kind,
-    buildSeasonalAverageSeries(
-      db.prepare(progressionDailySql(kind)).all(mode, cycleId, mode, cycleId, -1) as DailyRow[],
-      0,
-      kind,
-      [],
-    ),
-  ])) as ProgressionAverageResponse["series"];
-  return { mode, cycleId, axis: "pmc_raids", series };
 }
 
 export function buildProgressionSeries(

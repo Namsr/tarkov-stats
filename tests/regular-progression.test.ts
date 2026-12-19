@@ -21,9 +21,33 @@ import {
 } from "../lib/seasonal/progression-flight.ts";
 import {
   parseProgressionRequest,
-  queryPersistentProgressionAverage,
+  buildSeasonalAverageSeries,
+  progressionDailySql,
+  type DailyRow,
   queryProgressionSeriesBundle,
 } from "../lib/seasonal/progression.ts";
+
+import type { ProgressionAverageResponse, ProgressionKind, ProgressionMode } from "../types/seasonal";
+
+// Keep the historical request-time SQL as a test oracle only. The site
+// reads the persisted publication, not this direct-query adapter.
+function queryPersistentProgressionAverage(
+  db: DatabaseSync,
+  mode: Extract<ProgressionMode, "regular" | "pve"> = "regular",
+): ProgressionAverageResponse {
+  const cycleId = "persistent";
+  const kinds = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
+  const series = Object.fromEntries(kinds.map((kind) => [
+    kind,
+    buildSeasonalAverageSeries(
+      db.prepare(progressionDailySql(kind)).all(mode, cycleId, mode, cycleId, -1) as DailyRow[],
+      0,
+      kind,
+      [],
+    ),
+  ])) as ProgressionAverageResponse["series"];
+  return { mode, cycleId, axis: "pmc_raids", series };
+}
 
 const day = 86_400_000;
 
