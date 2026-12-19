@@ -150,7 +150,6 @@ function riskFromRow(row: Record<string, unknown> | undefined, strict = false): 
 
 export interface ModerationStore {
   saveRisk(input: Omit<StoredRiskEvaluation, "evaluatedAt"> & { evaluatedAt?: number }): void;
-  riskFor(input: { aid: number; mode: GameMode; cycleId: string }): StoredRiskEvaluation | null;
   setReview(input: { aid: number; status: Exclude<AdminReviewStatus, "new">; note?: string | null; now?: number }): void;
   forAids(aids: readonly number[]): AccountModeration[];
   snapshotCounts(aids: readonly number[], mode?: string | null): Map<number, number>;
@@ -447,12 +446,6 @@ export function createSqliteModerationStore(db: SqliteDatabase, options: { attac
         .run(input.aid, input.mode, input.cycleId, input.score, input.tier,
           JSON.stringify(input.factors), input.scoreVersion, input.profileUpdatedAt, evaluatedAt,
           input.sampleN ?? null, input.confidence ?? null, input.freshnessAt ?? evaluatedAt, input.availability ?? null, input.profileParserVersion ?? null);
-    },
-
-    riskFor({ aid, mode, cycleId }) {
-      validateAid(aid);
-      return riskFromRow(db.prepare(`SELECT * FROM risk_evaluations
-        WHERE aid = ? AND mode = ? AND cycle_id = ?`).get(aid, mode, cycleId) as Record<string, unknown> | undefined);
     },
 
     setReview({ aid, status, note, now = Date.now() }) {

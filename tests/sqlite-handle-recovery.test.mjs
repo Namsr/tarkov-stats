@@ -203,7 +203,8 @@ test("the moderation store opener retries initialization instead of serving a po
       aid: 12345, mode: "regular", cycleId: "", score: 40, tier: "medium",
       factors: [], scoreVersion: 1, profileUpdatedAt: 1, evaluatedAt: 1,
     });
-    assert.equal(store.riskFor({ aid: 12345, mode: "regular", cycleId: "" })?.aid, 12345,
+    const risk = store.forAids([12345])[0]?.risk;
+    assert.deepEqual([risk?.aid, risk?.mode, risk?.cycleId, risk?.score], [12345, "regular", "", 40],
       "the moderation schema was applied on the retry");
   } finally {
     restore();
