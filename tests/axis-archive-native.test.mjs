@@ -80,7 +80,12 @@ test("native AXIS archive serves pages, filters, summary and decorations from th
     assert.doesNotMatch(JSON.stringify(result), /private-google-subject/);
     return result;
   };
+  // Historical edit compatibility may need this row, but neither public path reads it.
+  sql.prepare("INSERT INTO axis_history_pages(page,payload,updated_at) VALUES(?,?,?)")
+    .run(1, JSON.stringify({ page: 1, pages: 1, total: 1,
+      matches: [match(20000, AXIS_CURRENT_SEASON_START + 1_000)] }), now);
   await get("", 200, old.readSeasonHistory(1, "all", now));
+  await get("?match=20000&season=all", 404, old.readMatchHistory(20000, now));
   await get("?page=2&season=current", 200, old.readSeasonHistory(2, "current", now));
   await get("?season=current&map=Air+Pit", 200, old.readSeasonHistory(1, "current", now, "Air Pit"));
   await get("?season=match-1", 200, old.readSeasonHistory(1, "match-1", now));
