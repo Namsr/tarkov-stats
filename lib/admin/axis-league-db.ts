@@ -969,19 +969,6 @@ export function createAxisLeagueStore(db: SqliteDatabase) {
         .run(JSON.stringify(players.map((player) => ({ ...player, profile: null }))), now);
     },
     failRefresh() { db.prepare("UPDATE axis_league_snapshot SET last_error = 1 WHERE id = 1").run(); },
-    readHistory(page: number, now = Date.now()): AxisHistoryResponse {
-      const row = db.prepare("SELECT * FROM axis_history_pages WHERE page = ?").get(page);
-      const data: AxisHistoryPage = row?.payload == null ? { matches: [], page, pages: 1, total: 0 } : JSON.parse(row.payload);
-      return { ...data, matches: decorateMatches(data.matches),
-        updatedAt: row?.updated_at ?? null, available: row?.payload != null,
-        stale: Boolean(row?.last_error) || (row?.updated_at != null && now - row.updated_at > AXIS_REFRESH_MS * 2) };
-    },
-    publishHistory(data: AxisHistoryPage, now = Date.now()) {
-      db.prepare(`INSERT INTO axis_history_pages(page, payload, updated_at) VALUES(?, ?, ?)
-        ON CONFLICT(page) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at, last_error = 0`)
-        .run(data.page, JSON.stringify(data), now);
-    },
-    failHistoryRefresh(page: number) { db.prepare("UPDATE axis_history_pages SET last_error = 1 WHERE page = ?").run(page); },
     setProfile(discordId: string, profile: AxisProfile | null) {
       if (!/^\d{1,20}$/.test(discordId)) throw new TypeError("Invalid Discord ID");
       if (!this.read().players.some((player) => player.id === discordId)) throw new RangeError("Player is not in the leaderboard");

@@ -18,7 +18,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "@/lib/arena/service") return mockModule("export async function getArenaProfile() { return null; }");
   if (specifier === "@/lib/admin/axis-league-db" || specifier === "./admin/axis-league-db.ts") return mockModule("export async function getAxisLeagueStore() { return globalThis.axisStore; }");
   if (specifier === "@/lib/axis-league-sync") return mockModule("export async function loadAxisLeague() { if(globalThis.axisReadError) throw new Error('offline'); return globalThis.axisStore.read(); }");
-  if (specifier === "@/lib/axis-history-sync") return mockModule("export async function loadAxisHistory(page) { if(globalThis.axisReadError) throw new Error('offline'); return globalThis.axisStore.readHistory(page); } export async function loadAxisSeasonHistory(page,season,_defer,matchNumber,map) { return matchNumber == null ? globalThis.axisStore.readSeasonHistory(page,season,undefined,map) : globalThis.axisStore.readMatchHistory(matchNumber); }");
+  if (specifier === "@/lib/axis-history-sync") return mockModule("export async function loadAxisHistory(page) { if(globalThis.axisReadError) throw new Error('offline'); return globalThis.axisStore.readSeasonHistory(page, \"all\"); } export async function loadAxisSeasonHistory(page,season,_defer,matchNumber,map) { return matchNumber == null ? globalThis.axisStore.readSeasonHistory(page,season,undefined,map) : globalThis.axisStore.readMatchHistory(matchNumber); }");
   if (specifier.startsWith("@/")) return { shortCircuit: true, url: pathToFileURL(resolve(specifier.slice(2) + ".ts")).href };
   return nextResolve(specifier, context);
 } });
@@ -230,14 +230,14 @@ test("public history validates pages and returns saved data with current profile
     assert.equal(response.status, 400);
   }
   assert.equal((await historyGet(new Request("https://tarkovstats.ru/api/axis-league/history"))).status, 503);
-  globalThis.axisStore.publishHistory({ page: 1, pages: 1, total: 1, matches: [{ number: 42, time: Date.now(), queue: "Arena League", maps: ["Fort"], winner: 0,
+  globalThis.axisStore.publishArchive({ page: 1, pages: 1, total: 1, matches: [{ number: 42, time: Date.now(), queue: "Arena League", maps: ["Fort"], winner: 0,
     teams: [{ name: null, players: [{ id, name: "Player", mmr: 1000, change: 25, profile: null }] }] }] });
   globalThis.axisStore.setProfile(id, { aid: 12345, mode: "arena" });
   let response = await historyGet(new Request("https://tarkovstats.ru/api/axis-league/history?page=1"));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual((await response.json()).matches[0].teams[0].players[0].profile, { aid: 12345, mode: "arena" });
-  globalThis.axisStore.failHistoryRefresh(1);
+  globalThis.axisStore.failArchiveRefresh();
   response = await historyGet(new Request("https://tarkovstats.ru/api/axis-league/history?page=1"));
   assert.equal(response.status, 200);
   assert.equal((await response.json()).stale, true);

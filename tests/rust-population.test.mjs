@@ -56,6 +56,38 @@ test("native persistent population and metric batches match actual TS SQLite cal
     for(const mode of ["regular","pve"])fixture.seed(Array.from({length:85},(_,i)=>({aid:i+1,hours:points[i%points.length],pmc_raids:points[(i*3)%points.length],kd_ratio:i%9===0?null:(i%7-3)/10,profile_updated_at:i%6===0?null:Date.now(),pvp_stats_known:i%2})),mode);
     for(const mode of ["regular","pve"])for(const dimension of ["hours","pmc_raids"])for(const statistic of ["median","trimmed_mean"])for(const metric of ["players","kd_ratio"])for(const bins of [0,1,2,3.9,36,100])await average(mode,{dimension,statistic,metric,bins});
   });
+  await t.test("per-range native means keep legacy metric eligibility, recency and trim edges", async () => {
+    fixture.clear();
+    const now = Date.now();
+    const known = Array.from({ length: 20 }, (_, i) => ({
+      aid: i + 1, hours: 10, pmc_kd_ratio: i + 1, killed_pmc: i + 1, pvp_stats_known: 1,
+    }));
+    fixture.seed([...known, { aid: 21, hours: 10, pmc_kd_ratio: 500, killed_pmc: 500, pvp_stats_known: 0 }], "pve", now);
+    const pve = await average("pve", { min: 0, inclusive: false });
+    for (const metric of ["pmc_kd_ratio", "killed_pmc"]) {
+      assert.equal(pve.metricCounts[metric], 20);
+      assert.equal(pve.averages[metric], 10.5);
+    }
+    fixture.seed([
+      { aid: 1, hours: 10, total_raids: 1, profile_updated_at: now - DAY_MS },
+      { aid: 2, hours: 10, total_raids: 100, profile_updated_at: now - 100 * DAY_MS, last_played_at: now },
+    ], "regular", now);
+    assert.equal((await average("regular", { period: "90d", min: 0, inclusive: false })).averages.total_raids, 1);
+
+    fixture.clear();
+    fixture.seed(Array.from({ length: 19 }, (_, i) => ({
+      aid: i + 1, hours: 10, total_raids: i === 18 ? 1000 : i + 1,
+    })).concat([{ aid: 21, hours: 20, total_raids: 9000 }, { aid: 22, hours: 9, total_raids: 9000 }]), "regular", now);
+    const bounded = { min: 10, max: 20, inclusive: false };
+    const small = await average("regular", bounded);
+    assert.equal(small.metricCounts.total_raids, 19);
+    assert.ok(Math.abs(small.averages.total_raids - (171 + 1000) / 19) < 1e-12);
+    fixture.seed([{ aid: 20, hours: 10, total_raids: 19 }], "regular", now);
+    const trimmed = await average("regular", bounded);
+    assert.equal(trimmed.metricCounts.total_raids, 20);
+    assert.equal(trimmed.averages.total_raids, 10.5);
+    assert.equal((await average("regular", { ...bounded, min: 11 })).averages.total_raids, null);
+  });
   await t.test("integer-valued median bucket SQL and current SQLite Number coercions stay exact", async () => {
     fixture.clear(); for(const mode of ["regular","pve"])fixture.seed([{aid:1,hours:100,pmc_raids:100,total_raids:1},{aid:2,hours:100,pmc_raids:100,total_raids:2}],mode);
     for(const mode of ["regular","pve"]){const body=await average(mode,{metric:"total_raids",statistic:"median"});assert.equal(body.averages.total_raids,1.5);assert.equal(body.buckets[0].sum,2);await metrics(mode,"median");}
@@ -66,7 +98,19 @@ test("native persistent population and metric batches match actual TS SQLite cal
   });
   await t.test("recency uses profile_updated_at not last_played_at and metadata version is not metric eligibility", async () => {
     fixture.clear(); const now=Date.now();for(const mode of ["regular","pve"])fixture.seed([{aid:1,hours:100,pmc_raids:100,pvp_stats_known:1,pvp_stats_version:0,pmc_kd_ratio:2,killed_pmc:3,profile_updated_at:now-DAY_MS},{aid:2,hours:200,pmc_raids:200,pvp_stats_known:0,pmc_kd_ratio:100,killed_pmc:100,profile_updated_at:now-DAY_MS},{aid:3,hours:300,pmc_raids:300,profile_updated_at:now-100*DAY_MS,last_played_at:now},{aid:4,hours:400,pmc_raids:400,profile_updated_at:null,last_played_at:now}],mode,now);
-    for(const mode of ["regular","pve"]){const body=await average(mode,{period:"90d"});assert.equal(body.total,2);assert.equal(body.metricCounts.killed_pmc,1);assert.equal(body.averages.killed_pmc,3);assert.equal(body.metricCounts.pmc_kd_ratio,1);await average(mode,{period:"all"});await metrics(mode,"median","90d");}
+    for (const mode of ["regular", "pve"]) {
+      const body = await average(mode, { period: "90d" });
+      assert.equal(body.total, 2);
+      assert.deepEqual(body.brackets, [
+        { bracket_key: "100-150", n: 1, sum: 0 },
+        { bracket_key: "200-250", n: 1, sum: 0 },
+      ]);
+      assert.equal(body.metricCounts.killed_pmc, 1);
+      assert.equal(body.averages.killed_pmc, 3);
+      assert.equal(body.metricCounts.pmc_kd_ratio, 1);
+      await average(mode, { period: "all" });
+      await metrics(mode, "median", "90d");
+    }
   });
   await t.test("failed malformed jobs do not poison the reused process or the other job kind", async () => {
     for(const job of [{kind:"persistent_average",mode:"arena",args:args()},{kind:"persistent_average",mode:"pve",args:args({dimension:"bad"})},{kind:"persistent_average",mode:"pve",args:args({min:-1})},{kind:"persistent_average",mode:"pve",args:args({min:5,max:1})},{kind:"persistent_average",mode:"pve",args:args().slice(0,-1)},{kind:"persistent_metrics",mode:"pve",args:["bad","all"]},{kind:"persistent_metrics",mode:"pve",args:["median","all","extra"]}])await assert.rejects(worker.compute(job));
