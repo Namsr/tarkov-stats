@@ -1,0 +1,38 @@
+name: Private Stage 4 OOM verdict and cleanup
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  proposed-clean-exit:
+    if: github.repository == 'Namsr/tarkov-stats' && github.event.pull_request.head.repo.full_name == 'Namsr/tarkov-stats' && github.head_ref == 'dot-ci-stage4-hosted-docker-oom-cleanup-v2' && github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' && github.event.pull_request.draft == true && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout only the reviewed fixture revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Execute the one bounded local Engine fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $RUNNER_ENVIRONMENT == github-hosted && $GITHUB_RUN_ATTEMPT == 1 && $GITHUB_EVENT_NAME == pull_request ]]
+          dir="$GITHUB_WORKSPACE/.github/fixtures/dot-stage4-hosted-docker-oom-cleanup-v2"
+          [[ -d $dir && ! -L $dir ]]
+          cd "$dir"
+          /usr/bin/sha256sum --strict --check <<'PINNED'
+          6aa5855887a6d8dfaadef3901c5d04319e9184076d787fe270b52316280a47ec  driver.py
+          959804cce1655bba1a152724f74a80e7cbbbc181c41e56a53aeef688a64166f1  role.py
+          bee8c44e2bf4c3218f192712aa36c0d5314be0183527032be19707410d769ef3  worker.c
+          e89f7c4079e682855b9f2deee0d8e444583e1d37c3053c27719dc1fff2c70b23  held.py
+          PINNED
+          /usr/bin/sudo -n /usr/bin/timeout --kill-after=4s 105s /usr/bin/env -i PATH=/usr/bin:/bin LANG=C \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            GITHUB_HEAD_REF="$GITHUB_HEAD_REF" GITHUB_BASE_REF="$GITHUB_BASE_REF" \
+            /usr/bin/python3 -I -B -c 'import hashlib,os,stat,sys; p=sys.argv[1]; f=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK); v=os.fstat(f); h=os.fdopen(f,"rb"); b=h.read(32769); h.close(); v2=os.lstat(p); assert (v.st_dev,v.st_ino,v.st_ctime_ns)==(v2.st_dev,v2.st_ino,v2.st_ctime_ns) and stat.S_ISREG(v.st_mode) and 0<len(b)<=32768 and len(b)==v.st_size and hashlib.sha256(b).hexdigest()=="6aa5855887a6d8dfaadef3901c5d04319e9184076d787fe270b52316280a47ec"; sys.argv=[p,"--one-disposable-hosted-oom"]; exec(compile(b,p,"exec"),{"__file__":p,"__name__":"__main__"})' "$dir/driver.py"
