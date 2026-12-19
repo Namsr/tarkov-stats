@@ -14,16 +14,6 @@ export function seasonalCandidateOrderParameters(cycleId: string): { multiplier:
   return { multiplier: ((hash % 1_000_000) | 1), offset: (hash >>> 1) & 0x7fffffff };
 }
 
-export function seasonalCandidateOrderKey(cycleId: string, aid: number): number {
-  const { multiplier, offset } = seasonalCandidateOrderParameters(cycleId);
-  return Number((BigInt(aid) * BigInt(multiplier) + BigInt(offset)) & BigInt(2147483647));
-}
-
-/** Fixed eight-band allocation for the initial Seasonal longitudinal panel. */
-export function allocateSeasonalPanel(populationByBand: readonly number[]): number[] {
-  return allocatePanel(populationByBand, true);
-}
-
 /** Before 72h, unavailable minimum seats stay reserved; afterwards they move. */
 export function allocateSeasonalPanelForAge(
   populationByBand: readonly number[],
