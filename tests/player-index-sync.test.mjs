@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -256,7 +257,7 @@ test("Rust Regular retries only transient pre-write failures within one invocati
   t.after(async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    await rm(directory, { recursive: true, force: true });
+    removeClosedFixture(t, directory);
   });
   const url = "http://127.0.0.1:" + server.address().port + "/profile/index.json";
   const run = async (label, ...args) => {
