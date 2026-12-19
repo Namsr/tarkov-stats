@@ -1,0 +1,29 @@
+name: Disposable Stage 5 native Rust and Caddy PID1
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-ci-stage5-native-pid1-kvm-v1.yml'
+      - '.github/fixtures/dot-ci-stage5-native-pid1-kvm-v1/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-web-admission-caddy:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.pull_request.draft &&
+      github.run_attempt == '1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.event.pull_request.head.ref == 'dot-ci-stage5-native-pid1-kvm-v1' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: /bin/bash .github/fixtures/dot-ci-stage5-native-pid1-kvm-v1/acquire-stage5-native-pid1-kvm-v1.sh --one-opened-stage5-native-pid1
+        env:
+          FIXTURE_ARTIFACT_READ_TOKEN: ${{ github.token }}
