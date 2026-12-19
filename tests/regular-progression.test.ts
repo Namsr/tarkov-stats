@@ -21,11 +21,33 @@ import {
 } from "../lib/seasonal/progression-flight.ts";
 import {
   parseProgressionRequest,
-  queryPersistentProgressionAverage,
+  buildSeasonalAverageSeries,
+  progressionDailySql,
+  type DailyRow,
   queryProgressionSeriesBundle,
-  queryProgressionSeries,
-  queryRegularProgressionAverage,
 } from "../lib/seasonal/progression.ts";
+
+import type { ProgressionAverageResponse, ProgressionKind, ProgressionMode } from "../types/seasonal";
+
+// Keep the historical request-time SQL as a test oracle only. The site
+// reads the persisted publication, not this direct-query adapter.
+function queryPersistentProgressionAverage(
+  db: DatabaseSync,
+  mode: Extract<ProgressionMode, "regular" | "pve"> = "regular",
+): ProgressionAverageResponse {
+  const cycleId = "persistent";
+  const kinds = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
+  const series = Object.fromEntries(kinds.map((kind) => [
+    kind,
+    buildSeasonalAverageSeries(
+      db.prepare(progressionDailySql(kind)).all(mode, cycleId, mode, cycleId, -1) as DailyRow[],
+      0,
+      kind,
+      [],
+    ),
+  ])) as ProgressionAverageResponse["series"];
+  return { mode, cycleId, axis: "pmc_raids", series };
+}
 
 const day = 86_400_000;
 
@@ -315,7 +337,8 @@ test("banned persistent accounts keep personal history without entering the aver
     assert.equal(Number(db.prepare("SELECT confirmed_banned FROM player_profiles WHERE aid = 42").get().confirmed_banned), 1);
     assert.equal((await store.recordSnapshot(snapshot(42, 2 * day, 20_000))).status, "progression");
     assert.equal((await store.history(42)).length, 2);
-    const result = queryProgressionSeries(db, { mode, cycleId: "persistent", aid: 42, kind: "cumulative" });
+    const result = queryProgressionSeriesBundle(db, { mode, cycleId: "persistent", aid: 42 })?.cumulative;
+    assert.ok(result);
     assert.deepEqual(result.player.map((point) => point.value), [20_000]);
     assert.deepEqual(result.overall.map((point) => point.value), [100]);
     assert.equal(result.overall[0].n, 100);
@@ -352,9 +375,9 @@ test("regular backfill is idempotent, classifies counters, and unlocks after two
     snapshot_count: 4, progression_eligible: 1,
   });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM progression_intervals").get().n, 3);
-  const result = queryProgressionSeries(db, {
-    mode: "regular", cycleId: "persistent", aid: 42, kind: "tempo",
-  });
+  const result = queryProgressionSeriesBundle(db, {
+    mode: "regular", cycleId: "persistent", aid: 42,
+  })?.tempo;
   assert.ok(result);
   assert.equal(result.identity.mode, "regular");
   assert.equal(result.axis, "pmc_raids");
@@ -451,9 +474,9 @@ test("persistent captures isolate equal AIDs by mode and reject PvE duplicates a
       WHERE aid = 42 ORDER BY mode`).all().map((row) => ({ ...row })),
     [{ mode: "pve", pmc_raids: 6 }, { mode: "regular", pmc_raids: 1 }],
   );
-  assert.equal(queryProgressionSeries(db, {
-    mode: "pve", cycleId: "persistent", aid: 42, kind: "cumulative",
-  })?.identity.mode, "pve");
+  assert.equal(queryProgressionSeriesBundle(db, {
+    mode: "pve", cycleId: "persistent", aid: 42,
+  })?.cumulative.identity.mode, "pve");
   const revisions = db.prepare(`SELECT mode, revision FROM progression_personal_revisions
     WHERE aid = 42 ORDER BY mode`).all().map((row) => ({ ...row }));
   assert.deepEqual(revisions.map((row) => row.mode), ["pve", "regular"]);
@@ -527,7 +550,7 @@ test("regular average progression exposes the median PvP raid series without a t
   }
   materializeRegularProgression(db);
 
-  const result = queryRegularProgressionAverage(db);
+  const result = queryPersistentProgressionAverage(db, "regular");
   assert.equal(result.mode, "regular");
   assert.equal(result.cycleId, "persistent");
   assert.equal(result.axis, "pmc_raids");

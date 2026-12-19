@@ -337,21 +337,6 @@ function eligibleMetricWhere(
     ? appendCondition(populated, "pvp_stats_known = 1")
     : populated;
 }
-// Per-playtime-bracket aggregate: player count plus, optionally, the SUM of a
-// chosen metric column (so the caller can derive a weighted average per bracket
-// when adjacent brackets are merged). `column` is whitelisted by the caller and
-// re-checked here — column names cannot be bound parameters, so it is inlined.
-function aggSql(column: string | null, where = ""): string {
-  if (column != null && !/^[a-z_]+$/.test(column)) {
-    throw new Error(`invalid metric column: ${column}`);
-  }
-  const sumExpr = column ? `COALESCE(SUM(${column}), 0)` : "0";
-  return (
-    `SELECT bracket_key, COUNT(*) AS n, ${sumExpr} AS s ` +
-    `FROM players ${where} GROUP BY bracket_key ORDER BY MIN(hours)`
-  );
-}
-
 function bucketAggSql(
   dimension: RangeDimension,
   column: string | null,
@@ -396,10 +381,6 @@ function bucketAggSql(
     `SELECT ${loExpr} AS lo, ${hiExpr} AS hi, COUNT(*) AS n, ${sumExpr} AS s ` +
     `FROM players ${where} GROUP BY ${loExpr}, ${hiExpr} ORDER BY lo`
   );
-}
-
-function toBracketAggs(rows: { bracket_key: string; n: number; s: number }[]): BracketAgg[] {
-  return rows.map((r) => ({ bracket_key: r.bracket_key, n: Number(r.n), sum: Number(r.s) }));
 }
 
 function toBucketAggs(rows: { lo: number; hi: number | null; n: number; s: number }[]): BucketAgg[] {
@@ -464,29 +445,6 @@ function metricStatisticSql(
   return (
     `SELECT AVG(v) AS a FROM ` +
     `(SELECT ${column} AS v FROM players ${where} ORDER BY ${column} LIMIT ? OFFSET ?)`
-  );
-}
-
-// Self-contained trimmed mean for a single playtime range. Unlike
-// metricStatisticSql(), this query derives n inside the same statement, which keeps
-// the trim window consistent even while the background importer is adding
-// players. It is used for the final, already-pooled histogram bins.
-function histogramAvgSql(column: string, where: string): string {
-  if (!AVG_COLS.includes(column) || !/^[a-z_]+$/.test(column)) {
-    throw new Error(`invalid metric column: ${column}`);
-  }
-  return (
-    `WITH ranked AS (` +
-    `SELECT COALESCE(${column}, 0) AS v, ` +
-    `ROW_NUMBER() OVER (ORDER BY COALESCE(${column}, 0)) AS rn, ` +
-    `COUNT(*) OVER () AS n ` +
-    `FROM players ${where}` +
-    `), trimmed AS (` +
-    `SELECT v, rn, n, ` +
-    `CASE WHEN n >= ${MIN_N_FOR_TRIM} THEN CAST(n * ${TRIM_FRACTION} AS INTEGER) ELSE 0 END AS off ` +
-    `FROM ranked` +
-    `) ` +
-    `SELECT AVG(v) AS a FROM trimmed WHERE rn > off AND rn <= n - off`
   );
 }
 
@@ -1092,13 +1050,6 @@ export interface CohortResult {
   averages: Record<RadarMetric, CohortMetric>;
 }
 
-export interface HistogramRange {
-  /** Inclusive lower playtime bound. */
-  lo: number;
-  /** Exclusive upper playtime bound; null means open-ended. */
-  hi: number | null;
-}
-
 /** Playtime baseline for a single achievement across the whole sample. */
 export interface AchievementStat {
   hoursOwners?: number;
@@ -1166,11 +1117,6 @@ export interface PlayerStore {
     statistic?: AverageStatistic,
     period?: AveragePeriod,
   ): Promise<AverageRow | null>;
-  /**
-   * Player count per playtime bracket. When `column` is given, also returns the
-   * SUM of that column per bracket so a per-bracket average can be computed.
-   */
-  bracketAggregate(column: string | null, period?: AveragePeriod): Promise<BracketAgg[]>;
   /** Full distribution for the chosen range dimension. */
   bucketAggregate(
     dimension: RangeDimension,
@@ -1204,16 +1150,6 @@ export interface PlayerStore {
     period?: AveragePeriod,
     playerMetrics?: ComparisonCohortPlayerMetrics,
   ): Promise<ComparisonCohortResult>;
-  /**
-   * Trimmed mean of one metric for each final display range. The range count is
-   * derived inside each SQL statement so concurrent imports cannot skew which
-   * rows are trimmed.
-   */
-  histogramAverages(
-    column: string,
-    ranges: readonly HistogramRange[],
-    period?: AveragePeriod,
-  ): Promise<(number | null)[]>;
   /**
    * Per-achievement playtime baseline over the whole sample: owner count plus
    * the mean/std of owner playtime, for rarity and early-unlock z-scores.
@@ -1588,11 +1524,6 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
           throw error;
         }
       },
-      async bracketAggregate(column, period = "all") {
-        const where = eligibleMetricWhere(mode, column ?? "", averagePeriodWhere(period, ""));
-        const rows = db.prepare(aggSql(column, where)).all() as { bracket_key: string; n: number; s: number }[];
-        return toBracketAggs(rows);
-      },
       async bucketAggregate(dimension, column, period = "all", statistic = "trimmed_mean") {
         const where = eligibleMetricWhere(mode, column ?? "", averagePeriodWhere(period, ""));
         const rows = db.prepare(bucketAggSql(dimension, column, where, statistic)).all() as {
@@ -1738,20 +1669,6 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
           playerMetrics,
           readFirst: async (sql, params) => db.prepare(sql).get(...params) as Record<string, unknown> | null,
           readAll: async (sql, params) => db.prepare(sql).all(...params) as Record<string, unknown>[],
-        });
-      },
-      async histogramAverages(column, ranges, period = "all") {
-        return ranges.map((range) => {
-          const { where: rangeWhere, params } = legacyHoursRangeClause(range.lo, range.hi);
-          const where = eligibleMetricWhere(
-            mode,
-            column,
-            averagePeriodWhere(period, rangeWhere),
-          );
-          const row = db.prepare(histogramAvgSql(column, where)).get(...params) as
-            | { a: number | null }
-            | undefined;
-          return row?.a == null ? null : Number(row.a);
         });
       },
       async achievementRiskBaseline(ownedIds, excludeAid) {

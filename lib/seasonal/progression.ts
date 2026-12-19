@@ -1,7 +1,6 @@
 import { expandNearbyCohort, quantile, SCORE_PRELIMINARY_SAMPLE_N, trimmedMean } from "./analytics.ts";
 import type {
   ProgressionKind,
-  ProgressionAverageResponse,
   ProgressionPoint,
   ProgressionMode,
   ProgressionMetricKey,
@@ -198,11 +197,6 @@ export function seasonalPopulationSummary(
   };
 }
 
-export function parseSeasonalAverageRequest(params: URLSearchParams): string | null {
-  if ([...params.keys()].some((key) => key !== "cycle") || params.getAll("cycle").length !== 1) return null;
-  return parseCycleForMode(params.get("cycle"), "seasonal");
-}
-
 export function raidBucket(raids: number): number {
   return raids > 0
     ? Math.ceil(raids / PROGRESSION_BASE_RAID_STEP) * PROGRESSION_BASE_RAID_STEP
@@ -268,19 +262,6 @@ function dailyRows(db: SqliteDatabase, input: ProgressionRequest): DailyRow[] {
   const mode = input.mode;
   return db.prepare(progressionDailySql(input.kind))
     .all(mode, input.cycleId, mode, input.cycleId, input.aid) as DailyRow[];
-}
-
-export function queryProgressionSeries(db: SqliteDatabase, input: ProgressionRequest): ProgressionSeriesResponse | null {
-  const mode = input.mode;
-  const cycle = mode === "seasonal"
-    ? db.prepare("SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?").get(input.cycleId) as { starts_at: number } | undefined
-    : db.prepare("SELECT MIN(profile_updated_at) AS starts_at FROM progression_snapshots WHERE mode = ? AND cycle_id = ?")
-      .get(mode, input.cycleId) as { starts_at: number | null } | undefined;
-  if (!cycle?.starts_at) return null;
-  return buildProgressionSeries(
-    dailyRows(db, input),
-    input,
-  );
 }
 
 export function queryProgressionSeriesBundle(
@@ -511,28 +492,6 @@ export function buildSeasonalAverageSeries(
     confidence: latest?.confidence ?? 0,
     freshnessAt: maxFreshness(rows),
   };
-}
-
-export function queryPersistentProgressionAverage(
-  db: SqliteDatabase,
-  mode: Extract<ProgressionMode, "regular" | "pve"> = "regular",
-): ProgressionAverageResponse {
-  const cycleId = "persistent";
-  const kinds = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
-  const series = Object.fromEntries(kinds.map((kind) => [
-    kind,
-    buildSeasonalAverageSeries(
-      db.prepare(progressionDailySql(kind)).all(mode, cycleId, mode, cycleId, -1) as DailyRow[],
-      0,
-      kind,
-      [],
-    ),
-  ])) as ProgressionAverageResponse["series"];
-  return { mode, cycleId, axis: "pmc_raids", series };
-}
-
-export function queryRegularProgressionAverage(db: SqliteDatabase): ProgressionAverageResponse {
-  return queryPersistentProgressionAverage(db, "regular");
 }
 
 export function buildProgressionSeries(

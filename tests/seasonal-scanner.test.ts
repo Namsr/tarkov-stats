@@ -7,13 +7,19 @@ import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
 import {
-  allocateSeasonalPanel,
+  SEASONAL_PANEL_BUILD_WINDOW_MS,
   allocateSeasonalPanelForAge,
   createSqliteScannerLifecycle,
-  seasonalCandidateOrderKey,
+  seasonalCandidateOrderParameters,
 } from "../lib/seasonal/scanner.ts";
 
 const minute = 60_000;
+
+// Preserve the independent exact-integer cursor oracle for the native comparison.
+function seasonalCandidateOrderKey(cycleId: string, aid: number): number {
+  const { multiplier, offset } = seasonalCandidateOrderParameters(cycleId);
+  return Number((BigInt(aid) * BigInt(multiplier) + BigInt(offset)) & 2147483647n);
+}
 
 test("claims by priority inside one mode/cycle scope", async () => {
   const store = createSqliteSeasonalStore(new DatabaseSync(":memory:"));
@@ -89,14 +95,14 @@ test("rejects non-Seasonal tasks from the longitudinal queue", async () => {
 });
 
 test("allocates 2,000 panel seats across all eight lifetime bands", () => {
-  const allocation = allocateSeasonalPanel(Array(8).fill(1_000));
+  const allocation = allocateSeasonalPanelForAge(Array(8).fill(1_000), SEASONAL_PANEL_BUILD_WINDOW_MS);
   assert.deepEqual(allocation, Array(8).fill(250));
   assert.equal(allocation.reduce((sum, value) => sum + value, 0), 2_000);
 });
 
 test("redistributes unavailable minimum seats without exceeding population", () => {
   const population = [50, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000];
-  const allocation = allocateSeasonalPanel(population);
+  const allocation = allocateSeasonalPanelForAge(population, SEASONAL_PANEL_BUILD_WINDOW_MS);
   assert.equal(allocation[0], 50);
   assert.ok(allocation.slice(1).every((value) => value >= 150));
   assert.ok(allocation.every((value, index) => value <= population[index]));

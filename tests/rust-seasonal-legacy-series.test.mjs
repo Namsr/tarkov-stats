@@ -21,7 +21,7 @@ registerHooks({resolve(specifier,context,nextResolve) {
 }});
 
 test("native Seasonal legacy cumulative/tempo/form keep stored scores, history resets and expanding playtime cohorts", {timeout:45_000},async(t)=>{
-  const {queryProgressionSeries}=await import("../lib/seasonal/progression.ts");
+  const {queryProgressionSeriesBundle}=await import("../lib/seasonal/progression.ts");
   const {initializeSeasonalSchema}=await import("../lib/seasonal/storage.ts");
   const dir=mkdtempSync(join(tmpdir(),"rust-seasonal-series-"));
   t.after(()=>removeClosedFixture(t,dir));
@@ -60,8 +60,9 @@ test("native Seasonal legacy cumulative/tempo/form keep stored scores, history r
       env:{PATH:"",PROGRESSION_SQLITE_PATH:file},timeout:10_000,encoding:"utf8",
     }).then(({stdout})=>JSON.parse(stdout));
     for(const aid of [1,2,3,4,5,63,9999]){
+      const expectedBundle=queryProgressionSeriesBundle(db,{aid,cycleId,mode});
       for(const kind of ["cumulative","tempo","form"]){
-        const expected=queryProgressionSeries(db,{aid,kind,cycleId,mode});
+        const expected=expectedBundle?.[kind]??null;
         const actual=await run(aid,kind);
         assert.deepEqual(actual,expected,aid+":"+kind);
         if(aid===1)assert.ok(actual.overall.length>0&&actual.nearby.length>0&&actual.player.length>0);

@@ -467,12 +467,6 @@ export function seasonalLastAccess(profile: unknown): number {
   return Math.max(...candidates);
 }
 
-export function isSeasonalUpstreamReady(
-  options: Pick<SeasonalAdapterOptions, "enabled" | "confirmedContract">
-): boolean {
-  return options.enabled && options.confirmedContract !== null;
-}
-
 export function parseSeasonalProfile(
   payload: unknown,
   options: SeasonalAdapterOptions

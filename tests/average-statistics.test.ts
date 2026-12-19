@@ -467,14 +467,6 @@ test("PvE PMC K/D distributions and route percentiles exclude unknown PvP stats"
   assert.equal(average.pmc_kd_ratio, 10.5);
   assert.equal(average.killed_pmc, 10.5);
   assert.deepEqual(
-    await pveStore.histogramAverages("pmc_kd_ratio", [{ lo: 0, hi: null }]),
-    [10.5],
-  );
-  assert.deepEqual(
-    await pveStore.histogramAverages("killed_pmc", [{ lo: 0, hi: null }]),
-    [10.5],
-  );
-  assert.deepEqual(
     (await pveStore.bucketAggregate("hours", "pmc_kd_ratio", "all", "median"))
       .reduce((total, bucket) => total + bucket.n, 0),
     20,
@@ -955,8 +947,7 @@ test("regular 90d period filters every average distribution and cohort query", a
   assert.equal((await store.averages(range(0, 9999), "median", "90d")).n, 1);
   assert.equal((await store.bucketAggregate("hours", null, "90d")).reduce((n, bucket) => n + bucket.n, 0), 1);
   assert.equal((await store.bucketAggregate("pmc_raids", null, "90d")).reduce((n, bucket) => n + bucket.n, 0), 1);
-  assert.equal((await store.bracketAggregate(null, "90d")).reduce((n, bracket) => n + bracket.n, 0), 1);
-  assert.deepEqual(await store.histogramAverages("total_raids", [{ lo: 0, hi: null }], "90d"), [1]);
+  assert.equal(await store.populationCount("90d"), 1);
 
   reset();
   for (let aid = 1; aid <= 40; aid += 1) {

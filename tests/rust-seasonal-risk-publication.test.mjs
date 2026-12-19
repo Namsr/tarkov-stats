@@ -17,6 +17,23 @@ registerHooks({resolve(specifier,context,nextResolve) {
   }
 }});
 
+async function waitForOracleTelemetry(pending, timeoutMs = 2000) {
+  let timer;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out waiting for Seasonal risk oracle telemetry to commit")), timeoutMs);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+test("Seasonal risk oracle telemetry timeout is bounded and diagnostic", async () => {
+  await assert.rejects(waitForOracleTelemetry(new Promise(() => {}), 25),
+    /Timed out waiting for Seasonal risk oracle telemetry to commit/);
+});
+
 test("native Seasonal risk publishes only active cycle from the same seasonal sample as TypeScript", async (t) => {
   const f = await createSeasonalPopulationFixture("rust-seasonal-risk-publication-");
   t.after(() => f.cleanup());
@@ -43,7 +60,7 @@ test("native Seasonal risk publishes only active cycle from the same seasonal sa
   f.seasonalDb.prepare("UPDATE season_cycles SET starts_at=? WHERE cycle_id=?").run(start,cycleId);
   f.seasonalDb.prepare("INSERT INTO excluded_players(aid,reason,created_at) VALUES(?,?,?)").run(101,"test-only",now);
   const { getSeasonalStore } = await import("../lib/seasonal/storage.ts");
-  const { evaluateAndStoreSeasonalRisk } = await import("../lib/admin/risk-service.ts");
+  const { evaluateAndStoreRisk, seasonalRiskInput } = await import("../lib/admin/risk-service.ts");
   const { getModerationStore, getRiskEvaluation } = await import("../lib/admin/moderation-db.ts");
   const moderation = await getModerationStore();
   const identity={aid,mode:"seasonal",cycleId};
@@ -55,7 +72,17 @@ test("native Seasonal risk publishes only active cycle from the same seasonal sa
   const dry=await call([cycleId,aid,now]);
   assert.equal(dry.published,false);
   assert.equal(await getRiskEvaluation(identity),null);
-  const oracle=await evaluateAndStoreSeasonalRisk(subject,now);
+  const oracle=await evaluateAndStoreRisk(seasonalRiskInput(subject,now));
+  // The TS oracle sends request timing to the same admin DB asynchronously.
+  // Wait for that store/record before starting a separate SQLite writer.
+  const { getAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
+  assert.ok(await waitForOracleTelemetry(getAnalyticsStore()), "Seasonal risk oracle analytics store unavailable");
+  const telemetry=new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH,{readOnly:true});
+  try {
+    const rows=telemetry.prepare(`SELECT mode,outcome,status FROM request_events WHERE operation='risk_evaluation'`).all();
+    assert.deepEqual(rows.map(row=>({ ...row })), [{mode:"seasonal",outcome:"success",status:200}],
+      "the oracle request event must be committed before the native publisher opens its writer");
+  } finally { telemetry.close(); }
   assert.equal(oracle.sampleN,33);
   function parity(actual,expected) {
     assert.equal(actual.score,expected.score);
