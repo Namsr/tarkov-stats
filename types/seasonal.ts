@@ -130,6 +130,7 @@ export interface SeasonalProfile extends ProfileIdentity {
   /** null = the upstream payload did not include a Mastering-skills array. */
   weaponMastery?: WeaponMasteryProgress[] | null;
   seasonalStats?: SeasonalStats;
+  selectedSeasonalPerkIds?: string[];
   pvpEnrichment?: SeasonalPvpEnrichment;
   /** Optional single-profile signals consumed by the existing static risk model. */
   staticSignals?: {

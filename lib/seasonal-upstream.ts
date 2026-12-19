@@ -1,3 +1,4 @@
+import { seasonalPerkIds } from "./seasonal/perk-ids.ts";
 import type {
   CycleId,
   SeasonalCounters,
@@ -553,6 +554,8 @@ export function parseSeasonalProfile(
   Object.defineProperty(result, "pvpStatsParserVersion", { value: 1, enumerable: false });
   // Keep the legacy validator's enumerable payload stable for existing callers;
   // the richer portrait is still available to the storage boundary.
+  const perks = seasonalPerkIds(extracted.profile.selectedSeasonalPerkIds);
+  if (perks) result.selectedSeasonalPerkIds = perks;
   Object.defineProperty(result, "seasonalStats", { value: seasonalStats, enumerable: false });
   Object.defineProperty(result, "seasonalAchievements", {
     value: seasonalAchievements,

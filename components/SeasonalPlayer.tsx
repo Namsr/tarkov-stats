@@ -50,7 +50,7 @@ function seasonalStatsFor(profile: SeasonalProfile, levelBands: LevelBand[]): Se
   const existing = profile.seasonalStats;
   const counters = profile.counters;
   const totalRaids = existing?.totalRaids ?? counters.pmcRaids + counters.scavRaids;
-  const survivedRaids = existing?.survivedRaids ?? counters.pmcSurvived;
+  const survivedRaids = existing?.survivedRaids ?? (counters.scavRaids ? null : counters.pmcSurvived);
   const deaths = existing ? existing.deaths : counters.scavRaids ? null : counters.pmcDeaths;
   const pmcKdRatio = existing?.pmcKdRatio ?? (counters.pmcDeaths > 0 ? counters.killedPmc / counters.pmcDeaths : null);
   const pmcSurvivalRate = existing?.pmcSurvivalRate ?? (counters.pmcRaids > 0 ? (counters.pmcSurvived / counters.pmcRaids) * 100 : null);
@@ -403,6 +403,9 @@ export default function SeasonalPlayer({
   }
 
   const stats = seasonalStatsFor(profile, levelBands);
+  const { pmcKills, pmcKilledPmc } = profile.counters;
+  const nonPmcKills = pmcKilledPmc != null && pmcKilledPmc >= 0 && pmcKills >= pmcKilledPmc
+    ? pmcKills - pmcKilledPmc : null;
   const comparisonStats = {
     killedPmcPerRaid: killedPmcPerRaid({ ...profile.counters, pvpStatsVersion: profile.pvpStatsVersion }),
     hoursPlayed: profile.lifetimePvpHours,
@@ -425,9 +428,12 @@ export default function SeasonalPlayer({
           <StatCard label={t("player.totalRaids")} value={format(stats.totalRaids)} />
           <StatCard label={t("player.pmcRaids")} value={format(profile.counters.pmcRaids)} />
           <StatCard label={t("player.scavRaids")} value={format(profile.counters.scavRaids)} />
+          <StatCard label={t("player.survivedRaids")} value={format(stats.survivedRaids)} />
           <StatCard label={t("player.kdAll")} value={format(stats.kdRatio, 2)} />
+          <StatCard label={t("player.pmcKd")} value={format(stats.pmcKdRatio, 2)} />
           <StatCard label={t("player.totalKills")} value={format(stats.totalKills)} />
           <StatCard label={t("player.pmcKills")} value={format(profile.counters.killedPmc)} />
+          <StatCard label={t("player.nonPmcKills")} value={format(nonPmcKills)} />
           <StatCard label={t("player.deaths")} value={format(stats.deaths)} />
           <StatCard label={t("player.runThroughs")} value={format(stats.runThrough)} />
           <StatCard label={t("player.winStreakPmc")} value={format(stats.longestWinStreak)} />
@@ -447,6 +453,7 @@ export default function SeasonalPlayer({
 
   return (
     <ProfileShell
+      seasonalPerkIds={profile.selectedSeasonalPerkIds}
       aid={aid}
       mode="seasonal"
       cycleId={cycleId}

@@ -22,6 +22,16 @@ const baseOptions = {
   seasonEndsAt: 1_784_000_000_000,
 };
 
+test("Seasonal modifiers retain only distinct game IDs and remain optional", async () => {
+  const payload = await loadFixture("seasonal-game-mode.json");
+  const options = { ...baseOptions, confirmedContract: "game_mode" };
+  delete payload.profile.selectedSeasonalPerkIds;
+  assert.equal(parseSeasonalProfile(payload, options).selectedSeasonalPerkIds, undefined);
+  const id = "69c41a86383fc5c9ad03f3d5";
+  payload.profile.selectedSeasonalPerkIds = [null, id, "../invalid", id, 42];
+  assert.deepEqual(parseSeasonalProfile(payload, options).selectedSeasonalPerkIds, [id]);
+});
+
 test("Seasonal prestige uses unlocked prestige achievements when the upstream level resets", async () => {
   const payload = await loadFixture("seasonal-game-mode.json");
   const options = { ...baseOptions, confirmedContract: "game_mode" };

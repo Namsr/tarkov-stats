@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { ProfilePanels } from "./ProfilePanels";
 import ProfileHeader from "@/components/ProfileHeader";
 import ProfileModeSwitch from "@/components/ProfileModeSwitch";
 import ProfileSectionNav from "@/components/ProfileSectionNav";
@@ -102,6 +103,7 @@ export default function ProfileShell({
   notes,
   overviewCards,
   progression,
+  seasonalPerkIds,
   risk,
   comparison,
   statistics,
@@ -124,6 +126,7 @@ export default function ProfileShell({
   notes: readonly ReactNode[];
   overviewCards: readonly ProfileViewMetric[];
   progression: ReactNode;
+  seasonalPerkIds?: readonly string[];
   risk: ReactNode;
   comparison: ReactNode;
   statistics: ReactNode;
@@ -179,19 +182,21 @@ export default function ProfileShell({
 
       {statusNotice}
 
-      <div className="profile-content">
-        <ProfileShellSection id="progression">{progression}</ProfileShellSection>
-        {(hasSectionContent(risk) || hasSectionContent(comparison)) && (
-          <div className="profile-analysis">
-            <ProfileShellSection id="risk">{risk}</ProfileShellSection>
-            <ProfileShellSection id="comparison">{comparison}</ProfileShellSection>
-          </div>
-        )}
-        <ProfileShellSection id="statistics">{statistics}</ProfileShellSection>
-        <ProfileShellSection id="achievements">{achievements}</ProfileShellSection>
-        <ProfileShellSection id="mastering">{mastering}</ProfileShellSection>
-        <ProfileShellSection id="skills">{skills}</ProfileShellSection>
-      </div>
+      <ProfilePanels perkIds={seasonalPerkIds}>
+        <div className="profile-content">
+          <ProfileShellSection id="progression">{progression}</ProfileShellSection>
+          {(hasSectionContent(risk) || hasSectionContent(comparison)) && (
+            <div className="profile-analysis">
+              <ProfileShellSection id="risk">{risk}</ProfileShellSection>
+              <ProfileShellSection id="comparison">{comparison}</ProfileShellSection>
+            </div>
+          )}
+          <ProfileShellSection id="statistics">{statistics}</ProfileShellSection>
+          <ProfileShellSection id="achievements">{achievements}</ProfileShellSection>
+          <ProfileShellSection id="mastering">{mastering}</ProfileShellSection>
+          <ProfileShellSection id="skills">{skills}</ProfileShellSection>
+        </div>
+      </ProfilePanels>
     </main>
   );
 }

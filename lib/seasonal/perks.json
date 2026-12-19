@@ -1,0 +1,442 @@
+{
+  "69c41a19cd28c936320a7523": {
+    "points": null,
+    "ru": {
+      "name": "Неработающая страховка",
+      "description": "Страховка предметов у всех Торговцев недоступна"
+    },
+    "en": {
+      "name": "No Insurance",
+      "description": "Cannot insure items before raid"
+    }
+  },
+  "69c41a86383fc5c9ad03f3d5": {
+    "points": null,
+    "ru": {
+      "name": "На все руки мастер",
+      "description": "Время крафта сокращено на 50%\nУмение «Ручное производство» по умолчанию 51 уровня"
+    },
+    "en": {
+      "name": "Handyman",
+      "description": "Item crafting time is reduced by 50%\nCrafting skill starts at level 51"
+    }
+  },
+  "69c41adf883efd5e3b09ccae": {
+    "points": null,
+    "ru": {
+      "name": "Опытные ЧВК",
+      "description": "Персонаж получает на 25% больше опыта"
+    },
+    "en": {
+      "name": "Seasoned PMCs",
+      "description": "Your character gains 25% more experience"
+    }
+  },
+  "69ce5d9296f3b267fa08f137": {
+    "points": null,
+    "ru": {
+      "name": "Дефицит брони",
+      "description": "В Таркове наблюдается дефицит брони у Торговцев"
+    },
+    "en": {
+      "name": "Armor Shortage",
+      "description": "Traders across Tarkov are experiencing an armor shortage"
+    }
+  },
+  "69ce5e104e0a1c7ca20781c9": {
+    "points": null,
+    "ru": {
+      "name": "Black Division",
+      "description": "Бойцы подразделения Black Division встречаются на некоторых локациях"
+    },
+    "en": {
+      "name": "Black Division",
+      "description": "Black Division operatives can be encountered on specific locations"
+    }
+  },
+  "69ce5eb3e4b79de94a0d78c8": {
+    "points": null,
+    "ru": {
+      "name": "Не по ГОСТу",
+      "description": "Постройка модулей в Убежище не требует статуса «Найдено в рейде» у предметов"
+    },
+    "en": {
+      "name": "No FiR for Hideout",
+      "description": "Hideout zones don't require the Found in Raid status"
+    }
+  },
+  "69c3cd003ffdba4e68086bd7": {
+    "points": 2,
+    "ru": {
+      "name": "Гемофилия",
+      "description": "Шанс получить кровотечение увеличивается на 25%"
+    },
+    "en": {
+      "name": "Hemophilia",
+      "description": "Bleeding chance is increased by 25%"
+    }
+  },
+  "69c3cddcfb79911cf20022d6": {
+    "points": 3,
+    "ru": {
+      "name": "Остеопороз",
+      "description": "Шанс сломать любую из конечностей увеличивается на 25%\nПадение с высоты наносит на 20% больше урона"
+    },
+    "en": {
+      "name": "Osteoporosis",
+      "description": "Limb fracture chance is increased by 25%\nFalling from heights deals 20% more damage"
+    }
+  },
+  "69c3d036042c81ad9209eeae": {
+    "points": 2,
+    "ru": {
+      "name": "Ай, болит!",
+      "description": "Ресурс всех аптечек тратится на 25% сильнее"
+    },
+    "en": {
+      "name": "Well That Hurt!",
+      "description": "All medkit uses consume 25% more resource"
+    }
+  },
+  "69c3d21749d7d7c520026425": {
+    "points": 10,
+    "ru": {
+      "name": "Необучаемый",
+      "description": "Получение опыта для Умений уменьшено на 25% (кроме умения «Болтовые винтовки»)\nМаксимальный уровень умений 30 (кроме умения «Ручное производство»)"
+    },
+    "en": {
+      "name": "Incompetent",
+      "description": "All character skills are leveled 25% slower (Excluding Bolt-action Rifles)\nAll character skills can only be increased up to level 30 (Excluding Crafting)"
+    }
+  },
+  "69c3d2acfe3c5632e4045fe8": {
+    "points": 2,
+    "ru": {
+      "name": "Полидипсия",
+      "description": "Гидратация тратится на 15% быстрее"
+    },
+    "en": {
+      "name": "Polydipsia",
+      "description": "Hydration is consumed 15% faster"
+    }
+  },
+  "69c3d35feaf97663fb0bb367": {
+    "points": 2,
+    "ru": {
+      "name": "Синдром хронической усталости",
+      "description": "Энергия тратится на 20% быстрее"
+    },
+    "en": {
+      "name": "Chronic Fatigue Syndrome",
+      "description": "Energy is consumed 20% faster"
+    }
+  },
+  "69c3d43030f896ebef0ed357": {
+    "points": 2,
+    "ru": {
+      "name": "Карлик Нос",
+      "description": "Харизма игрока не растет\nСтоимость ассортимента всех торговцев дороже на 20%"
+    },
+    "en": {
+      "name": "Personality Vacuum",
+      "description": "Charisma skill cannot be increased\nAll trader items cost 20% more"
+    }
+  },
+  "69c3d4e949d7d7c52002642a": {
+    "points": 1,
+    "ru": {
+      "name": "Доктор Джекил",
+      "description": "Эффект свежие раны остается до конца рейда"
+    },
+    "en": {
+      "name": "Dr. Jekyll",
+      "description": "After gaining the Fresh Wound status, it cannot be removed until the end of the raid"
+    }
+  },
+  "69c3d6a9af28f094100fe128": {
+    "points": 3,
+    "ru": {
+      "name": "Аллергик",
+      "description": "У персонажа есть аллергия на 3 случайных предмета из провизии или медицинских препаратов"
+    },
+    "en": {
+      "name": "Allergic",
+      "description": "Become allergic to 3 random items from the Provisions or Medication category"
+    }
+  },
+  "69c3da8fc0e4deb02605f3c9": {
+    "points": 10,
+    "ru": {
+      "name": "Неработающая барахолка",
+      "description": "Торговля на Барахолке с другими игроками недоступна"
+    },
+    "en": {
+      "name": "No Flea Market",
+      "description": "Trading with players on the Flea Market is disabled"
+    }
+  },
+  "69c3e8d8af28f094100fe130": {
+    "points": -3,
+    "ru": {
+      "name": "Марафонец",
+      "description": "Выносливость рук и ног тратится на 20% медленнее"
+    },
+    "en": {
+      "name": "Marathon Runner",
+      "description": "Arm and leg stamina is consumed 20% slower"
+    }
+  },
+  "69c405a9d7a7b2ca660e0c56": {
+    "points": -5,
+    "ru": {
+      "name": "Кусторождённый",
+      "description": "Задевание веток, травы и кустов вызывает на 75% меньше шума и замедления"
+    },
+    "en": {
+      "name": "Bushborne",
+      "description": "Walking in vegetation generates 75% less noise and movement slowdown"
+    }
+  },
+  "69c406731d8aec4a2b0551bd": {
+    "points": -2,
+    "ru": {
+      "name": "Juice Time",
+      "description": "При употреблении соков персонаж получает эффект «На болеутоляющих» на 60 секунд"
+    },
+    "en": {
+      "name": "Juice Time",
+      "description": "Consuming a juice drink grants the Painkiller effect for 60 seconds"
+    }
+  },
+  "69c40cb782362c4aff041510": {
+    "points": -1,
+    "ru": {
+      "name": "Бизнесмен",
+      "description": "Один раз в неделю вы получаете откаты крышевание над некоторыми дикими"
+    },
+    "en": {
+      "name": "Street Tax",
+      "description": "Once per week, some Scavs pay you protection money"
+    }
+  },
+  "69c40e131f8903ce7a06984c": {
+    "points": -2,
+    "ru": {
+      "name": "Тарковский стрелок",
+      "description": "Скорость прокачки умения «Болтовые винтовки» выше на 100%\nУмение «Болтовые винтовки» со старта имеет 25 уровень"
+    },
+    "en": {
+      "name": "The Tarkov Shooter",
+      "description": "Bolt-action Rifles skill leveling speed is increased by 100%\nBolt-action Rifles skill starts at level 25"
+    }
+  },
+  "69c40f9f9b5263783d0fe51d": {
+    "points": -2,
+    "ru": {
+      "name": "Диета",
+      "description": "Трата ресурса всей провизии меньше на 50%"
+    },
+    "en": {
+      "name": "Diet",
+      "description": "All provisions consume 50% less resource"
+    }
+  },
+  "69c4116a383fc5c9ad03f3d1": {
+    "points": -2,
+    "ru": {
+      "name": "Тромбофилия",
+      "description": "Шанс получить кровотечение уменьшается на 25%"
+    },
+    "en": {
+      "name": "Thrombophilia",
+      "description": "Bleeding chance is decreased by 25%"
+    }
+  },
+  "69c411d8883efd5e3b09ccab": {
+    "points": -2,
+    "ru": {
+      "name": "Гиподипсия",
+      "description": "Гидратация тратится на 20% медленнее"
+    },
+    "en": {
+      "name": "Hypodipsia",
+      "description": "Hydration is consumed 20% slower"
+    }
+  },
+  "69c412519b5263783d0fe520": {
+    "points": -2,
+    "ru": {
+      "name": "Полифагия",
+      "description": "Энергия тратится на 20% медленнее"
+    },
+    "en": {
+      "name": "Polyphagia",
+      "description": "Energy is consumed 20% slower"
+    }
+  },
+  "69c41632d7a7b2ca660e0c59": {
+    "points": -3,
+    "ru": {
+      "name": "Крепкие кости",
+      "description": "Шанс сломать любую из конечностей уменьшается на 25%\nПадение с высоты наносит на 20% меньше урона"
+    },
+    "en": {
+      "name": "Sturdy Bones",
+      "description": "Limb fracture chance is decreased by 25%\nFalling from heights deals 20% less damage"
+    }
+  },
+  "69ce62886e199f4bbe0ab19b": {
+    "points": 1,
+    "ru": {
+      "name": "Третья нога",
+      "description": "Скорость бега меньше на 1%\nСкидка 5% на покупку предметов у Терапевта"
+    },
+    "en": {
+      "name": "Third Leg",
+      "description": "Movement speed is decreased by 1%\nBuying items at Therapist is 5% cheaper"
+    }
+  },
+  "69ce64fe6e199f4bbe0ab1a1": {
+    "points": -12,
+    "ru": {
+      "name": "Kappa Protocol",
+      "description": "Персонаж получает со старта Защищенный контейнер \"Каппа\""
+    },
+    "en": {
+      "name": "Kappa Protocol",
+      "description": "Immediately receive Secure container Kappa"
+    }
+  },
+  "6a578102e7737aa469066518": {
+    "points": -5,
+    "ru": {
+      "name": "Вундеркинд",
+      "description": "Получение опыта для Умений увеличено на 30%"
+    },
+    "en": {
+      "name": "Prodigy",
+      "description": "Skill experience gain is increased by 30%"
+    }
+  },
+  "6a5789f713792e2c7c0d2a5b": {
+    "points": -1,
+    "ru": {
+      "name": "Везучий",
+      "description": "Fortes fortuna adiuvat"
+    },
+    "en": {
+      "name": "Lucky",
+      "description": "Audentes fortuna iuvat!"
+    }
+  },
+  "6a578ac032cea863f505beed": {
+    "points": 1,
+    "ru": {
+      "name": "Невезучий",
+      "description": "Ваше невезение иногда приводит к плачевным последствиям"
+    },
+    "en": {
+      "name": "Unlucky",
+      "description": "Your bad luck can sometimes have dire consequences"
+    }
+  },
+  "69c3ce913ffdba4e68086bdb": {
+    "points": 5,
+    "ru": {
+      "name": "Истощение",
+      "description": "Выносливость рук и ног восстанавливается на 20% медленнее\nВыносливость рук и ног меньше на 10 единиц"
+    },
+    "en": {
+      "name": "Exhaustion",
+      "description": "Arm and leg stamina recovers 20% slower\nArm and leg stamina is reduced by 10"
+    }
+  },
+  "69c405332f253132020be099": {
+    "points": -5,
+    "ru": {
+      "name": "Медвежатник",
+      "description": "При использовании механического ключа есть 25% шанс, что он не потеряет прочность"
+    },
+    "en": {
+      "name": "Safecracker",
+      "description": "Mechanical keys have a 25% chance not to lose durability when used"
+    }
+  },
+  "69c40ae21d8aec4a2b0551c2": {
+    "points": -2,
+    "ru": {
+      "name": "Ностальгия моряка",
+      "description": "При употреблении рыбных консервов персонаж получает эффект «Регенерация здоровья» (+2) на 30 секунд"
+    },
+    "en": {
+      "name": "Sailor's Nostalgia",
+      "description": "Consuming canned fish grants the Health Regeneration (+2) effect for 30 seconds"
+    }
+  },
+  "69c40c0f5e9ce5a8970f6be9": {
+    "points": -5,
+    "ru": {
+      "name": "Молодость",
+      "description": "Энергия тратится на 20% медленее\nВыносливость рук и ног выше на 10 единиц"
+    },
+    "en": {
+      "name": "Youth",
+      "description": "Energy is consumed 20% slower\nArm and leg stamina is increased by 10"
+    }
+  },
+  "69c410831f8903ce7a06984f": {
+    "points": -5,
+    "ru": {
+      "name": "Геркулес",
+      "description": "Умения «Сила» и «Выносливость» со старта имеют 15 уровень"
+    },
+    "en": {
+      "name": "Hercules",
+      "description": "Strength and Endurance skills start at level 15"
+    }
+  },
+  "69c41111cd28c936320a7520": {
+    "points": -3,
+    "ru": {
+      "name": "Спринтер",
+      "description": "Скорость бега персонажа выше на 5%"
+    },
+    "en": {
+      "name": "Sprinter",
+      "description": "Running speed is increased by 5%"
+    }
+  },
+  "69ce64064e0a1c7ca20781d3": {
+    "points": -12,
+    "ru": {
+      "name": "Середнячок",
+      "description": "Все умения по умолчанию имеют 25 уровень, но их нельзя прокачивать (кроме умения «Ручное производство»)"
+    },
+    "en": {
+      "name": "Average",
+      "description": "All character skills are set to level 25 but cannot be leveled further (Excluding Crafting skill)"
+    }
+  },
+  "6a578b8c5372fb646802e5fa": {
+    "points": 4,
+    "ru": {
+      "name": "Андердог",
+      "description": "Вы начали сезон позже остальных, но списывать вас со счетов ещё рано.\n+4 дополнительных очка модификаторов."
+    },
+    "en": {
+      "name": "Underdog",
+      "description": "You started the season later than everyone else, but it’s too early to count you out.\n+4 additional Modifier Points."
+    }
+  },
+  "69c3da13eaf97663fb0bb36d": {
+    "points": 6,
+    "ru": {
+      "name": "Сломанный защищённый контейнер",
+      "description": "Защищенный контейнер ограничен деньгами, ключами, жетонами, спецоборудованием, некоторыми контейнерами и документами Боевого Пропуска"
+    },
+    "en": {
+      "name": "Broken Secure Container",
+      "description": "Secure container can only be filled with cash, keys, dogtags, special equipment, certain containers and Battle Pass documents"
+    }
+  }
+}

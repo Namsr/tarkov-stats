@@ -1,6 +1,7 @@
 "use client";
 
 import { startTransition, useEffect, useMemo, useRef, useState } from "react";
+import { useProfilePanels } from "./ProfilePanels";
 import ProgressionTimelineChart from "@/components/ProgressionTimelineChart";
 import CompactDetails from "@/components/CompactDetails";
 import StatCard from "@/components/StatCard";
@@ -103,7 +104,8 @@ export default function ProgressionPanel({
   refreshRevision?: number;
   forceRefresh?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isProfile = useProfilePanels();
   const {
     enabled: favoritesEnabled,
     loading: favoritesLoading,
@@ -220,6 +222,8 @@ export default function ProgressionPanel({
   )
     ? { aid: selectedFavorite.aid, nickname: selectedNickname, timeline: secondaryCandidate }
     : null;
+  const compareTitle = lang==="ru" ? "Сравнить с избранным" : "Compare with favorite";
+  const compareHint = `progression-hint-${mode}-${cycleId}-${aid}`;
   const mainReady = !loading && Boolean(data) && hasPoints;
   const compareNotice = favoritesLoading
     ? t("progression.compare.loadingFavorites")
@@ -354,16 +358,21 @@ export default function ProgressionPanel({
 
   return <section className="profile-progression" aria-labelledby="progression-heading">
     <div className="profile-progress-heading"><h2 id="progression-heading" className="section-heading">{t("player.progression")}</h2>
-      <CompactDetails summary={t("progression.compare.label")} className="profile-progress-favorite">
-        <label htmlFor={`progression-compare-${mode}-${cycleId}-${aid}`} className="profile-select">
+      {isProfile && !favoritesEnabled ? <span className="disabled-control-hint panel-compare-disabled" tabIndex={0} role="group" aria-describedby={compareHint} aria-label={t("progression.compare.label")}>
+        <button type="button" className="profile-text-button" disabled aria-describedby={compareHint}>
+          {compareTitle}
+        </button>
+        <span className="disabled-control-tooltip" role="tooltip" id={compareHint}>{authStatus==="unauthenticated" ? t("radar.favorite.authRequired") : compareNotice}</span>
+      </span> : <CompactDetails floating={isProfile} summary={isProfile ? compareTitle : t("progression.compare.label")} className="profile-progress-favorite">
+        {(!isProfile || !compareNotice) && <label htmlFor={`progression-compare-${mode}-${cycleId}-${aid}`} className="profile-select">
           <span className="sr-only">{t("progression.compare.label")}</span>
           <select id={`progression-compare-${mode}-${cycleId}-${aid}`} value={selectedAid} disabled={!mainReady || favoritesLoading || !favoritesEnabled || eligibleFavorites.length === 0} onChange={(event) => selectComparison(event.target.value)} aria-busy={showSecondaryLoading || loading}>
             <option value="">{t("progression.compare.clear")}</option>
             {eligibleFavorites.map((favorite) => <option key={favoriteKey(favorite)} value={String(favorite.aid)}>{favorite.nickname?.trim() || t("progression.compare.playerId", { aid: favorite.aid })}</option>)}
           </select>
-        </label>
+        </label>}
         {compareNotice && <p className="profile-chart-notice" role="status">{compareNotice}</p>}
-      </CompactDetails>
+      </CompactDetails>}
     </div>
     {data?.comparison.status === "warming" && <p className="profile-chart-notice" role="status">{t("progression.comparisonWarming")}</p>}
     {showSecondaryLoading && <p className="profile-chart-notice" role="status">{t("progression.compare.loading")}</p>}
@@ -374,7 +383,7 @@ export default function ProgressionPanel({
     {!loading && <>
       {history && !history.ready && !hasPoints && <p className="profile-chart-notice" role="status">{t("progression.collecting")}</p>}
       {data && <ProgressionTimelineChart key={mainIdentityKey} data={data} title={t("progression.timeline.title")} comparison={activeSecondary && secondaryHasPoints ? activeSecondary : undefined} />}
-      {history && <CompactDetails summary={t("progression.dataDetails")} className="profile-progress-details">
+      {!isProfile && history && <CompactDetails summary={t("progression.dataDetails")} className="profile-progress-details">
         <div className="seasonal-chart__meta">
           <span>{t(history.ready ? "progression.ready" : "progression.collecting")}</span>
           <span>{t("progression.snapshots", { n: history.snapshotCount })}</span>

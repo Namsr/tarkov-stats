@@ -7,6 +7,7 @@ import { useI18n } from "@/lib/i18n/context";
 import { loadAverageJson } from "@/lib/client-average-request";
 import { loadPlayerProfileResponse, PlayerProfileResponseError } from "@/lib/client-profile-request";
 import type { ProfileBenchmarks } from "@/components/useProfileBenchmarks";
+import { useProfilePanels } from "./ProfilePanels";
 import ProfileRadar from "@/components/ProfileRadar";
 import StatCard from "@/components/StatCard";
 import AverageComparison from "@/components/AverageComparison";
@@ -287,16 +288,17 @@ function valuesFromStats(stats: ComparisonStats): Record<MetricKey, number | nul
 
 export default function PlayerRadarComparison({ aid, stats, mode = "regular", cycleId = "persistent", demo = false, nickname, onBenchmarks }: Props) {
   const { t, lang } = useI18n();
+  const isProfile = useProfilePanels();
   const favoriteHintId = useId();
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
   const statistic: AverageStatistic =
-    searchParams.get("statistic") === "median" ? "median" : "trimmed_mean";
+    isProfile || searchParams.get("statistic") === "median" ? "median" : "trimmed_mean";
   const urlPeriod: AveragePeriod =
     mode !== "arena" && searchParams.get("period") === "90d" ? "90d" : "all";
   const [selectedPeriod, setSelectedPeriod] = useState<AveragePeriod>(urlPeriod);
-  const period = mode !== "arena" ? selectedPeriod : "all";
+  const period = mode === "arena" ? "all" : isProfile ? "90d" : selectedPeriod;
   const { authStatus, favorites } = useFavorites();
   const [remoteCohort, setRemoteCohort] = useState<NormalizedCohort | null>(null);
   const [cohortLoading, setCohortLoading] = useState(!demo);
@@ -510,7 +512,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
   const useFavorite = showFavorite && !favoriteDisabled;
   const otherName = useFavorite
     ? demo ? t("radar.demoFavorite") : eligibleFavorites.find((favorite) => favorite.aid === effectiveFavoriteAid)?.nickname || t("radar.series.favorite")
-    : t("radar.series.average");
+    : isProfile && period === "90d" ? (lang === "ru" ? "Медиана · 90 дней" : "90-day median") : t("radar.series.average");
   const rows = METRICS.map((metric, index) => {
     const average = cohort?.averages[metric.key];
     const baseline = cohort?.quality === "sufficient" && cohort.twoDimensional
@@ -547,10 +549,10 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
         {demo ? <option value="demo">{t("radar.demoFavorite")}</option> : eligibleFavorites.map((favorite) => <option key={favorite.aid} value={favorite.aid}>{favorite.nickname || `#${favorite.aid}`}</option>)}
       </select></label>}
     </div>
-    <div className="profile-comparison-method">
+    {!isProfile && <div className="profile-comparison-method">
       <label className="profile-select"><span className="sr-only">{t("average.statistic.label")}</span><select value={statistic} onChange={(event) => changeStatistic(event.target.value as AverageStatistic)}><option value="trimmed_mean">{t("average.statistic.trimmedMean")}</option><option value="median">{t("average.statistic.median")}</option></select></label>
       {mode !== "arena" && <label className="profile-select"><span className="sr-only">{t("average.period.label")}</span><select value={period} onChange={(event) => changePeriod(event.target.value as AveragePeriod)}><option value="all">{t("average.period.all")}</option><option value="90d">{t("average.period.last90Days")}</option></select></label>}
-    </div>
+    </div>}
     {(cohortLoading || cohortError || (useFavorite && (favoriteLoading || favoriteError))) && <p className="profile-chart-notice" role="status">{cohortError
       ? t("radar.error.cohort")
       : useFavorite && favoriteError
@@ -558,13 +560,13 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
         : t("common.loading")}</p>}
     {!playerStatsKnown && <p className="profile-chart-notice" role="status">{t("radar.incompletePvp.player")}</p>}
     {useFavorite && favoriteStats && !favoriteStatsKnown && <p className="profile-chart-notice" role="status">{t("radar.incompletePvp.favorite")}</p>}
-    <ProfileRadar key={`${aid}:${mode}:${cycleId}:${statistic}:${period}:${useFavorite}:${effectiveFavoriteAid}`} metrics={rows.filter((row) => row.key !== "killed_pmc_per_raid")} playerName={nickname || ("nickname" in stats ? stats.nickname : t("radar.series.player"))} otherName={otherName} />
-    <div className="profile-comparison-rate" data-compare-metric="killedPmcPerRaid">
+    <ProfileRadar key={`${aid}:${mode}:${cycleId}:${statistic}:${period}:${useFavorite}:${effectiveFavoriteAid}`} metrics={isProfile ? rows : rows.filter((row) => row.key !== "killed_pmc_per_raid")} playerName={nickname || ("nickname" in stats ? stats.nickname : t("radar.series.player"))} otherName={otherName} />
+    {!isProfile && <div className="profile-comparison-rate" data-compare-metric="killedPmcPerRaid">
       <div><StatCard label={t("metric.killed_pmc_per_raid")} value={formatRate(killedPmcRow.a)} />
         <AverageComparison value={killedPmcRow.a} average={killedPmcRow.baseline} />
       </div>
       <StatCard label={t("radar.series.average")} value={formatRate(killedPmcRow.baseline)} />
       {useFavorite && <StatCard className="profile-comparison-rate__favorite" label={otherName} value={formatRate(killedPmcRow.b)} />}
-    </div>
+    </div>}
   </div>;
 }
