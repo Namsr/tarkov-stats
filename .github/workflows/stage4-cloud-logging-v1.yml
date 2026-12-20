@@ -1,0 +1,41 @@
+name: Stage4 cloud logging media diagnostic (no VM)
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  media:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-cloud-logging-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Acquire verified vendor media in disposable local scratch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-cloud-logging-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          260dc068fd3e6dcdf78a2008c020965de692dc228f833ed93b382625ef1d9408  acquire.sh
+          2327757b2fd9ec8dcf6be730a15e804f34b9eefa47adf23e716ab794dfe1d212  audit.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          c370bd488a4b108963691d16a14c4cd763430032a86b5d451c10865d0d628a04  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          768c8e4e417436657f149c8816b3030cfa75c101c1fae9365fa1b40f2d2ad73f  source_key.py
+          2a3cc57ab6b47626b496a101c29af6dfe54d54d03d613f2326b9f2a30a15c39b  ubuntu-noble-archive-2018.asc
+          PINS
+          exec /usr/bin/timeout --kill-after=5s 820s /bin/bash ./run.sh
