@@ -1,0 +1,41 @@
+name: Stage4 hosted tools and media diagnostic (no VM)
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  media:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-host-tools-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Acquire verified vendor media in disposable local scratch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-host-tools-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          a808c6fc4a73dce2013fa726bd98adb64779c5e5c0e247bb6f9db4ae4065dc18  acquire.sh
+          6876e3928d73f1386d5a2bf351e1d366868694ca2aea92715878b2ef9cb6e2fc  audit.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          6356ce39aaf47b9fd0f551ca57487b20abb5baac73c668860706c54f7e133954  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          768c8e4e417436657f149c8816b3030cfa75c101c1fae9365fa1b40f2d2ad73f  source_key.py
+          2a3cc57ab6b47626b496a101c29af6dfe54d54d03d613f2326b9f2a30a15c39b  ubuntu-noble-archive-2018.asc
+          PINS
+          exec /usr/bin/timeout --kill-after=5s 820s /bin/bash ./run.sh
