@@ -1,0 +1,65 @@
+name: Stage4 verify the AppArmor-confined rollback fixture
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-cloud-apparmor-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: One NIC-less two-boot rollback rehearsal
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-cloud-apparmor-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          379cb2c9552427355737221242db3c7221b39987dc42c2928beaf93bcb391361  acquire.sh
+          af1dbfe5ef5dfb2538dbb28b0cc3cb8aa38da9d60e0ccd5c5129f345df5b71cd  adapter_v4.py
+          6ab3ce9366223f89327a529bdb9029bab2e7f5426fcacbfbb445821fbd2928dc  audit.py
+          306bdc85c77b647b45cd7eff028cb9f7d03f89337392c91975b4fceac8587159  bootstrap_v4.py
+          aa13bc3773b7eeb7cf5688171974089d8f50d3ed9e610f0509764e609d5d60af  constructor_v2.py
+          ebd8d6a907be5c3a939d2b6fed44ee7dbff1169cff62793667c027be944bceac  coordinator_v3.py
+          ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356  daemon.json
+          7ce86d73e3508ca3bec2e5cacae73168e471fdb623f6cd87e6057c0185306f0d  derive_base.py
+          c314ce0e5f1995564e9c5598880e9b1e824ba96dd8ea256cf885a5681ac8ea91  held_engine.py
+          e89f7c4079e682855b9f2deee0d8e444583e1d37c3053c27719dc1fff2c70b23  held_fixture_bus.py
+          a5846b48637f5e27508691d927c6746766bd5b5611fb08f957013b8291f85715  media_v4.py
+          3ff0f4d7d15b60f48d4917d899564e94a873b3427ab51b46b667162198d7c767  pair.py
+          ce89913d9b8c81657b14e470a0ac9bf323f8eab08955e5578d86ef6c36f06d87  phase_budget.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          4ab57b995df2356791b7a2e32270abd61e258e613409fdedf0555552e806c8cd  policy_rewrite.py
+          8bb2e4131331c15c97d513019e693c94f01d66facc7f7c5a13aa6cfbf880ce19  power_gate_wal_v1.py
+          8defabb6eadbc6f5181434a7e92af8b31f4171f4476d1b0dbdc9fe1d1dbeff70  preflight_v2.py
+          57093ae28542793bce54627c471e6781217f5f58be2c5190e393dce0373f23d5  region.py
+          4e817e1de1872c71cc8bd1c74ed8f81edd100f1d90621b234b4e03c46252d51f  render_seeds.py
+          5f1d74f7afdc00c1ac9e5d61d33a65afe3be57c3bef34bde5f4985c9c7a4b7ba  role_v1.py
+          37db24b93ac375d69f295b240d5e3712f0c6a7199c4b1a63f9975a2443dab73c  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          6f5ea8e16e8dd9bbeb91170b9dcaf8148f9914b83fef1d9f89cf57323244904b  seed_prepare.py
+          9561b0624148e11204425eff94935bdc900534651425af7e1632465c80f53126  serial_runner.py
+          768c8e4e417436657f149c8816b3030cfa75c101c1fae9365fa1b40f2d2ad73f  source_key.py
+          fc512c5706fc04ee5829f5f3841f788eb51046a43c314d552f991f065fdef3a8  stage4-disposable-engine-v1.service
+          f2a2b668347b5ae2acfe0e4929054d8ff835fa9c12e50ee4a7ecb8d786e63188  stage4-disposable-slots.oci.tar.xz
+          6c471cb996804e98fa643b217e51cd61c459abe581885365f2ac927ad3173d5f  terminal.py
+          2a3cc57ab6b47626b496a101c29af6dfe54d54d03d613f2326b9f2a30a15c39b  ubuntu-noble-archive-2018.asc
+          0d0bf837306224b36af6c2c1cb45eb2afa869e116974fff34e6151eb598a4354  validator_wal_v1.py
+          6977c1cddce0fa8dd3f9cec4715e7455e4b02e1db90213ce822f30a6829233ad  validator_wal_v2.py
+          PINS
+          exec /usr/bin/timeout --kill-after=7s 1900s /bin/bash ./run.sh
