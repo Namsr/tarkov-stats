@@ -45,7 +45,7 @@ test("homepage progression uses current-series levels and excludes unknown value
   assert.deepEqual(homeProgressPoints(timeline, "survival"), []);
 });
 
-test("compact home history preserves every plotted point without population and profile-only data", () => {
+test("compact home history preserves every plotted point and only the median coordinates", () => {
   const point = { pmcRaids: 16, level: 4, value: 500, seriesId: 2, observedAt: 4000 };
   const series = { player: [{ ...point, seriesId: 1 }, point, { ...point, pmcRaids: 24, level: 5 }],
     nearby: [point], overall: [point], n: 100, confidence: 1, freshnessAt: 4000 };
@@ -57,7 +57,8 @@ test("compact home history preserves every plotted point without population and 
   assert.deepEqual(timeline, original);
   assert.deepEqual(Object.keys(compact).sort(), ["identity", "metrics"]);
   assert.deepEqual(Object.keys(compact.metrics).sort(), ["pvp_kd", "survival", "xp"]);
-  assert.deepEqual(Object.keys(compact.metrics.xp!), ["player"]);
+  assert.deepEqual(Object.keys(compact.metrics.xp!), ["player", "overall"]);
+  assert.deepEqual(compact.metrics.xp!.overall, [{ pmcRaids: 16, value: 500 }]);
   assert.equal(compact.metrics.xp!.player.length, 2);
   for (const metric of ["level", "pvp_kd", "survival"] as const) {
     assert.deepEqual(homeProgressPoints(compact, metric), homeProgressPoints(timeline, metric));
@@ -119,18 +120,18 @@ test("showcaseTimelineCycle and showcaseCohortRequest encode the section capabil
   assert.equal(showcaseTimelineCycle("seasonal", null), null);
   assert.equal(
     showcaseCohortRequest("regular", 42, null),
-    "/api/average/cohort?aid=42&cycle=persistent&mode=regular&statistic=trimmed_mean&period=all",
+    "/api/average/cohort?aid=42&cycle=persistent&mode=regular&statistic=median&period=90d",
   );
   assert.equal(
     showcaseCohortRequest("pve", 42, null),
-    "/api/average/cohort?aid=42&cycle=persistent&mode=pve&statistic=trimmed_mean&period=all",
+    "/api/average/cohort?aid=42&cycle=persistent&mode=pve&statistic=median&period=90d",
   );
   // Arena cohorts carry match metrics, not the six raid axes of this radar.
   assert.equal(showcaseCohortRequest("arena", 42, null), null);
   // Seasonal keeps its own route and needs the active cycle.
   assert.equal(
     showcaseCohortRequest("seasonal", 42, "cycle-1"),
-    "/api/seasonal/cohort?aid=42&cycle=cycle-1&mode=seasonal&statistic=trimmed_mean&period=all",
+    "/api/seasonal/cohort?aid=42&cycle=cycle-1&mode=seasonal&statistic=median&period=90d",
   );
   assert.equal(showcaseCohortRequest("seasonal", 42, null), null);
 });

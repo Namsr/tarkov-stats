@@ -27,7 +27,7 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
   const { favorites, authStatus, loading: favsLoading } = useFavorites();
   const tooltipRef = useRef<HTMLDivElement>(null);
   const { ref, width } = useChartWidth(720);
-  const mobile = width < 500, height = mobile ? 350 : 430, radius = mobile ? Math.min(115, (width - 70) * .4) : 150;
+  const mobile = width < 500, height = mobile ? 280 : 290, radius = mobile ? Math.max(32, Math.min(92, (width - 168) / 1.75)) : 94;
   const name = profile?.viewModel.identity.nickname ?? "";
   const isGuest = authStatus === "unauthenticated";
   // Favorites are pinned globally by AID (one row per account, whatever mode
@@ -42,7 +42,7 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
   const favProfile = canCompareFavorite && favoriteResult?.key === favoriteKey ? favoriteResult.profile : undefined;
   const favEntry = favorites.find((favorite) => favorite.aid === effectiveFavAid);
   const favName = favProfile?.viewModel.identity.nickname ?? favEntry?.nickname ?? (effectiveFavAid != null ? `AID ${effectiveFavAid}` : "");
-  const otherName = mode === "average" ? t("radar.series.average") : favName;
+  const otherName = mode === "average" ? t("home.median90") : favName;
   useEffect(() => {
     if (mode !== "favorite" || !canCompareFavorite || effectiveFavAid == null || favoriteKey == null || (gameMode === "seasonal" && cycleId == null)) return;
     const key: string = favoriteKey;
@@ -88,7 +88,7 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
   const number = (value: number | null, digits: number) => value == null || !Number.isFinite(value) || value < 0 ? "—" : value.toLocaleString(lang, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   const valueText = (value: number | null, index: number) => number(value, metrics[index].digits) + (value != null && index === 3 ? "%" : "");
   const differenceText = (index: number) => { const difference = homePercentageDifference(metrics[index].a, metrics[index].b); return difference == null ? "—" : `${difference > 0 ? "+" : difference < 0 ? "−" : ""}${number(Math.abs(difference), 1)}%`; };
-  const differenceLabel = t("home.radarDifference", { name: mode === "average" ? t("home.averageTarget") : otherName });
+  const differenceLabel = t("home.radarDifference", { name: mode === "average" ? t("home.median90") : otherName });
   const selected = active ? metrics[active.index] : null;
 
   useLayoutEffect(() => {
@@ -109,10 +109,10 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
   return <>
     <div className="home-segments home-compare-switch" role="group" aria-label={t("home.compareWith")}>
       <button type="button" aria-pressed={mode === "average"} onClick={() => { setMode("average"); setActive(null); }}>{t("home.averagePlayer")}</button>
-      <button type="button" aria-pressed={mode === "favorite"} title={isGuest ? t("home.favoriteNeedAuth") : undefined}
-        onClick={() => { if (isGuest) window.location.href = "/api/auth/google"; else { setMode("favorite"); setActive(null); } }}>{t("home.favoritePlayer")}</button>
+      <button type="button" aria-pressed={mode === "favorite"} aria-disabled={isGuest} title={isGuest ? t("home.favoriteNeedAuth") : undefined}
+        onClick={() => { if (!isGuest) { setMode("favorite"); setActive(null); } }}>{t("home.favoritePlayer")}</button>
     </div>
-    {isGuest && <p className="home-risk-note">{t("home.favoriteNeedAuth")}</p>}
+
     {mode === "favorite" && !isGuest && !favsLoading && favorites.length > 0 && <label className="home-compare-favorite">
       <span>{t("home.favoritePlayer")}</span>
       <select value={effectiveFavAid ?? ""} onChange={(event) => { setFavAid(Number(event.target.value)); setActive(null); }}>
@@ -136,10 +136,14 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
             </g>;
           })}
           {metrics.map((metric, index) => {
-            const p = point(index, radius + (mobile ? 48 : 46)), side = index !== 1 && index !== 4, right = index === 2 || index === 3;
+            const p = point(index, radius + (index !== 1 && index !== 4 ? 62 : 28)), side = index !== 1 && index !== 4, right = index === 2 || index === 3;
             const x = mobile && side ? right ? width - 4 : 4 : p.x;
             const axisKey = ["radar.metric.kd", "radar.metric.pmcKd", "home.radarKills", "home.radarSurvival", "home.radarStreak", "metric.level"][index];
-            return <text key={metric.key} x={x} y={p.y} textAnchor={mobile && side ? right ? "end" : "start" : "middle"} className="home-radar-label">{t(axisKey).split("|").map((line, row) => <tspan key={row} x={x} dy={row ? 17 : 0}>{line}</tspan>)}</text>;
+            return <text key={metric.key} x={x} y={p.y} textAnchor={mobile && side ? right ? "end" : "start" : "middle"} className="home-radar-label" dy={side ? -7 : -5}>{t(axisKey).split("|").map((line, row) => <tspan key={row} x={x} dy={row ? 17 : 0}>{line}</tspan>)}
+              <tspan x={x} dy="16" fill={metric.a == null || metric.b == null || metric.a === metric.b ? "var(--foreground)" : metric.a > metric.b ? "var(--profile-positive)" : "var(--danger)"}>
+                {metric.a == null || metric.b == null || metric.a === metric.b ? "" : metric.a > metric.b ? "↑ " : "↓ "}{valueText(metric.a, index)}
+              </tspan><tspan fill="var(--foreground)"> / {valueText(metric.b, index)}</tspan>
+            </text>;
           })}
           {metrics.flatMap((metric, index) => (["b", "a"] as const).map((series) => {
             const ratio = homeRadarRatio(metric[series], metric.baseline);

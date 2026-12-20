@@ -46,11 +46,16 @@ function levelTicks(low:number, high:number, height:number, experience?:number) 
 
 type ChartPoint = { point: ProgressionPoint; x: number; y: number; kind: "player" | "overall" | "selected" };
 
+type ChartData = {
+  identity: ProgressionTimelineResponse["identity"];
+  metrics: Partial<Record<keyof ProgressionTimelineResponse["metrics"], { player: ProgressionPoint[]; overall: ProgressionPoint[] }>>;
+};
+
 type ProgressionTimelineChartProps = {
-  data: ProgressionTimelineResponse;
+  data: ChartData;
   title?: string;
   comparison?: { aid: number; nickname: string; timeline: ProgressionTimelineResponse };
-  variant?: "profile" | "compare";
+  variant?: "profile" | "compare" | "home";
   primaryLabel?: string;
   comparisonLabel?: string;
 };
@@ -70,9 +75,11 @@ export default function ProgressionTimelineChart({
   const [selectedAxis, setAxis] = useState<"raids" | "days">("raids");
   const axis = variant === "compare" ? "raids" : selectedAxis;
   const [overall, setOverall] = useState(true);
+  const isHome = variant === "home";
   const isProfile = useProfilePanels() && variant === "profile";
+  const interactive = isHome || isProfile;
   // The profile owns one zoom transition. Each metric projects it onto its own data range.
-  const [zoom,setZoom] = useState({focused:false,progress:0});
+  const [zoom,setZoom] = useState({ focused: isHome, progress: isHome ? 1 : 0 });
   const zoomFrame = useRef(0);
   const [fullRange, setFullRange] = useState(false);
   const [active, setActive] = useState<ChartPoint | null>(null);
@@ -87,7 +94,7 @@ export default function ProgressionTimelineChart({
   const needsFallback = !data.metrics.xp?.overall.length;
 
   useEffect(() => {
-    if (variant === "compare" || !needsFallback) return;
+    if (variant !== "profile" || !needsFallback) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ mode: data.identity.mode, cycle: data.identity.cycleId });
     const pointsFrom = (body: ProgressionAverageResponse) =>
@@ -110,7 +117,7 @@ export default function ProgressionTimelineChart({
   }, [data.identity.mode, data.identity.cycleId, fallbackKey, needsFallback, variant]);
 
   const overallLabel = isProfile && lang==="ru" ? (data.identity.mode === "pve" ? "Медиана PvE" : "Медиана PvP") : t(data.identity.mode === "pve" ? "progression.series.overall.pve" : "progression.series.overall");
-  const playerLabel = variant === "compare" && primaryLabel?.trim() ? primaryLabel.trim() : isProfile && lang==="ru" ? "Игрок" : t("radar.series.player");
+  const playerLabel = variant !== "profile" && primaryLabel?.trim() ? primaryLabel.trim() : isProfile && lang==="ru" ? "Игрок" : t("radar.series.player");
   const selectedLabel = variant === "compare" && comparisonLabel?.trim()
     ? comparisonLabel.trim()
     : comparison?.nickname ?? t("radar.series.player");
@@ -133,7 +140,7 @@ export default function ProgressionTimelineChart({
   const showOverall = overall && axis === "raids" && average.length > 0;
   const domainStart = axis === "raids" ? 0 : playerX.length ? Math.min(...playerX) : 0;
   const playerMax = playerX.length ? Math.max(...playerX) : 0;
-  const defaultEnd = axis === "days" ? Math.max(domainStart + 1, playerMax) : showOverall && (isProfile || fullRange || !playerPoints.length)
+  const defaultEnd = axis === "days" ? Math.max(domainStart + 1, playerMax) : showOverall && (interactive || fullRange || !playerPoints.length)
     ? Math.max(1, playerMax, ...average.map((p) => p.pmcRaids)) : Math.max(30, Math.ceil(playerMax / 10 + 1) * 10);
   const median = showOverall ? makePoints(average, "overall").sort((a,b) => a.x-b.x) : [];
   const ownX = playerPoints.map(p => p.x);
@@ -142,7 +149,7 @@ export default function ProgressionTimelineChart({
   const padding = Math.max(axis === "days" ? 60000 : 1, Math.ceil((lastX-firstX)*.06));
   const focusStart = Math.max(domainStart, firstX-padding);
   const focusEnd = Math.min(defaultEnd, lastX+padding);
-  const canZoom = isProfile && ownX.length > 0 && (focusStart > domainStart || focusEnd < defaultEnd);
+  const canZoom = interactive && ownX.length > 0 && (focusStart > domainStart || focusEnd < defaultEnd);
   const focused = canZoom && zoom.focused;
   const progress = canZoom ? zoom.progress : 0;
   const moving = progress > 0 && progress < 1;
@@ -191,7 +198,7 @@ export default function ProgressionTimelineChart({
     ...median.filter((_,i)=>(median[i+1]?.x ?? median[i].x)>=focusStart && (median[i-1]?.x ?? median[i].x)<=focusEnd)
   ]) : full;
   const low = full.low+(close.low-full.low)*progress, high = full.high+(close.high-full.high)*progress;
-  const height = width < 500 ? 235 : 270, left = metric === "survival" ? 66 : width < 400 ? 44 : 54, right = 18, top = 20, bottom = 34;
+  const height = isHome ? (width < 500 ? 182 : 218) : width < 500 ? 235 : 270, left = metric === "survival" ? 66 : width < 400 ? 44 : 54, right = 18, top = 20, bottom = 34;
   const x = (v: number) => left + (v - minX) / Math.max(1, maxX - minX) * (width - left - right);
   const y = (v: number) => height - bottom - (v - low) / Math.max(1e-9, high - low) * (height - top - bottom);
   const n = (v: number, digits = 0) => v.toLocaleString(lang, { maximumFractionDigits: digits });
@@ -242,8 +249,8 @@ export default function ProgressionTimelineChart({
       {!isProfile && historyControl}
     </div>
     <div className="profile-progress-topline">
-      <div className="profile-progress-summary">{last ? <>{!isProfile && <div><strong>{format(last.value)}</strong>{change != null && <span className={change < 0 ? "is-negative" : undefined}>{change > 0 ? "+" : change < 0 ? "−" : ""}{n(Math.abs(change), metric === "level" ? 0 : metric === "kd" ? 2 : 1)}{metric === "survival" ? ` ${t("home.percentPoints")}` : ""}</span>}</div>}<p>{date(profileProgressionTime(player[0] ?? last))} – {date(profileProgressionTime(last))}{variant === "profile" && allHistory && hasPrevious ? ` · ${t("profile.currentSeries")}: ${date(first ? profileProgressionTime(first) : null)}` : ""}</p></> : null}</div>
-      <div className="profile-chart-legend"><span><i aria-hidden="true" />{playerLabel}</span><button type="button" className="profile-legend-toggle" aria-pressed={overall && axis === "raids"} disabled={!average.length} onClick={() => { if (axis === "days") { setAxis("raids"); setOverall(true); } else setOverall((value) => !value); clear(); }}><i className="is-overall" aria-hidden="true" />{overallLabel}</button>{variant === "compare" ? <span><i className="is-other" aria-hidden="true" />{selectedLabel}</span> : comparison && <span><i className="is-other" aria-hidden="true" />{comparison.nickname}</span>}</div>
+      {isHome ? <span className="home-axis">{t("metric.pmc_raids")}</span> : <div className="profile-progress-summary">{last ? <>{!isProfile && <div><strong>{format(last.value)}</strong>{change != null && <span className={change < 0 ? "is-negative" : undefined}>{change > 0 ? "+" : change < 0 ? "−" : ""}{n(Math.abs(change), metric === "level" ? 0 : metric === "kd" ? 2 : 1)}{metric === "survival" ? ` ${t("home.percentPoints")}` : ""}</span>}</div>}<p>{date(profileProgressionTime(player[0] ?? last))} – {date(profileProgressionTime(last))}{variant === "profile" && allHistory && hasPrevious ? ` · ${t("profile.currentSeries")}: ${date(first ? profileProgressionTime(first) : null)}` : ""}</p></> : null}</div>}
+      <div className="profile-chart-legend"><span><i aria-hidden="true" />{playerLabel}</span>{isHome ? (average.length > 0 && <span><i className="is-overall" aria-hidden="true" />{overallLabel}</span>) : <button type="button" className="profile-legend-toggle" aria-pressed={overall && axis === "raids"} disabled={!average.length} onClick={() => { if (axis === "days") { setAxis("raids"); setOverall(true); } else setOverall((value) => !value); clear(); }}><i className="is-overall" aria-hidden="true" />{overallLabel}</button>}{variant === "compare" ? <span><i className="is-other" aria-hidden="true" />{selectedLabel}</span> : comparison && <span><i className="is-other" aria-hidden="true" />{comparison.nickname}</span>}</div>
     </div>
     <div ref={ref} className="profile-line-chart" style={{ height }}>
       {all.length ? <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} role="group" aria-label={title ?? t("progression.timeline.title")}
@@ -258,7 +265,7 @@ export default function ProgressionTimelineChart({
         {yTicks.map((tick) => <g key={tick.label} aria-hidden="true"><line x1={left} x2={width - right} y1={y(tick.value)} y2={y(tick.value)} stroke="var(--card-border)" /><text data-chart-tick x={left - 10} y={y(tick.value) + 4} textAnchor="end">{tick.label}</text></g>)}
         {ticks.map((tick, i) => {
           const anchor = i === 0 ? "start" as const : i === ticks.length - 1 ? "end" as const : "middle" as const;
-          const obscure = isProfile && active && displayed && Math.abs(x(tick.value)-x(displayed.x)) < (axis==="days" ? 78 : 54);
+          const obscure = interactive && active && displayed && Math.abs(x(tick.value)-x(displayed.x)) < (axis==="days" ? 78 : 54);
           return <text key={tick.label} className="profile-chart-x-label" data-chart-tick x={x(tick.value)} y={height - 6} textAnchor={anchor} fillOpacity={obscure ? 0 : undefined}>{tick.label}</text>;
         })}
         <g clipPath={`url(#${clipId})`}>
@@ -295,7 +302,7 @@ export default function ProgressionTimelineChart({
   </section>;
 }
 
-function MetricPreview({metric,data,lang}:{metric:ProfileProgressMetric;data:ProgressionTimelineResponse;lang:string}) {
+function MetricPreview({metric,data,lang}:{metric:ProfileProgressMetric;data:ChartData;lang:string}) {
   const key = metric==="level"?"xp":metric==="survival"?"survival":data.identity.mode==="pve"?"ai_kd":"pvp_kd";
   const points = profileProgressionSegments(data.metrics[key]?.player ?? [],metric,false).flat();
   const last = points.at(-1);

@@ -192,7 +192,12 @@ pub fn full(
 #[cfg(test)]
 pub fn home(timeline: &Value) -> Value {
     let mut metrics = Map::new();
-    for key in ["xp", "pvp_kd", "survival"] {
+    let kd = if timeline["identity"]["mode"] == "pve" {
+        "ai_kd"
+    } else {
+        "pvp_kd"
+    };
+    for key in ["xp", kd, "survival"] {
         let Some(player) = timeline["metrics"][key]["player"].as_array() else {
             continue;
         };
@@ -207,7 +212,13 @@ pub fn home(timeline: &Value) -> Value {
                     .collect::<Map<String, Value>>()
             })
             .collect();
-        metrics.insert(key.into(), json!({"player": points}));
+        let overall: Vec<_> = timeline["metrics"][key]["overall"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| json!({"pmcRaids": p["pmcRaids"], "value": p["value"]}))
+            .collect();
+        metrics.insert(key.into(), json!({"player": points, "overall": overall}));
     }
     json!({"identity": timeline["identity"], "metrics": metrics})
 }
