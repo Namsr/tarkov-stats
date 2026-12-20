@@ -1,0 +1,55 @@
+"""Trusted disposable seed only. No shell, no live use, no power action."""
+import base64, hashlib, json, os, re, stat, subprocess, sys
+from pathlib import Path
+MEDIA=Path("/mnt/stage4-disposable-media")
+ROOT=Path("/opt/stage4-disposable-cold-v2")
+DUR=Path("/var/lib/stage4-disposable-cold-v2/role-proof")
+def need(x):
+ if not x:raise ValueError("fixture producer refused")
+def read(p,pin,maximum):
+ for a in p.parents:
+  s=a.lstat();need(stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0 and not s.st_mode&0o022)
+ with os.fdopen(os.open(p,os.O_NOFOLLOW|os.O_NONBLOCK|os.O_RDONLY|os.O_CLOEXEC),"rb") as f:
+  s=os.fstat(f.fileno());need(stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o400 and 0<s.st_size<=maximum)
+  b=f.read(maximum+1)
+  z=p.lstat()
+  need((s.st_dev,s.st_ino,s.st_ctime_ns,s.st_size)==(z.st_dev,z.st_ino,z.st_ctime_ns,len(b)) and os.fstat(f.fileno()).st_ctime_ns==s.st_ctime_ns)
+ if pin is not None:need(hashlib.sha256(b).hexdigest()==pin)
+ return b
+def records(raw,ordinal,manifest,challenge,disk,boot):
+ q=json.loads(raw);need(type(q)is dict)
+ need((json.dumps(q,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n").encode()==raw)
+ need(q["version"]=="stage4-disposable-docker-wal/v1" and q["scope"]=="synthetic-docker-wal-only" and
+      type(q["ordinal"])is int and q["ordinal"]==ordinal and q["manifest"]==manifest and q["disk"]==disk and q["launchChallenge"]==challenge and q["boot"]==boot)
+ c=challenge.encode("ascii")
+ return b"STAGE4_ROLE_RECEIPT:"+c+b":"+base64.b64encode(raw)+b"\nSTAGE4_APP_READY:"+c+b"\n"
+def main(argv):
+ need(os.geteuid()==os.getegid()==0 and len(argv)==5 and argv[0] in ("1","2"))
+ order,manifest,challenge,disk,auth=argv
+ need(all(re.fullmatch(r"[a-f0-9]{64}",x) and x!="0"*64 for x in argv[1:]))
+ os.umask(0o077)
+ env={"PATH":"/usr/bin:/bin","LANG":"C","HOME":"/root"}
+ def run(path,args,timeout):
+  p=subprocess.run(["/usr/bin/python3","-I","-B",str(path),*args],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,timeout=timeout)
+  need(p.returncode==0)
+ bootstrap=MEDIA/"bootstrap_v4.py"
+ read(bootstrap,"42f3f8fee8586078c6021701d7acb8397217c9357df09d30f19431cc31ccfbf9",32768)
+ run(bootstrap,["--one-fixture-boot",order,manifest,challenge,disk],95)
+ role=ROOT/"role_v1.py"
+ read(role,"732069341471c5b00fa0fdbce2d77071af9b7625f1cb368a0887fcde60602e17",16384)
+ run(role,["--produce",*argv],105)
+ raw=read(DUR/("boot"+order+".json"),None,2048)
+ boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+ payload=records(raw,int(order),manifest,challenge,disk,boot)
+ fd=os.open("/dev/ttyS0",os.O_NOFOLLOW|os.O_WRONLY|os.O_NOCTTY|os.O_CLOEXEC|os.O_NONBLOCK)
+ try:
+  s=os.fstat(fd);need(stat.S_ISCHR(s.st_mode) and os.major(s.st_rdev)==4 and os.minor(s.st_rdev)==64 and s.st_uid==0)
+  view=memoryview(payload)
+  while view:
+   n=os.write(fd,view);need(n>0);view=view[n:]
+ finally:os.close(fd)
+if __name__=="__main__":
+ try:main(sys.argv[1:])
+ except (ValueError,OSError,TypeError,KeyError,subprocess.SubprocessError):
+  print("STAGE4_SERIAL_RUNNER_HOLD")
+  raise SystemExit(75) from None
