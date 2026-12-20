@@ -1,0 +1,64 @@
+name: Isolated PvP card native package
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-ci-pvp-card-native-build-v2.yml'
+      - '.github/fixtures/dot-ci-pvp-card-native-build-v2/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.action == 'opened' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == 'Namsr/tarkov-stats' &&
+      github.head_ref == 'dot-ci-pvp-card-native-build-v2' &&
+      github.base_ref == 'dot-ci-systemd-base-744343a9' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out only the build instructions at the reviewed draft head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Namsr/tarkov-stats
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: packet
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the exact application baseline separately
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Namsr/tarkov-stats
+          ref: '42840228121325c37234555e9e43e05a8bcdc63c'
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Select pinned Node used by the official #819 build recipe
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Build and verify the full native package only
+        shell: bash
+        run: >-
+          timeout --kill-after=15s 55m bash
+          packet/.github/fixtures/dot-ci-pvp-card-native-build-v2/build.sh --build source
+      - name: Retain the checked package and detached provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pvp-card-native-d76dc77aa3c3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pvp-card-native-build-v2-site/tarkovstats-d76dc77aa3c350be469ebfe983a3e75f9e831327-linux-x86_64.tar.gz
+            ${{ runner.temp }}/pvp-card-native-build-v2-site/tarkovstats-d76dc77aa3c350be469ebfe983a3e75f9e831327-linux-x86_64.tar.gz.sha256
+            ${{ runner.temp }}/pvp-card-native-build-v2-site/provenance.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
