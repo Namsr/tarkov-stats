@@ -1,0 +1,41 @@
+name: Stage4 cloud cache media diagnostic (no VM)
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  media:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-cloud-cache-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Acquire verified vendor media in disposable local scratch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-cloud-cache-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          3c8d4c2096f9adb199c3f853dba6600c833bb8e87bf09435324eb67bb0f8666c  acquire.sh
+          0ff0723609b73b539f5f27cec45dfbda06652916a4849aa9686e1ec1e2a9ac13  audit.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          ae39f2892b8218678762f742e55cc431bcf486367b6311bcc25b2d73d2ec964f  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          768c8e4e417436657f149c8816b3030cfa75c101c1fae9365fa1b40f2d2ad73f  source_key.py
+          2a3cc57ab6b47626b496a101c29af6dfe54d54d03d613f2326b9f2a30a15c39b  ubuntu-noble-archive-2018.asc
+          PINS
+          exec /usr/bin/timeout --kill-after=5s 820s /bin/bash ./run.sh
