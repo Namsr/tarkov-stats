@@ -1,0 +1,30 @@
+name: Isolated PvP card browser proof
+
+on:
+  pull_request:
+    branches: [dot-ci-systemd-base-744343a9]
+    types: [opened]
+    paths:
+      - .github/workflows/dot-pvp-card-browser-v1.yml
+      - .github/fixtures/dot-pvp-card-browser-v1/**
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    if: github.repository == 'Namsr/tarkov-stats' && github.event.pull_request.head.repo.full_name == 'Namsr/tarkov-stats' && github.event.pull_request.head.ref == 'dot-ci-pvp-card-browser-v1' && github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Require sandbox and verify only synthetic PvP cards
+        run: bash .github/fixtures/dot-pvp-card-browser-v1/verify.sh

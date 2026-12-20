@@ -1,0 +1,238 @@
+--- a/rust/backend/src/leaderboard/preview.rs
++++ b/rust/backend/src/leaderboard/preview.rs
+@@ -326,6 +326,12 @@
+             Ok(Ok(Ok(None))) => return denied(StatusCode::NOT_FOUND, "preview_unavailable"),
+             _ => return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable"),
+         };
++        let profile = match profile {
++            persistent::Profile::Full(value) => value,
++            persistent::Profile::Published(value) => {
++                return respond(StatusCode::OK, value, Some("no-store"));
++            }
++        };
+         let Ok(averages) = persistent::metrics(&state.app, mode, aid, &profile).await else {
+             return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
+         };
+--- a/rust/backend/src/leaderboard/preview/persistent.rs
++++ b/rust/backend/src/leaderboard/preview/persistent.rs
+@@ -1,4 +1,4 @@
+-use super::super::{Scope, open};
++use super::super::{DbError, Scope, candidate::METRIC_VERSION, open, snapshot, still_published};
+ use super::{App, excluded};
+ use crate::progression_timeline::stats_json;
+ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+@@ -22,7 +22,20 @@
+     "pmcKills",
+ ];
+ 
++enum Latest {
++    Unavailable,
++    Missing,
++    Saved(Value),
++}
++
+ pub(crate) fn latest(mode: &str, aid: i64) -> rusqlite::Result<Option<Value>> {
++    Ok(match read_latest(mode, aid)? {
++        Latest::Saved(value) => Some(value),
++        Latest::Missing | Latest::Unavailable => None,
++    })
++}
++
++fn read_latest(mode: &str, aid: i64) -> rusqlite::Result<Latest> {
+     let path = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
+         .into_iter()
+         .find_map(|k| env::var_os(k).filter(|s| !s.is_empty()))
+@@ -32,7 +45,7 @@
+         path,
+         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+     ) else {
+-        return Ok(None);
++        return Ok(Latest::Unavailable);
+     };
+     db.busy_timeout(Duration::from_millis(250))?;
+     let mut statement=db.prepare(
+@@ -42,7 +55,9 @@
+          WHERE mode=?1 AND cycle_id='persistent' AND aid=?2 ORDER BY profile_updated_at DESC LIMIT 8",
+     )?;
+     let mut rows = statement.query(params![mode, aid])?;
++    let mut has_row = false;
+     while let Some(row) = rows.next()? {
++        has_row = true;
+         let (Ok(raw), Ok(achievements)) = (row.get_ref(0)?.as_str(), row.get_ref(1)?.as_str())
+         else {
+             continue;
+@@ -58,23 +73,102 @@
+         {
+             continue;
+         }
+-        return Ok(Some(Value::Object(stats)));
+-    }
+-    Ok(None)
+-}
+-pub(super) fn profile(scope: &Scope, mode: &str, aid: i64) -> Result<Option<Value>, ()> {
++        return Ok(Latest::Saved(Value::Object(stats)));
++    }
++    Ok(if has_row {
++        Latest::Unavailable
++    } else {
++        Latest::Missing
++    })
++}
++
++pub(super) enum Profile {
++    Full(Value),
++    Published(Value),
++}
++
++fn published_regular(db: &Connection, scope: &Scope, aid: i64) -> Result<Option<Value>, DbError> {
++    let tx = db.unchecked_transaction()?;
++    let Some((publication, saved)) = snapshot(&tx, scope)? else {
++        return Ok(None);
++    };
++    if saved["backend"] != "rust" || saved["metricVersion"].as_i64() != Some(METRIC_VERSION) {
++        return Ok(None);
++    }
++    let row = tx
++        .query_row(
++            "SELECT m.nickname, m.stats_json
++         FROM leaderboard_members m
++         JOIN leaderboard_order o ON o.scope=m.scope AND o.generation=m.generation
++             AND o.aid=m.aid AND o.sort='primary'
++         WHERE m.scope=?1 AND m.generation=?2 AND m.aid=?3 AND m.status='ranked'
++             AND m.metric_version=?4 AND length(CAST(m.stats_json AS BLOB)) <= 8192
++             AND length(CAST(m.nickname AS BLOB)) BETWEEN 1 AND 512
++             AND NOT EXISTS (SELECT 1 FROM players_db.excluded_players e WHERE e.aid=m.aid)",
++            params![scope.scope, publication.generation, aid, METRIC_VERSION],
++            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
++        )
++        .optional()?;
++    tx.commit()?;
++    let Some((nickname, raw)) = row else {
++        return Ok(None);
++    };
++    // This is the exact current public PvP row, not reconstructed profile stats.
++    if !still_published(db, scope, publication.generation, publication.generated)?
++        || excluded(db, aid)?
++    {
++        return Ok(None);
++    }
++    let stats: Value = serde_json::from_str(&raw)?;
++    let fields = [
++        "hours",
++        "raidsOrMatches",
++        "kd",
++        "killsPerMatch",
++        "kills",
++        "deaths",
++    ];
++    let [
++        Some(hours),
++        Some(raids),
++        Some(kd),
++        Some(per_raid),
++        Some(kills),
++        Some(deaths),
++    ] = fields.map(|key| n(&stats, key))
++    else {
++        return Ok(None);
++    };
++    // With no deaths the ranking uses total kills as an ordering key, not a K/D.
++    let actual_kd = (deaths > 0. && stats["deathless"] == false).then_some(kd);
++    Ok(Some(json!({
++        "mode":"regular", "cycleId":null, "arenaMode":null, "aid":aid, "nickname":nickname,
++        "profileStatus":"leaderboard-only", "side":null, "level":null, "prestige":null, "updatedAt":null,
++        "hours":hours, "raids":raids,
++        "metrics":[
++            {"label":"metric.pmc_kd_ratio","value":actual_kd,"average":null,"digits":2},
++            {"label":"seasonal.metric.pmcKillsPerRaid","value":per_raid,"average":null,"digits":2}
++        ],
++        "totals":[{"label":"player.pmcKills","value":kills},{"label":"player.deaths","value":deaths}]
++    })))
++}
++
++pub(super) fn profile(scope: &Scope, mode: &str, aid: i64) -> Result<Option<Profile>, ()> {
+     let Ok(db) = open(scope) else {
+         return Ok(None);
+     };
+     if excluded(&db, aid).map_err(|_| ())? {
+         return Ok(None);
+     }
+-    if let Some(snapshot) = latest(mode, aid).map_err(|_| ())? {
+-        return Ok(Some(snapshot));
+-    }
+-    // The existing Regular store has no independent stats_json fallback.
+-    if mode != "pve" {
+-        return Ok(None);
++    match read_latest(mode, aid).map_err(|_| ())? {
++        Latest::Saved(value) => return Ok(Some(Profile::Full(value))),
++        Latest::Missing if mode == "regular" => {
++            return published_regular(&db, scope, aid)
++                .map(|value| value.map(Profile::Published))
++                .map_err(|_| ());
++        }
++        Latest::Missing | Latest::Unavailable if mode == "pve" => {}
++        _ => return Ok(None),
+     }
+     let record = db
+         .query_row(
+@@ -103,7 +197,7 @@
+     {
+         return Ok(None);
+     }
+-    Ok(Some(Value::Object(stats)))
++    Ok(Some(Profile::Full(Value::Object(stats))))
+ }
+ 
+ pub(super) async fn metrics(app: &App, mode: &str, aid: i64, stats: &Value) -> Result<Value, ()> {
+--- a/types/leaderboard-preview.ts
++++ b/types/leaderboard-preview.ts
+@@ -17,6 +17,8 @@
+ }
+ 
+ export interface LeaderboardPreview extends LeaderboardPreviewScope {
++  /** A known public ranking row, without a saved full profile or comparisons. */
++  profileStatus?: "leaderboard-only";
+   aid: number;
+   nickname: string;
+   side: string | null;
+--- a/components/LeaderboardPreview.tsx
++++ b/components/LeaderboardPreview.tsx
+@@ -98,8 +98,10 @@
+       const value = await response.json() as LeaderboardPreview;
+       if (request.signal.aborted) return;
+       if (value.aid !== next.aid || value.mode !== meta.mode || value.cycleId !== meta.cycleId || value.arenaMode !== meta.arenaMode) throw new Error("preview identity mismatch");
+-      if (cache.size >= 64) cache.delete(cache.keys().next().value!);
+-      cache.set(key, { expiresAt: Date.now() + 60_000, value });
++      if (value.profileStatus !== "leaderboard-only") {
++        if (cache.size >= 64) cache.delete(cache.keys().next().value!);
++        cache.set(key, { expiresAt: Date.now() + 60_000, value });
++      }
+       setData(value);
+     }).catch(() => { if (!request.signal.aborted) setError(true); }).finally(() => { if (controller.current === request) controller.current = null; });
+   }, [meta.mode, meta.cycleId, meta.arenaMode, meta.generation]);
+@@ -277,6 +279,7 @@
+         <div id={`${id}-panel-profile`} role={hasTabs ? "tabpanel" : undefined}
+           aria-labelledby={hasTabs ? `${id}-tab-profile` : undefined} tabIndex={hasTabs ? 0 : undefined} hidden={showingDetails}>
+         {target.aid == null ? <p className="leaderboard-preview__status" role="status">{t("axis.admin.unlinked")}</p> : !data ? <p className="leaderboard-preview__status" role="status">{t(error ? "leaderboard.preview.unavailable" : "common.loading")}</p> : <>
++          {data.profileStatus === "leaderboard-only" && <p className="leaderboard-preview__status" role="status">{t("leaderboard.preview.leaderboardOnly")}</p>}
+           {meta.mode === "arena" ? <div className="leaderboard-preview__activity leaderboard-preview__activity--arena">
+             <span>{t("leaderboard.hoursValue", { v: format(data.hours, 1) })}<small>{t("arena.account.hours")}</small></span>
+             <span>{format(data.raids)}<small>{t("arena.counter.matches")}</small></span>
+--- a/lib/i18n/messages.json
++++ b/lib/i18n/messages.json
+@@ -322,6 +322,7 @@
+     "leaderboard.preview.matches": "{n} matches",
+     "leaderboard.preview.survived": "Survived",
+     "leaderboard.preview.unavailable": "Profile preview is unavailable",
++    "leaderboard.preview.leaderboardOnly": "Leaderboard stats only. The full profile is unavailable.",
+     "leaderboard.preview.noComparison": "No comparison",
+     "leaderboard.preview.ratingBaseline": "Mode rating · baseline 1.00",
+     "leaderboard.preview.equal": "At the average",
+@@ -2513,6 +2514,7 @@
+     "leaderboard.preview.matches": "{n} матчей",
+     "leaderboard.preview.survived": "Выжил",
+     "leaderboard.preview.unavailable": "Данные профиля недоступны",
++    "leaderboard.preview.leaderboardOnly": "Только данные из лидерборда. Полный профиль недоступен.",
+     "leaderboard.preview.noComparison": "Без сравнения",
+     "leaderboard.preview.ratingBaseline": "Рейтинг режима · база 1,00",
+     "leaderboard.preview.equal": "На уровне среднего",
