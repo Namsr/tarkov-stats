@@ -1,0 +1,13 @@
+[Unit]
+Description=Stage4 private disposable fixture Docker Engine
+ConditionPathExists=/run/stage4-disposable-cold-v2/engine-input.json
+[Service]
+Type=notify
+User=root
+Group=root
+Environment="PATH=/opt/stage4-disposable-cold-v2/bin:/usr/bin:/bin"
+ExecStart=/opt/stage4-disposable-cold-v2/bin/dockerd --config-file=/opt/stage4-disposable-cold-v2/daemon.json --host=unix:///run/stage4-disposable-cold-v2/docker.sock --group=root --data-root=/var/lib/stage4-disposable-cold-v2/engine --exec-root=/run/stage4-disposable-cold-v2/exec --pidfile=/run/stage4-disposable-cold-v2/dockerd.pid --bridge=none --iptables=false --ip6tables=false --ip-forward=false --ip-masq=false --userland-proxy=false --exec-opt=native.cgroupdriver=systemd
+Delegate=yes
+Restart=no
+TimeoutStartSec=12
+TimeoutStopSec=15
