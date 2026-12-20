@@ -1,0 +1,39 @@
+name: Stage4 media acquisition diagnostic (no VM)
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  media:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-media-audit-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Acquire verified vendor media in disposable local scratch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-media-audit-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          f6a3f9bd266d5c861d80e64cefaa43d5520c18219338a6fe72b32491463a5f49  acquire.sh
+          6876e3928d73f1386d5a2bf351e1d366868694ca2aea92715878b2ef9cb6e2fc  audit.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          438f408005378d7779ea1327e1c91db27b6e1acc3d87163fc09cbc2a7943bddf  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          PINS
+          exec /usr/bin/timeout --kill-after=5s 820s /bin/bash ./run.sh
