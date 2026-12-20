@@ -1,0 +1,64 @@
+name: Stage4 isolated Docker WAL cold pair (synthetic only)
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.run_attempt == 1 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot-ci-stage4-cloud-cold-pair-v1' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: One NIC-less two-boot rollback rehearsal
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH=/usr/bin:/bin LC_ALL=C
+          umask 077
+          cd -- .github/fixtures/dot-ci-stage4-cloud-cold-pair-v1
+          /usr/bin/sha256sum --strict -c >/dev/null <<'PINS'
+          5c8a82179c883cb48502727f4adbcc867d61adb578fa615e798b2bb50c50ebf8  acquire.sh
+          f89c99c98ca2956da10d348e50f742849ebd1ebb4a04b4ca085f453c3d5afbdf  adapter_v4.py
+          6ab3ce9366223f89327a529bdb9029bab2e7f5426fcacbfbb445821fbd2928dc  audit.py
+          42f3f8fee8586078c6021701d7acb8397217c9357df09d30f19431cc31ccfbf9  bootstrap_v4.py
+          c5279f14fce4a0913f631e1b265f2456d61b0b7775fed87fe3928cda7739cb4d  constructor_v2.py
+          d0927a22bd159a3aa1b8cb3617e296c5a060cf52dc9469f0e75e5f2b1fb1fc51  coordinator_v3.py
+          ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356  daemon.json
+          7ce86d73e3508ca3bec2e5cacae73168e471fdb623f6cd87e6057c0185306f0d  derive_base.py
+          2163a565b8492364040ff5dfbf8c4c0fe178b91baea7035aa988fb1a8c9d46a1  held_engine.py
+          e89f7c4079e682855b9f2deee0d8e444583e1d37c3053c27719dc1fff2c70b23  held_fixture_bus.py
+          732d7b5762d8ff170aaf89defbdec28093f8f5c317ffbf0101c6ad3abf57ca10  media_v4.py
+          ff3260bd9335bd3c3852e14fad77fe0def30cedb4378d6c078e1fbdd20f4df8f  pair.py
+          f42f56af0adb5e6568a3eb02eb0d45721d7a19bde5958764109ee42a0d760dc5  policy.py
+          4ab57b995df2356791b7a2e32270abd61e258e613409fdedf0555552e806c8cd  policy_rewrite.py
+          8bb2e4131331c15c97d513019e693c94f01d66facc7f7c5a13aa6cfbf880ce19  power_gate_wal_v1.py
+          8defabb6eadbc6f5181434a7e92af8b31f4171f4476d1b0dbdc9fe1d1dbeff70  preflight_v2.py
+          57093ae28542793bce54627c471e6781217f5f58be2c5190e393dce0373f23d5  region.py
+          477fdc670fd759667785cf01ddaabc684ab0c856c7ac056b0089e5949a080c43  render_seeds.py
+          732069341471c5b00fa0fdbce2d77071af9b7625f1cb368a0887fcde60602e17  role_v1.py
+          dd5646600ffbbff1bc34e44be4f1c217e59fcdb6ae78c136b83d9e0fab0333eb  run.sh
+          2226c803625ea78a73ece80bc773394a8f1c5a3d28cc668a802498e7da75dc9d  seal_v2.py
+          12f4b350383a977b44a19f36583ac35096a48f758329eabffc56bff69f2023df  seed_prepare.py
+          083fbd480de32bc7134865437a1be019778b342aa430a59791876c747a918455  serial_runner.py
+          768c8e4e417436657f149c8816b3030cfa75c101c1fae9365fa1b40f2d2ad73f  source_key.py
+          c21c10551afe88ad4dd5d1ef99e847b8f188fcf19f1858778978cf51b29c94c6  stage4-disposable-engine-v1.service
+          f2a2b668347b5ae2acfe0e4929054d8ff835fa9c12e50ee4a7ecb8d786e63188  stage4-disposable-slots.oci.tar.xz
+          6c471cb996804e98fa643b217e51cd61c459abe581885365f2ac927ad3173d5f  terminal.py
+          2a3cc57ab6b47626b496a101c29af6dfe54d54d03d613f2326b9f2a30a15c39b  ubuntu-noble-archive-2018.asc
+          0d0bf837306224b36af6c2c1cb45eb2afa869e116974fff34e6151eb598a4354  validator_wal_v1.py
+          6977c1cddce0fa8dd3f9cec4715e7455e4b02e1db90213ce822f30a6829233ad  validator_wal_v2.py
+          PINS
+          exec /usr/bin/timeout --kill-after=7s 1900s /bin/bash ./run.sh
