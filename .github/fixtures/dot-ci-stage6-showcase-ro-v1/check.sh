@@ -4,7 +4,7 @@ export LC_ALL=C CARGO_TERM_COLOR=never
 file=rust/backend/src/showcase.rs
 base=a2b014501fea27ac4389bbd23fbdce26fa52c3bf
 preimage=1cfff8c920d8ab0795fccd7dde74456f4becc315
-postimage=20dd9d086bf626bf577a17e02be66f090c454fbd
+postimage=f74b8c2baf4405670d09ffe87f83bb3b78a6730f
 manifest=rust/backend/Cargo.toml
 lock=rust/backend/Cargo.lock
 assert_equal() {

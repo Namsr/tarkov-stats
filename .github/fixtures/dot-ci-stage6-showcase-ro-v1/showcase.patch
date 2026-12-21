@@ -1,7 +1,7 @@
 diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
 --- a/rust/backend/src/showcase.rs
 +++ b/rust/backend/src/showcase.rs
-@@ -177,18 +177,33 @@
+@@ -177,18 +177,31 @@
  }
  struct Store {
      path: String,
@@ -24,11 +24,9 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
 +            if !Path::new(&self.path).is_file() {
 +                return Err("Home showcase requires an existing database file".into());
 +            }
-+            let db = Connection::open_with_flags(
-+                &self.path,
-+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-+            )
-+            .map_err(|error| error.to_string())?;
++            let db =
++                Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
++                    .map_err(|error| error.to_string())?;
 +            db.busy_timeout(Duration::from_millis(100))
 +                .map_err(|error| error.to_string())?;
 +            return Ok(db);
@@ -36,18 +34,19 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
          if let Some(parent) = Path::new(&self.path)
              .parent()
              .filter(|path| !path.as_os_str().is_empty())
-@@ -239,14 +254,18 @@
+@@ -239,14 +252,18 @@
              .ok()
              .filter(|path| !path.is_empty())
              .unwrap_or_else(|| "/data/admin-analytics.db".into());
 -        Self::with_path(path, config)
+-    }
+-    fn with_path(path: String, config: Config) -> Self {
 +        Self::with_path(
 +            path,
 +            config,
 +            env::var("RUST_HOME_SHOWCASE_READ_ONLY").as_deref() == Ok("true"),
 +        )
-     }
--    fn with_path(path: String, config: Config) -> Self {
++    }
 +    fn with_path(path: String, config: Config, read_only: bool) -> Self {
          let (sender, receiver) = mpsc::sync_channel::<oneshot::Sender<Option<Value>>>(MAX_PENDING);
          thread::Builder::new()
@@ -58,10 +57,11 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
                  while let Ok(reply) = receiver.recv() {
                      if !reply.is_closed() {
                          let _ = reply.send(store.read(Instant::now()));
-@@ -315,6 +334,36 @@
+@@ -314,6 +331,36 @@
+             );
              std::fs::remove_dir_all(&self.0).unwrap();
          }
-     }
++    }
 +    #[test]
 +    fn read_only_store_preserves_absent_and_legacy_files_and_reads_ready_data() {
 +        let root = Temp::new();
@@ -91,11 +91,10 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
 +        assert_eq!(ready.read(Instant::now()), Some(expected));
 +        drop(ready);
 +        assert_eq!(std::fs::read(&path).unwrap(), before);
-+    }
+     }
      #[test]
      fn legacy_mode_migration_preserves_rows_and_is_idempotent() {
-         let mut db = Connection::open_in_memory().unwrap();
-@@ -385,7 +434,7 @@
+@@ -385,7 +432,7 @@
          let blocked = root.0.join("nested");
          std::fs::write(&blocked, b"not a directory").unwrap();
          let path = blocked.join("analytics.db");
@@ -104,7 +103,7 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
          let now = Instant::now();
          assert!(store.read(now).is_none());
          std::fs::remove_file(&blocked).unwrap();
-@@ -401,7 +450,7 @@
+@@ -401,7 +448,7 @@
          let path = root.0.join("analytics.db");
          let db = Connection::open(&path).unwrap();
          db.execute_batch("CREATE TABLE home_showcase_items(group_id INTEGER,aid INTEGER); CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES('preserved')").unwrap();
@@ -113,7 +112,7 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
          let now = Instant::now();
          assert!(store.read(now).is_none());
          db.execute_batch("DROP TABLE home_showcase_items").unwrap();
-@@ -420,7 +469,7 @@
+@@ -420,7 +467,7 @@
      fn read_error_rolls_back_and_next_request_reopens_and_repairs_schema() {
          let root = Temp::new();
          let path = root.0.join("analytics.db");
@@ -122,7 +121,7 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
          assert!(store.read(Instant::now()).is_some());
          let db = store.db.as_mut().unwrap();
          group(db, 1, 1, "pve");
-@@ -436,7 +485,7 @@
+@@ -436,7 +483,7 @@
      fn read_lock_is_bounded_and_recovers_after_release() {
          let root = Temp::new();
          let path = root.0.join("analytics.db");
@@ -131,7 +130,7 @@ diff --git a/rust/backend/src/showcase.rs b/rust/backend/src/showcase.rs
          assert!(store.read(Instant::now()).is_some());
          let locker = Connection::open(&path).unwrap();
          locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-@@ -494,7 +543,7 @@
+@@ -494,7 +541,7 @@
      }
      #[tokio::test]
      async fn empty_initialized_store_includes_ready_seasonal_cycle() {

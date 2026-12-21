@@ -18,7 +18,7 @@ jobs:
       github.event.action == 'opened' &&
       github.event.pull_request.draft == true &&
       github.event.pull_request.head.repo.full_name == 'Namsr/tarkov-stats' &&
-      github.head_ref == 'dot-ci-stage6-showcase-ro-v1' &&
+      github.head_ref == 'codex/showcase-ro-format-v2' &&
       github.base_ref == 'dot-ci-systemd-base-744343a9' &&
       github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
       github.run_attempt == '1'
