@@ -1,0 +1,51 @@
+name: Isolated Rust showcase tests only
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [dot-ci-systemd-base-744343a9]
+    paths:
+      - '.github/workflows/dot-ci-stage6-showcase-ro-v1.yml'
+      - '.github/fixtures/dot-ci-stage6-showcase-ro-v1/**'
+
+permissions:
+  contents: read
+
+jobs:
+  showcase-tests:
+    if: >-
+      github.repository == 'Namsr/tarkov-stats' &&
+      github.event.action == 'opened' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == 'Namsr/tarkov-stats' &&
+      github.head_ref == 'codex/showcase-ro-format-v2' &&
+      github.base_ref == 'dot-ci-systemd-base-744343a9' &&
+      github.event.pull_request.base.sha == 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Check out the reviewed test packet
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Namsr/tarkov-stats
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: packet
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the exact application baseline separately
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Namsr/tarkov-stats
+          ref: 'a2b014501fea27ac4389bbd23fbdce26fa52c3bf'
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Apply the one-file patch to the disposable checkout and test
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          git apply --check -- ../packet/.github/fixtures/dot-ci-stage6-showcase-ro-v1/showcase.patch
+          git apply -- ../packet/.github/fixtures/dot-ci-stage6-showcase-ro-v1/showcase.patch
+          bash -- ../packet/.github/fixtures/dot-ci-stage6-showcase-ro-v1/check.sh
