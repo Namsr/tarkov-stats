@@ -263,3 +263,146 @@ html[data-theme="light"] .home-risk-status--severe { color: #c22a27; }
 @media (prefers-reduced-motion: reduce) {
   .home-page *, .home-page *::before, .home-page *::after { transition: none !important; animation: none !important; }
 }
+
+/* Compact landing page. Keep arena details and unavailable modes full width. */
+.home-page .home-wrap { width:min(1200px,100% - 64px) }
+.home-page .home-hero-inner { padding-block:40px 38px }
+.home-page h1 { font-size:clamp(34px,3.3vw,48px); line-height:1.04; letter-spacing:-.045em }
+.home-page .search-unit { max-width:min(660px,72%); margin-top:22px }
+.home-page .search-unit__field,.home-page .search-unit__form .tactical-button { min-height:52px }
+.home-page .search-unit__input,.home-page .search-unit__mode-trigger { min-height:50px; font-size:15px; padding-inline:14px }
+.home-page .search-unit__form .tactical-button { padding-inline:20px; font-size:16px; gap:18px }
+.home-page .home-scan-rail__value { font-size:17px }
+.home-dashboard { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:16px; padding-block:16px 36px }
+.home-page .home-dashboard > .home-section { grid-column:span 6; min-width:0; width:100%; margin:0; border:1px solid var(--card-border); border-radius:14px; background:var(--card-bg); padding:20px 22px }
+.home-dashboard > #stats,.home-page .home-dashboard--arena > .home-section { grid-column:1/-1 }
+.home-dashboard .profile-arena-scopes { margin-block:14px }
+.home-dashboard .profile-arena-scopes button { padding:7px 12px; min-height:36px; font-size:13px }
+.home-dashboard .home-arena-details { margin-bottom:12px }
+@media (min-width:821px) {
+  .home-dashboard .arena-combat-card { padding:16px }
+  .home-dashboard .arena-combat-ring { width:min(154px,100%); margin:8px auto }
+  .home-dashboard .arena-combat-ring__value strong { font-size:30px }
+}
+.home-dashboard > #progress { grid-column:span 8 }
+.home-dashboard > #risk { grid-column:span 4 }
+.home-dashboard .home-risk-section > .home-wrap { width:100%; height:100%; display:flex; flex-direction:column; justify-content:space-between }
+.home-dashboard .home-risk-reading { margin:8px auto; width:min(210px,100%) }
+.home-dashboard .home-risk-status { font-size:18px; margin-top:6px }
+.home-dashboard .home-risk-note { font-size:12px; margin:8px auto 0; max-width:320px }
+.home-dashboard .home-section-head { gap:8px; margin-bottom:12px; flex-wrap:wrap }
+.home-dashboard h2 { font-size:20px }
+.home-dashboard .home-text-link { gap:6px; min-height:36px; border:1px solid var(--card-border); border-radius:8px; padding:6px 12px; font-size:13px; background:var(--input-bg) }
+.home-dashboard .home-text-link:hover { border-color:var(--profile-positive); color:var(--foreground) }
+.home-dashboard .home-text-link > span:last-child { font-size:15px }
+.home-dashboard .home-profile-preview { padding:0; border:0; overflow:visible }
+.home-dashboard .home-profile-top {
+  display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:start;
+  min-height:94px; gap:12px; padding-bottom:16px;
+}
+.home-dashboard .home-profile-top .home-showcase-modes { margin-top:18px }
+.home-dashboard .home-profile-top .home-player-identity > div:last-child { min-width:0 }
+.home-dashboard .home-player-name-row { overflow-wrap:anywhere }
+.home-dashboard .home-showcase-modes button { font-weight:600 }
+.home-dashboard .home-profile-top .profile-portrait { width:78px; height:78px }
+.home-dashboard .home-player-identity { gap:14px }
+.home-dashboard .home-player-name-row { flex-wrap:wrap; gap:5px 10px }
+.home-dashboard .home-player-name { font-size:22px }
+.home-dashboard .home-player-name-row .profile-prestige { width:36px; height:36px }
+.home-dashboard .home-player-mode { font-size:13px; margin:0 }
+.home-dashboard .home-profile-metrics { border-top:1px solid var(--card-border); padding:15px 0; margin:0; gap:0 }
+.home-dashboard .home-profile-metrics dt { font-size:13px; margin-bottom:4px }
+.home-dashboard .home-profile-metrics dd { font-size:30px; font-weight:600 }
+.home-dashboard dd :is(.home-negative,.home-positive) { font-size:12px; margin-left:8px; letter-spacing:0; font-weight:550 }
+.home-dashboard .home-profile-bottom { padding:12px 0 0; gap:10px; align-items:center; flex-wrap:wrap }
+.home-dashboard .home-achievement-icons { order:-1 }
+.home-dashboard .home-achievement-icons img { width:34px; height:34px; filter:none }
+.home-dashboard .home-achievement-count { gap:5px }
+.home-dashboard .home-achievement-count :is(strong,span) { font-size:13px }
+.home-dashboard :is(.home-segments,.profile-segments) { display:inline-flex; gap:3px; padding:3px; background:var(--background); border-radius:9px; margin:0; flex-wrap:wrap }
+.home-dashboard :is(.home-segments,.profile-segments) button { min-height:34px; padding:6px 13px; font-size:13px; border-radius:6px }
+.home-dashboard .profile-progress-controls { margin:0 }
+.home-dashboard .profile-progress-topline { margin-block:12px 0; gap:6px; flex-direction:row-reverse; align-items:center }
+.home-dashboard .profile-chart-legend,.home-dashboard .home-axis,.home-dashboard .home-radar-legend { font-size:12px; gap:10px; color:var(--muted) }
+.home-dashboard .home-radar-legend { margin:12px 0 0 }
+.home-dashboard .home-comparison-chart { min-height:0 }
+.home-dashboard .home-radar-label { font-size:12px }
+.home-dashboard .home-leaderboard :is(th,td) { font-size:14px; padding:12px 5px }
+.home-dashboard .home-leaderboard th { font-size:12px }
+.home-dashboard .home-leaderboard td:first-child { width:42px }
+.home-dashboard .home-leaderboard td:last-child { width:28px }
+.home-dashboard .home-board-status { font-size:12px; margin:8px 0 }
+.home-dashboard .home-loading-panel,.home-dashboard .home-empty { min-height:160px }
+@media (max-width:1020px) {
+  .home-page .home-wrap { width:calc(100% - 32px) }
+  .home-page .home-dashboard > .home-section { padding:16px }
+  .home-dashboard :is(.home-segments,.profile-segments) button { padding-inline:9px }
+  .home-dashboard .home-leader-hours { display:none }
+  .home-dashboard .home-player-name { font-size:20px }
+}
+@media (max-width:820px) {
+  .home-page .search-unit { max-width:100% }
+  .home-dashboard { gap:12px }
+  .home-dashboard > :is(#progress,#risk,#compare,#leaderboard) { grid-column:1/-1 }
+  .home-dashboard .home-profile-top { grid-template-columns:minmax(0,1fr); align-items:stretch }
+  .home-dashboard .home-profile-top .home-showcase-modes { width:100%; grid-row:1; margin-top:0 }
+  .home-dashboard .home-showcase-modes button { flex:1 }
+  .home-dashboard .home-profile-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:14px }
+  .home-dashboard .home-profile-metrics > div:nth-child(odd) { padding:0; border:none }
+  .home-dashboard .home-profile-metrics > div:nth-child(even) { padding-left:14px; border-left:1px solid var(--card-border) }
+}
+@media (max-width:600px) {
+  .home-page .home-hero-inner { padding-block:26px 18px }
+  .home-page h1 { font-size:clamp(24px,7vw,32px) }
+  .home-page .search-unit { margin-top:16px }
+  .home-page .search-unit__form { display:flex; gap:6px; flex-direction:row }
+  .home-page .search-unit__field { min-width:0; flex:1; min-height:46px }
+  .home-page .search-unit__form .tactical-button { min-height:46px; width:auto; padding-inline:12px; font-size:14px }
+  .home-page .search-unit__input,.home-page .search-unit__mode-trigger { min-height:44px; padding-inline:7px; font-size:13px }
+  .home-page .home-scan-rail { column-gap:6px; justify-content:space-between }
+  .home-page .home-dashboard > .home-section { padding:14px }
+  .home-dashboard .profile-segments .disabled-control-tooltip { left:auto; right:0; translate:none; max-width:65vw }
+  .home-dashboard .home-profile-top .profile-portrait { width:56px; height:56px }
+  .home-dashboard .home-player-name-row { gap:4px 7px }
+  .home-dashboard .home-player-name-row .profile-prestige { width:28px; height:28px }
+  .home-dashboard .home-player-identity { gap:9px }
+  .home-dashboard .home-player-name { font-size:18px }
+  .home-dashboard .home-profile-metrics dd { font-size:24px }
+  .home-dashboard .home-profile-metrics dt { font-size:12px }
+  .home-dashboard .home-achievement-icons img { width:26px; height:26px }
+  .home-dashboard .home-achievement-icons img:nth-child(n+3) { display:none }
+  .home-dashboard h2 { font-size:17px }
+  .home-dashboard .home-text-link { padding:5px 8px; font-size:12px }
+  .home-dashboard .home-profile-bottom { gap:5px }
+  .home-dashboard :is(.home-segments,.profile-segments) { width:100% }
+  .home-dashboard :is(.home-segments,.profile-segments) button { flex:1; padding-inline:5px; font-size:12px }
+  .home-dashboard .profile-chart-legend,.home-dashboard .home-axis { font-size:11px }
+  .home-dashboard .home-radar-label { font-size:11px }
+  .home-dashboard .home-leaderboard :is(th,td) { font-size:12px; padding-inline:3px }
+}
+
+.home-dashboard .leaderboard-rank {
+  min-height:28px; padding:3px 8px; border-radius:6px; background:var(--card-bg);
+  color:var(--profile-positive); font-size:13px;
+}
+.home-dashboard .leaderboard-rank--unavailable { color:var(--muted) }
+.home-dashboard .leaderboard-rank:hover { border-color:currentColor }
+.home-dashboard .home-compare-switch [aria-disabled="true"] { cursor:not-allowed; opacity:.6 }
+.home-dashboard .profile-line-chart .profile-chart-hit:focus-visible { outline:none; stroke:var(--foreground) }
+@media (max-width: 760px) {
+  .home-page .search-unit__form .tactical-button span[aria-hidden] { display:none }
+  .home-dashboard .home-profile-bottom > .home-text-link { width:auto; flex:0 0 auto; margin-left:auto }
+  .home-dashboard .home-achievement-count { margin:0 }
+  .home-dashboard .home-player-name-row .leaderboard-rank { font-size:12px; padding:2px 6px }
+}
+@media (max-width: 1500px) {
+  body:has(.home-dashboard) .faq-trigger { width:42px; height:42px; padding:0; font-size:0 }
+  body:has(.home-dashboard) .faq-trigger::before { content:"?"; font-size:18px }
+}
+@media (max-width:380px) {
+  .home-dashboard dd :is(.home-negative,.home-positive) { display:block; margin:4px 0 0 }
+  .home-dashboard .home-profile-bottom .home-achievement-icons { display:none }
+  .home-dashboard .home-player-mode { gap:4px; font-size:11px }
+  .home-dashboard .home-player-side { font-size:11px }
+  .home-dashboard .home-player-side::before { margin-inline-end:4px }
+}

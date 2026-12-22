@@ -44,8 +44,9 @@ test("timeline route preserves the default contract and serves compact personal 
     assert.deepEqual(await full.json(), timeline);
     const body = await compact.json();
     assert.deepEqual(body, { identity: timeline.identity, metrics: {
-      xp: { player: [{ pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000 }] },
-      survival: { player: [{ pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000 }] },
+      ...(mode === "pve" ? { ai_kd: { player: [{ pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000 }], overall: [{ pmcRaids: 10, value: 50 }] } } : {}),
+      xp: { player: [{ pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000 }], overall: [{ pmcRaids: 10, value: 50 }] },
+      survival: { player: [{ pmcRaids: 10, value: 50, level: 5, seriesId: 1, observedAt: 1000 }], overall: [{ pmcRaids: 10, value: 50 }] },
     } });
     for (const header of ["cache-control", "x-statistics-stale", "x-statistics-generated-at", "vary"]) {
       assert.equal(compact.headers.get(header), full.headers.get(header), header);

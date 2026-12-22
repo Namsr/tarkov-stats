@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { stripTypeScriptTypes } from "node:module";
 import { isPlayerRiskCurrent, schedulePlayerRiskPoll } from "../lib/client-risk.ts";
-import { showcaseTimelineCycle } from "../lib/home-showcase.ts";
+import { GAME_MODES, hasShowcaseRaids, showcaseTimelineCycle } from "../lib/home-showcase.ts";
 
 const read = (path) => readFile(path, "utf8");
 
@@ -256,6 +256,33 @@ for (const mode of ["regular", "pve", "seasonal"]) {
 }
 
 
+test("home hides missing modes and falls back to Arena only when it has matches", async () => {
+  const component = await read("components/HomePage.tsx");
+  const start = component.indexOf("    if (aid == null) return;", component.indexOf("// Share the profile cache"));
+  const end = component.indexOf("  }, [aid, seasonalCycleId, attempt]);", start);
+  assert.ok(start >= 0 && end > start);
+  const effect = new Function("aid", "seasonalCycleId", "GAME_MODES", "showcaseProfileRequest",
+    "loadPlayerProfileResponse", "toArenaProfile", "hasShowcaseRaids", "setAvailableModes", "setMode",
+    stripTypeScriptTypes(`function run() {${component.slice(start, end)}}`) + ";return run()");
+  for (const [raids, matches, expected, selected] of [
+    [9, 265, ["pve", "arena"], "pve"], [0, 265, ["arena"], "arena"], [9, 0, ["pve"], "pve"], [0, 0, [], "seasonal"],
+  ]) {
+    let active = "seasonal", available = null;
+    const cleanup = effect(42, "s1", GAME_MODES, mode => mode, async mode => {
+      if (mode === "seasonal") return { ok: false, status: 404 };
+      return { ok: true, body: {
+        identity: { aid: 42, mode, cycleId: "persistent" },
+        viewModel: { statistics: { totalRaids: mode === "pve" ? raids : 0 } },
+        arena: { aid: 42, overall: { counters: { matches } } },
+      } };
+    }, body => body.arena, hasShowcaseRaids, update => { available = update(available); }, update => { active = update(active); });
+    await flushShowcase();
+    cleanup();
+    assert.deepEqual(available, expected);
+    assert.equal(active, selected);
+  }
+});
+
 async function showcaseHarness(mode = "regular", retrySecondary = false) {
   const component = await read("components/HomePage.tsx");
   const start = component.indexOf("    if (profileUrl == null || aid == null) return;");
@@ -269,15 +296,15 @@ async function showcaseHarness(mode = "regular", retrySecondary = false) {
   const aid = 8045310;
   const identity = { aid, mode, cycleId: "persistent" };
   const request = (url, options) => new Promise((resolve, reject) => pending.set(url, { resolve, reject, options }));
-  const factory = new Function("loadPlayerProfileResponse", "loadAverageJson", "validHomeProgressionTimeline", "toArenaProfile", "homeCohort", "showcaseTimelineCycle", "showcaseCohortRequest", "profileUrl", "aid", "mode", "seasonalCycleId", "forceUrl", "secondaryForceUrl", "setSnapshot", source + "; return effect;");
-  const effect = factory(request, request, () => true, (body) => body.arena, (body) => body,
+  const factory = new Function("hasShowcaseRaids", "loadPlayerProfileResponse", "loadAverageJson", "validHomeProgressionTimeline", "toArenaProfile", "homeCohort", "showcaseTimelineCycle", "showcaseCohortRequest", "profileUrl", "aid", "mode", "seasonalCycleId", "forceUrl", "secondaryForceUrl", "setSnapshot", source + "; return effect;");
+  const effect = factory(hasShowcaseRaids, request, request, () => true, (body) => body.arena, (body) => body,
     (mode) => mode === "arena" ? null : "persistent", (mode) => mode === "arena" ? null : "/cohort",
     "/profile", aid, mode, null, { current: null }, { current: retrySecondary ? "/profile" : null }, (update) => {
       current = typeof update === "function" ? update(current) : update;
       updates.push(current);
     });
   const cleanup = effect();
-  const profile = { identity, viewModel: { freshness: { profileUpdatedAt: 100 } } };
+  const profile = { identity, viewModel: { statistics: { totalRaids: 10 }, freshness: { profileUpdatedAt: 100 } } };
   return { pending, profile, identity, previous, cleanup, updates, get current() { return current; } };
 }
 
