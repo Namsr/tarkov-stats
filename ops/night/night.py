@@ -1,0 +1,255 @@
+#!/usr/bin/python3
+"""One serialized off-season cycle using only the pinned host executables."""
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+
+DATA = Path("/data")
+APP = Path("/opt/tarkovstats-night")
+STATE = Path("/var/lib/tarkovstats-host-night")
+SCRATCH = Path("/var/cache/tarkovstats-host-night")
+PLAYERS = DATA / "players.db"
+PROGRESS = DATA / "progression.db"
+RANKS = DATA / "leaderboards.db"
+AVERAGES = DATA / "average-publications.db"
+MODES = ("regular", "pve", "arena")
+POLICY = {
+    "TARKOVSTATS_NATIVE_" + k for k in (
+        "ARENA_ARP_CONFIRMED", "ARENA_ARP_SEASON", "ARENA_LAST_HERO_SAMPLE",
+        "ARENA_RANK_CUTOFF_MS", "ARENA_RANK_MIN_SAMPLE", "PVE_RANK_MIN_SAMPLE",
+        "RANK_ACTIVITY_CUTOFF_MS", "REGULAR_RANK_MIN_SAMPLE",
+    )
+}
+RUN = os.environ.get("INVOCATION_ID", "")
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def now():
+    return time.time_ns() // 1_000_000
+
+
+def event(phase, **data):
+    print(json.dumps(dict(phase=phase, at=now(), run=RUN, **data)), flush=True)
+
+
+def query(path, sql):
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        return db.execute(sql).fetchall()
+
+
+def pointers():
+    return {name: {scope: (gen, at) for scope, gen, at in query(path,
+            f"SELECT {key},generation,generated_at FROM {table}")}
+            for name, path, table, key in (
+                ("rank", RANKS, "leaderboard_current", "scope"),
+                ("average", AVERAGES, "average_publication_current", "scope"),
+                ("progress", PROGRESS, "progression_population_current", "mode||':'||cycle_id"),
+                ("baseline", PLAYERS, "achievement_baseline_publications", "mode"))}
+
+
+def seasonal():
+    keep = {key: {k: v for k, v in rows.items() if k.startswith("seasonal:")}
+            for key, rows in pointers().items()}
+    keep["cycles"] = query(PROGRESS, "SELECT * FROM season_cycles WHERE mode='seasonal' ORDER BY cycle_id")
+    for table in ("seasonal_player_index_meta", "seasonal_profile_sync_meta"):
+        keep[table] = query(PROGRESS, f"SELECT cycle_id,key,value FROM {table} WHERE key IN ('synced_at','last_poll_at') ORDER BY 1,2")
+    return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()
+
+
+def sources():
+    files = [PLAYERS, PROGRESS, RANKS, AVERAGES]
+    ids = set()
+    for path in files:
+        stat = path.lstat()
+        require(path.is_file() and not path.is_symlink() and stat.st_nlink == 1 and stat.st_size > 0,
+                "unsafe database path")
+        ids.add((stat.st_dev, stat.st_ino))
+    require(len(ids) == len(files), "aliased databases")
+    return ids
+
+
+def env_for_jobs():
+    env = dict(PATH="/usr/bin:/bin", HOME="/nonexistent", LANG="C.UTF-8",
+               TMPDIR=str(SCRATCH), SQLITE_TMPDIR=str(SCRATCH), SQLITE_PATH=str(PLAYERS),
+               PROGRESSION_SQLITE_PATH=str(PROGRESS), TARKOVSTATS_NIGHT_SCOPE="offseason",
+               SEASONAL_ENABLED="false", TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY="disabled")
+    for line in (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "rank.env").read_text().splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k in POLICY:
+            require(k not in env and v, "invalid rank input")
+            env[k] = v
+    require(POLICY <= env.keys(), "missing rank policy")
+    return env
+
+
+def guard(ids, frozen):
+    units = ("docker.service", "docker.socket", "containerd.service")
+    states = subprocess.check_output(["/usr/bin/systemctl", "show", "-p", "ActiveState",
+                                      "--value", *units], text=True, timeout=5).split()
+    require(states == ["inactive"] * 3 and "/docker.sock" not in Path("/proc/net/unix").read_text(),
+            "container runtime is not quiescent")
+    require(sources() == ids and seasonal() == frozen, "database identity or Seasonal scope changed")
+    require(shutil.disk_usage(DATA).free > 1536 * 1024**2, "insufficient disk headroom")
+    with urllib.request.urlopen("http://127.0.0.1:3001/healthz", timeout=5) as response:
+        require(response.status == 200, "web unavailable")
+
+
+def progress(name):
+    if name == "profiles":
+        for mode in MODES:
+            m = metadata(mode + "_profile_sync_meta")
+            event(name, mode=mode, **{k: int(v) for k, v in m.items() if v.isdigit()})
+    elif name in ("ranks", "publications"):
+        event(name, generations=pointers())
+
+
+def execute(name, args, env, ids, frozen):
+    guard(ids, frozen)
+    started = now()
+    event(name, state="start")
+    with subprocess.Popen([APP / "tarkov-backend", *args], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(3, 4, 5)) as p:
+        while True:
+            try:
+                stdout, stderr = p.communicate(timeout=180)
+                break
+            except subprocess.TimeoutExpired:
+                try:
+                    progress(name)
+                except sqlite3.Error:
+                    event(name, state="sampling_unavailable")
+    # Do not publish arbitrary upstream content, profile identifiers or credentials.
+    try:
+        result = json.loads(stdout.splitlines()[-1])
+    except (IndexError, ValueError):
+        result = {}
+    if p.returncode or not isinstance(result, dict) or not result:
+        error = stderr.lower()
+        tags = [s for s in ("timeout", "locked", "busy", "permission", "missing", "invalid",
+                           "failed", "deadline", "full", "cannot open", "network", "tls") if s.encode() in error]
+        event(name, state="failure", exit=p.returncode, tags=tags)
+        raise RuntimeError("native phase failed: " + name)
+    guard(ids, frozen)
+    return started, result
+
+
+def metadata(table):
+    return dict(query(PLAYERS, f"SELECT key,value FROM {table} WHERE key IN "
+                      "('last_status','last_poll_at','synced_at','last_backlog','last_errors','last_feed_http_status')"))
+
+
+def index(mode, args):
+    started, report = execute("index-" + mode, ["sync-nickname-index", mode], *args)
+    base = ("" if mode == "regular" else mode + "_") + "player_index"
+    m = metadata(base + "_meta")
+    unchanged = report.get("unchanged")
+    require(report.get("dryRun") is False and isinstance(unchanged, bool)
+            and int(m["last_poll_at"]) >= started
+            and m["last_status"] == ("unchanged" if unchanged else "updated")
+            and (unchanged or (report["inserted"] > 0 and int(m["synced_at"]) >= started)),
+            "index result not committed")
+    require(query(PLAYERS, f"SELECT 1 FROM {base} LIMIT 1"), "empty index")
+    event("index-" + mode, state=m["last_status"], inserted=report.get("inserted"),
+          last_poll=int(m["last_poll_at"]), synced=int(m["synced_at"]))
+
+
+def profiles(args):
+    env, ids, frozen = args
+    env = dict(env, PROFILE_QUEUE_DEADLINE_MS=str(now() + 5 * 3600_000))
+    started, report = execute("profiles", ["run-native-profile-night", PLAYERS, PROGRESS,
+                             DATA / "native-parser-refresh.json", DATA / "native-parser-refresh.lock"],
+                             env, ids, frozen)
+    modes = report["collectors"]["modes"]
+    require(report["ok"] and set(modes) == set(MODES), "wrong profile scopes")
+    for mode in MODES:
+        m = metadata(mode + "_profile_sync_meta")
+        require(modes[mode]["complete"] and int(m["last_poll_at"]) >= started
+                and int(m["last_backlog"]) == 0 and int(m["last_errors"]) == 0
+                and int(m["last_feed_http_status"]) in (200, 304), "profile receipt mismatch")
+    warm = report["legacyParserRefresh"]
+    require(isinstance(warm, dict) and not warm["stopped"], "parser refresh incomplete")
+    event("profiles", state="complete", rounds=report["collectors"]["rounds"], refreshed=warm["processed"])
+
+
+def ranks(args):
+    started, report = execute("ranks", ["run-native-ranks", PLAYERS, PROGRESS, RANKS], *args)
+    saved = pointers()["rank"]
+    expected = {"arena:" + kind + suffix for kind in (
+        "blastGang:" + args[0]["TARKOVSTATS_NATIVE_ARENA_ARP_SEASON"],
+        "checkpoint", "lastHero", "shootOutDuo", "teamFight") for suffix in ("", ":after-pve")}
+    require(report["ok"] and [r["scope"] for r in report["scopes"]] == list(MODES), "wrong rank modes")
+    rows = report["scopes"]
+    values = {r["scope"]: r["report"]["generation"] for r in rows[:2]}
+    arena = rows[2]["report"]["scopes"]
+    require({r["scope"] for r in arena} == expected, "wrong Arena scopes")
+    values.update({r["scope"]: r["generation"] for r in arena})
+    for key, gen in values.items():
+        require(saved[key][0] == gen and saved[key][1] >= started, "rank pointer mismatch")
+    event("ranks", state="complete", generations=values)
+
+
+def publications(args):
+    before = pointers()
+    started, report = execute("publications", ["run-native-publications", "--without-tempo",
+                               PLAYERS, PROGRESS, AVERAGES, APP / "tarkov-cohort-worker"], *args)
+    after = pointers()
+    require(report["ok"] and [p["phase"] for p in report["phases"]] ==
+            ["averages", "achievementBaselines", "progression"], "incomplete publications")
+    for key, phase, names in zip(("average", "baseline", "progress"), report["phases"],
+                                 (MODES, MODES[:2], MODES[:2])):
+        rows = phase["report"]["modes" if key == "baseline" else "scopes"]
+        statuses = {r["scope" if key == "average" else "mode"]: r["status"] for r in rows}
+        require(set(statuses) == set(names) and len(rows) == len(names), "wrong publication scopes")
+        for mode, status in statuses.items():
+            name = mode + ":persistent" if key == "progress" else mode
+            gen, stamp = after[key][name]
+            if status == "skipped" or (key == "baseline" and mode == "regular" and status == "owners_rebuilt"):
+                require((gen, stamp) == before[key][name], "unexpected pointer drift")
+            else:
+                require(status == "published" and stamp >= started and gen > 0, "stale publication")
+        event(key, statuses=statuses)
+
+
+def main():
+    import fcntl
+    require(len(RUN) == 32 and os.getuid() == 1001, "requires systemd service")
+    require(os.environ.get("LISTEN_FDS") == "3" and os.environ.get("LISTEN_PID") == str(os.getpid()),
+            "missing systemd locks")
+    fds = dict(zip(os.environ["LISTEN_FDNAMES"].split(":"), range(3, 6)))
+    for key, lock in (("deploy", "/run/lock/tarkovstats-deploy.lock"),
+                      ("background", "/run/tarkovstats-background-job.lock"),
+                      ("sync", "/run/tarkovstats-data-sync.lock")):
+        fd = fds[key]
+        require(os.path.samestat(os.fstat(fd), os.stat(lock)), "lock changed")
+        fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if key == "deploy" else fcntl.LOCK_EX))
+    env = env_for_jobs()
+    ids, frozen = sources(), seasonal()
+    guard(ids, frozen)
+    event("preflight", revision=(APP / "REVISION").read_text().strip(), seasonal=frozen)
+    if sys.argv[1:] == ["--check"]:
+        return
+    require(sys.argv[1:] == ["--offseason"], "explicit scope required")
+    args = env, ids, frozen
+    for mode in MODES:
+        index(mode, args)
+    profiles(args)
+    ranks(args)
+    publications(args)
+    guard(ids, frozen)
+    event("complete", seasonal=frozen, scope="offseason")
+
+
+if __name__ == "__main__":
+    main()
