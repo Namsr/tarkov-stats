@@ -28,6 +28,11 @@ systemctl show "$unit" -p Result -p ExecMainStatus
 
 The service extracts to fresh tmpfs, seeds a minimal synthetic saved Regular
 profile (101) and tests the existing staging proxy with Rust HTTP and admission.
+It also exercises the browser's same-origin leaderboard card URL for PvP,
+PvE, all five Arena submodes and a synthetic Seasonal cycle. The missing
+profile must get the Rust JSON error with `no-store`, not a plain 404 caused by
+an unmounted route; a mismatched Seasonal cycle must get 400. This checks
+routing only, not whether real players have sufficient saved stats or cohorts.
 The last two 502s are deliberate: after admission stops, both protected routes
 must close while health stays up. Expect Result=success and ExecMainStatus=0.
 Discard the guest. No authenticated admin, Turnstile verification, OCR, writer
