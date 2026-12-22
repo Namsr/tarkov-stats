@@ -116,19 +116,3 @@ parent and corresponding child job/invocation identities and exact
 volume/scope. Compare only receipt records from those child invocations
 with the saved database state; do not reconstruct attribution from a
 recent timestamp, an existing cache entry, or a scheduler exit alone.
-
-The nightly role computes its absolute 07:00 MSK deadline after the locks
-and caps it at five hours. Its bounded 160 MiB tmpfs accommodates the
-existing 128 MiB feed limit within the unchanged container/cgroup budget;
-check actual scratch workload headroom. It uses dedicated `/data/native-parser-refresh.*`
-state. Do not copy a live lock or write the previous parser checkpoint
-from the new launcher. A checkpoint seed or bounded restart from zero
-needs its own scratch proof and a coherent backup decision. Disabled
-catchup and independent timers stay disabled; no quiet retirement or
-activation is performed here. Verify disk/headroom, provider throughput
-and deadlines on an approved scratch volume before any live ownership.
-
-The hosted local-image publications test, mock launcher checks, and
-native SQLite fixtures do not prove actual VPS systemd/Docker unit
-installation, live egress, live credentials, writer ownership, or a
-complete native cutover.
