@@ -711,7 +711,8 @@ pub async fn run(args: &[String]) -> Result<Value> {
         .build()?;
     let idx = Index::new(mode, cycle);
     let mut request_url = url.clone();
-    if idx.cycle.is_some() {
+    let ranged = mode != "seasonal" && crate::night_ranges::enabled();
+    if idx.cycle.is_some() || ranged {
         let pairs = url
             .query_pairs()
             .filter(|(k, _)| k != "v")
@@ -742,7 +743,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
         }
     }
-    let mut response = if mode != "seasonal" && crate::night_ranges::enabled() {
+    let mut response = if ranged {
         tokio::time::timeout(
             Duration::from_secs(3600),
             crate::night_ranges::download(request, false),
@@ -751,7 +752,7 @@ pub async fn run(args: &[String]) -> Result<Value> {
     } else {
         request.send().await?
     };
-    let request_until = if mode != "seasonal" && crate::night_ranges::enabled() {
+    let request_until = if ranged {
         Instant::now() + REQUEST_BUDGET
     } else {
         start + REQUEST_BUDGET

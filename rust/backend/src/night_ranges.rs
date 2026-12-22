@@ -76,7 +76,7 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
     let mut total = None;
     let mut headers = HeaderMap::new();
     let mut retries = 0;
-    loop {
+    'parts: loop {
         let start = bytes.len();
         let mut part = client
             .get(url.clone())
@@ -104,6 +104,16 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
             tokio::time::sleep_until(begin + Duration::from_millis(500)).await;
         }
         let mut r = match sent {
+            Ok(r)
+                if !profile
+                    && retries < 2
+                    && r.status().is_server_error()
+                    && !r.headers().contains_key(RETRY_AFTER) =>
+            {
+                retries += 1;
+                tokio::time::sleep(Duration::from_secs(retries)).await;
+                continue;
+            }
             Ok(r) => r,
             Err(_) if !profile && retries < 2 => {
                 retries += 1;
@@ -147,14 +157,24 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
             headers = h.clone();
             total = Some(n);
         }
-        while let Some(chunk) = r.chunk().await.map_err(|_| "interrupted range")? {
+        while bytes.len() < end {
+            let chunk = match r.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                _ if !profile && retries < 2 => {
+                    bytes.truncate(start);
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(retries)).await;
+                    continue 'parts;
+                }
+                _ => return Err("interrupted range"),
+            };
             if bytes.len() + chunk.len() > end {
                 return Err("oversized range");
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.len() != end {
-            return Err("incomplete range");
+        if r.chunk().await.map_err(|_| "interrupted range")?.is_some() {
+            return Err("oversized range");
         }
         if end == n {
             break;
@@ -183,13 +203,17 @@ pub(crate) async fn stage() -> Result<()> {
     let client = crate::tarkov_xp_reference::client().map_err(|_| "client unavailable")?;
     for mode in ["arena", "pve", "profile"] {
         let url = format!("{ORIGIN}{mode}/updated.json?v={}", crate::now_ms() / 900000);
-        let r = download(
-            client
-                .get(url)
-                .header(CACHE_CONTROL, "no-cache, no-store, max-age=0"),
-            false,
+        let r = tokio::time::timeout(
+            Duration::from_secs(1800),
+            download(
+                client
+                    .get(url)
+                    .header(CACHE_CONTROL, "no-cache, no-store, max-age=0"),
+                false,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| "feed staging deadline")??;
         if r.status() != StatusCode::OK {
             return Err("missing feed");
         }
