@@ -138,6 +138,9 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
         assert.equal(reply.data.stats.nickname, name);
         assert.equal(reply.data.identity.mode, "pve");
         assert.equal(reply.data.capture.status, "queued");
+        assert.deepEqual(reply.data.profile.achievements, {zed:1710000000});
+        assert.equal(reply.data.profile.aid, coldAid);
+        assert.equal(reply.data.profile.skills.Common[0].Id, "Endurance");
         assert.equal(reply.data.profileUpdatedAt, version);
         assert.ok(reply.data.freshness.capturedAt > 0);
       }

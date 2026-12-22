@@ -248,6 +248,8 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       for (const reply of cold) {
         assert.equal(reply.status, 200, JSON.stringify(reply.data) + pilot.logs());
         assert.equal(reply.data.stats.nickname, name);
+        assert.deepEqual(reply.data.profile, sample(coldAid, updated, name));
+        assert.deepEqual(reply.data.viewModel.achievements.items.map(item => item.id), ["zed", "alpha"]);
         assert.equal(reply.data.viewModel.achievements.items[0].name, "Zed");
         assert.deepEqual(reply.data.achievementIds, ["zed", "alpha"]);
       }
