@@ -1,5 +1,7 @@
 # TarkovStats host night
 
+The host data directory is /var/lib/tarkovstats/players. Both web and night bind that directory to /data. The Caddy service binds /var/lib/tarkovstats/caddy-data and /var/lib/tarkovstats/caddy-config separately. Keep the parent directory root-only and preserve the original ownership inside each directory. Before starting a job, compare the device and inode of players.db on the host with the web process view through /proc/<web-pid>/root/data/players.db. Never initialize an empty replacement database if the bind fails.
+
 This unit runs an explicit off-season pass on the existing host installation. It has no Docker dependency. Keep the four-mode default in the Rust CLI for other users. A new season needs an explicit change of job policy and a confirmed cycle before enabling seasonal collection again.
 
 Use the Linux release executables from the same tested source tree. Verify the artifact digest, REVISION and SHA256SUMS before installing them root-owned in /opt/tarkovstats-night alongside night.py. The installed manifest must cover both executables and REVISION. The service uses the dedicated host user, the site's existing background slice and the same database directory as the site. The three shared lock files must exist at boot (install tarkovstats-night.conf under /etc/tmpfiles.d). Only the rank-policy keys from the protected job credential are forwarded. The Rust executable and cohort worker never receive a container socket or web credentials.
