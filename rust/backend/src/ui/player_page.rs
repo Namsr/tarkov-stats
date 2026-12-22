@@ -38,6 +38,10 @@ impl PlayerPage {
     }
 
     async fn stored_regular_overview(&self, aid: i64) -> Option<Value> {
+        // Render the shell immediately rather than queue an optional preview.
+        if !self.worker.is_idle() {
+            return None;
+        }
         let saved = tokio::time::timeout(
             Duration::from_millis(150),
             self.worker
