@@ -77,6 +77,24 @@ pub(crate) fn store(job: &Job, bytes: &[u8]) -> AnyResult<Value> {
     store_with_receipt(job, bytes).map(|(result, _)| result)
 }
 
+fn valid_counters(value: &Value) -> bool {
+    value.is_object() || value.as_array().is_some_and(Vec::is_empty)
+}
+
+#[test]
+fn empty_arena_counters_match_an_empty_map() {
+    let profile = |groups: Value| json!({"stat":{"arenaOverAllCounters":groups}});
+    assert!(valid_counters(&json!([])));
+    assert!(valid_counters(&json!({})));
+    assert_eq!(
+        arena_wire::parse(&profile(json!([]))).unwrap(),
+        arena_wire::parse(&profile(json!({}))).unwrap()
+    );
+    for invalid in [Value::Null, json!([{}]), json!(false), json!("")] {
+        assert!(!valid_counters(&invalid));
+    }
+}
+
 /// Preserve the public capture result even when the follow-up dirty marker
 /// fails. The separate bit witnesses the writes for shutdown, not API success.
 pub(crate) fn store_with_receipt(job: &Job, bytes: &[u8]) -> AnyResult<(Value, bool)> {
@@ -87,7 +105,7 @@ pub(crate) fn store_with_receipt(job: &Job, bytes: &[u8]) -> AnyResult<(Value, b
     {
         return Err("Arena source profile identity is invalid".into());
     }
-    if !raw["stat"]["arenaOverAllCounters"].is_object() {
+    if !valid_counters(&raw["stat"]["arenaOverAllCounters"]) {
         return Err("Arena source profile counters are missing".into());
     }
     let observed = tarkov_profile_parser::profile_updated_at(&raw["updated"]);

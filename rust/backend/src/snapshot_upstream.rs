@@ -41,7 +41,17 @@ impl<'de> Deserialize<'de> for OrderedKeys {
         impl<'de> Visitor<'de> for Keys {
             type Value = OrderedKeys;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("achievement map")
+                f.write_str("achievement map or empty array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<OrderedKeys, A::Error> {
+                // players.tarkov.dev can encode an empty dictionary as [].
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("unexpected achievement list"));
+                }
+                Ok(OrderedKeys(Vec::new()))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OrderedKeys, A::Error> {
                 let mut keys = vec![];
@@ -63,9 +73,29 @@ impl<'de> Deserialize<'de> for OrderedKeys {
                 Ok(OrderedKeys(keys))
             }
         }
-        deserializer.deserialize_map(Keys)
+        deserializer.deserialize_any(Keys)
     }
 }
+#[test]
+fn achievement_map_accepts_only_empty_lists_and_preserves_key_order() {
+    for value in ["[]", "{}", "null"] {
+        let payload = json!({"achievements":serde_json::from_str::<Value>(value).unwrap()});
+        assert!(
+            achievement_ids(payload.to_string().as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let nested: ProfileKeys = serde_json::from_str(r#"{"profile":{"achievements":[]}}"#).unwrap();
+    assert!(nested.profile.achievements.unwrap().0.is_empty());
+    assert_eq!(
+        achievement_ids(br#"{"achievements":{"z":1,"2":3,"1":4,"a":5}}"#).unwrap(),
+        ["1", "2", "z", "a"]
+    );
+    assert!(achievement_ids(br#"{"achievements":[null]}"#).is_err());
+    assert!(achievement_ids(br#"{"achievements":false}"#).is_err());
+}
+
 pub(crate) enum Prepared {
     Snapshot(Input),
     Unchanged(Value),
