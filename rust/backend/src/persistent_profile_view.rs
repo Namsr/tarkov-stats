@@ -30,6 +30,20 @@ pub(crate) struct ProfileSource {
 }
 
 impl ProfileSource {
+    // The HTTP source reader has already validated and collected keys in wire
+    // order (which serde_json::Value alone would not preserve).
+    pub(crate) fn from_wire(raw: &RawValue, ids: &[String]) -> Result<Self, &'static str> {
+        let data = serde_json::from_str(raw.get()).map_err(|_| "invalid raw profile")?;
+        Ok(Self {
+            data,
+            ids: ids.to_vec(),
+        })
+    }
+
+    pub(crate) fn updated(&self) -> Option<f64> {
+        tarkov_profile_parser::number(&self.data["updated"])
+    }
+
     pub(crate) fn from_raw(raw: &RawValue) -> Result<Self, &'static str> {
         let data: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid raw profile")?;
         let ids = if data["achievements"].is_object() {
@@ -173,6 +187,12 @@ pub(crate) fn project(input: &Portrait<'_>) -> Value {
             "mastering": {"items": mastering}
         }
     })
+}
+
+/// Return the owned original for the HTTP payload after projecting it, so
+/// callers never need to decode (or deep-clone) the same profile again.
+pub(crate) fn project_and_source(input: Portrait<'_>) -> (Value, Value) {
+    (project(&input), input.profile.data)
 }
 
 pub(crate) fn run() -> i32 {
