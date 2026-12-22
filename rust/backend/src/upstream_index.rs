@@ -599,7 +599,6 @@ fn seasonal_index_url(configured: &str) -> Result<Url> {
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<Value> {
     let start = Instant::now();
-    let request_until = start + REQUEST_BUDGET;
     let Some(mode) = args.first() else {
         return Err(
             "usage: sync-nickname-index regular|pve|arena|seasonal [--force] [--dry-run]".into(),
@@ -743,7 +742,20 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
         }
     }
-    let mut response = request.send().await?;
+    let mut response = if mode != "seasonal" && crate::night_ranges::enabled() {
+        tokio::time::timeout(
+            Duration::from_secs(3600),
+            crate::night_ranges::download(request, false),
+        )
+        .await??
+    } else {
+        request.send().await?
+    };
+    let request_until = if mode != "seasonal" && crate::night_ranges::enabled() {
+        Instant::now() + REQUEST_BUDGET
+    } else {
+        start + REQUEST_BUDGET
+    };
     check_deadline(request_until)?;
     if response.status() == StatusCode::NOT_MODIFIED {
         if !conditional {

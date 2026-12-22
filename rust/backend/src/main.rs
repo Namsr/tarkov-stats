@@ -54,6 +54,7 @@ mod http;
 mod language;
 mod leaderboard;
 mod mastery_reference;
+mod night_ranges;
 mod nonregular_risk;
 mod operator_profile_sync;
 mod persistent;
@@ -723,6 +724,14 @@ fn main() {
                 std::process::exit(code);
             }
         }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-night-feeds")) {
+        if let Err(e) = night_ranges::stage() {
+            eprintln!("night feed staging failed: {e}");
+            std::process::exit(1)
+        }
+        println!("{}", serde_json::json!({"ok":true}));
         return;
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-nickname-index")) {

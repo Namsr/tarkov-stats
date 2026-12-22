@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -241,10 +242,14 @@ def main():
     if sys.argv[1:] == ["--check"]:
         return
     require(sys.argv[1:] == ["--offseason"], "explicit scope required")
+    with tempfile.TemporaryDirectory(prefix="feeds-", dir=SCRATCH) as staging:
+        args = dict(env, TARKOVSTATS_NIGHT_RANGES=staging), ids, frozen
+        for mode in MODES:
+            index(mode, args)
+        _, receipt = execute("feeds", ["stage-night-feeds"], *args)
+        require(receipt.get("ok") is True, "incomplete feed staging")
+        profiles(args)
     args = env, ids, frozen
-    for mode in MODES:
-        index(mode, args)
-    profiles(args)
     ranks(args)
     publications(args)
     guard(ids, frozen)
