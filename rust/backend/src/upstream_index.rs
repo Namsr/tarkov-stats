@@ -416,7 +416,7 @@ fn publish(idx: &Index, path: &Path, job: Publication<'_>, dry: bool) -> Result<
             .unwrap_or_default();
         verify(old, counts.valid)?;
         check_deadline(job.until)?;
-        return Ok(summary(&job, counts, counts.valid, dry));
+        return Ok(summary(idx, &job, counts, counts.valid, None));
     }
     if let Some(cycle) = &idx.cycle {
         return publish_seasonal(idx, path, job, cycle);
@@ -498,10 +498,10 @@ fn publish_nonseasonal(db: &mut Connection, idx: &Index, job: Publication<'_>) -
         "ALTER TABLE {staging} RENAME TO {table};
        CREATE INDEX idx_{table}_nickname_lower ON {table}({columns});"
     ))?;
-    write_metadata(idx, &tx, &job, counts, idx.count(&tx, table)?)?;
+    let poll_at = write_metadata(idx, &tx, &job, counts, idx.count(&tx, table)?)?;
     check_deadline(job.until)?;
     tx.commit()?;
-    Ok(summary(&job, counts, inserted, false))
+    Ok(summary(idx, &job, counts, inserted, Some(poll_at)))
 }
 // Seasonal snapshots also contain archived cycles. Never rename an entire
 // directory here and never rewrite the progression schema.
@@ -553,12 +553,10 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
         "DELETE FROM seasonal_player_index_next WHERE cycle_id=?1",
         [cycle],
     )?;
-    write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
+    let poll_at = write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
     check_deadline(job.until)?;
     tx.commit()?;
-    let mut report = summary(&job, counts, inserted, false);
-    report["cycleId"] = json!(cycle);
-    Ok(report)
+    Ok(summary(idx, &job, counts, inserted, Some(poll_at)))
 }
 
 fn write_metadata(
@@ -567,7 +565,8 @@ fn write_metadata(
     job: &Publication<'_>,
     counts: Counts,
     final_rows: usize,
-) -> Result<()> {
+) -> Result<i64> {
+    let poll_at = crate::now_ms();
     for (key, value) in [
         ("synced_at", job.synced_at.to_string()),
         ("source_url", job.source.to_string()),
@@ -576,19 +575,26 @@ fn write_metadata(
         ("skipped", counts.skipped.to_string()),
         ("bytes", counts.bytes.to_string()),
         ("duration_ms", job.start.elapsed().as_millis().to_string()),
-        ("last_poll_at", crate::now_ms().to_string()),
+        ("last_poll_at", poll_at.to_string()),
         ("last_status", "updated".to_owned()),
     ] {
         idx.set(tx, key, Some(&value))?;
     }
     idx.set(tx, "etag", job.etag)?;
     idx.set(tx, "last_modified", job.last_modified)?;
-    Ok(())
+    Ok(poll_at)
 }
 
-fn summary(job: &Publication<'_>, counts: Counts, inserted: usize, dry: bool) -> Value {
+fn summary(
+    idx: &Index,
+    job: &Publication<'_>,
+    counts: Counts,
+    inserted: usize,
+    poll_at: Option<i64>,
+) -> Value {
     json!({"sourceRows":counts.source,"inserted":inserted,"skipped":counts.skipped,"bytes":counts.bytes,
-     "unchanged":false,"dryRun":dry,"url":job.source.as_str(),"durationMs":job.start.elapsed().as_millis()})
+     "unchanged":false,"dryRun":poll_at.is_none(),"url":job.source.as_str(),"durationMs":job.start.elapsed().as_millis(),
+     "mode":idx.mode,"cycleId":idx.cycle,"lastPollAt":poll_at,"publishedAt":poll_at.map(|_| job.synced_at)})
 }
 fn seasonal_index_url(configured: &str) -> Result<Url> {
     Ok(Url::parse(
@@ -749,7 +755,9 @@ pub async fn run(args: &[String]) -> Result<Value> {
         if !conditional {
             return Err("unexpected 304 for an empty or forced nickname index".into());
         }
-        if !dry {
+        let poll_at = if dry {
+            None
+        } else {
             let mut db = writer(&path)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if idx.count(&tx, &idx.table)? == 0
@@ -757,7 +765,8 @@ pub async fn run(args: &[String]) -> Result<Value> {
             {
                 return Err("nickname index changed during conditional request".into());
             }
-            idx.set(&tx, "last_poll_at", Some(&crate::now_ms().to_string()))?;
+            let poll_at = crate::now_ms();
+            idx.set(&tx, "last_poll_at", Some(&poll_at.to_string()))?;
             idx.set(&tx, "last_status", Some("unchanged"))?;
             idx.set(
                 &tx,
@@ -766,10 +775,12 @@ pub async fn run(args: &[String]) -> Result<Value> {
             )?;
             check_deadline(request_until)?;
             tx.commit()?;
-        }
-        return Ok(
-            json!({"unchanged":true,"dryRun":dry,"url":url.as_str(),"durationMs":start.elapsed().as_millis()}),
-        );
+            Some(poll_at)
+        };
+        return Ok(json!({
+            "unchanged":true,"dryRun":dry,"url":url.as_str(),"durationMs":start.elapsed().as_millis(),
+            "mode":idx.mode,"cycleId":idx.cycle,"lastPollAt":poll_at,"publishedAt":null
+        }));
     }
     if !response.status().is_success() {
         return Err(format!("index download failed: HTTP {}", response.status().as_u16()).into());

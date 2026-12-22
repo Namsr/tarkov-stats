@@ -314,7 +314,9 @@ async fn drain(
         let summary=&state.result.summary;
         (state.mode.spec().0.into(),json!({"complete":state.complete,"code":state.result.code,
             "feedHttpStatus":summary["feedHttpStatus"],"backlog":summary["backlog"],"deferred":summary["deferred"],
-            "errors":summary["errors"],"stopReason":summary["stopReason"],"interrupted":state.result.interrupted}))
+            "errors":summary["errors"],"stopReason":summary["stopReason"],"interrupted":state.result.interrupted,
+            "cycleId":summary["cycleId"],"summaryAt":summary["at"],
+            "lastAttempted":summary["attempted"],"lastCompleted":summary["completed"]}))
     }).collect::<serde_json::Map<String,Value>>();
     json!({"event":"native_profile_drain_summary","collectorsComplete":complete,
         "reason":if stopped{"signal"}else if complete{"collectors_complete"}else{"deadline"},

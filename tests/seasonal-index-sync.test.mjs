@@ -218,6 +218,11 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
     const first = await run(rustDb);
     assert.equal(first.inserted, 4);
     assert.equal(first.skipped, 1);
+    const metadata = key => Number(snapshot(rustDb, true)[3].find(row => row.cycle_id === cycleId && row.key === key)?.value);
+    assert.equal(first.mode, "seasonal");
+    assert.equal(first.cycleId, cycleId);
+    assert.equal(first.publishedAt, metadata("synced_at"));
+    assert.equal(first.lastPollAt, metadata("last_poll_at"));
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));
     assert.ok(queries.every(({ url: target }) =>
       target.searchParams.get("fixture") === "1" && /^[0-9]+$/.test(target.searchParams.get("v"))));
@@ -240,7 +245,12 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
       db.close();
     }
 
-    assert.equal((await run(rustDb)).unchanged, true);
+    const poll = await run(rustDb);
+    assert.equal(poll.unchanged, true);
+    assert.equal(poll.cycleId, cycleId);
+    assert.equal(poll.lastPollAt, metadata("last_poll_at"));
+    assert.equal(poll.publishedAt, null);
+    assert.equal(first.publishedAt, metadata("synced_at"));
     assert.equal(queries.at(-1).etag, etag);
     await launch(oldDb, url);
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));

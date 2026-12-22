@@ -106,9 +106,8 @@ fn finish(lease: &mut Lease, report: &mut Value) -> AnyResult<()> {
     ] {
         stmt.execute(params![key, report[field].to_string()])?;
     }
-    let mut stored = report.clone();
-    stored["at"] = json!(at);
-    stmt.execute(params!["last_summary", stored.to_string()])?;
+    report["at"] = json!(at);
+    stmt.execute(params!["last_summary", report.to_string()])?;
     drop(stmt);
     tx.commit()?;
     Ok(())

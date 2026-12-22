@@ -90,3 +90,45 @@ The hosted local-image publications test, mock launcher checks, and
 native SQLite fixtures do not prove actual VPS systemd/Docker unit
 installation, live egress, live credentials, writer ownership, or a
 complete native cutover.
+
+### Identify collection evidence
+
+On the exact approved data volume, compare the emitted nickname-index
+receipt's `lastPollAt` with `last_poll_at` for the same mode (and for
+Seasonal, the exact cycle). `publishedAt` matches `synced_at` only when
+this command committed a new index. HTTP 304 advances only the poll; dry
+runs leave both receipt fields null and must not count as a real poll.
+
+For `run-native-profile-night`, look at each of the four entries under
+`collectors.modes`, not only the top-level `ok`. Match `summaryAt` to
+the saved `last_summary.at` in the corresponding profile-sync metadata
+table, selecting the exact Seasonal `cycleId`. `lastAttempted` and
+`lastCompleted` describe the last collector attempt, not the sum of all
+rounds. Zero can be legitimate; a completed queue task can also reuse an
+existing snapshot. Neither outcome is proof of a new profile version.
+Where a fresh write is required, verify the expected profile version in
+its saved row or snapshot. Parser refresh is separate from collection.
+
+These are writer receipts, not an end-to-end scheduler receipt. Existing
+`CYCLE_DONE` markers do not identify their child runs. To attribute the
+data to a particular Night, the approved runner must record terminal
+parent and corresponding child job/invocation identities and exact
+volume/scope. Compare only receipt records from those child invocations
+with the saved database state; do not reconstruct attribution from a
+recent timestamp, an existing cache entry, or a scheduler exit alone.
+
+The nightly role computes its absolute 07:00 MSK deadline after the locks
+and caps it at five hours. Its bounded 160 MiB tmpfs accommodates the
+existing 128 MiB feed limit within the unchanged container/cgroup budget;
+check actual scratch workload headroom. It uses dedicated `/data/native-parser-refresh.*`
+state. Do not copy a live lock or write the previous parser checkpoint
+from the new launcher. A checkpoint seed or bounded restart from zero
+needs its own scratch proof and a coherent backup decision. Disabled
+catchup and independent timers stay disabled; no quiet retirement or
+activation is performed here. Verify disk/headroom, provider throughput
+and deadlines on an approved scratch volume before any live ownership.
+
+The hosted local-image publications test, mock launcher checks, and
+native SQLite fixtures do not prove actual VPS systemd/Docker unit
+installation, live egress, live credentials, writer ownership, or a
+complete native cutover.
