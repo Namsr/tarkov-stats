@@ -127,8 +127,9 @@ def probe(port, files):
                 if name.startswith(f"public/_rust/{directory}/") and name.endswith((".css", ".js")):
                     check(name.removeprefix("public").encode() in body, f"{page} missing {name}")
     check(get("/average/arena?a=1&a=2", 308)[0]["Location"] == "/population/arena?a=1&a=2", "alias")
-    for path in ("/favicon.ico", "/icon.svg", "/tarkovstats-logo.svg"):
-        check(get(path)[1] == read(("public" if "logo" in path else "app") + path), path)
+    for path in ("/favicon.ico", "/icon.svg", "/tarkovstats-logo.svg", "/header-icons.svg"):
+        directory = "app" if path in ("/favicon.ico", "/icon.svg") else "public"
+        check(get(path)[1] == read(directory + path), path)
     get("/_rust/arena/invalid/tarkov_ui.js", 404)
     get("/_rust/arena/manifest.json", 404)
     get("/_next/static/missing.js", 404)

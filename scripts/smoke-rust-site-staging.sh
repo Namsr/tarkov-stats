@@ -76,5 +76,5 @@ probe /api/missing-fixture-route 404 -H 'Accept: application/json'
 if grep -Fq '<html' "$body"; then fail "unmatched API was rendered as HTML"; fi
 probe "/api/player/profile?mode=regular&aid=$player&cycle=persistent" 200 -H 'Accept: application/json'
 if ! grep -Eq '"capture"[[:space:]]*:' "$body"; then fail "missing saved profile contract"; fi
-for path in /favicon.ico /icon.svg /tarkovstats-logo.svg; do probe "$path" 200; done
+for path in /favicon.ico /icon.svg /tarkovstats-logo.svg /header-icons.svg; do probe "$path" 200; done
 printf '%s\n' 'Rust whole-site staging ready: RU/EN pages, protected profiles, native API, redirects and assets'

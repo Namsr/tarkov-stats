@@ -17,6 +17,10 @@ pub(crate) async fn brand_asset(request: Request<Body>) -> Response {
             "image/svg+xml",
             include_bytes!("../../../../public/tarkovstats-logo.svg"),
         ),
+        "/header-icons.svg" => (
+            "image/svg+xml",
+            include_bytes!("../../../../public/header-icons.svg"),
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (
