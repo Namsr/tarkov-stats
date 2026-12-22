@@ -27,6 +27,7 @@ import type { PublicRiskView } from "@/types/profile-view";
 import { upsertRecentPlayer } from "@/lib/recent-players";
 import {
   getCachedPlayerProfileResponse,
+  isUncachedRegularProfile,
   loadPlayerProfileResponse,
   PlayerProfileResponseError,
 } from "@/lib/client-profile-request";
@@ -235,7 +236,8 @@ function LegacyPlayer({
     })
       .then(({ ok, status, body: data }) => {
         if (!ok || !data.stats) {
-          const unavailable = data.code === "mode_profile_unavailable";
+          const unavailable = data.code === "mode_profile_unavailable" ||
+            isUncachedRegularProfile(status, data.identity, Number(aid), mode);
           if (unavailable) {
             if (!cancelled) {
               setModeUnavailable(true);
@@ -321,7 +323,8 @@ function LegacyPlayer({
       .then(({ ok, status, body: data }): Promise<RefreshCheckResult> | RefreshCheckResult => {
         if (generation !== requestGeneration.current) return "unchanged";
         if (!ok || !data.stats) {
-          if (data.code === "mode_profile_unavailable") {
+          if (data.code === "mode_profile_unavailable" ||
+              isUncachedRegularProfile(status, data.identity, Number(aid), mode)) {
             setModeUnavailable(true);
             setProfileSummary(data.profileSummary ?? null);
             setError("");

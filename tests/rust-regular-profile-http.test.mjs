@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCohortFixture, rustCohortBinary, seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
 import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
+import { isUncachedRegularProfile } from "../lib/client-profile-request.ts";
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "next/server") return { shortCircuit: true,
@@ -290,14 +291,27 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       assert.notEqual(calls[1].search, calls[2].search);
 
       status = "missing";
-      assert.equal((await request(pilot, 9910)).status, 404);
+      const missing = await request(pilot, 9910);
+      assert.equal(missing.status, 404);
+      assert.deepEqual(missing.data.identity, { aid: 9910, mode: "regular", cycleId: "persistent" });
+      assert.equal(missing.data.code, undefined, "the native wire contract identifies this 404 without a mode error code");
+      assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9910, "regular"), true);
+      assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9911, "regular"), false);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
       assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
       status = "wrong-id";
       assert.equal((await request(pilot, 9911)).status, 502);
       assert.equal(progress.prepare("SELECT 1 FROM progression_snapshots WHERE aid=9911").get(), undefined);
       status = "bad";
-      assert.equal((await request(pilot, 9912)).status, 502);
+      const failed = await request(pilot, 9912);
+      assert.equal(failed.status, 502);
+      assert.equal(isUncachedRegularProfile(failed.status, failed.data.identity, 9912, "regular"), false);
       assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
+      status = "good";
+      const recovered = await request(pilot, 9910, "&refresh=1&wait=1");
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.data.stats.nickname, name);
+      assert.equal(isUncachedRegularProfile(recovered.status, recovered.data.identity, 9910, "regular"), false);
     } finally { source.closeAllConnections(); source.close(); }
   });
 });
