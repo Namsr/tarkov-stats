@@ -154,7 +154,16 @@ pub fn revisions(db: &Connection, request: &TimelineRequest) -> rusqlite::Result
         })
     })
 }
-pub fn home(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Vec<Row>>> {
+pub struct HomeSource {
+    pub snapshots: Vec<Row>,
+    pub population: Option<Row>,
+}
+
+fn population(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<Row>> {
+    db.query_row("SELECT g.generation,g.generated_at,g.payload FROM progression_population_current c JOIN progression_population_generations g ON g.mode=c.mode AND g.cycle_id=c.cycle_id AND g.generation=c.generation WHERE c.mode=? AND c.cycle_id=?", params![request.mode, request.cycle], row).optional()
+}
+
+pub fn home(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Option<HomeSource>> {
     if one(
         db,
         "SELECT aid FROM player_profiles WHERE mode=? AND cycle_id=? AND aid=?",
@@ -164,7 +173,10 @@ pub fn home(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
     {
         return Ok(None);
     }
-    all(db, TIMELINE_SNAPSHOT_SQL, request).map(Some)
+    Ok(Some(HomeSource {
+        snapshots: all(db, TIMELINE_SNAPSHOT_SQL, request)?,
+        population: population(db, request)?,
+    }))
 }
 
 pub(super) struct LegacyParts {
@@ -203,7 +215,7 @@ pub fn read(db: &Connection, request: &TimelineRequest) -> rusqlite::Result<Opti
     };
     let snapshots = all(db, TIMELINE_SNAPSHOT_SQL, request)?;
     let intervals = all(db, TIMELINE_INTERVAL_SQL, request)?;
-    let population = db.query_row("SELECT g.generation,g.generated_at,g.payload FROM progression_population_current c JOIN progression_population_generations g ON g.mode=c.mode AND g.cycle_id=c.cycle_id AND g.generation=c.generation WHERE c.mode=? AND c.cycle_id=?", params![request.mode, request.cycle], row).optional()?;
+    let population = population(db, request)?;
     Ok(Some(Source {
         profile,
         snapshots,
