@@ -76,6 +76,18 @@ pub(crate) async fn page(State(ui): State<Ui>, request: Request<Body>) -> Respon
     response
 }
 
+// Reuse the real search UI (already in the home bundle) on demand, rather than loading it on every page.
+pub(crate) async fn header_search(State(ui): State<Ui>) -> Response {
+    let Some(home) = ui.home else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (script, _) = home.paths("home");
+    let mut res = axum::response::Redirect::temporary(&script).into_response();
+    res.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    res
+}
+
 pub(crate) async fn asset(
     State(ui): State<Ui>,
     Path((version, name)): Path<(String, String)>,

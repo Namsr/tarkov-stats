@@ -91,9 +91,13 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
                 {nav("/leaderboard","nav.leaderboard","")}
             </nav>
             <div class="site-header__utilities">
-                <a class="header-search" href="/#search" aria-label=move ||lang.get().t("nav.find")>
+                <button type="button" class="header-search" popovertarget="header-search" aria-label=move ||lang.get().t("nav.find")
+                    on:click=move |_| { #[cfg(feature="hydrate")] browser::load_header_search(); }>
                     <HeaderIcon name="search"/><span>{move ||lang.get().t("nav.find")}</span>
-                </a>
+                </button>
+                <div id="header-search" class="header-panel" popover="auto">
+                    <div id="rust-header-search"></div>
+                </div>
                 {move || (!auth_loading.get() && user.get().is_none()).then(||view!{
                     <a href="/api/auth/google" class="tactical-control gap-2" aria-label=move ||lang.get().t("auth.signIn")><GoogleIcon/><span>{move ||lang.get().t("auth.signIn")}</span></a>
                 })}
@@ -320,6 +324,29 @@ mod browser {
             let _ = element.focus();
         }
     }
+    pub fn load_header_search() {
+        let doc = document();
+        if doc
+            .get_element_by_id("rust-header-search")
+            .is_some_and(|el| el.has_attribute("data-wired"))
+            || doc.get_element_by_id("rust-header-search-module").is_some()
+        {
+            return;
+        }
+        let Ok(script) = doc
+            .create_element("script")
+            .and_then(|el| el.dyn_into::<HtmlScriptElement>().map_err(Into::into))
+        else {
+            return;
+        };
+        script.set_type("module");
+        script.set_id("rust-header-search-module");
+        script.set_src("/_rust/client/header-search.js");
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&script);
+        }
+    }
+
     pub fn language_link(event: MouseEvent, lang: Lang) {
         if let Some(link) = event
             .current_target()
@@ -1173,7 +1200,8 @@ mod tests {
                     "popovertarget=\"header-sections\"",
                     "popovertarget=\"header-account\"",
                     "/header-icons.svg#grid",
-                    "/#search",
+                    "popovertarget=\"header-search\"",
+                    "rust-header-search",
                     "site-header__utilities",
                     "site-footer",
                     "rust-theme-toggle",

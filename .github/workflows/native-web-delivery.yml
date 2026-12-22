@@ -1,0 +1,61 @@
+name: Deliver native web archive
+
+on:
+  workflow_run:
+    workflows: ["Rust site archive"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: native-web-delivery
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: native-web
+    steps:
+      # No checkout, no repository code, no SSH shell. The VPS independently checks the Actions digest and Quality gate.
+      - name: Queue a verified main artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          UPLOAD_KEY: ${{ secrets.NATIVE_WEB_UPLOAD_KEY }}
+          KNOWN_HOSTS: ${{ vars.NATIVE_WEB_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ && "$ATTEMPT" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" != "$SHA" ]]; then
+            echo "Skipped superseded main revision"; exit 0
+          fi
+          expected="rust-site-linux-x86_64-$SHA-$RUN-$ATTEMPT"
+          row=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" |
+            jq -cer --arg n "$expected" '[.artifacts[]|select(.name==$n and .expired==false)]|select(length==1)|.[0]')
+          id=$(jq -er .id <<< "$row")
+          digest=$(jq -er .digest <<< "$row")
+          [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dir/site.zip"
+          echo "${digest#sha256:}  $dir/site.zip" | sha256sum --check --strict
+          test -n "$UPLOAD_KEY" && test -n "$KNOWN_HOSTS"
+          printf '%s\n' "$UPLOAD_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          unset UPLOAD_KEY GH_TOKEN
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$dir/known_hosts" -o ConnectTimeout=12 \
+            -i "$dir/key" tarkov-release-receiver@tarkovstats.ru "artifact $RUN $ATTEMPT $id" < "$dir/site.zip"
+          echo "Queued; rollout and rollback evidence are recorded by the VPS, not by this transfer step." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply queued native web releases without interrupting the night cycle
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=3min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

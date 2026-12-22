@@ -130,6 +130,9 @@ def probe(port, files):
     for path in ("/favicon.ico", "/icon.svg", "/tarkovstats-logo.svg", "/header-icons.svg"):
         directory = "app" if path in ("/favicon.ico", "/icon.svg") else "public"
         check(get(path)[1] == read(directory + path), path)
+    sh, _ = get("/_rust/client/header-search.js",307)
+    check(sh["Location"].startswith("/_rust/client/home/") and sh["Location"].endswith("/home.js") and
+          sh["Cache-Control"] == "no-store", "header search loader")
     get("/_rust/arena/invalid/tarkov_ui.js", 404)
     get("/_rust/arena/manifest.json", 404)
     get("/_next/static/missing.js", 404)

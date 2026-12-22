@@ -148,3 +148,5 @@ next-env.d.ts
 
 !/docs/rust-player-search.md
 !/docs/rust-standalone-api.md
+!/ops/host-deploy/
+!/ops/host-deploy/**
