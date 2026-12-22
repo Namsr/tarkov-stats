@@ -2,6 +2,7 @@
 # Called over existing administrative access, from the reviewed checkout. No credentials in this package.
 set -euo pipefail
 umask 022
+case "${1:-}" in ""|--prepare-only) ;; *) echo "usage: install.sh [--prepare-only]"; exit 2;; esac
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 base=/opt/tarkovstats-host/web-releases
 lib=/usr/local/lib/tarkovstats-web-deploy
@@ -42,5 +43,10 @@ install -m 644 "$src/tarkovstats-host-web-deploy.service" /etc/systemd/system/
 install -m 644 "$src/tarkovstats-host-web-deploy.timer" /etc/systemd/system/
 systemctl daemon-reload
 test "$(systemctl show -p BindPaths --value tarkovstats-host-web.service)" = /var/lib/tarkovstats/players:/data:rbind
-systemctl enable --now tarkovstats-host-web-deploy.timer
+if [ "${1:-}" = --prepare-only ]; then
+  systemctl disable --now tarkovstats-host-web-deploy.timer
+  echo "Prepared only: web-deploy timer is intentionally inactive."
+else
+  systemctl enable --now tarkovstats-host-web-deploy.timer
+fi
 echo "Installed local promote/rollback timer; no website restart; no SSH account created."

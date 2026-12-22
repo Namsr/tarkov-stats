@@ -42,7 +42,8 @@ if (document.documentElement.dataset.rustUiReady === "true") wireHeaderSearch();
 else document.addEventListener("tarkov-rust-shell-ready", wireHeaderSearch, { once: true });
 
 const container = document.getElementById("rust-home-client");
-if (container) {
+if (container && container.dataset.homeWired !== "true") {
+  container.dataset.homeWired = "true";
   if (container.dataset.afterRustShell === "true" && document.documentElement.dataset.rustUiReady !== "true") {
     document.addEventListener("tarkov-rust-shell-ready", () => mount(container), { once: true });
   } else {
