@@ -905,6 +905,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/api/home/showcase/", any(http::trailing))
                 .with_state(showcase)
                 .merge(admin_health::router())
+                .merge(admin_data_freshness::router(&config))
                 .merge(admin_moderation::router()),
         )
         .merge(
@@ -1391,6 +1392,7 @@ async fn shutdown_signal() {
 
 mod admin_access;
 mod admin_data_audit;
+mod admin_data_freshness;
 mod admin_health;
 mod admin_moderation;
 mod admin_traffic;
