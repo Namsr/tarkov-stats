@@ -1,11 +1,12 @@
 "use client";
 
+import HeaderIcon from "./HeaderIcon";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useI18n } from "@/lib/i18n/context";
 import { handleActiveLinkClick } from "@/lib/active-link";
 
-export default function CompareNavButton({ onNavigate }: { onNavigate?: () => void }) {
+export default function CompareNavButton({ onNavigate, shortcut }: { onNavigate?: () => void; shortcut?: boolean }) {
   const pathname = usePathname();
   const router = useRouter();
   const { t } = useI18n();
@@ -26,7 +27,7 @@ export default function CompareNavButton({ onNavigate }: { onNavigate?: () => vo
         handleActiveLinkClick(event, active, router);
       }}
     >
-      {t("nav.compare")}
+      {shortcut ? t("nav.compareShort") : <><HeaderIcon name="compare" />{t("nav.compare")}</>}
     </Link>
   );
 }

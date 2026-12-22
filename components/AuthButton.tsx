@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import HeaderIcon from "./HeaderIcon";
+import LanguageToggle from "./LanguageToggle";
+import ThemeToggle from "./ThemeToggle";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { SessionUser } from "@/lib/auth/session";
@@ -31,71 +34,45 @@ export default function AuthButton() {
     }
   }
 
-  if (loading) {
-    return <><div className="h-11 w-24 skeleton rounded-full" aria-hidden /><span className="sr-only" role="status">{t("common.loading")}</span></>;
-  }
-
-  if (!user) {
-    return (
-      <a
-        href="/api/auth/google"
-        className="tactical-control gap-2"
-      >
-        <GoogleIcon />
-        {t("auth.signIn")}
-      </a>
-    );
-  }
-
-  const initial = (user.name || user.email || "?").charAt(0).toUpperCase();
-  // Toggle, like AverageNavButton: while on /profile a second click goes home.
   const onProfile = pathname === "/profile";
+  const name = user?.name || user?.email || "?";
 
   return (
-    <div className="flex items-center gap-3">
-      <Link
-        href={onProfile ? "/" : "/profile"}
-        title={t("nav.profile")}
-        aria-current={onProfile ? "page" : undefined}
-        className="flex min-h-11 min-w-0 items-center gap-2 transition-opacity hover:opacity-80"
-      >
-        {user.picture ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={user.picture}
-            alt=""
-            width={28}
-            height={28}
-            className={`rounded-full border ${
-              onProfile ? "border-[var(--accent)] ring-1 ring-[var(--accent)]" : "border-[var(--card-border)]"
-            }`}
-            referrerPolicy="no-referrer"
-          />
-        ) : (
-          <div
-          className={`h-8 w-8 rounded-full bg-[var(--accent)] text-[var(--background)] flex items-center justify-center text-sm font-bold ${
-              onProfile ? "ring-1 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--background)]" : ""
-            }`}
-          >
-            {initial}
-          </div>
-        )}
-        <span
-          className={`text-sm hidden lg:inline max-w-32 truncate ${
-            onProfile ? "text-[var(--accent)]" : "text-gray-300"
-          }`}
-        >
-          {user.name || user.email}
-        </span>
-      </Link>
-      <button
-        onClick={logout}
-        disabled={loggingOut}
-        className="min-h-11 text-xs text-[var(--muted)] transition-colors hover:text-[var(--danger)] disabled:opacity-50"
-      >
-        {loggingOut ? "..." : t("auth.logout")}
+    <>
+      {!loading && !user && (
+        <a href="/api/auth/google" className="tactical-control gap-2" aria-label={t("auth.signIn")}>
+          <GoogleIcon /><span>{t("auth.signIn")}</span>
+        </a>
+      )}
+      <button type="button" className="header-account" popoverTarget="header-account"
+        aria-label={user ? name + ", " + t("nav.settings") : t("nav.settings")}>
+        {user ? (
+          <>
+            {user.picture ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={user.picture} alt="" width={34} height={34} referrerPolicy="no-referrer" />
+            ) : <b>{name.charAt(0).toUpperCase()}</b>}
+            <HeaderIcon name="down" />
+          </>
+        ) : <HeaderIcon name="settings" />}
       </button>
-    </div>
+      <div id="header-account" className="header-panel" popover="auto">
+        {loading && <span className="sr-only" role="status">{t("common.loading")}</span>}
+        {user && (
+          <Link href={onProfile ? "/" : "/profile"} aria-current={onProfile ? "page" : undefined}>
+            <strong className="truncate">{name}</strong>
+            <span>{t("nav.profile")}</span>
+          </Link>
+        )}
+        <div>{t("nav.theme")}<ThemeToggle /></div>
+        <div>{t("nav.language")}<LanguageToggle /></div>
+        {user && (
+          <button type="button" onClick={logout} disabled={loggingOut}>
+            {loggingOut ? "..." : t("auth.logout")}
+          </button>
+        )}
+      </div>
+    </>
   );
 }
 
