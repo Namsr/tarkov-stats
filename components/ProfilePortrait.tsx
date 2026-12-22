@@ -5,7 +5,8 @@ import { useEffect, useState } from "react";
 import { useI18n } from "@/lib/i18n/context";
 import type { GameMode } from "@/types/seasonal";
 
-export default function ProfilePortrait({ aid, mode, cycleId, nickname }: {
+export default function ProfilePortrait({ aid, mode, cycleId, nickname, initials = false }: {
+  initials?: boolean;
   aid: number;
   mode: GameMode;
   cycleId?: string;
@@ -29,7 +30,10 @@ export default function ProfilePortrait({ aid, mode, cycleId, nickname }: {
     <div className="profile-portrait" role="img" aria-label={t(
       status === "error" ? "profile.portraitUnavailable" : "profile.portrait", { nickname },
     )}>
-      {status !== "loaded" && (
+      {status !== "loaded" && initials && (
+        <span aria-hidden="true">{Array.from(nickname.replace(/[^\p{L}\p{N}]/gu, "") || nickname).slice(0, 2).join("").toUpperCase()}</span>
+      )}
+      {status !== "loaded" && !initials && (
         <svg className="profile-portrait__placeholder" viewBox="0 0 100 100" aria-hidden="true">
           <circle cx="50" cy="36" r="18" fill="currentColor" />
           <path d="M16 100V88c0-22 15-34 34-34s34 12 34 34v12Z" fill="currentColor" />

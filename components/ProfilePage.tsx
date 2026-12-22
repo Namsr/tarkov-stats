@@ -14,20 +14,26 @@ import { isArenaProfile, parsedStats, toArenaProfile, type ArenaCardStats } from
 import type { ArenaProfile } from "@/types/arena";
 import { favoriteHref, favoriteKey } from "@/lib/favorites/identity";
 
+import type { SeasonalFavorite } from "@/lib/favorites/seasonal";
+import type { FavoriteTarget } from "@/lib/favorites/identity";
+import { profileNumber } from "@/lib/regular-profile-overview";
+
 interface FavStatsResponse {
   favorites: {
     mode: "regular" | "pve" | "arena" | "seasonal";
     cycleId: string;
     aid: number;
     stats: ParsedPlayerStats | null;
+    seasonal?: SeasonalFavorite;
     arena?: ArenaProfile | null;
   }[];
 }
 
 export default function ProfilePage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { enabled, loading, favorites } = useFavorites();
   const [statsByFavorite, setStatsByFavorite] = useState<Map<string, ArenaCardStats>>(new Map());
+  const [seasonalByFavorite, setSeasonalByFavorite] = useState(new Map<string, SeasonalFavorite>());
   const [statsLoading, setStatsLoading] = useState(true);
   const [statsError, setStatsError] = useState("");
   const [isAdmin, setIsAdmin] = useState(false);
@@ -43,20 +49,34 @@ export default function ProfilePage() {
 
   // force=true (страница открыта через перезагрузку) обходит 5-мин кэш upstream,
   // чтобы подтянуть то, что игрок только что обновил на tarkov.dev.
-  const loadStats = useCallback(async (force = false) => {
+  const loadStats = useCallback(async (force = false, target?: FavoriteTarget) => {
     setStatsError("");
     try {
-      const res = await fetch(`/api/favorites/stats${force ? "?refresh=1" : ""}`);
+      const key = target && favoriteKey(target);
+      const query = force ? "?refresh=1" + (key ? "&target=" + encodeURIComponent(key) : "") : "";
+      const res = await fetch(`/api/favorites/stats${query}`);
       if (!res.ok) throw new Error();
       const data = (await res.json()) as FavStatsResponse;
       const map = new Map<string, ArenaCardStats>();
+      const seasonal = new Map<string, SeasonalFavorite>();
       for (const favorite of data.favorites) {
+        if (favorite.seasonal) seasonal.set(favoriteKey(favorite), favorite.seasonal);
         const raw = favorite.mode === "arena" ? favorite.arena ?? favorite.stats : favorite.stats;
         map.set(favoriteKey(favorite), raw);
       }
+      if (key) {
+        // A single refresh may finish after a newer response for another row.
+        const season = seasonal.get(key);
+        const stats = map.get(key);
+        if (season) setSeasonalByFavorite(previous => new Map(previous).set(key, season));
+        else if (stats) setStatsByFavorite(previous => new Map(previous).set(key, stats));
+        return season?.profileUpdatedAt ?? stats?.profileUpdatedAt;
+      }
       setStatsByFavorite(map);
+      setSeasonalByFavorite(seasonal);
     } catch {
       setStatsError(t("profile.loadError"));
+      if (target) throw new Error(t("profile.loadError"));
     } finally {
       setStatsLoading(false);
     }
@@ -113,7 +133,8 @@ export default function ProfilePage() {
   const normalizedMainArena = main?.mode === "arena" && isArenaProfile(mainStats) ? mainStats : null;
   const legacyMainArena = main?.mode === "arena" && !normalizedMainArena ? toArenaProfile(mainStats, main.aid) : null;
   const mainArena = normalizedMainArena ?? legacyMainArena;
-  const mainLegacy = main?.mode === "arena" ? null : parsedStats(mainStats);
+  const mainLegacy = main?.mode === "arena" ? null : (main && seasonalByFavorite.get(favoriteKey(main))) ?? parsedStats(mainStats);
+  const number = (value: number | null, digits = 0) => profileNumber(value, lang, digits, t("common.notAvailable"));
 
   return (
     <main className="page-frame max-w-5xl space-y-10">
@@ -166,12 +187,12 @@ export default function ProfilePage() {
                 <ArenaAccountCard profile={mainArena} />
               ) : mainLegacy ? (
                 <div className="detail-grid detail-grid--compact">
-                  <StatCard label={t("player.hoursPlayed")} value={Math.round(mainLegacy.hoursPlayed).toLocaleString()} />
-                  <StatCard label={t("player.level")} value={mainLegacy.level} />
-                  <StatCard label={t("player.survivalRate")} value={String(mainLegacy.survivalRate)} suffix="%" />
-                  <StatCard label={t("player.kdAll")} value={mainLegacy.kdRatio} />
-                  <StatCard label={t("player.killsPerRaid")} value={mainLegacy.killsPerRaid} />
-                  <StatCard label={t("player.totalKills")} value={mainLegacy.totalKills.toLocaleString()} />
+                  <StatCard label={t("player.hoursPlayed")} value={number(mainLegacy.hoursPlayed)} />
+                  <StatCard label={t("player.level")} value={number(mainLegacy.level)} />
+                  <StatCard label={t("player.survivalRate")} value={number(mainLegacy.survivalRate, 1)} suffix={mainLegacy.survivalRate == null ? undefined : "%"} />
+                  <StatCard label={t("player.kdAll")} value={number(mainLegacy.kdRatio, 2)} />
+                  <StatCard label={t("player.killsPerRaid")} value={number(mainLegacy.killsPerRaid, 2)} />
+                  <StatCard label={t("player.totalKills")} value={number(mainLegacy.totalKills)} />
                 </div>
               ) : (
                 <p className="text-sm text-[var(--muted)]">
@@ -181,7 +202,7 @@ export default function ProfilePage() {
             </section>
           )}
 
-          <FavoritesList statsByFavorite={statsByFavorite} statsLoading={statsLoading} />
+          <FavoritesList seasonalByFavorite={seasonalByFavorite} onRefresh={loadStats} statsByFavorite={statsByFavorite} statsLoading={statsLoading} />
 
           <section className="data-panel p-5 sm:p-6 space-y-4">
             <div>
@@ -190,7 +211,7 @@ export default function ProfilePage() {
               </h2>
               <p className="text-sm text-[var(--muted)] mt-2">{t("profile.compareHint")}</p>
             </div>
-            <FavoritesCompare favorites={favorites} statsByFavorite={statsByFavorite} />
+            <FavoritesCompare seasonalByFavorite={seasonalByFavorite} favorites={favorites} statsByFavorite={statsByFavorite} />
           </section>
         </>
       )}

@@ -2,10 +2,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-test("favorites comparison keeps regular and PvE tables mode-local", async () => {
+test("favorites comparison keeps regular, PvE and seasonal tables mode-local", async () => {
   const source = await readFile("components/FavoritesCompare.tsx", "utf8");
 
-  assert.match(source, /const COMPARE_MODES = \["regular", "pve"\]/);
+  assert.match(source, /const COMPARE_MODES = \["regular", "pve", "seasonal"\]/);
   assert.match(source, /const groups = COMPARE_MODES\.map\(\(mode\) =>/);
   assert.match(source, /\.filter\(\(favorite\) => favorite\.mode === mode\)/);
   assert.match(source, /const comparableGroups = visibleGroups\.filter/);

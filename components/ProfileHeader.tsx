@@ -22,6 +22,7 @@ export default function ProfileHeader({
   activity,
   children,
   portrait,
+  summary = false,
   hideLeaderboardRank = false,
 }: {
   aid: number;
@@ -38,6 +39,7 @@ export default function ProfileHeader({
   activity?: ReactNode;
   children: ReactNode;
   portrait?: ReactNode;
+  summary?: boolean;
   hideLeaderboardRank?: boolean;
 }) {
   const leaderboardMode = mode === "seasonal" ? "pvp-season" : mode;
@@ -52,10 +54,11 @@ export default function ProfileHeader({
               mode={mode}
               cycleId={seasonalCycleId}
               nickname={title}
+              initials={summary}
             />
           ))}
           <div className="profile-header__identity">
-            <p className="page-kicker">{kicker}</p>
+            {!summary && <p className="page-kicker">{kicker}</p>}
             {title ? (
               <div className="profile-header__title-row">
                 <div className="profile-header__name">

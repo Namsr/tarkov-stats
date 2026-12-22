@@ -1,5 +1,7 @@
 "use client";
 
+import ProfileEmpty from "@/components/ProfileEmpty";
+
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import ArenaOverallComparison from "@/components/ArenaOverallComparison";
@@ -48,6 +50,7 @@ function ArenaScopes({ selected, onMode }: {
 }
 
 interface ArenaResponse {
+  retryAfter?: number;
   arena?: ArenaProfile;
   stats?: unknown;
   arenaStatus?: string;
@@ -249,6 +252,7 @@ export default function ArenaPlayer({ aid }: Props) {
   const [tsRating, setTsRating] = useState<ArenaTsRating | null>(initialBody?.tsRating ?? null);
   const [loading, setLoading] = useState(initialProfile === null);
   const [error, setError] = useState("");
+  const [retryAt, setRetryAt] = useState(0);
   const [unavailable, setUnavailable] = useState(false);
   const [statistic, setStatistic] = useState<ArenaStatistic>("trimmed_mean");
   const [selectedMode, setSelectedMode] = useState<ArenaStoredMode>("overall");
@@ -281,6 +285,7 @@ export default function ArenaPlayer({ aid }: Props) {
             if (!cancelled) setUnavailable(true);
             return null;
           }
+          if (status === 429 && body?.retryAfter) setRetryAt(Date.now() + body.retryAfter * 1000);
           throw new Error(status === 429 ? t("player.rateLimited") : t("arena.profile.error"));
         }
         if (isLegacyArenaResponse(body)) return { body, profile: null, legacy: true };
@@ -339,6 +344,7 @@ export default function ArenaPlayer({ aid }: Props) {
             setError("");
             return "unchanged";
           }
+          if (status === 429 && body?.retryAfter) setRetryAt(Date.now() + body.retryAfter * 1000);
           throw new Error(status === 429 ? t("player.rateLimited") : t("arena.profile.error"));
         }
         if (body.capture?.status === "refresh_failed") {
@@ -438,32 +444,8 @@ export default function ArenaPlayer({ aid }: Props) {
   if (loading && !profile && !legacyBody) return <ArenaProfileLoading />;
   if (legacyBody) return <ArenaLegacyIncomplete aid={numericAid} body={legacyBody} error={error} onCheck={refreshProfile} scopes={scopes} />;
   if (unavailable || !profile) {
-    // Only a mode_profile_unavailable response means "no Arena data". Any other
-    // failure (including an aborted request) must not be reported as missing
-    // data, so the real error wins over the generic notice.
-    const notice = error || t(unavailable ? "player.modeUnavailable" : "arena.profile.error");
-    return (
-      <main className="page-frame profile-page">
-        <Link href="/" className="profile-back">{t("common.back")}</Link>
-        <ProfileHeader
-          aid={numericAid}
-          mode="arena"
-          kicker={`#${aid}`}
-          actions={<ArenaProfileActions aid={numericAid} stale={false} missing={unavailable} onCheck={refreshProfile} />}
-        >
-          {scopes}
-          <div className="profile-metrics">
-            {["arena.account.hours", "arena.counter.kills", "arena.counter.deaths", "arena.metric.kd_ratio"].map((key) => (
-              <dl key={key} className="profile-metric">
-                <dt>{t(key)}</dt>
-                <dd>{t("common.unknown")}</dd>
-              </dl>
-            ))}
-          </div>
-        </ProfileHeader>
-        <ProfileErrorNotice>{notice}</ProfileErrorNotice>
-      </main>
-    );
+    return <ProfileEmpty aid={numericAid} mode="arena" nickname={profile?.nickname}
+      missing={unavailable} error={error} onCheck={refreshProfile} retryAt={retryAt} />;
   }
 
   const scopeStats = selectedMode === "overall" ? profile.overall : profile.modes[selectedMode];

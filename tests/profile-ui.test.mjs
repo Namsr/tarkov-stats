@@ -48,7 +48,8 @@ test("sparse Regular and PvE profile cards keep missing counts distinct from zer
   const progression = sliceDeclaration(source, "  const progressionStats:", "  const skills:");
   const overview = sliceDeclaration(source, "    const regularOverviewCards", "    const regularStatistics");
   const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const coreStats:");
-  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview",
+  const { profileCards, regularProfileCards, regularProfileOverview } = await import("../lib/regular-profile-overview.ts");
+  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview", "profileCards",
     stripTypeScriptTypes(helper + visibility + raid + progression + overview) +
       "\nreturn [...raidStats, ...progressionStats, ...regularOverviewCards];");
   const counters = {
@@ -59,20 +60,20 @@ test("sparse Regular and PvE profile cards keep missing counts distinct from zer
     const t = (key) => messages[lang][key];
     const valueFor = (cards, field) => cards.find(({ label }) => label === t(counters[field]))?.value;
     for (const mode of ["regular", "pve"]) {
-      const shown = Object.keys(counters).filter((key) => key !== "hoursPlayed" || mode === "pve");
-      const renderCards = (stats) => render(stats, mode, lang, t, () => [], () => ({}));
+      const shown = Object.keys(counters);
+      const renderCards = (stats) => render(stats, mode, lang, t, regularProfileCards, regularProfileOverview, profileCards);
       for (const absent of [{}, ...[null, NaN, Infinity, "1234"].map((value) =>
         Object.fromEntries(shown.map((field) => [field, value])))]) {
         const cards = renderCards({ nickname: "StoredPlayer", ...absent });
         for (const field of shown) assert.equal(valueFor(cards, field), t("common.notAvailable"), field);
       }
       const zeros = renderCards(Object.fromEntries(shown.map((key) => [key, 0])));
-      for (const field of shown) assert.equal(valueFor(zeros, field), (0).toLocaleString(), field);
+      for (const field of shown) assert.equal(valueFor(zeros, field), field === "hoursPlayed" ? 0 : (0).toLocaleString(), field);
       const value = 12345.6;
       const present = Object.fromEntries(shown.map((key) => [key, value]));
       const formatted = renderCards(present);
       for (const field of shown) assert.equal(valueFor(formatted, field),
-        value.toLocaleString(undefined, field === "hoursPlayed" ? { maximumFractionDigits: 0 } : undefined), field);
+        field === "hoursPlayed" ? value.toLocaleString(lang, { maximumFractionDigits: 0 }) : value.toLocaleString(), field);
       const unknownPvp = renderCards({ ...present, pvpStatsKnown: false });
       assert.equal(valueFor(unknownPvp, "killedPmc"), t("common.notAvailable"));
       assert.equal(valueFor(unknownPvp, "totalKills"), value.toLocaleString());
@@ -123,7 +124,7 @@ test("regular polling starts immediately, waits for slower jobs and skips only f
   await poll({ aid: 42, profileUpdatedAt: 100, isCurrent: () => true, onRisk: (risk) => scores.push(risk.score) });
   assert.deepEqual(delays, [0, 500, 1000, 2000, 4000, 8000]);
   assert.deepEqual(scores, [50]);
-  const start = source.indexOf('    if (mode !== "regular" || !stats) return;');
+  const start = source.indexOf('    if ((mode !== "regular" && mode !== "pve") || !stats) return;');
   const end = source.indexOf("  const refreshProfile =", start);
   assert.ok(start > 0 && end > start);
   const effect = ts.transpileModule(`function effect() { ${source.slice(start, end).split("  }, [aid, mode, stats, serverRisk]);")[0]} }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -343,34 +344,17 @@ test("seasonal profiles poll the risk-only endpoint after background evaluation"
   assert.match(route, /scoreVersion !== riskScoreVersion\(mode, cycleId\)/);
 });
 
-test("missing mode keeps the profile shell without mounting data sections", async () => {
-  const source = await readFile("components/RegularPlayer.tsx", "utf8");
-  const unavailableStart = source.indexOf("if (modeUnavailable)");
-  const genericErrorStart = source.indexOf("if (!stats)");
-  assert.ok(unavailableStart > 0 && genericErrorStart > unavailableStart);
-
-  const unavailableUi = source.slice(unavailableStart, genericErrorStart);
-  assert.match(source, /data\.code === "mode_profile_unavailable"/);
-  assert.match(source, /profileSummary\?: ProfileSummary/);
-  assert.match(unavailableUi, /<ProfileActions/);
-  assert.match(unavailableUi, /profileSummary\?\.nickname/);
-  assert.match(unavailableUi, /<StatCard key=\{label\} label=\{label\} value="\?" \/>/);
-  assert.match(unavailableUi, /<ProfileModeSwitch|<ProfileActions/);
-  assert.match(unavailableUi, /key=\{`\$\{aid\}:\$\{mode\}`\}[\s\S]*?onCheck=\{refreshProfile\}/);
-
-  const labelLists = unavailableUi.match(/\? \[(.*?)\]\s*: \[(.*?)\];/s);
-  assert.ok(labelLists);
-  assert.equal(labelLists[1].match(/t\(/g)?.length, 4);
-  assert.equal(labelLists[2].match(/t\(/g)?.length, 4);
-
-  for (const component of [
-    "PlayerRadarComparison",
-    "CheaterScore",
-    "EarlyUnlocks",
-  ]) {
-    assert.doesNotMatch(unavailableUi, new RegExp(`<${component}`));
+test("all empty profiles keep navigation and present one relevant recovery action", async () => {
+  const empty = await readFile("components/ProfileEmpty.tsx", "utf8");
+  for (const file of ["RegularPlayer", "SeasonalPlayer", "ArenaPlayer"]) {
+    const source = await readFile(`components/${file}.tsx`, "utf8");
+    assert.match(source, /<ProfileEmpty[^>]*error=\{error\}[^>]*onCheck=\{refreshProfile\}/);
   }
-  assert.doesNotMatch(unavailableUi, /player\.raidStats|player\.progression|player\.skills/);
+  assert.match(empty, /<ProfileModeSwitch current=\{mode\}/);
+  assert.match(empty, /missing && !error/);
+  assert.match(empty, /direct=\{!unavailable\} retry=\{!unavailable\} missing=\{unavailable\}/);
+  assert.match(empty, /role=\{unavailable \? "status" : "alert"\}/);
+  assert.doesNotMatch(empty, /StatCard|ProfileMetrics|FavoriteButton|CheaterReportButton|ProfileCompareButton/);
 });
 
 test("ordinary profile failures retain the generic error UI", async () => {
@@ -390,7 +374,7 @@ test("ordinary profile failures retain the generic error UI", async () => {
   );
   assert.doesNotMatch(source, /data\.error\s*\?\?/);
   assert.match(source, /setError\(message === translate\.current\("player\.rateLimited"\)[\s\S]*?translate\.current\("player\.loadError"\)\)/);
-  assert.match(source, /if \(!stats\)[\s\S]*?<ProfileErrorNotice>\{error \|\| t\("player\.unknownError"\)\}/);
+  assert.match(source, /modeUnavailable \|\| !stats[\s\S]*?<ProfileEmpty/);
 });
 
 test("a language switch does not re-request the profile or discard a refresh", async () => {
@@ -422,8 +406,8 @@ test("a language switch does not re-request the profile or discard a refresh", a
   assert.match(seasonal, /\}, \[aid, cycleId, profileRequestUrl\]\);/);
   assert.match(seasonal, /const translate = useRef\(t\);/);
   assert.match(seasonal, /useEffect\(\(\) => \{\s*\n\s*translate\.current = t;\s*\n\s*\}, \[t\]\);/);
-  assert.equal((seasonal.match(/translate\.current\("seasonal\.profileUnavailable"\)/g) ?? []).length, 3);
-  assert.match(seasonal, /error instanceof PlayerProfileResponseError \? new Error\(t\("seasonal\.profileUnavailable"\)\) : error/);
+  assert.equal((seasonal.match(/translate\.current\("player\.loadError"\)/g) ?? []).length, 3);
+  assert.match(seasonal, /error instanceof PlayerProfileResponseError \? new Error\(t\("player\.loadError"\)\) : error/);
 
   // The timeline parameters carry no language, so the fetch must not re-run for one.
   assert.doesNotMatch(panel, /\}, \[aid, attempt, cycleId, forceRefresh, mode, onRiskChange, profileUpdatedAt, refreshRevision, t\]\);/);
@@ -782,7 +766,7 @@ test("profile mode switching is available during loading and capture is post-res
   assert.match(regular, /loadPlayerProfileResponse<RegularProfileResponse>/);
   assert.match(regular, /const \[loading, setLoading\] = useState\(!initialResponse\?\.stats\)/);
   assert.match(seasonal, /getCachedPlayerProfileResponse<SeasonalProfileResponse>\(profileRequestUrl\)/);
-  assert.match(seasonal, /loadPlayerProfileResponse<SeasonalProfileResponse>\(profileRequestUrl\)/);
+  assert.match(seasonal, /loadPlayerProfileResponse<SeasonalProfileResponse>\(force \? .*refresh=1.* : profileRequestUrl, \{ force \}\)/);
   assert.match(seasonal, /const \[loading, setLoading\] = useState\(!initialProfile\)/);
   const initialSeasonalLoad = sliceDeclaration(
     seasonal,
@@ -851,7 +835,7 @@ test("profile navigation exposes the shell immediately and overlaps regular API 
   const search = await readFile("components/SearchBar.tsx", "utf8");
 
   assert.doesNotMatch(route, /getProgressionStore/);
-  assert.match(route, /mode === "regular"\s*\? await readLatestRegularSnapshot\(parsedAid\)/);
+  assert.match(route, /mode === "arena" \? null : await readLatestRegularSnapshot\(parsedAid, mode\)/);
 
   assert.match(loading, /usePathname/);
   assert.match(loading, /useSearchParams/);
@@ -1097,10 +1081,10 @@ test("radar statistic switch identifies requests by method", async () => {
   assert.match(source, /select value=\{statistic\} onChange=/);
 });
 
-test("regular radar period switch identifies requests by freshness", async () => {
+test("all profile radar period switch identifies requests by freshness", async () => {
   const source = await readFile("components/PlayerRadarComparison.tsx", "utf8");
 
-  assert.match(source, /mode === "regular" && searchParams\.get\("period"\) === "90d"/);
+  assert.match(source, /mode !== "arena" && searchParams\.get\("period"\) === "90d"/);
   assert.match(source, /const \[selectedPeriod, setSelectedPeriod\] = useState<AveragePeriod>\(urlPeriod\)/);
   assert.match(source, /setSelectedPeriod\(next\)/);
   assert.match(source, /if \(!controller\.signal\.aborted && normalized\.requestId === cohortRequestId\) \{\s*setRemoteCohort\(normalized\)/);
@@ -1161,9 +1145,8 @@ test("Seasonal missing profiles keep the shell and refresh after returning", asy
 
   assert.match(seasonal, /body\.code === "mode_profile_unavailable"/);
   assert.match(seasonal, /const unknownValue = t\("common\.unknown"\)/);
-  assert.match(seasonal, /overviewCards=\{overviewLabels\.map\(\(label\) => \(\{ label, value: unknownValue \}\)\)\}/);
   assert.match(shell, /Array\.from\(\{ length: 4 \}\)/);
-  assert.match(seasonal, /<SeasonalProfileActions[\s\S]*?missing[\s\S]*?onCheck=\{refreshProfile\}/);
+  assert.match(seasonal, /<ProfileEmpty[\s\S]*?missing[\s\S]*?onCheck=\{refreshProfile\}/);
   assert.match(seasonal, /refresh: "1"/);
   assert.match(seasonal, /<ProfileActivity[\s\S]*updatedAt=\{profile.profileUpdatedAt\}/);
   assert.match(seasonal, /setProgressionRefreshRevision\(\(current\) => current \+ 1\)/);
@@ -1185,7 +1168,7 @@ test("seasonal PMC kills card counts PMC targets, not all kills while playing PM
 
   assert.match(
     seasonal,
-    /<StatCard label=\{t\("player\.pmcKills"\)\} value=\{profile\.counters\.killedPmc\} \/>/,
+    /<StatCard label=\{t\("player\.pmcKills"\)\} value=\{format\(profile\.counters\.killedPmc\)\} \/>/,
   );
 });
 
@@ -1257,23 +1240,16 @@ test("an unknown seasonal PMC survival rate is never rendered as a percentage", 
   assert.match(dictionary, /"common\.unknown": "\?"/);
   assert.equal((dictionary.match(/"common\.unknown": "\?"/g) ?? []).length, 2);
 
-  // The general rule: a value built from `displayNumber(..., unknownValue)` may be the
-  // placeholder, so it must not also carry a literal suffix. Asserted over every such
-  // card in the file rather than on one line, so a new one cannot reintroduce it.
-  const placeholderCards = seasonal.split("\n").filter((line) => line.includes("displayNumber(") && line.includes("unknownValue)"));
-  assert.ok(placeholderCards.length >= 2, `expected the seasonal placeholder cards, found ${placeholderCards.length}`);
-  for (const line of placeholderCards) {
-    assert.doesNotMatch(line, /suffix(:|=)"/, `a placeholder value must not carry a literal suffix: ${line.trim()}`);
+  assert.match(seasonal, /profileCards\("seasonal"/);
+  const { profileCards } = await import("../lib/regular-profile-overview.ts");
+  for (const mode of ["regular", "pve", "seasonal"]) {
+    const cards = value => profileCards(mode, [2.4, value, 0, null], key => key, "ru");
+    assert.equal(cards(null)[1].suffix, undefined);
+    assert.equal(cards(NaN)[1].suffix, undefined);
+    assert.equal(cards(0)[1].suffix, "%");
+    assert.equal(cards(0)[0].value, "2,4");
+    assert.equal(cards(0)[3].label, "metric.hours");
   }
-
-  // Two cards, two label keys, one shared value; both gate the suffix on the same
-  // expression `displayNumber` receives, so the guard cannot drift from the fallback.
-  assert.match(seasonal, /label: t\("seasonal\.pmcSurvival"\), value: displayNumber\(stats\.pmcSurvivalRate, 1, unknownValue\), suffix: stats\.pmcSurvivalRate == null \? undefined : "%"/);
-  assert.match(seasonal, /label=\{t\("seasonal\.metric\.survival"\)\} value=\{displayNumber\(stats\.pmcSurvivalRate, 1, unknownValue\)\} suffix=\{stats\.pmcSurvivalRate == null \? undefined : "%"\}/);
-  assert.equal(placeholderCards.filter((line) => /suffix[:=]/.test(line)).length, 2, "the two survival cards are the only suffixed placeholder cards");
-
-  // Both renderers stay generic: each prints what the caller supplies, and neither
-  // learns what one dictionary value means.
   assert.match(shell, /\{item\.value\}\{item\.suffix && <span>\{item\.suffix\}<\/span>\}/);
   assert.match(card, /\{suffix && <span className="metric-card__suffix ml-1">\{suffix\}<\/span>\}/);
   assert.doesNotMatch(`${shell}\n${card}`, /common\.unknown|unknownValue/);
