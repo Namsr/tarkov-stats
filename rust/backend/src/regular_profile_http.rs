@@ -400,7 +400,7 @@ impl Service {
                 }) {
                     return self.saved_reply(aid, old, force).await;
                 }
-                let Ok(profile) = ProfileSource::from_raw(&current.source) else {
+                let Ok(profile) = ProfileSource::from_wire(&current.source, &current.aids) else {
                     return Reply {
                         status: StatusCode::BAD_GATEWAY,
                         data: json!({"error":"Failed to fetch player profile","identity":identity}),
@@ -408,12 +408,9 @@ impl Service {
                         source: "upstream",
                     };
                 };
-                let original =
-                    serde_json::from_str::<Value>(current.source.get()).unwrap_or_default();
                 let stats = current.parsed["stats"].clone();
-                let updated_at =
-                    tarkov_profile_parser::number(&original["updated"]).filter(|n| *n != 0.0);
-                let body = self
+                let updated_at = profile.updated().filter(|n| *n != 0.0);
+                let (body, original) = self
                     .render(aid, &stats, profile, current.aids.clone(), Value::Null)
                     .await;
                 if matches!(
@@ -469,7 +466,7 @@ impl Service {
         profile: ProfileSource,
         achievement_ids: Vec<String>,
         captured_at: Value,
-    ) -> Value {
+    ) -> (Value, Value) {
         let updated = stats["profileUpdatedAt"].as_i64().unwrap_or(0);
         let parser = stats["pvpStatsParserVersion"].as_i64().unwrap_or(0);
         let risk = match tokio::time::timeout(
@@ -486,7 +483,7 @@ impl Service {
             .unwrap_or_default(),
             _ => Value::Null,
         };
-        let mut result = persistent_profile_view::project(&Portrait {
+        let (mut result, original) = persistent_profile_view::project_and_source(Portrait {
             aid,
             mode: "regular",
             cycle_id: CYCLE,
@@ -503,13 +500,13 @@ impl Service {
             &mut result["viewModel"],
         )
         .await;
-        result
+        (result, original)
     }
 
     async fn saved_reply(self: &Arc<Self>, aid: i64, saved: &Value, force: bool) -> Reply {
         let stats = &saved["stats"];
         let ids = serde_json::from_value(saved["achievementIds"].clone()).unwrap_or_default();
-        let body = self
+        let (body, _) = self
             .render(
                 aid,
                 stats,
@@ -541,7 +538,6 @@ struct PvePortrait<'a> {
     ids: Vec<String>,
     captured_at: Value,
     source: ProfileSource,
-    profile: Value,
     capture: &'static str,
 }
 
@@ -604,14 +600,11 @@ impl Service {
                 {
                     return self.saved_pve(aid, saved, force, allow_stale).await;
                 }
-                let Ok(source) = ProfileSource::from_raw(&loaded.source) else {
-                    return unavailable();
-                };
-                let Ok(profile) = serde_json::from_str::<Value>(loaded.source.get()) else {
+                let Ok(source) = ProfileSource::from_wire(&loaded.source, &loaded.aids) else {
                     return unavailable();
                 };
                 let mut stats = loaded.parsed["stats"].clone();
-                let timestamp = tarkov_profile_parser::number(&profile["updated"]).unwrap_or(0.0);
+                let timestamp = source.updated().unwrap_or(0.0);
                 stats["profileUpdatedAt"] = json!(timestamp);
                 let capture = match loaded.parsed["pveDecision"]["state"].as_str() {
                     Some("store") if loaded.version > 0 => match self.schedule_capture(
@@ -646,7 +639,6 @@ impl Service {
                         stats: &stats,
                         ids: loaded.aids.clone(),
                         source,
-                        profile,
                         captured_at,
                         capture,
                     },
@@ -707,7 +699,6 @@ impl Service {
                 stats: &stored.stats,
                 ids: stored.ids.clone(),
                 source: ProfileSource::default(),
-                profile: Value::Null,
                 captured_at: Value::Null,
                 capture: "stored",
             },
@@ -742,7 +733,7 @@ impl Service {
         if !fresh && input.capture == "stored" {
             self.schedule_mode_risk(Mode::Pve, aid);
         }
-        let mut reply = persistent_profile_view::project(&Portrait {
+        let (mut reply, original) = persistent_profile_view::project_and_source(Portrait {
             aid,
             mode: "pve",
             cycle_id: CYCLE,
@@ -760,7 +751,7 @@ impl Service {
         )
         .await;
         Reply::success(
-            json!({"profile":input.profile,"stats":input.stats,"achievementIds":input.ids,
+            json!({"profile":original,"stats":input.stats,"achievementIds":input.ids,
             "profileUpdatedAt":updated,"identity":{"aid":aid,"mode":"pve","cycleId":CYCLE},
             "risk":reply["viewModel"]["risk"],"comparisonStats":reply["comparisonStats"],
             "capture":{"inserted":false,"status":input.capture},"freshness":reply["viewModel"]["freshness"],

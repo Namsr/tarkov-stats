@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCohortFixture, rustCohortBinary, seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
 import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
+import { isUncachedRegularProfile } from "../lib/client-profile-request.ts";
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "next/server") return { shortCircuit: true,
@@ -120,6 +121,38 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal(actual.data.risk.score, 12);
   assert.equal(actual.data.capture.status, "stored");
 
+  await t.test("stored profile with empty collections does not fetch a cold achievements catalogue", async (st) => {
+    // The cohort fixture already contains a second account (2101).
+    progress.prepare(`UPDATE progression_snapshots SET captured_at=?,achievements='["first_raid"]',
+      stats_json=json_set(stats_json,'$.pvpStatsParserVersion',2) WHERE aid=2101 AND mode='regular'`).run(recent);
+    const coldDir = join(f.directory, "empty-catalogue");
+    mkdirSync(coldDir);
+    const calls = [];
+    // Count CONNECT attempts without contacting the external catalogue.
+    const proxy = createServer();
+    proxy.on("connect", (req, socket) => {
+      calls.push(req.url);
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    st.after(() => proxy.close());
+    const address = "http://127.0.0.1:" + proxy.address().port;
+    const app = await start({ ACHIEVEMENTS_CACHE_DIR: coldDir, HTTPS_PROXY: address, https_proxy: address,
+      NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" });
+    const empty = await request(app, 2100);
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.data, actual.data);
+    assert.deepEqual(empty.data.viewModel.achievements.items, []);
+    assert.deepEqual(empty.data.viewModel.skills.achievements, []);
+    assert.deepEqual(empty.data.viewModel.mastering.items, []);
+    assert.ok(!calls.includes("json.tarkov.dev:443"));
+
+    const nonempty = await request(app, 2101);
+    assert.equal(nonempty.status, 200);
+    assert.equal(nonempty.data.viewModel.achievements.items[0].id, "first_raid");
+    assert.ok(calls.includes("json.tarkov.dev:443"));
+  });
+
   await t.test("cold profile and comparison share only concurrent canonical Regular reads", async (st) => {
     const calls = [];
     const releaseSlow = Promise.withResolvers();
@@ -216,6 +249,8 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       for (const reply of cold) {
         assert.equal(reply.status, 200, JSON.stringify(reply.data) + pilot.logs());
         assert.equal(reply.data.stats.nickname, name);
+        assert.deepEqual(reply.data.profile, sample(coldAid, updated, name));
+        assert.deepEqual(reply.data.viewModel.achievements.items.map(item => item.id), ["zed", "alpha"]);
         assert.equal(reply.data.viewModel.achievements.items[0].name, "Zed");
         assert.deepEqual(reply.data.achievementIds, ["zed", "alpha"]);
       }
@@ -256,14 +291,27 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       assert.notEqual(calls[1].search, calls[2].search);
 
       status = "missing";
-      assert.equal((await request(pilot, 9910)).status, 404);
+      const missing = await request(pilot, 9910);
+      assert.equal(missing.status, 404);
+      assert.deepEqual(missing.data.identity, { aid: 9910, mode: "regular", cycleId: "persistent" });
+      assert.equal(missing.data.code, undefined, "the native wire contract identifies this 404 without a mode error code");
+      assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9910, "regular"), true);
+      assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9911, "regular"), false);
+      assert.equal(missing.headers.get("cache-control"), "no-store");
       assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
       status = "wrong-id";
       assert.equal((await request(pilot, 9911)).status, 502);
       assert.equal(progress.prepare("SELECT 1 FROM progression_snapshots WHERE aid=9911").get(), undefined);
       status = "bad";
-      assert.equal((await request(pilot, 9912)).status, 502);
+      const failed = await request(pilot, 9912);
+      assert.equal(failed.status, 502);
+      assert.equal(isUncachedRegularProfile(failed.status, failed.data.identity, 9912, "regular"), false);
       assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
+      status = "good";
+      const recovered = await request(pilot, 9910, "&refresh=1&wait=1");
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.data.stats.nickname, name);
+      assert.equal(isUncachedRegularProfile(recovered.status, recovered.data.identity, 9910, "regular"), false);
     } finally { source.closeAllConnections(); source.close(); }
   });
 });

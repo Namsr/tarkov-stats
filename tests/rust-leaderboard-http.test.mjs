@@ -150,6 +150,12 @@ test(name, { timeout: 90_000 }, async (t) => {
   assert.equal(pve.top.find((row) => row.aid === 1).stats.prestige, null);
   assert.equal(pve.top.find((row) => row.aid === 3).stats.prestige, 3);
   assert.equal(pve.top.find((row) => row.aid === 12).groupStart, pve.meta.rankedCount + 1);
+  assert.ok(regular.top.every((row) => row.primaryRank === row.position));
+  // An alternate sort can still contain a member without a published primary ordinal.
+  publication.exec("DELETE FROM leaderboard_order WHERE scope='pve' AND sort='primary' AND aid=1");
+  const alternate = await compare("mode=pve&sort=hours");
+  assert.equal(alternate.top.find((row) => row.aid === 1).primaryRank, null);
+  assert.ok((await compare("mode=pve")).top.every((row) => row.aid !== 1));
   const seasonal = await compare("mode=pvp-season");
   assert.ok(seasonal.top.some((row) => row.aid === 5));
   assert.ok(seasonal.top.every((row) => ![2, 3, 4].includes(row.aid)));

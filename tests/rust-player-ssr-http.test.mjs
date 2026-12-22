@@ -10,6 +10,7 @@ import { readWorkerEvents, startRustBackend, waitForCondition } from "./fixtures
 
 test("opt-in Rust serves public profile documents, respects Seasonal scope and only loads stored overview data", { timeout: 35000 }, async t=>{
   const assets = pageAssets(t, "player");
+  const messages = JSON.parse(readFileSync(new URL("../lib/i18n/messages.json", import.meta.url), "utf8"));
   const browser = JSON.parse(readFileSync(join(assets, "manifest.json"), "utf8"));
   const fixture = await seedComparePageFixture(t);
   const settings = { ...fixture.env, RUST_COMPARE_SSR_ENABLED:"false", RUST_PLAYER_SSR_ENABLED:"true", RUST_PLAYER_UI_ASSETS: assets };
@@ -46,10 +47,21 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
     const html = result.body.toString("utf8");
     assert.ok(html.includes('lang="'+lang+'"') && html.includes('id="rust-player-client"'));
     assertIndependentClientRoot(html, "player");
-    assert.ok(html.includes(stem+"player.js"));
+    const initial = parse(html);
+    const unavailable = initial.mode === "seasonal" && initial.cycleId === null;
+    assert.equal(html.includes(stem+"player.js"), !unavailable);
+    if (unavailable) {
+      // The common site shell remains live; the profile-specific React module
+      // is not needed to display the unavailable message and its back link.
+      const content = /<main\b[^>]*>([^]*?)<\/main>/.exec(html)?.[1];
+      assert.ok(content, "missing seasonal fallback");
+      assert.ok(content.includes(messages[lang]["common.back"]));
+      assert.match(content, /<a href="\/"[^>]*>/);
+      assert.ok(!content.includes('role="status"'));
+    }
     assert.ok(html.split("</head>")[0].includes(stem+"player.css"));
     assert.ok(!html.includes("/_next/"));
-    return [parse(html), html];
+    return [initial, html];
   };
   for (const url of ["/player/2100","/player/regular/2100?statistic=median"]) {
     const [regular, html] = await page(native,url);
@@ -72,6 +84,7 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
   assert.deepEqual(arena,{mode:"arena",aid:"2100"});
   const [ended] = await page(native,"/player/pvp-season/2100");
   assert.deepEqual(ended,{mode:"seasonal",aid:"2100",cycleId:null});
+  await page(native,"/player/pvp-season/2100","en");
   const ready = await start({
     SEASONAL_ENABLED:"true",SEASONAL_CYCLE_ID:"pvp-fixture",SEASONAL_STARTS_AT:"2020-01-01",
     SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
