@@ -160,7 +160,13 @@ mod pve_achievement_baseline;
 mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
+mod night_scope;
+
 fn main() {
+    if night_scope::validate().is_err() {
+        eprintln!("offseason requires explicitly disabled Seasonal without a cycle ID");
+        std::process::exit(2);
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
