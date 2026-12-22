@@ -71,9 +71,24 @@ must agree with the effective server cycle and applies its existing start
 bound. Noncanonical Arena/Seasonal IDs or an enabled but invalid Seasonal
 configuration reject the entire batch before any child or write. The single-scope `rank-*` roles are for diagnostics and are not the
 production service recipe. The batch validates all policy before writes,
-reports scopes independently, and requires positive generation receipts.
-A scope failure retains the prior committed generation and returns
+reports scopes independently, and requires both fields of the committed
+pointer: `generation` and `generatedAt`. Compare those two fields against
+`leaderboard_current` joined to `leaderboard_generations` on scope,
+generation and timestamp on the same approved data volume. A normal
+incremental refresh can keep the generation number and advance only the
+timestamp. A scope failure retains the previous pointer and returns
 aggregate failure even when other scopes published.
+
+Use the effective Seasonal cycle and expected Arena ARP season and both
+periods (five Arena modes each); a retired cycle or another job's output
+does not satisfy the run. For averages and progression, a phase may be
+`completed` while a scope is `skipped`; only a scope's `published` receipt
+with a matching pointer proves a fresh commit. A legitimate not-due skip
+is not a failure, but it does not count as a new publication. These
+checks do not identify a systemd invocation or prove the full Night:
+evaluate the actual authorized run's completion, scope and time window
+separately. An empty published leaderboard is not evidence that the
+upstream profile/index work succeeded.
 
 The nightly role computes its absolute 07:00 MSK deadline after the locks
 and caps it at five hours. Its bounded 160 MiB tmpfs accommodates the

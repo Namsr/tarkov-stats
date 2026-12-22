@@ -75,7 +75,7 @@ test("native leaderboard delta preserves dense mixed-sort ordinals, revisions an
     const old=updateLeaderboardScope(ts,scope,1200,meta,changes,change.startedAt,change.sourceCursor,1200);
     const next=await run(change,changes);
     freeze.mock.restore();
-    assert.deepEqual({...next,ordinalMs:old.ordinalMs},old);
+    assert.deepEqual({...next,ordinalMs:old.ordinalMs},{...old,generatedAt:1400});
     assert.deepEqual(seen(rust),seen(ts));
     assert.deepEqual(rust.prepare("SELECT aid,ordinal FROM leaderboard_order WHERE scope='regular' AND sort='primary' ORDER BY ordinal").all()
       .map(row=>[row.aid,row.ordinal]),[[3,1],[4,2],[2,3]]);

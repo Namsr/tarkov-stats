@@ -35,8 +35,32 @@ test("native daily job publishes all three families and isolates an average-work
     assert.equal(first.ok,true);
     assert.deepEqual(first.phases.map(phase=>[phase.phase,phase.status]),
       [["averages","completed"],["progression","completed"],["achievementTempo","completed"]]);
-    assert.deepEqual(avg.prepare("SELECT COUNT(*) AS n FROM average_publication_current").get().n,4);
-    assert.ok(fixture.seasonalDb.prepare("SELECT COUNT(*) AS n FROM progression_population_current").get().n>=2);
+    const averages=()=>avg.prepare("SELECT scope,generation,generated_at FROM average_publication_current ORDER BY scope").all();
+    const history=()=>fixture.seasonalDb.prepare(
+      "SELECT mode,cycle_id,generation,generated_at FROM progression_population_current ORDER BY mode,cycle_id").all();
+    const beforeAverages=averages(),beforeHistory=history();
+    assert.equal(beforeAverages.length,4);
+    assert.equal(beforeHistory.length,3);
+    for(const result of first.phases[0].report.scopes) {
+      assert.equal(result.status,"published");
+      const current=beforeAverages.find(row=>row.scope===result.scope);
+      assert.equal(result.publication.generation,current.generation);
+      assert.equal(result.publication.generatedAt,current.generated_at);
+    }
+    for(const result of first.phases[1].report.scopes) {
+      assert.equal(result.status,"published");
+      const current=beforeHistory.find(row=>row.mode===result.mode&&row.cycle_id===result.cycleId);
+      assert.deepEqual(result.publication,{generation:current.generation,generatedAt:current.generated_at});
+    }
+    const notDue=await run();
+    for(const phase of notDue.phases.slice(0,2)) {
+      assert.equal(phase.status,"completed");
+      const expected=phase.phase==="averages"?beforeAverages:beforeHistory;
+      assert.equal(phase.report.scopes.length,expected.length);
+      assert.ok(phase.report.scopes.every(row=>row.status==="skipped"&&!row.publication));
+    }
+    assert.deepEqual(averages(),beforeAverages,"completed does not mean averages advanced");
+    assert.deepEqual(history(),beforeHistory,"completed does not mean progression advanced");
     tempoDb=new DatabaseSync(tempo,{readOnly:true});
     assert.ok(tempoDb.prepare("SELECT COUNT(*) AS n FROM achievement_tempo_publications").get().n>=1);
     const previous=avg.prepare("SELECT * FROM average_publication_payloads WHERE scope='regular' ORDER BY generation,variant").all();
