@@ -120,6 +120,38 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal(actual.data.risk.score, 12);
   assert.equal(actual.data.capture.status, "stored");
 
+  await t.test("stored profile with empty collections does not fetch a cold achievements catalogue", async (st) => {
+    // The cohort fixture already contains a second account (2101).
+    progress.prepare(`UPDATE progression_snapshots SET captured_at=?,achievements='["first_raid"]',
+      stats_json=json_set(stats_json,'$.pvpStatsParserVersion',2) WHERE aid=2101 AND mode='regular'`).run(recent);
+    const coldDir = join(f.directory, "empty-catalogue");
+    mkdirSync(coldDir);
+    const calls = [];
+    // Count CONNECT attempts without contacting the external catalogue.
+    const proxy = createServer();
+    proxy.on("connect", (req, socket) => {
+      calls.push(req.url);
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    });
+    await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    st.after(() => proxy.close());
+    const address = "http://127.0.0.1:" + proxy.address().port;
+    const app = await start({ ACHIEVEMENTS_CACHE_DIR: coldDir, HTTPS_PROXY: address, https_proxy: address,
+      NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" });
+    const empty = await request(app, 2100);
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.data, actual.data);
+    assert.deepEqual(empty.data.viewModel.achievements.items, []);
+    assert.deepEqual(empty.data.viewModel.skills.achievements, []);
+    assert.deepEqual(empty.data.viewModel.mastering.items, []);
+    assert.ok(!calls.includes("json.tarkov.dev:443"));
+
+    const nonempty = await request(app, 2101);
+    assert.equal(nonempty.status, 200);
+    assert.equal(nonempty.data.viewModel.achievements.items[0].id, "first_raid");
+    assert.ok(calls.includes("json.tarkov.dev:443"));
+  });
+
   await t.test("cold profile and comparison share only concurrent canonical Regular reads", async (st) => {
     const calls = [];
     const releaseSlow = Promise.withResolvers();

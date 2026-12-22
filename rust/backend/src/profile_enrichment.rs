@@ -144,6 +144,13 @@ pub(crate) async fn persistent(
     mode: &str,
     view: &mut Value,
 ) {
+    // There is nothing to decorate in this snapshot. In particular, do not
+    // wait on a cold reference fetch just to produce empty collection arrays.
+    let empty = |items: &Value| items.as_array().is_some_and(Vec::is_empty);
+    if empty(&view["achievements"]["items"]) && empty(&view["mastering"]["items"]) {
+        enrich(view, &Value::Null, &Value::Null, &[]);
+        return;
+    }
     let get_reference = async {
         if let Some(source) = source {
             return source.get(reference::Mode::Regular).await;
