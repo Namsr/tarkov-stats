@@ -127,13 +127,38 @@ def fetch(url,cap):
         data=r.read(cap+1);check(len(data)<=cap,"oversize probe")
         return data
 
+def google_entry():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*a): return None
+    try:urllib.request.build_opener(NoRedirect).open("http://127.0.0.1:3001/api/auth/google",timeout=6)
+    except urllib.error.HTTPError as e:
+        with e:
+            u=urllib.parse.urlsplit(e.headers.get("Location",""))
+            check(e.code in (302,307) and u.hostname=="accounts.google.com" and
+                  urllib.parse.parse_qs(u.query).get("redirect_uri")==["https://tarkovstats.ru/api/auth/google/callback"],
+                  "OAuth entry or canonical callback unavailable")
+        return
+    raise Invalid("Google entry did not redirect")
+
 def verify(target):
     for unit in UNITS:
         check(run("systemctl","is-active",unit)=="active","inactive service")
         pid=int(run("systemctl","show","--value","-p","MainPID",unit))
         check(pid>1 and os.path.samefile(f"/proc/{pid}/exe",target/"tarkov-backend"),"wrong running executable")
+    pid=int(run("systemctl","show","--value","-p","MainPID",UNITS[-1]))
+    for name in ("players.db","leaderboards.db","progression.db"):
+        check(os.path.samefile(f"/proc/{pid}/root/data/{name}","/var/lib/tarkovstats/players/"+name),"missing production DB mount: "+name)
+    origin="http://127.0.0.1:3001"
+    board=json.loads(fetch(origin+"/api/leaderboard?mode=regular&sort=primary&dir=desc&limit=5",2<<20))
+    check(len(board.get("top",[]))==5,"homepage leaderboard has no rows")
+    showcase=json.loads(fetch(origin+"/api/home/showcase",512<<10))
+    aids=showcase.get("aids") or [8008486,7325281]
+    check(type(aids[0]) is int and aids[0]>0,"invalid showcase")
+    player=json.loads(fetch(origin+f"/api/player/profile?aid={aids[0]}&mode=regular&allowStaleRisk=1",8<<20))
+    check(player.get("identity",{}).get("aid")==aids[0],"homepage profile has no data")
     for origin in ("http://127.0.0.1:3001","https://tarkovstats.ru","https://tarkovstats.online"):
         check(json.loads(fetch(origin+"/healthz",2048))=={"service":"rust-api","status":"ok"},"healthz mismatch")
+    google_entry()
     for page,path in (("home","/"),("leaderboard","/leaderboard"),("player","/player/pve/101")):
         d=target/"public/_rust/client"/page
         key=json.loads((d/"manifest.json").read_bytes())["hash"]

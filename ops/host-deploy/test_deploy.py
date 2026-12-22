@@ -53,6 +53,14 @@ class Deploy(unittest.TestCase):
                 self.assertEqual(restarts,[new,old]);self.assertEqual((root/"current").resolve(),old)
                 self.assertFalse((root/"pending.json").exists())
                 self.assertEqual(json.loads((root/"last-rollback.json").read_text())["candidate"],SHA)
+    def test_installer_preserves_real_data_mount_and_verifies_it(self):
+        src=Path(__file__).with_name("install.sh").read_text()
+        reset=src.index("'BindReadOnlyPaths='")
+        rebind=src.index("'BindPaths=/var/lib/tarkovstats/players:/data'",reset)
+        validate=src.index("systemctl show -p BindPaths --value tarkovstats-host-web.service",rebind)
+        self.assertLess(rebind,validate)
+        self.assertIn("web.service",src[reset:rebind])
+
     def test_blocks_near_night(self):
         import time
         def run(*a,**kw):

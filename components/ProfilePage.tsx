@@ -31,7 +31,7 @@ interface FavStatsResponse {
 
 export default function ProfilePage() {
   const { t, lang } = useI18n();
-  const { enabled, loading, favorites } = useFavorites();
+  const { enabled, loading, favorites, authStatus, refresh } = useFavorites();
   const [statsByFavorite, setStatsByFavorite] = useState<Map<string, ArenaCardStats>>(new Map());
   const [seasonalByFavorite, setSeasonalByFavorite] = useState(new Map<string, SeasonalFavorite>());
   const [statsLoading, setStatsLoading] = useState(true);
@@ -104,6 +104,14 @@ export default function ProfilePage() {
         </div>
       </main>
     );
+  }
+
+  // A failed favorites read is not proof that the existing session is signed out.
+  if (authStatus === "error") {
+    return <main className="page-frame max-w-3xl"><h1>{t("profile.title")}</h1>
+      <p role="alert">{t("profile.loadError")}</p>
+      <button type="button" className="tactical-button" onClick={() => void refresh()}>{t("leaderboard.retry")}</button>
+    </main>;
   }
 
   // Signed out.

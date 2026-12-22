@@ -1126,6 +1126,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                         .fallback(http::method_not_allowed),
                 )
                 .route(
+                    "/_rust/client/header-search.js",
+                    get(ui::home_page::header_search).fallback(http::method_not_allowed),
+                )
+                .route(
                     "/_rust/client/home/{version}/{name}",
                     get(ui::home_page::asset)
                         .options(http::options)
