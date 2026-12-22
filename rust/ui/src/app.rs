@@ -257,7 +257,7 @@ pub fn PlayerApp(
     view! {
         <ClientShell lang return_to>
             <div id="rust-player-client">
-                <main class="page-frame profile-page" aria-busy=(!unavailable).then_some("true")>
+                <main class=if unavailable {"page-frame"} else {"page-frame profile-page"} aria-busy=(!unavailable).then_some("true")>
                     <h1 class="page-title">{move || if unavailable {language.get().t("seasonal.unavailable")} else {title.clone()}}</h1>
                     {metric_data.map(|metrics| view! {
                         <dl class="profile-metrics">
@@ -268,11 +268,15 @@ pub fn PlayerApp(
                             }).collect_view()}
                         </dl>
                     })}
-                    {if unavailable {None} else {Some(view! { <p role="status">{move || language.get().t("common.loading")}</p> })}}
+                    {if unavailable {
+                        view! { <a href="/" class="mt-6 inline-block text-[var(--accent)] hover:underline">{lang.t("common.back")}</a> }.into_any()
+                    } else {
+                        view! { <p role="status">{move || language.get().t("common.loading")}</p> }.into_any()
+                    }}
                 </main>
             </div>
             <script id="rust-player-initial" type="application/json" inner_html=initial></script>
-            <script type="module" src=client_path></script>
+            {(!unavailable).then(|| view! { <script type="module" src=client_path></script> })}
         </ClientShell>
     }
 }

@@ -55,6 +55,10 @@ test("native Seasonal risk publishes only active cycle from the same seasonal sa
   const dry=await call([cycleId,aid,now]);
   assert.equal(dry.published,false);
   assert.equal(await getRiskEvaluation(identity),null);
+  // The TS oracle records telemetry asynchronously in the same admin DB as the
+  // native publisher. Finish first-use schema writes before comparing writers.
+  const { getAnalyticsStore } = await import("../lib/admin/analytics-db.ts");
+  assert.ok(await getAnalyticsStore());
   const oracle=await evaluateAndStoreSeasonalRisk(subject,now);
   assert.equal(oracle.sampleN,33);
   function parity(actual,expected) {
