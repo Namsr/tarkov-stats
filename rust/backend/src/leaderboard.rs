@@ -613,12 +613,20 @@ fn read_db(
     let selected_bans = bans(sort)?;
     let other_bans = (sort != "primary").then(|| bans("primary")).transpose()?;
     let primary_bans = other_bans.as_deref().unwrap_or(&selected_bans);
+    let (primary_ordinal, primary_join) = if sort == "primary" {
+        ("o.ordinal", "")
+    } else {
+        (
+            "p.ordinal",
+            "LEFT JOIN leaderboard_order p ON p.scope=o.scope AND p.generation=o.generation
+               AND p.aid=o.aid AND p.sort='primary'",
+        )
+    };
     let sql = format!(
-        "SELECT o.aid,m.nickname,o.ordinal,p.ordinal,m.status,m.score,m.stats_json
+        "SELECT o.aid,m.nickname,o.ordinal,{primary_ordinal},m.status,m.score,m.stats_json
          FROM leaderboard_order o
          JOIN leaderboard_members m ON m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid
-         LEFT JOIN leaderboard_order p
-           ON p.scope=o.scope AND p.generation=o.generation AND p.aid=o.aid AND p.sort='primary'
+         {primary_join}
          WHERE o.scope=?1 AND o.generation=?2 AND o.sort=?4
            AND NOT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=o.aid)
          ORDER BY o.ordinal {} LIMIT ?5",
@@ -646,7 +654,7 @@ fn read_db(
     let mut top = Vec::with_capacity(rows.len());
     for (aid, nickname, ordinal, primary, status, score, stats) in rows {
         let stats = normalize_stats(&stats)?;
-        top.push(json!({
+        let mut entry = json!({
             "aid": aid,
             "nickname": nickname,
             "position": ordinal - selected_bans.partition_point(|n| *n <= ordinal) as i64,
@@ -654,16 +662,19 @@ fn read_db(
             "groupStart": (status == "insufficient_sample").then_some(ranked + 1),
             "status": status,
             "score": score,
-            "stats": stats,
             "selected": false,
-        }));
+        });
+        entry["stats"] = stats;
+        top.push(entry);
     }
     if !still_published(db, config, generation, generated)? {
         return Ok(PageRead::Moved);
     }
-    Ok(PageRead::Ready(
-        json!({"meta":meta,"top":top,"around":null,"subject":null}),
-    ))
+    // Move the materialized rows instead of serializing each JSON value into another tree.
+    let mut page = json!({"around": null, "subject": null});
+    page["meta"] = meta;
+    page["top"] = Value::Array(top);
+    Ok(PageRead::Ready(page))
 }
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
     let query = raw.as_deref().unwrap_or("");
