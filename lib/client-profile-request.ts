@@ -6,6 +6,19 @@ export interface PlayerProfileJsonResponse<T> {
   body: T;
 }
 
+// The native Regular route identifies a real profile-cache miss with a 404
+// and the requested identity, but no mode error code. A route/proxy 404,
+// an error for another profile or an upstream failure is not a cache miss.
+export function isUncachedRegularProfile(
+  status: number,
+  identity: { aid?: number; mode?: string; cycleId?: string } | null | undefined,
+  aid: number,
+  mode: string,
+): boolean {
+  return status === 404 && mode === "regular" && Number.isSafeInteger(aid) && aid > 0 &&
+    identity?.aid === aid && identity.mode === mode && identity.cycleId === "persistent";
+}
+
 interface CachedResponse {
   expiresAt: number;
   response: PlayerProfileJsonResponse<unknown>;

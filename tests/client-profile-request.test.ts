@@ -6,10 +6,24 @@ import { schedulePlayerRiskPoll } from "../lib/client-risk.ts";
 import { scheduleArenaRiskPoll } from "../lib/arena/client-risk.ts";
 import {
   getCachedPlayerProfileResponse,
+  isUncachedRegularProfile,
   loadPlayerProfileResponse,
   PlayerProfileResponseError,
   playerProfileRequestKey,
 } from "../lib/client-profile-request.ts";
+
+test("only the exact native Regular 404 identifies an uncached profile", () => {
+  const identity = { aid: 123, mode: "regular", cycleId: "persistent" };
+  assert.equal(isUncachedRegularProfile(404, identity, 123, "regular"), true);
+  for (const status of [200, 400, 403, 429, 502, 503]) {
+    assert.equal(isUncachedRegularProfile(status, identity, 123, "regular"), false);
+  }
+  for (const wrong of [undefined, null, {}, { ...identity, aid: 124 },
+    { ...identity, mode: "pve" }, { ...identity, cycleId: "old" }]) {
+    assert.equal(isUncachedRegularProfile(404, wrong, 123, "regular"), false);
+  }
+  assert.equal(isUncachedRegularProfile(404, identity, 123, "pve"), false);
+});
 
 const flushPoll = () => new Promise<void>((resolve) => setImmediate(resolve));
 const arenaRiskResponse = (risk = { aid: 1265971, score: 0, version: { upstream: 100 } }, identity = { aid: 1265971, mode: "arena", cycleId: "persistent" }) => Response.json({ identity, risk });

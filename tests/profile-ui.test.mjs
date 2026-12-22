@@ -373,6 +373,12 @@ test("missing mode keeps the profile shell without mounting data sections", asyn
   assert.doesNotMatch(unavailableUi, /player\.raidStats|player\.progression|player\.skills/);
 });
 
+test("the player widget recognizes an identified Regular 404 on load and refresh", async () => {
+  const component = await readFile("components/RegularPlayer.tsx", "utf8");
+  const branches = component.match(/isUncachedRegularProfile\(status, data\.identity, Number\(aid\), mode\)/g);
+  assert.equal(branches?.length, 2, "both profile load and refresh must distinguish the native 404 from an error");
+});
+
 test("ordinary profile failures retain the generic error UI", async () => {
   const [source, route] = await Promise.all([
     readFile("components/RegularPlayer.tsx", "utf8"),
