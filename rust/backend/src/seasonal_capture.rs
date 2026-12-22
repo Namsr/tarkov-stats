@@ -190,6 +190,8 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
         pvp_stats_version: &'a Value,
         pvp_stats_parser_version: &'a Value,
         leaderboard_activity_at: &'a Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        selected_seasonal_perk_ids: Option<&'a Value>,
     }
     // Preserve the existing JSON key order so a duplicate capture on a
     // TypeScript database does not spuriously invalidate personal history.
@@ -199,6 +201,7 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
         pvp_stats_version: &profile["pvpStatsVersion"],
         pvp_stats_parser_version: &profile["pvpStatsParserVersion"],
         leaderboard_activity_at: &profile["leaderboardActivityAt"],
+        selected_seasonal_perk_ids: profile.get("selectedSeasonalPerkIds"),
     })?;
     let get = |s: &str| profile[s].as_str();
     let achievements = serialized(&profile["seasonalAchievements"]);

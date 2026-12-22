@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
-const HOME_CACHE_VERSION: &str = "progression-timeline-home-v1";
+const HOME_CACHE_VERSION: &str = "progression-timeline-home-v2";
 const CACHE_VERSION: &str = "progression-timeline-v2";
 const CACHE_TTL_MS: f64 = 18_000_000.0;
 const PATH: &str = "/api/progression/timeline";
@@ -123,7 +123,7 @@ async fn read<T: Send + 'static>(
 
 enum Input {
     Full(Box<storage::Source>),
-    Home(Vec<storage::Row>),
+    Home(storage::HomeSource),
 }
 
 async fn compute(
@@ -190,10 +190,7 @@ async fn compute(
     tokio::task::spawn_blocking(move || {
         let _permits = (assembly, pending, full_pending);
         let timeline = match result {
-            Input::Home(snapshots) => json!({
-                "identity": {"aid": request.aid, "mode": request.mode, "cycleId": request.cycle},
-                "metrics": series::home(&snapshots)
-            }),
+            Input::Home(source) => super::home(&request, &source),
             Input::Full(source) => full(&request, &source, starts_at).ok_or_else(|| Failure {
                 reason: "timeline_query",
                 message: "Invalid timeline details".into(),
@@ -220,7 +217,8 @@ fn valid(value: &Value, request: &TimelineRequest) -> bool {
         && if request.home {
             timeline["metrics"].as_object().is_some_and(|metrics| {
                 metrics.iter().all(|(name, series)| {
-                    matches!(name.as_str(), "xp" | "pvp_kd" | "survival")
+                    series::home_metrics(&request.mode).contains(&name.as_str())
+                        && series["overall"].is_array()
                         && series["player"].is_array()
                 })
             })

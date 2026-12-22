@@ -16,6 +16,9 @@ export type ProgressionTimelineResponse = {
   metrics: Partial<Record<string, ProgressionMetricSeries>>;
 };
 export const GAME_MODES = SHOWCASE_MODES;
+export function hasShowcaseRaids(view: PlayerProfileViewModel): boolean {
+  return (view.statistics?.totalRaids ?? 0) > 0 || (view.overview?.pmcRaids ?? 0) > 0;
+}
 export function isGameMode(value: unknown): value is GameMode {
   return typeof value === "string" && (SHOWCASE_MODES as readonly string[]).includes(value);
 }
@@ -78,7 +81,7 @@ export function showcaseProfileRequest(mode: GameMode, aid: number, seasonalCycl
 
 function cohortQuery(aid: number, mode: GameMode, cycle: string): string {
   return new URLSearchParams({
-    aid: String(aid), cycle, mode, statistic: "trimmed_mean", period: "all",
+    aid: String(aid), cycle, mode, statistic: "median", period: "90d",
   }).toString();
 }
 

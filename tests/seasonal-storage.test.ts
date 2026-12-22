@@ -43,6 +43,25 @@ function addFavorite(
   return favoriteInsertResult(inserted.changes, Boolean(existing), count);
 }
 
+test("Seasonal modifiers round-trip and refresh without creating another progression point", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = createSqliteSeasonalStore(db);
+    const source = profile("season-a", 1700000000000, 3100);
+    const identity = { mode: "seasonal", cycleId: "season-a", aid: 42 };
+    await store.upsertProfile(source);
+    await store.captureSnapshot(source);
+    assert.equal((await store.getProfile(identity)).selectedSeasonalPerkIds, undefined);
+    const ids = ["69c41a86383fc5c9ad03f3d5", "6a578b8c5372fb646802e5fa"];
+    await store.captureSnapshot({ ...source, selectedSeasonalPerkIds: ids });
+    const restored = await store.getProfile(identity);
+    assert.deepEqual(restored.selectedSeasonalPerkIds, ids);
+    assert.equal(restored.snapshotCount, 1);
+  } finally {
+    db.close();
+  }
+});
+
 test("stored Seasonal portraits restore achievement-proven prestige and zero run-throughs without a refresh", async () => {
   const db = new DatabaseSync(":memory:");
   try {

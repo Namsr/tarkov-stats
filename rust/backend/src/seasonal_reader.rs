@@ -88,6 +88,7 @@ const SQL:&str="SELECT json_object('mode',p.mode,'cycleId',p.cycle_id,'aid',p.ai
  CASE WHEN s.id IS NOT NULL THEN json_object('side',s.side,'totalRaids',s.total_raids,'survivedRaids',s.survived,
  'totalKills',s.total_kills,'deaths',s.deaths,'runThrough',s.run_through,'prestige',s.prestige,
  'level',s.level,'longestWinStreak',s.longest_win_streak,'achvCount',s.achv_count,
+ 'perks',CASE WHEN json_valid(s.stats_json) THEN json_extract(s.stats_json,'$.selectedSeasonalPerkIds') END,
  'achievements',s.achievements,'skills',s.common_skills,'mastery',s.weapon_mastery) END
  FROM player_profiles p LEFT JOIN progression_snapshots s ON s.id=(
    SELECT p2.id FROM progression_snapshots p2 WHERE p2.mode='seasonal'
@@ -168,6 +169,9 @@ pub(crate) fn read(db: &Connection, cycle: &str, aid: i64) -> Result<Option<Valu
             "achievementsCount":number(&snapshot,"achvCount").or_else(||achievements.as_ref().map(|rows|rows.len() as f64))});
         profile["staticSignals"] = json!({"prestige":prestige.unwrap_or(0.0),
           "longestWinStreak":number(&snapshot,"longestWinStreak").unwrap_or(0.0),"achievementIds":ids});
+        if let Some(ids) = crate::seasonal_wire::perk_ids(&snapshot["perks"]) {
+            profile["selectedSeasonalPerkIds"] = json!(ids);
+        }
         profile["commonSkills"] = json!(common(&snapshot["skills"]));
         profile["weaponMastery"] = json!(mastery(&snapshot["mastery"]));
         profile["seasonalAchievements"] = json!(achievements.map(|rows| {

@@ -170,10 +170,16 @@ fn point(p: &Point<'_>, metric: &str, rate: bool) -> Value {
     out.insert("confidence".into(), json!(confidence));
     Value::Object(out)
 }
-const HOME_METRICS: &[&str] = &["xp", "pvp_kd", "survival"];
+pub fn home_metrics(mode: &str) -> [&'static str; 3] {
+    [
+        "xp",
+        if mode == "pve" { "ai_kd" } else { "pvp_kd" },
+        "survival",
+    ]
+}
 
-pub fn home(snapshots: &[Row]) -> Map<String, Value> {
-    select(snapshots, &[], HOME_METRICS, true)
+pub fn home(snapshots: &[Row], mode: &str) -> Map<String, Value> {
+    select(snapshots, &[], &home_metrics(mode), true)
 }
 
 /// Each metric exists only when it has at least one valid personal source row.

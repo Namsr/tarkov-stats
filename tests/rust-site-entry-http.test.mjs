@@ -66,12 +66,13 @@ test("opt-in Rust site entry serves original brand files and localized document-
   const health = await raw(native.base,"/healthz",{headers:htmlAccept});
   assert.equal(health.status,200);
   assert.equal(JSON.parse(health.body).service,"rust-api");
-  for (const [file,mime] of [["favicon.ico","image/x-icon"],["icon.svg","image/svg+xml"],["tarkovstats-logo.svg","image/svg+xml"]]) {
+  for (const [file,mime] of [["favicon.ico","image/x-icon"],["icon.svg","image/svg+xml"],["tarkovstats-logo.svg","image/svg+xml"],["header-icons.svg","image/svg+xml"]]) {
     const item = await raw(native.base,"/"+file+"?v=fixture");
     assert.equal(item.status,200,file);
     assert.equal(item.headers["content-type"],mime);
     assert.equal(item.headers["cache-control"],"public, max-age=3600");
-    assert.deepEqual(item.body,readFileSync((file==="tarkovstats-logo.svg"?"public/":"app/")+file));
+    const directory = ["favicon.ico","icon.svg"].includes(file) ? "app/" : "public/";
+    assert.deepEqual(item.body,readFileSync(directory+file));
     assert.equal((await raw(native.base,"/"+file,{method:"HEAD"})).body.length,0);
   }
 });

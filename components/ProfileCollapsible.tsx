@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
 
 export default function ProfileCollapsible({
@@ -69,11 +69,55 @@ export default function ProfileCollapsible({
 export function ProfileCollapseToggle({ expanded, controls, label, onToggle }: {
   expanded: boolean; controls: string; label: string; onToggle: () => void;
 }) {
-  return <button type="button" className="profile-collapsible__toggle" aria-expanded={expanded} aria-controls={controls} onClick={() => {
-    if (expanded) {
-      const content = document.getElementById(controls);
-      if (content && content.getBoundingClientRect().top < 0) content.closest("section")?.scrollIntoView({ block: "start", behavior: "instant" });
+  const button = useRef<HTMLButtonElement>(null);
+  const previous = useRef<{top:number;height:number} | null>(null);
+  useLayoutEffect(() => {
+    const before = previous.current;
+    previous.current = null;
+    const toggle = button.current;
+    const content = document.getElementById(controls);
+    if (expanded || !before || !toggle || !content) return;
+    const target = content.getBoundingClientRect().height;
+    const anchor = () => {
+      const delta = toggle.getBoundingClientRect().top - before.top;
+      if (Math.abs(delta) >= .5) window.scrollBy({top:delta, behavior:"instant"});
+    };
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || before.height <= target) {
+      anchor();
+      return;
     }
+    // Move the list and the viewport in the same frame. Limit travel so a long
+    // table doesn't race through hundreds of rows in a fraction of a second.
+    const distance = Math.min(before.height - target, window.innerHeight * .35);
+    const start = performance.now();
+    let frame = 0;
+    let follow = true;
+    const events = new AbortController();
+    for (const event of ["wheel","touchstart","pointerdown","keydown"]) {
+      window.addEventListener(event,() => { follow = false; },{signal:events.signal,passive:true});
+    }
+    const finish = () => {
+      events.abort();
+      cancelAnimationFrame(frame);
+      content.style.removeProperty("max-height");
+    };
+    const animate = (now:number) => {
+      const t = Math.min(1, Math.max(0, (now-start)/360));
+      if (t < 1) {
+        content.style.maxHeight = (target + distance * (1-t)**3) + "px";
+        frame = requestAnimationFrame(animate);
+      } else finish();
+      if (follow) anchor();
+    };
+    animate(start);
+    return finish;
+  }, [expanded,controls]);
+  return <button ref={button} type="button" className="profile-collapsible__toggle" aria-expanded={expanded} aria-controls={controls} onClick={event => {
+    const content = document.getElementById(controls);
+    if (expanded && content) previous.current = {
+      top:event.currentTarget.getBoundingClientRect().top,
+      height:content.getBoundingClientRect().height,
+    };
     onToggle();
   }}><span>{label}</span><span aria-hidden="true">{expanded ? "↑" : "↓"}</span></button>;
 }

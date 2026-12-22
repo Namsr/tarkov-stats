@@ -406,7 +406,8 @@ test("compare progression keeps two isolated player histories and exposes the pu
   assert.match(chart, /comparisonLabel\?: string/);
   assert.match(chart, /const allHistory = variant === "compare" \|\| historySelection/);
   assert.match(chart, /const axis = variant === "compare" \? "raids" : selectedAxis/);
-  assert.match(chart, /if \(variant === "compare" \|\| !needsFallback\) return/);
+  assert.match(chart, /if \(variant !== "profile" \|\| !needsFallback\) return/);
+  assert.match(chart, /focused: isHome, progress: isHome \? 1 : 0/);
   assert.match(chart, /const averageSource = series\?\.overall\.length \? series\.overall/);
   assert.doesNotMatch(chart, /variant === "compare" \? \[\]/);
   assert.doesNotMatch(chart, /variant === "profile" && <button[^>]*profile-legend-toggle/);
@@ -414,7 +415,7 @@ test("compare progression keeps two isolated player histories and exposes the pu
   assert.match(chart, /variant === "compare" && !average\.length[\s\S]*profile\.averageUnavailable/);
   assert.match(chart, /profileProgressionSegments\(source, metric, allHistory\)/);
   assert.match(chart, /profileProgressionSegments\(comparisonSource, metric, allHistory\)/);
-  assert.match(chart, /const playerLabel = variant === "compare" && primaryLabel\?\.trim\(\)/);
+  assert.match(chart, /const playerLabel = variant !== "profile" && primaryLabel\?\.trim\(\)/);
   assert.match(chart, /const selectedLabel = variant === "compare" && comparisonLabel\?\.trim\(\)/);
   assert.match(chart, /variant === "profile" && <label className="profile-select"/);
   assert.match(chart, /variant === "profile" && <>\s*<div className="profile-progress-foot">/);

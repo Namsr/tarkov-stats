@@ -189,27 +189,20 @@ pub fn full(
     }))
 }
 
-#[cfg(test)]
-pub fn home(timeline: &Value) -> Value {
-    let mut metrics = Map::new();
-    for key in ["xp", "pvp_kd", "survival"] {
-        let Some(player) = timeline["metrics"][key]["player"].as_array() else {
-            continue;
-        };
-        let series = player.last().and_then(|point| point["seriesId"].as_f64());
-        let points: Vec<_> = player
-            .iter()
-            .filter(|p| p["seriesId"].as_f64() == series)
-            .map(|p| {
-                ["pmcRaids", "value", "level", "seriesId", "observedAt"]
-                    .into_iter()
-                    .filter_map(|key| p.get(key).map(|value| (key.to_string(), value.clone())))
-                    .collect::<Map<String, Value>>()
-            })
+fn home(request: &TimelineRequest, source: &storage::HomeSource) -> Value {
+    let population = source.population.as_ref().and_then(Population::read);
+    let mut metrics = series::home(&source.snapshots, &request.mode);
+    for (key, series) in &mut metrics {
+        let overall: Vec<_> = population
+            .as_ref()
+            .and_then(|p| p.payload["metrics"][key.as_str()]["overall"].as_array())
+            .into_iter()
+            .flatten()
+            .map(|p| json!({"pmcRaids": p["pmcRaids"], "value": p["value"]}))
             .collect();
-        metrics.insert(key.into(), json!({"player": points}));
+        series["overall"] = json!(overall);
     }
-    json!({"identity": timeline["identity"], "metrics": metrics})
+    json!({"identity": {"aid": request.aid, "mode": request.mode, "cycleId": request.cycle}, "metrics": metrics})
 }
 
 #[cfg(test)]
@@ -276,7 +269,14 @@ mod tests {
             ready["risk"]["markers"][0]["reasons"],
             json!(["pmc_kills_per_raid"])
         );
-        let compact = home(&ready);
+        let compact = home(
+            &request,
+            &storage::HomeSource {
+                snapshots: source.snapshots,
+                population: source.population,
+            },
+        );
+        assert_eq!(compact["metrics"]["xp"]["overall"][0]["value"], 80);
         assert_eq!(compact["identity"], ready["identity"]);
         assert_eq!(
             compact["metrics"]["xp"]["player"].as_array().unwrap().len(),

@@ -98,6 +98,8 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
     skip:process.env.PVE_SYNC_HTTP_FIXTURE!=="1" && "debug backend and controlled HTTP fixture required",
   },async()=>{
     const fixture=JSON.parse(await readFile(new URL("./fixtures/seasonal-game-mode.json",import.meta.url),"utf8")).profile;
+    const perks=["69c41a86383fc5c9ad03f3d5","6a578b8c5372fb646802e5fa"];
+    fixture.selectedSeasonalPerkIds=[...perks,perks[0],"invalid"];
     const calls=[];
     let next=now,name="New Seasonal",mode="good";
     const source=createServer((req,res)=>{
@@ -129,6 +131,7 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
       assert.equal(cold.status,200,JSON.stringify(cold.data)+pilot.logs());
       assert.equal(cold.data.profile.nickname,name);
       assert.equal(cold.data.profile.profileUpdatedAt,next);
+      assert.deepEqual(cold.data.profile.selectedSeasonalPerkIds,perks);
       assert.deepEqual(cold.data.capture,{inserted:true,status:"baseline"});
       assert.deepEqual(calls[0],{path:"/pvp-season/9400.json",search:"",auth:undefined,cookie:undefined});
       assert.equal(cold.data.viewModel.achievements.items[0].name,"First raid");
@@ -140,7 +143,9 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
         await waitForCondition(()=>admin.prepare("SELECT 1 FROM risk_evaluations WHERE aid=? AND mode='seasonal' AND cycle_id=?").get(coldAid,cycle),
           "native Seasonal background risk published");
       }finally{admin.close();}
-      assert.equal((await request(pilot,coldAid,query)).data.capture.status,"stored");
+      const stored=await request(pilot,coldAid,query);
+      assert.equal(stored.data.capture.status,"stored");
+      assert.deepEqual(stored.data.profile.selectedSeasonalPerkIds,perks);
       assert.equal(calls.length,1);
       next+=3000;name="New Seasonal version";
       const refreshed=await request(pilot,coldAid,query+"&refresh=1");

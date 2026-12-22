@@ -389,6 +389,9 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
        "pvpEnrichment":{"lifetimeHours":hours,"achievementIds":[],"achievementCount":null,"profileUpdatedAt":null}
       }
     });
+    if let Some(ids) = perk_ids(field(profile, "selectedSeasonalPerkIds")) {
+        result["profile"]["selectedSeasonalPerkIds"] = json!(ids);
+    }
     if let Some(side) = field(info, "side")
         .as_str()
         .map(config::trim)
@@ -397,6 +400,23 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
         result["profile"]["side"] = json!(side);
     }
     Ok(result)
+}
+pub(crate) fn perk_ids(value: &Value) -> Option<Vec<&str>> {
+    let mut ids = Vec::new();
+    for id in value.as_array()?.iter().filter_map(Value::as_str) {
+        if id.len() == 24
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        if ids.len() == 64 {
+            break;
+        }
+    }
+    Some(ids)
 }
 #[derive(Deserialize)]
 struct Input {

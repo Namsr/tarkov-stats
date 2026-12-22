@@ -48,8 +48,8 @@ test("sparse Regular and PvE profile cards keep missing counts distinct from zer
   const progression = sliceDeclaration(source, "  const progressionStats:", "  const skills:");
   const overview = sliceDeclaration(source, "    const regularOverviewCards", "    const regularStatistics");
   const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const coreStats:");
-  const { profileCards, regularProfileCards, regularProfileOverview } = await import("../lib/regular-profile-overview.ts");
-  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview", "profileCards",
+  const { profileCards, regularProfileCards, regularProfileOverview, profileNumber } = await import("../lib/regular-profile-overview.ts");
+  const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview", "profileCards", "profileNumber",
     stripTypeScriptTypes(helper + visibility + raid + progression + overview) +
       "\nreturn [...raidStats, ...progressionStats, ...regularOverviewCards];");
   const counters = {
@@ -61,7 +61,17 @@ test("sparse Regular and PvE profile cards keep missing counts distinct from zer
     const valueFor = (cards, field) => cards.find(({ label }) => label === t(counters[field]))?.value;
     for (const mode of ["regular", "pve"]) {
       const shown = Object.keys(counters);
-      const renderCards = (stats) => render(stats, mode, lang, t, regularProfileCards, regularProfileOverview, profileCards);
+      const renderCards = (stats) => render(stats, mode, lang, t, regularProfileCards, regularProfileOverview, profileCards, profileNumber);
+      const raidValue = (stats, key) => renderCards(stats).find(card => card.label === t(key))?.value;
+      const raids = { totalKills: 2557, killedPmc: 254, survivedRaids: 234, pmcKdRatio: 1.012, kdRatio: 10.187 };
+      assert.equal(raidValue(raids, "player.nonPmcKills"), (2303).toLocaleString());
+      assert.equal(raidValue(raids, "player.survivedRaids"), "234");
+      assert.equal(raidValue(raids, "player.kdAll"), (10.19).toLocaleString(lang));
+      assert.equal(raidValue(raids, "player.pmcKd"), (1.01).toLocaleString(lang));
+      assert.equal(raidValue({ ...raids, killedPmc: 2557 }, "player.nonPmcKills"), "0");
+      for (const changes of [{ killedPmc: null }, { killedPmc: 3000 }, { pvpStatsKnown: false }]) {
+        assert.equal(raidValue({ ...raids, ...changes }, "player.nonPmcKills"), t("common.notAvailable"));
+      }
       for (const absent of [{}, ...[null, NaN, Infinity, "1234"].map((value) =>
         Object.fromEntries(shown.map((field) => [field, value])))]) {
         const cards = renderCards({ nickname: "StoredPlayer", ...absent });
@@ -603,7 +613,8 @@ test("profile achievements use sortable desktop columns and readable mobile card
   assert.match(achievements, /referrerPolicy="no-referrer"/);
   assert.match(achievements, /achievement\.samplePrimary/);
   assert.match(achievements, /achievement\.bsgLine/);
-  assert.match(achievements, /useState<AchievementSortKey>\("percent"\)/);
+  assert.match(achievements, /useState<AchievementSortKey>\(variant === "average" \? "percent" : "date"\)/);
+  assert.match(achievements, /useState<AchievementSortDirection>\("desc"\)/);
   assert.match(achievements, /key: "percent"/);
   assert.match(achievements, /achievement-table__number-header/);
   assert.match(achievements, /<div className="achievement-cards" role="list">/);
@@ -1201,7 +1212,9 @@ test("profile history preserves reset boundaries and gaps, and deduplicates date
     { seriesId: "new", pmcRaids: 3, value: 4, level: 2 },
   ];
   assert.deepEqual(profileProgressionSegments(points, "kd", true).map((s) => s.map((p) => p.value)), [[3], [2], [4]]);
-  assert.deepEqual(profileProgressionSegments(points, "level", false).map((s) => s.map((p) => p.value)), [[1], [2]]);
+  assert.deepEqual(profileProgressionSegments(points, "level", false).map((s) => s.map((p) => p.value)), [[2], [4]]);
+  const sameLevel = [20892392, 21494344].map((value, i) => ({ seriesId: "current", pmcRaids: 2808 + 9*i, level: 62, value }));
+  assert.deepEqual(profileProgressionSegments(sameLevel, "level", false)[0].map(p => p.value), [20892392, 21494344]);
   assert.equal(profileProgressionTime({ date: "2026-09-01" }), Date.parse("2026-09-01T00:00:00+03:00"));
   assert.equal(profileProgressionTime({ date: "invalid" }), null);
   assert.equal(profileProgressionTime({ observedAt: 1234, date: "invalid" }), 1234);

@@ -493,9 +493,14 @@ function LegacyPlayer({
     { label: t("player.totalRaids"), value: stats.totalRaids },
     { label: t("player.pmcRaids"), value: stats.pmcRaids },
     { label: t("player.scavRaids"), value: stats.scavRaids },
-    { label: t("player.kdAll"), value: stats.kdRatio },
+    { label: t("player.survivedRaids"), value: formatStoredCount(stats.survivedRaids, t("common.notAvailable")) },
+    { label: t("player.kdAll"), value: profileNumber(stats.kdRatio, lang, 2, t("common.notAvailable")) },
+    { label: t("player.pmcKd"), value: profileNumber(pvpStatsKnown ? stats.pmcKdRatio : null, lang, 2, t("common.notAvailable")) },
     { label: t("player.totalKills"), value: formatStoredCount(stats.totalKills, t("common.notAvailable")) },
     { label: t("player.pmcKills"), value: pvpStatsKnown ? formatStoredCount(stats.killedPmc, t("common.notAvailable")) : t("common.notAvailable") },
+    { label: t("player.nonPmcKills"), value: formatStoredCount(
+      pvpStatsKnown && Number.isFinite(stats.totalKills) && Number.isFinite(stats.killedPmc) && stats.killedPmc >= 0 && stats.totalKills >= stats.killedPmc
+        ? stats.totalKills - stats.killedPmc : null, t("common.notAvailable")) },
     { label: t("player.deaths"), value: formatStoredCount(stats.deaths, t("common.notAvailable")) },
     { label: t("player.runThroughs"), value: stats.runThrough },
     { label: t("player.outcome.killed"), value: stats.pmcExitKilled },

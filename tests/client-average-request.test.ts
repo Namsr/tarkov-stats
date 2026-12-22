@@ -30,13 +30,22 @@ test("home and profile share cohort responses without conflating mode or cycle",
   };
   for (const [mode, cycle] of [["regular", "persistent"], ["pve", "persistent"], ["seasonal", "s1"], ["seasonal", "s2"]]) {
     const homeUrl = showcaseCohortRequest(mode, 42, cycle);
-    const params = new URLSearchParams({ aid: "42", cycle, mode, statistic: "trimmed_mean", period: "all" });
+    const params = new URLSearchParams({ aid: "42", cycle, mode, statistic: "median", period: "90d" });
     const profileUrl = `${mode === "seasonal" ? "/api/seasonal/cohort" : "/api/average/cohort"}?${params}`;
     assert.equal(homeUrl, profileUrl);
     const initial = await requests.loadAverageJson(homeUrl);
     assert.equal(await requests.loadAverageJson(profileUrl), initial);
   }
   assert.equal(calls.length, 4);
+  const home = showcaseCohortRequest("regular", 42, "persistent");
+  for (const [statistic, period] of [["trimmed_mean", "90d"], ["median", "all"], ["trimmed_mean", "all"]]) {
+    const url = new URL(home, "https://example.test");
+    url.searchParams.set("statistic", statistic);
+    url.searchParams.set("period", period);
+    const key = url.pathname + url.search;
+    assert.deepEqual(await requests.loadAverageJson(key), { url: key });
+  }
+  assert.equal(calls.length, 7);
 });
 
 test("stale statistics display immediately, share refresh polling, and stop on the last abort", async (t) => {

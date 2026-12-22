@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
 import { retrySqliteStore } from "../sqlite-busy-retry.ts";
+import { seasonalPerkIds } from "./perk-ids.ts";
 import type {
   CaptureSnapshotResult,
   PlayerProfileRecord,
@@ -828,6 +829,7 @@ function seasonalLeaderboardSnapshotValue(profile: SeasonalProfile): string {
     pvpStatsVersion: profile.pvpStatsVersion ?? 0,
     pvpStatsParserVersion: profile.pvpStatsParserVersion ?? 0,
     leaderboardActivityAt: profile.leaderboardActivityAt ?? null,
+    selectedSeasonalPerkIds: profile.selectedSeasonalPerkIds,
   });
 }
 
@@ -843,7 +845,7 @@ export function profilePortraitArgs(profile: SeasonalProfile): Array<number | nu
   ];
 }
 
-export function rowCounters(row: Record<string, unknown>): SeasonalCounters {
+function snapshotMetadata(row: Record<string, unknown>) {
   let stored: Record<string, unknown> = {};
   try {
     const parsed = decodeStorageJson(String(row.stats_json ?? "{}"));
@@ -851,7 +853,11 @@ export function rowCounters(row: Record<string, unknown>): SeasonalCounters {
   } catch {
     stored = {};
   }
-  const exact = row.pmc_killed_pmc ?? stored.pmcKilledPmc;
+  return stored;
+}
+
+export function rowCounters(row: Record<string, unknown>): SeasonalCounters {
+  const exact = row.pmc_killed_pmc ?? snapshotMetadata(row).pmcKilledPmc;
   return {
     experience: Number(row.experience),
     pmcRaids: Number(row.pmc_raids),
@@ -1077,6 +1083,8 @@ export function toProfile(
   // counters above are still a safe, current fallback without stale portrait
   // data from an older capture.
   if (snapshot && Number(snapshot.profile_updated_at) === profile.profileUpdatedAt) {
+    const perks = seasonalPerkIds(snapshotMetadata(snapshot).selectedSeasonalPerkIds);
+    if (perks) profile.selectedSeasonalPerkIds = perks;
     const achievements = parseSeasonalAchievementUnlocks(snapshot.achievements);
     const commonSkills = parseSeasonalCommonSkills(snapshot.common_skills);
     const weaponMastery = parseSeasonalWeaponMastery(snapshot.weapon_mastery);
@@ -1276,6 +1284,7 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
           // never create a second progression point.
           if (profile.profileUpdatedAt === previous.profileUpdatedAt && (
             profile.seasonalStats !== undefined ||
+            profile.selectedSeasonalPerkIds !== undefined ||
             profile.seasonalAchievements !== undefined ||
             commonSkillsSnapshot !== undefined ||
             weaponMasterySnapshot !== undefined ||

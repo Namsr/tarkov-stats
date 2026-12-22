@@ -266,8 +266,8 @@ export default function ProfileAchievements({
   variant?: "profile" | "average";
 }) {
   const { t, lang } = useI18n();
-  const [sortKey, setSortKey] = useState<AchievementSortKey>("percent");
-  const [direction, setDirection] = useState<AchievementSortDirection>(variant === "average" ? "desc" : "asc");
+  const [sortKey, setSortKey] = useState<AchievementSortKey>(variant === "average" ? "percent" : "date");
+  const [direction, setDirection] = useState<AchievementSortDirection>("desc");
   const [expanded, setExpanded] = useState(false);
   const collapseId = `profile-achievements-${useId().replace(/:/g, "")}`;
   const columns = variant === "average" ? AVERAGE_COLUMNS : PROFILE_COLUMNS;

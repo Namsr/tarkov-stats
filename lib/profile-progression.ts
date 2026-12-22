@@ -6,8 +6,11 @@ export type ProfileProgressMetric = "level" | "kd" | "survival";
 export function profileProgressionSegments(points: readonly ProgressionPoint[], metric: ProfileProgressMetric, allHistory: boolean) {
   const lastSeries = points.at(-1)?.seriesId;
   const selected = allHistory ? points : points.filter((point) => point.seriesId === lastSeries);
+  // Keep cumulative XP as the coordinate. Levels are labels, not samples.
   // Invalid points remain breaks; filtering them before segmenting would join gaps.
-  return progressionLineSegments(selected.map((point) => ({ ...point, value: metric === "level" ? point.level ?? NaN : point.value })));
+  return progressionLineSegments(metric === "level"
+    ? selected.map(point => point.value < 0 ? { ...point, value: NaN } : point)
+    : selected);
 }
 
 export function profileProgressionTime(point: ProgressionPoint): number | null {
