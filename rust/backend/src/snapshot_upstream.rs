@@ -101,6 +101,29 @@ pub(crate) enum Prepared {
     Unchanged(Value),
 }
 
+#[test]
+fn empty_achievement_arrays_reach_snapshot_preparation() {
+    let profile = |awards: Value| {
+        json!({"profile":{
+            "aid":1,"updated":1790000000_i64,"info":{},"achievements":awards,
+            "skills":{"Common":[{"Id":"Endurance","Progress":1,"LastAccess":1780000000}]},
+            "pmcStats":{"eft":{}}
+        }})
+        .to_string()
+    };
+    for mode in [Mode::Regular, Mode::Pve] {
+        let run = |awards| prepare(profile(awards).as_bytes(), 1, mode, 1700000000000);
+        match (run(json!([])).unwrap(), run(json!({})).unwrap()) {
+            (Prepared::Snapshot(a), Prepared::Snapshot(b)) => {
+                assert!(a.achievement_ids.is_empty());
+                assert_eq!(a.stats, b.stats);
+            }
+            _ => panic!("empty achievements changed snapshot eligibility"),
+        }
+        assert!(run(json!([1])).is_err());
+    }
+}
+
 pub(crate) fn prepare(
     bytes: &[u8],
     aid: i64,
