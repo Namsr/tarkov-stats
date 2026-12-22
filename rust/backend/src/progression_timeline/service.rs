@@ -240,6 +240,12 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+fn prepare_wire(value: &Value) -> Value {
+    Value::String(
+        String::from_utf8(encoding::json_bytes(&value["timeline"])).expect("timeline JSON UTF-8"),
+    )
+}
+
 async fn response(
     loaded: Loaded<Arc<Value>>,
     headers: &HeaderMap,
@@ -251,7 +257,13 @@ async fn response(
     let (bytes, compressed) = if let Some(bytes) = memo.and_then(|cache| cache.get(&loaded.value)) {
         (bytes, true)
     } else {
-        let bytes = Bytes::from(encoding::json_bytes(&loaded.value["timeline"]));
+        let Some(wire) = loaded.value.as_str() else {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to query progression timeline",
+            );
+        };
+        let bytes = Bytes::copy_from_slice(wire.as_bytes());
         if bytes.len() < encoding::MIN_BYTES || !offered {
             (bytes, false)
         } else {
@@ -346,12 +358,13 @@ async fn get_timeline(
         let accepted = request.clone();
         let loaded = app
             .cache
-            .load_shared_custom(
+            .load_shared_prepared(
                 key,
                 fallback.clone(),
                 crate::now_ms(),
                 CACHE_TTL_MS,
                 move |value, _| valid(value, &accepted),
+                Some(prepare_wire),
                 {
                     let app = app.clone();
                     let request = request.clone();
