@@ -146,14 +146,14 @@ pub(crate) async fn persistent(
 ) {
     let get_reference = async {
         if let Some(source) = source {
-            return source.get(reference::Mode::Regular).await;
+            return source.get_shared(reference::Mode::Regular).await;
         }
         storage
             .read_reference(reference::Mode::Regular)
             .await
             .as_ref()
             .and_then(|value| reference::parse_persisted(value, reference::Mode::Regular))
-            .map(|(entries, _)| entries)
+            .map(|(entries, _)| std::sync::Arc::new(entries))
             .unwrap_or_default()
     };
     let (baseline, metadata) = tokio::join!(
@@ -183,7 +183,7 @@ pub(crate) async fn seasonal(
 ) {
     let (baseline, metadata) = tokio::join!(
         storage.seasonal_achievement_baseline(cycle.into(), crate::now_ms()),
-        reference.get(reference::Mode::Seasonal)
+        reference.get_shared(reference::Mode::Seasonal)
     );
     let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
     let master = if view["mastering"]["items"]
