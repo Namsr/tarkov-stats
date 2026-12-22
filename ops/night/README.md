@@ -1,5 +1,7 @@
 # TarkovStats host night
 
+Install archive-admin-analytics.py at /usr/local/lib/tarkovstats/archive-admin-analytics.py as root with mode 0644. The host retention timer runs at minute 23 each hour. Install tarkovstats-host-retention.service and .timer with the host units, and keep the legacy analytics timer disabled. The job takes the same three locks as the nightly pipeline. A lock conflict exits with code 75 and leaves the work for the next hour. In each transaction, it archives up to 500 events older than 14 days into Moscow calendar months and checks the aggregate count before deleting the corresponding details. The timer never runs the offline compaction option.
+
 The host data directory is /var/lib/tarkovstats/players. Both web and night bind that directory to /data. The Caddy service binds /var/lib/tarkovstats/caddy-data and /var/lib/tarkovstats/caddy-config separately. Keep the parent directory root-only and preserve the original ownership inside each directory. Before starting a job, compare the device and inode of players.db on the host with the web process view through /proc/<web-pid>/root/data/players.db. Never initialize an empty replacement database if the bind fails.
 
 This unit runs an explicit off-season pass on the existing host installation. It has no Docker dependency. Keep the four-mode default in the Rust CLI for other users. A new season needs an explicit change of job policy and a confirmed cycle before enabling seasonal collection again.

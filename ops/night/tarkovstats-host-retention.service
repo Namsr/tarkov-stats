@@ -1,0 +1,30 @@
+[Unit]
+Description=TarkovStats native archive of analytics older than 14 days
+After=tarkovstats-host-web.service
+ConditionPathExists=/etc/tarkovstats-host/active
+ConditionPathExists=!/etc/tarkovstats-host/pending
+ConditionPathExists=!/run/tarkovstats-native-writes/ready
+ConditionPathExists=/var/lib/tarkovstats/players/admin-analytics.db
+
+[Service]
+Type=oneshot
+User=tarkov-web
+Group=tarkov-web
+Slice=tarkovstats-background.slice
+OpenFile=/run/lock/tarkovstats-deploy.lock:deploy:read-only
+OpenFile=/run/tarkovstats-background-job.lock:background:read-only
+OpenFile=/run/tarkovstats-data-sync.lock:sync:read-only
+BindPaths=/var/lib/tarkovstats/players:/data
+ExecStart=/bin/bash -ec 'test "$${LISTEN_FDNAMES}" = deploy:background:sync; for fd in 3 4 5; do /usr/bin/flock -n -E 75 "$$fd" || exit $$?; done; exec /usr/bin/python3 -I -B /usr/local/lib/tarkovstats/archive-admin-analytics.py /data/admin-analytics.db'
+SuccessExitStatus=75
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=30min
