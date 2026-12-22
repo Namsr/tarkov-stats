@@ -346,6 +346,8 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>,
     }
 }
 
+const WORKER_JOB_SLOTS: usize = 8;
+
 #[derive(Clone)]
 pub struct Worker {
     sender: mpsc::Sender<Job>,
@@ -435,11 +437,15 @@ impl Worker {
         });
         Ok(Self {
             sender,
-            slots: Arc::new(Semaphore::new(8)),
+            slots: Arc::new(Semaphore::new(WORKER_JOB_SLOTS)),
             timeout,
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
         })
+    }
+    // A best-effort hint: callers must still bound the race with a real deadline.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.slots.available_permits() == WORKER_JOB_SLOTS
     }
     pub async fn compute(&self, args: Value) -> Result<Computed, Failure> {
         if matches!(
