@@ -254,15 +254,20 @@ impl Replay<'_, '_> {
         let db =
             connect(self.paths.players, self.paths.progression).map_err(|_| Interrupt::Failed)?;
         let active = Cycle::settings(now_ms());
-        let start = MODES
+        let modes = if crate::night_scope::offseason() {
+            &MODES[..3]
+        } else {
+            &MODES[..]
+        };
+        let start = modes
             .iter()
             .position(|mode| self.state["nextMode"] == mode.name())
             .unwrap_or(0);
         let mode_count = if active.is_some() { 4 } else { 3 };
         let cap_per_mode = self.budget.profiles.div_ceil(mode_count);
-        for offset in 0..MODES.len() {
-            let index = (start + offset) % MODES.len();
-            let mode = MODES[index];
+        for offset in 0..modes.len() {
+            let index = (start + offset) % modes.len();
+            let mode = modes[index];
             let cycle = if mode == Mode::Seasonal {
                 let Some(cycle) = &active else {
                     continue;
@@ -316,7 +321,7 @@ impl Replay<'_, '_> {
             let name = mode.name();
             ensure_mode(&mut self.state, name);
             let candidates = batch["candidates"].as_array().ok_or(Interrupt::Failed)?;
-            self.state["nextMode"] = json!(MODES[(index + 1) % MODES.len()].name());
+            self.state["nextMode"] = json!(modes[(index + 1) % modes.len()].name());
             for candidate in candidates {
                 let aid = candidate["aid"].as_i64().ok_or(Interrupt::Failed)?;
                 let version = candidate["sourceVersion"]

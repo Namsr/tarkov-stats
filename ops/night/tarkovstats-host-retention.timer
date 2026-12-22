@@ -1,0 +1,10 @@
+[Unit]
+Description=TarkovStats native hourly analytics retention
+
+[Timer]
+OnCalendar=*-*-* *:23:00 Europe/Moscow
+Persistent=true
+Unit=tarkovstats-host-retention.service
+
+[Install]
+WantedBy=timers.target

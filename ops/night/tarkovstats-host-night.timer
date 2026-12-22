@@ -1,0 +1,9 @@
+[Unit]
+Description=TarkovStats offseason night at 03:30 Moscow time
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Moscow
+AccuracySec=1s
+Persistent=false
+Unit=tarkovstats-host-night.service
+[Install]
+WantedBy=timers.target

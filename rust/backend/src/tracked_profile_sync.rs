@@ -131,6 +131,9 @@ async fn fetch_inner(
             "no-cache, no-store, max-age=0",
         );
     }
+    if crate::night_ranges::enabled() {
+        return body(Ok(crate::night_ranges::download(request, true).await?)).await;
+    }
     body(request.send().await).await
 }
 pub(crate) async fn body(

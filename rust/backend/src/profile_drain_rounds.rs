@@ -237,6 +237,23 @@ fn after_outcome(state: &mut State, now: Instant, outcome: Outcome) {
     state.result = outcome;
 }
 
+fn collector_modes(offseason: bool) -> &'static [Mode] {
+    if offseason {
+        &[Mode::Arena, Mode::Regular, Mode::Pve]
+    } else {
+        &[Mode::Arena, Mode::Regular, Mode::Pve, Mode::Seasonal]
+    }
+}
+
+#[test]
+fn offseason_collectors_are_explicit() {
+    assert_eq!(
+        collector_modes(true),
+        &[Mode::Arena, Mode::Regular, Mode::Pve]
+    );
+    assert_eq!(collector_modes(false).last(), Some(&Mode::Seasonal));
+}
+
 async fn drain(
     bin: &Path,
     players: &Path,
@@ -247,13 +264,16 @@ async fn drain(
     let start = Instant::now();
     let close = start + Duration::from_millis(budget);
     let end = start + Duration::from_millis(budget.saturating_sub(CLOSE_MS));
-    let mut states = [Mode::Arena, Mode::Regular, Mode::Pve, Mode::Seasonal].map(|mode| State {
-        mode,
-        complete: false,
-        failures: 0,
-        result: Outcome::default(),
-        next: start,
-    });
+    let mut states: Vec<_> = collector_modes(crate::night_scope::offseason())
+        .iter()
+        .map(|&mode| State {
+            mode,
+            complete: false,
+            failures: 0,
+            result: Outcome::default(),
+            next: start,
+        })
+        .collect();
     let mut rounds = 0;
     while !*cancel.borrow() && Instant::now() < end && states.iter().any(|s| !s.complete) {
         let mut visited = false;

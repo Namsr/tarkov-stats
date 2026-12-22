@@ -187,7 +187,10 @@ pub(crate) fn parse(profile: &Value, levels: &[Level]) -> Result<Value, &'static
     if !profile.is_object()
         || !has_entries(&profile["info"])
         || !has_entries(&profile["skills"])
-        || !has_entries(&profile["achievements"])
+        || !(has_entries(&profile["achievements"])
+            || profile["achievements"]
+                .as_array()
+                .is_some_and(Vec::is_empty))
     {
         return Err("invalid public profile structure");
     }
