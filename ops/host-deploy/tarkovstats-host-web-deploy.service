@@ -1,0 +1,20 @@
+[Unit]
+Description=Verify and promote the latest successful native TarkovStats web build
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/tarkovstats-host/active
+ConditionPathExists=!/etc/tarkovstats-host/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkovstats-web-deploy/host.py
+TimeoutStartSec=6min
+MemoryMax=500M
+Nice=10
+UMask=0022
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/tarkovstats-host/web-releases
+NoNewPrivileges=yes
+LimitCORE=0

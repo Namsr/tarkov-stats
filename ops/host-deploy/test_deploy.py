@@ -1,0 +1,69 @@
+import hashlib
+import io
+import json
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+D=runpy.run_path(str(Path(__file__).with_name("host.py")))
+M=D["promote"].__globals__
+SHA="a"*40
+
+def fixture(extra=None):
+    data={"REVISION":(SHA+"\n").encode(),"bin/tarkov-backend":b"backend","bin/tarkov-cohort-worker":b"worker",
+          "public/_rust/client/home/manifest.json":b"{}"}
+    if extra:data.update(extra)
+    buf=io.BytesIO()
+    with tarfile.open(fileobj=buf,mode="w:gz") as t:
+        for name,body in data.items():
+            n=tarfile.TarInfo(name);n.size=len(body);t.addfile(n,io.BytesIO(body))
+    raw=buf.getvalue(); z=io.BytesIO(); name=f"tarkovstats-{SHA}-linux-x86_64.tar.gz"
+    with zipfile.ZipFile(z,mode="w") as a:
+        a.writestr(name,raw); a.writestr(name+".sha256",f"{hashlib.sha256(raw).hexdigest()}  {name}\n")
+    return z.getvalue()
+
+class Deploy(unittest.TestCase):
+    def test_artifact_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);D["extract"](fixture(),SHA,root)
+            self.assertEqual((root/"tarkov-backend").read_bytes(),b"backend")
+            self.assertTrue((root/"public/_rust/client/home/manifest.json").is_file())
+    def test_bad_path_rejected(self):
+        with tempfile.TemporaryDirectory() as d,self.assertRaises(D["Invalid"]):
+            D["extract"](fixture({"../not-an-app-file":b"x"}),SHA,Path(d))
+    def test_trusted_origin_required(self):
+        run={"id":5,"run_attempt":1,"head_sha":SHA,"head_branch":"main","path":".github/workflows/rust-site-archive.yml",
+             "workflow_id":456961501,"event":"push","repository":{"id":1271225508},"head_repository":{"id":123}}
+        with patch.dict(M,metadata=lambda p:{} if p.startswith("actions/artifacts/") else run),self.assertRaises(D["Invalid"]):
+            D["validate"]([5,1,7])
+    def test_failed_release_returns_previous_and_verifies_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);old=root/"original";old.mkdir();new=root/SHA;new.mkdir()
+            (root/"current").symlink_to(old,target_is_directory=True)
+            restarts=[]
+            def restart(target):
+                self.assertEqual((root/"current").resolve(),target);restarts.append(target)
+                if target==new:raise RuntimeError("health failure")
+            with patch.dict(M,BASE=root,ORIGINAL=old,verify=lambda p:None,checked_restart=restart):
+                with self.assertRaises(RuntimeError):D["promote"](SHA)
+                self.assertEqual(restarts,[new,old]);self.assertEqual((root/"current").resolve(),old)
+                self.assertFalse((root/"pending.json").exists())
+                self.assertEqual(json.loads((root/"last-rollback.json").read_text())["candidate"],SHA)
+    def test_blocks_near_night(self):
+        import time
+        def run(*a,**kw):
+            return "active" if "ActiveState" in a else (str(int(time.time())+15) if a[0]=="date" else "date")
+        with patch.dict(M,run=run),self.assertRaises(D["Deferred"]):D["quiet_window"]()
+    def test_active_night_keeps_its_lock(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);lock=root/"lock";lock.touch();(root/"incoming").touch()
+            with lock.open("r") as fd,patch.dict(M,BASE=root,QUEUE=root,LOCK=lock,quiet_window=lambda:None):
+                fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                with self.assertRaises(D["Deferred"]):D["apply"]()
+
+if __name__=="__main__":unittest.main()
