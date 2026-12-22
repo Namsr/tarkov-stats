@@ -34,14 +34,14 @@ impl Mode {
 }
 #[derive(Clone)]
 struct Saved {
-    entries: Value,
+    entries: Arc<Value>,
     at: f64,
 }
 #[derive(Default)]
 struct Entry {
     loaded: bool,
     saved: Option<Saved>,
-    pending: Option<watch::Receiver<Option<Value>>>,
+    pending: Option<watch::Receiver<Option<Arc<Value>>>>,
 }
 #[cfg(test)]
 type Loader = Arc<
@@ -287,6 +287,10 @@ impl Reference {
         parse(&tasks?, &english?, &russian?).ok_or(())
     }
     pub async fn get(&self, mode: Mode) -> Value {
+        self.get_shared(mode).await.as_ref().clone()
+    }
+
+    pub(crate) async fn get_shared(&self, mode: Mode) -> Arc<Value> {
         let mut state = self.entries[mode.index()].lock().await;
         if !state.loaded {
             #[cfg(test)]
@@ -297,7 +301,10 @@ impl Reference {
                 && let Some(value) = self.storage.read_reference(mode).await
                 && let Some((entries, at)) = parse_persisted(&value, mode)
             {
-                state.saved = Some(Saved { entries, at });
+                state.saved = Some(Saved {
+                    entries: Arc::new(entries),
+                    at,
+                });
             }
             state.loaded = true;
         }
@@ -319,6 +326,7 @@ impl Reference {
                         && serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= FILE_LIMIT)
                 });
                 let value = if let Some(entries) = result {
+                    let entries = Arc::new(entries);
                     let at = crate::now_ms();
                     reference.entries[mode.index()].lock().await.saved = Some(Saved {
                         entries: entries.clone(),
@@ -342,7 +350,7 @@ impl Reference {
                         .await
                         .saved
                         .as_ref()
-                        .map_or_else(|| json!([]), |saved| saved.entries.clone())
+                        .map_or_else(|| Arc::new(json!([])), |saved| saved.entries.clone())
                 };
                 reference.entries[mode.index()].lock().await.pending = None;
                 sender.send_replace(Some(value));
@@ -358,7 +366,7 @@ impl Reference {
                 return value;
             }
             if pending.changed().await.is_err() {
-                return json!([]);
+                return Arc::new(json!([]));
             }
         }
     }
@@ -424,7 +432,7 @@ mod tests {
             let mut state = reference.entries[0].lock().await;
             state.loaded = true;
             state.saved = Some(Saved {
-                entries: entries.clone(),
+                entries: Arc::new(entries.clone()),
                 at: 0.0,
             });
         }
@@ -441,7 +449,7 @@ mod tests {
         let mut pending = reference.entries[0].lock().await.pending.clone().unwrap();
         release.notify_one();
         pending.changed().await.unwrap();
-        assert_eq!(pending.borrow().as_ref().unwrap(), &entries);
+        assert_eq!(pending.borrow().as_deref(), Some(&entries));
         let state = reference.entries[0].lock().await;
         assert_eq!(state.saved.as_ref().unwrap().at, 0.0);
         assert!(state.pending.is_none());
@@ -477,6 +485,9 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let first = reference.get_shared(Mode::Regular).await;
+        let second = reference.get_shared(Mode::Regular).await;
+        assert!(Arc::ptr_eq(&first, &second));
         assert!(
             !reference
                 .get(Mode::Regular)
