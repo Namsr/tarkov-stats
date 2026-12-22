@@ -53,6 +53,7 @@ async function harness(file, props, request, width = 1120) {
     "@/lib/client-average-request": { loadAverageJson: request },
     "@/lib/progression-timeline-response": { validTimelineResponse: () => true, timelineHasPoints: Boolean, timelineHasPlayerHistory: Boolean },
     "./useChartWidth": { useChartWidth: () => ({ width, ref: { current: null } }) },
+    "./ProfilePanels": { useProfilePanels: () => true },
   };
   const source = await readFile(file, "utf8");
   const output = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
