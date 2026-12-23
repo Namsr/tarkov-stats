@@ -10,6 +10,7 @@ use tokio::{
 };
 
 const MAX_RUNTIME: u64 = 5 * 60 * 60_000;
+const MAX_STALLED_SINGLE: u32 = 3;
 const ROUND_SLICE: u64 = 5 * 60_000;
 const CLOSE_MS: u64 = 5_000;
 const MAX_SUMMARY: u64 = 128 * 1024;
@@ -209,15 +210,43 @@ async fn attempt(
     })
 }
 
+// A single repeatedly failing public object must not retain all three job locks for five hours.
+// A blocked mode is explicitly INCOMPLETE; the row remains retryable on the next Night.
+fn stalled_single(o: &Outcome) -> bool {
+    let s = &o.summary;
+    !o.interrupted
+        && o.code == Some(0)
+        && matches!(s["feedHttpStatus"].as_u64(), Some(200 | 304))
+        && !s["feedError"].is_string()
+        && s["stopped"] == false
+        && ["backlog", "attempted", "deferred", "errors"]
+            .iter()
+            .all(|k| s[*k].as_u64() == Some(1))
+        && ["completed", "notFound", "queuedVersions"]
+            .iter()
+            .all(|k| s[*k].as_u64() == Some(0))
+}
+
 struct State {
     mode: Mode,
     complete: bool,
     failures: u32,
+    stalled: u32,
     result: Outcome,
     next: Instant,
 }
 fn after_outcome(state: &mut State, now: Instant, outcome: Outcome) {
     state.complete = outcome.complete();
+    state.stalled = if stalled_single(&outcome) {
+        state.stalled.saturating_add(1)
+    } else {
+        0
+    };
+    if state.stalled == MAX_STALLED_SINGLE {
+        crate::log_json(
+            &json!({"event":"profile_drain_stalled_tail","mode":state.mode.spec().0,"consecutiveRounds":state.stalled,"backlog":1,"retry":"next_invocation"}),
+        );
+    }
     state.failures = if outcome.failed() {
         state.failures.saturating_add(1)
     } else {
@@ -270,19 +299,25 @@ async fn drain(
             mode,
             complete: false,
             failures: 0,
+            stalled: 0,
             result: Outcome::default(),
             next: start,
         })
         .collect();
     let mut rounds = 0;
-    while !*cancel.borrow() && Instant::now() < end && states.iter().any(|s| !s.complete) {
+    while !*cancel.borrow()
+        && Instant::now() < end
+        && states
+            .iter()
+            .any(|s| !s.complete && s.stalled < MAX_STALLED_SINGLE)
+    {
         let mut visited = false;
         for state in &mut states {
             let now = Instant::now();
             if *cancel.borrow() || now >= end {
                 break;
             }
-            if state.complete || state.next > now {
+            if state.complete || state.stalled >= MAX_STALLED_SINGLE || state.next > now {
                 continue;
             }
             if !visited {
@@ -320,7 +355,7 @@ async fn drain(
         if !visited && !*cancel.borrow() {
             let next = states
                 .iter()
-                .filter(|s| !s.complete)
+                .filter(|s| !s.complete && s.stalled < MAX_STALLED_SINGLE)
                 .map(|s| s.next)
                 .min()
                 .unwrap_or(end)
@@ -332,12 +367,12 @@ async fn drain(
     let complete = !stopped && states.iter().all(|s| s.complete);
     let modes=states.iter().map(|state|{
         let summary=&state.result.summary;
-        (state.mode.spec().0.into(),json!({"complete":state.complete,"code":state.result.code,
+        (state.mode.spec().0.into(),json!({"complete":state.complete,"code":state.result.code,"stalledSingleRounds":state.stalled,
             "feedHttpStatus":summary["feedHttpStatus"],"backlog":summary["backlog"],"deferred":summary["deferred"],
             "errors":summary["errors"],"stopReason":summary["stopReason"],"interrupted":state.result.interrupted}))
     }).collect::<serde_json::Map<String,Value>>();
     json!({"event":"native_profile_drain_summary","collectorsComplete":complete,
-        "reason":if stopped{"signal"}else if complete{"collectors_complete"}else{"deadline"},
+        "reason":if stopped{"signal"}else if complete{"collectors_complete"}else if states.iter().all(|s|s.complete || s.stalled>=MAX_STALLED_SINGLE){"stalled_single_profile"}else{"deadline"},
         "rounds":rounds,"modes":modes,"legacyParserRefresh":"not_run"})
 }
 
@@ -411,6 +446,41 @@ pub(crate) fn run() -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn repeated_tail_is_bounded_and_never_reported_complete() {
+        let start = Instant::now();
+        let reply = || Outcome {
+            code: Some(0),
+            summary: json!({"feedHttpStatus":304,"stopped":false,"errors":1,"deferred":1,"backlog":1,"attempted":1,"completed":0,"notFound":0,"queuedVersions":0}),
+            interrupted: false,
+        };
+        let mut state = State {
+            mode: Mode::Regular,
+            complete: false,
+            failures: 0,
+            stalled: 0,
+            result: Outcome::default(),
+            next: start,
+        };
+        for n in 1..=MAX_STALLED_SINGLE {
+            after_outcome(&mut state, start, reply());
+            assert_eq!(state.stalled, n);
+            assert!(!state.complete);
+        }
+        let mut changed = reply();
+        changed.summary["completed"] = json!(1);
+        after_outcome(&mut state, start, changed);
+        assert_eq!(state.stalled, 0);
+        let mut partial = reply();
+        partial.summary["stopped"] = json!(true);
+        assert!(!stalled_single(&partial));
+        let mut broken = reply();
+        broken.summary["feedHttpStatus"] = json!(503);
+        assert!(!stalled_single(&broken));
+        let mut empty = reply();
+        empty.summary["errors"] = json!(0);
+        assert!(!stalled_single(&empty));
+    }
+    #[test]
     fn only_a_clean_real_collector_result_finishes_a_mode() {
         let start = Instant::now();
         let reply = || Outcome {
@@ -437,6 +507,7 @@ mod tests {
             mode: Mode::Pve,
             complete: false,
             failures: 0,
+            stalled: 0,
             result: Outcome::default(),
             next: start,
         };

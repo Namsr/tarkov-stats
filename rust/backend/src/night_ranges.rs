@@ -43,6 +43,34 @@ fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WireCoding {
+    Gzip,
+    Identity,
+}
+
+fn wire_coding(h: &HeaderMap, profile: bool) -> Result<WireCoding> {
+    let mut values = h.get_all(CONTENT_ENCODING).iter();
+    let value = values.next().map(|v| v.as_bytes());
+    if values.next().is_some() {
+        return Err("multiple content encodings");
+    }
+    match value {
+        Some(v) if v.eq_ignore_ascii_case(b"gzip") => Ok(WireCoding::Gzip),
+        None if profile => Ok(WireCoding::Identity),
+        Some(v) if profile && v.eq_ignore_ascii_case(b"identity") => Ok(WireCoding::Identity),
+        _ => Err("unsupported content encoding"),
+    }
+}
+
+fn assemble(bytes: Vec<u8>, limit: usize, coding: WireCoding) -> Result<Vec<u8>> {
+    match coding {
+        WireCoding::Gzip => decode(&bytes, limit),
+        WireCoding::Identity if !bytes.is_empty() && bytes.len() <= limit => Ok(bytes),
+        WireCoding::Identity => Err("invalid identity source size"),
+    }
+}
+
 fn response(status: StatusCode, headers: &HeaderMap, data: Vec<u8>) -> Result<Response> {
     let mut builder = axum::http::Response::builder().status(status);
     for key in [ETAG, LAST_MODIFIED] {
@@ -76,6 +104,7 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
     let mut total = None;
     let mut headers = HeaderMap::new();
     let mut retries = 0;
+    let mut coding = None;
     'parts: loop {
         let start = bytes.len();
         let mut part = client
@@ -128,14 +157,14 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
         {
             return Ok(r);
         }
-        if r.status() != StatusCode::PARTIAL_CONTENT
-            || r.headers()
-                .get(CONTENT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                != Some("gzip")
-        {
-            return Err("expected gzip partial response");
+        if r.status() != StatusCode::PARTIAL_CONTENT {
+            return Err("expected partial response");
         }
+        let current = wire_coding(r.headers(), profile)?;
+        if coding.is_some_and(|previous| previous != current) {
+            return Err("changed content encoding");
+        }
+        coding = Some(current);
         let h = r.headers();
         let tag = h
             .get(ETAG)
@@ -181,7 +210,7 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
         }
         retries = 0;
     }
-    let decoded = decode(&bytes, limit)?;
+    let decoded = assemble(bytes, limit, coding.ok_or("missing source encoding")?)?;
     response(StatusCode::OK, &headers, decoded)
 }
 
@@ -270,6 +299,27 @@ mod tests {
             assert!(validate(s, STEP, Some(12300), MAX).is_err());
         }
         assert!(validate("bytes 0-1/2", 0, None, 1).is_err());
+    }
+    #[test]
+    fn valid_identity_profiles_do_not_require_gzip_and_feeds_stay_strict() {
+        let mut h = HeaderMap::new();
+        assert_eq!(wire_coding(&h, true), Ok(WireCoding::Identity));
+        assert!(wire_coding(&h, false).is_err());
+        let json = br#"{"aid":12}"#;
+        assert_eq!(
+            assemble(json.to_vec(), json.len(), WireCoding::Identity).unwrap(),
+            json
+        );
+        assert!(assemble(json.to_vec(), json.len() - 1, WireCoding::Identity).is_err());
+        assert!(assemble(vec![], 10, WireCoding::Identity).is_err());
+        h.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(wire_coding(&h, true), Ok(WireCoding::Identity));
+        h.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(wire_coding(&h, false), Ok(WireCoding::Gzip));
+        h.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(wire_coding(&h, true).is_err());
+        h.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert!(wire_coding(&h, true).is_err());
     }
     #[test]
     fn reject_corrupt_and_oversize() {

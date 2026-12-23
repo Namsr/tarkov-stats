@@ -140,7 +140,18 @@ def execute(name, args, env, ids, frozen):
         error = stderr.lower()
         tags = [s for s in ("timeout", "locked", "busy", "permission", "missing", "invalid",
                            "failed", "deadline", "full", "cannot open", "network", "tls") if s.encode() in error]
-        event(name, state="failure", exit=p.returncode, tags=tags)
+        diagnostics = {}
+        if name == "profiles" and isinstance(result, dict):
+            collectors = result.get("collectors")
+            if isinstance(collectors, dict) and collectors.get("reason") in (
+                    "deadline", "signal", "stalled_single_profile"):
+                diagnostics["collector_reason"] = collectors["reason"]
+                modes = collectors.get("modes")
+                if isinstance(modes, dict):
+                    diagnostics["stalled_modes"] = [mode for mode in MODES
+                        if isinstance(modes.get(mode), dict) and type(modes[mode].get("stalledSingleRounds")) is int
+                        and modes[mode]["stalledSingleRounds"] >= 3]
+        event(name, state="failure", exit=p.returncode, tags=tags, **diagnostics)
         raise RuntimeError("native phase failed: " + name)
     guard(ids, frozen)
     return started, result
