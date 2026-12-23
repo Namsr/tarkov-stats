@@ -1343,6 +1343,23 @@ button.leaderboard-jump-toggle { flex: 0 0 auto; width: 44px; height: 44px; marg
 .leaderboard-card dt { color: var(--muted); font-size: .62rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
 .leaderboard-card dd { font-variant-numeric: tabular-nums; }
 .leaderboard-card[aria-current="true"] { background: color-mix(in srgb, var(--accent) 12%, var(--card-bg)); }
+/* Keep the scroll range from the first paint. The layout effect samples the
+   visible responsive list; these defaults match the ordinary existing rows. */
+.leaderboard-list[data-lb-progressive] {
+  --lb-row-height: calc(23px + 1.11rem);
+  --lb-prestige-height: max(41px, var(--lb-row-height));
+  --lb-card-height: 203.625px;
+}
+.leaderboard-list[data-lb-progressive] .leaderboard-table tr[data-lb-index] { height: var(--lb-row-height); }
+.leaderboard-list[data-lb-progressive] .leaderboard-table tr[data-lb-prestige="true"] { height: var(--lb-prestige-height); }
+.leaderboard-list[data-lb-progressive] .leaderboard-card[data-lb-index] { min-height: var(--lb-card-height); }
+.leaderboard-table tr.leaderboard-window-gap > td { height: var(--lb-gap-height); padding: 0; border: 0; }
+.leaderboard-cards > .leaderboard-window-gap { height: var(--lb-gap-height); }
+.leaderboard-window-gap { pointer-events: none; overflow-anchor: none; }
+.leaderboard-table tbody tr.leaderboard-window-gap,
+.leaderboard-table tbody tr[data-lb-deferred],
+.leaderboard-card[data-lb-deferred] { animation: none; }
+
 @container (max-width: 620px) {
   .leaderboard-table-wrap { display: none; }
   .leaderboard-cards { display: grid; gap: 10px; }

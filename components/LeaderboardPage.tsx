@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import LeaderboardTable from "@/components/LeaderboardTable";
+import { LEADERBOARD_REVEAL_EDGE } from "./leaderboard-window";
 import { LeaderboardPreviewProvider } from "@/components/LeaderboardPreview";
 import { useI18n } from "@/lib/i18n/context";
 import { ARENA_MODE_KEYS, type ArenaModeKey } from "@/types/arena";
@@ -234,6 +235,7 @@ export default function LeaderboardPage({ searchParams, push }: {
   function scrollEdge(listId: "leaderboard-top" | "leaderboard-around", block: "start" | "end", retries: number): void {
     const element = document.getElementById(listId);
     if (element && element.getClientRects().length > 0) {
+      element.dispatchEvent(new CustomEvent(LEADERBOARD_REVEAL_EDGE, { detail: block }));
       element.scrollIntoView({ block });
       element.focus({ preventScroll: true });
       return;

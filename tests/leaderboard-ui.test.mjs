@@ -394,3 +394,37 @@ test("preview ownership closes other providers, cancels pending opens and releas
   assert.equal(timers.size, 0);
   assert.ok(requests.every((signal) => signal.aborted));
 });
+
+test("progressive windows retain every rank, selected player, and exact gap counts", async () => {
+  const { LEADERBOARD_ROW_BATCH, leaderboardInitialChunks, leaderboardSlots, leaderboardChunk } = await import("../components/leaderboard-window.ts");
+  assert.equal(LEADERBOARD_ROW_BATCH, 30);
+  const rows = Array.from({ length: 500 }, (_, index) => ({ aid: index + 10, selected: index === 347 }));
+  const ready = leaderboardInitialChunks(rows, new Set([12, 16, 99]));
+  assert.deepEqual([...ready].sort((a, b) => a - b), [0, 11, 12, 16]);
+  const slots = leaderboardSlots(rows, ready);
+  assert.equal(slots.filter(slot => slot.type === "row").length, 110);
+  assert.ok(slots.some(slot => slot.type === "row" && slot.index === 347));
+  assert.deepEqual(slots.flatMap(slot => slot.type === "row" ? [slot.row.aid] : slot.rows.map(row => row.aid)), rows.map(row => row.aid));
+  for (const gap of slots.filter(slot => slot.type === "gap")) assert.equal(gap.count, gap.rows.length);
+  for (let i = 0; i < rows.length; i++) ready.add(leaderboardChunk(i));
+  assert.deepEqual(leaderboardSlots(rows, ready).map(slot => slot.row), rows);
+  assert.deepEqual(leaderboardSlots([], leaderboardInitialChunks([])), []);
+  assert.equal(leaderboardSlots([{ aid: 1 }], leaderboardInitialChunks([{ aid: 1 }])).length, 1);
+});
+
+test("leaderboard window reserves accessible geometry and keeps late rows animation-free", async () => {
+  const [table, css, page, windowing] = await Promise.all([
+    read("components/LeaderboardTable.tsx"), read("app/globals.css"), read("components/LeaderboardPage.tsx"), read("components/leaderboard-window.ts"),
+  ]);
+  assert.match(table, /aria-rowcount=\{progressive \? rows\.length \+ 1/);
+  assert.match(table, /aria-rowindex=\{progressive \? index \+ 2/);
+  assert.match(table, /aria-setsize=\{progressive \? total/);
+  assert.match(table, /className="leaderboard-window-gap" aria-hidden="true"/);
+  assert.match(table, /colSpan=\{showBestArp \? 8 : 7\}/);
+  assert.match(css, /\.leaderboard-table tr\.leaderboard-window-gap > td \{ height: var\(--lb-gap-height\); padding: 0; border: 0; \}/);
+  assert.match(css, /\.leaderboard-card\[data-lb-deferred\] \{ animation: none; \}/);
+  assert.match(page, /dispatchEvent\(new CustomEvent\(LEADERBOARD_REVEAL_EDGE, \{ detail: block \}\)\);\s*element\.scrollIntoView/);
+  assert.match(windowing, /flushSync\(apply\)/);
+  assert.match(windowing, /window\.requestIdleCallback\(fill/);
+  assert.match(windowing, /section\?\.addEventListener\("focusin", onFocus\)/);
+});

@@ -3,10 +3,11 @@
 import Image from "next/image";
 import Link from "next/link";
 import type { CSSProperties } from "react";
-import { useLayoutEffect, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { useI18n } from "@/lib/i18n/context";
 import type { LeaderboardMeta, LeaderboardRow, LeaderboardSort } from "@/types/leaderboard";
 import { LeaderboardPreviewLink } from "@/components/LeaderboardPreview";
+import { LEADERBOARD_ROW_BATCH, leaderboardChunk, leaderboardSlots, useLeaderboardWindow } from "./leaderboard-window";
 
 // The two UI locales and three precisions reuse six formatters across all rows.
 const numberFormats = new Map<string, Intl.NumberFormat>();
@@ -73,6 +74,144 @@ function PrestigeBadge({ level, label }: { level: number; label: string }) {
   );
 }
 
+function rowLinks(row: LeaderboardRow, meta: LeaderboardMeta, direction: "asc" | "desc") {
+  const focusParams = new URLSearchParams({ mode: meta.mode, sort: meta.sort, dir: direction, aid: String(row.aid) });
+  const profileParams = new URLSearchParams();
+  if (meta.mode === "arena" && meta.arenaMode) {
+    focusParams.set("arenaMode", meta.arenaMode);
+    if (meta.arenaPeriod) focusParams.set("arenaPeriod", meta.arenaPeriod);
+    profileParams.set("arenaMode", meta.arenaMode);
+  }
+  if (meta.mode === "pvp-season" && meta.cycleId) {
+    focusParams.set("cycle", meta.cycleId);
+    profileParams.set("cycle", meta.cycleId);
+  }
+  const profileQuery = profileParams.toString();
+  return { focusHref: `/leaderboard?${focusParams}`, profileHref: `/player/${meta.mode}/${row.aid}${profileQuery ? `?${profileQuery}` : ""}` };
+}
+
+type RowProps = {
+  row: LeaderboardRow;
+  index: number;
+  meta: LeaderboardMeta;
+  direction: "asc" | "desc";
+  locale: string;
+  t: ReturnType<typeof useI18n>["t"];
+  showBestArp: boolean;
+  rateLabel: string;
+  killsLabel: string;
+  progressive: boolean;
+  total: number;
+};
+
+function windowAttributes(index: number, progressive: boolean, showPrestige: boolean) {
+  return progressive ? {
+    "data-lb-index": index,
+    "data-lb-chunk": index % LEADERBOARD_ROW_BATCH === 0 ? leaderboardChunk(index) : undefined,
+    "data-lb-deferred": index >= LEADERBOARD_ROW_BATCH ? "true" : undefined,
+    "data-lb-prestige": showPrestige ? "true" : undefined,
+  } : {};
+}
+
+// Idle insertion must not reconcile every previously revealed row. Keep its
+// props stable across batches; server rows and profile actions stay unchanged.
+const DesktopRow = memo(function DesktopRow({ row, index, meta, direction, locale, t, showBestArp, progressive }: RowProps) {
+  const { focusHref, profileHref } = rowLinks(row, meta, direction);
+  const prestige = prestigeLevelOf(row);
+  const showPrestige = prestige != null && meta.mode !== "arena";
+  return (
+    <tr
+      data-aid={row.aid}
+      {...windowAttributes(index, progressive, showPrestige)}
+      style={{ "--lb-i": index } as CSSProperties}
+      aria-rowindex={progressive ? index + 2 : undefined}
+      data-leaderboard-selected={row.selected ? "true" : undefined}
+      aria-current={row.selected ? "true" : undefined}
+      tabIndex={row.selected ? -1 : undefined}
+    >
+      <td className="leaderboard-table__number">
+        <RankCell row={row} sort={meta.sort} href={focusHref} />
+      </td>
+      <th scope="row">
+        <span className="leaderboard-player">
+          <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-player__name"
+            snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
+          {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
+        </span>
+        {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}
+      </th>
+      {showBestArp && <td className="leaderboard-table__number">{formatNumber(row.stats.bestArp, locale)}</td>}
+      <td className="leaderboard-table__number">{scoreValue(row, meta, locale)}</td>
+      <td className="leaderboard-table__number">
+        {row.stats.deathless ? formatNumber(row.stats.kills, locale) : formatNumber(row.stats.kd, locale, 2)}
+      </td>
+      <td className="leaderboard-table__number">{formatNumber(row.stats.killsPerMatch, locale, 2)}</td>
+      <td className="leaderboard-table__number">{formatNumber(row.stats.kills, locale)}</td>
+      <td className="leaderboard-table__number">{formatNumber(row.stats.hours, locale, 1)}</td>
+    </tr>
+  );
+});
+
+const MobileCard = memo(function MobileCard({ row, index, meta, direction, locale, t, showBestArp, rateLabel, killsLabel, progressive, total }: RowProps) {
+  const { focusHref, profileHref } = rowLinks(row, meta, direction);
+  const rank = displayRank(row, meta.sort);
+  const prestige = prestigeLevelOf(row);
+  const showPrestige = prestige != null && meta.mode !== "arena";
+  return (
+    <li
+      data-aid={row.aid}
+      {...windowAttributes(index, progressive, showPrestige)}
+      style={{ "--lb-i": index } as CSSProperties}
+      className="leaderboard-card"
+      aria-posinset={progressive ? index + 1 : undefined}
+      aria-setsize={progressive ? total : undefined}
+      data-leaderboard-selected={row.selected ? "true" : undefined}
+      aria-current={row.selected ? "true" : undefined}
+      tabIndex={row.selected ? -1 : undefined}
+    >
+      <div className="leaderboard-card__top">
+        <span className="leaderboard-card__player">
+          <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-card__name"
+            snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
+          {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
+        </span>
+        {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}
+        <span className="leaderboard-card__rank">
+          {rank === "—" ? rank : <Link href={focusHref} prefetch={false}>{rank}</Link>}
+        </span>
+      </div>
+      <dl className="leaderboard-card__grid">
+        {showBestArp && (
+          <div>
+            <dt>{t("leaderboard.column.bestArp")}</dt>
+            <dd>{formatNumber(row.stats.bestArp, locale)}</dd>
+          </div>
+        )}
+        <div>
+          <dt>{t("leaderboard.column.score")}</dt>
+          <dd>{scoreValue(row, meta, locale)}</dd>
+        </div>
+        <div>
+          <dt>{t("leaderboard.column.kd")}</dt>
+          <dd>{row.stats.deathless ? formatNumber(row.stats.kills, locale) : formatNumber(row.stats.kd, locale, 2)}</dd>
+        </div>
+        <div>
+          <dt>{rateLabel}</dt>
+          <dd>{formatNumber(row.stats.killsPerMatch, locale, 2)}</dd>
+        </div>
+        <div>
+          <dt>{killsLabel}</dt>
+          <dd>{formatNumber(row.stats.kills, locale)}</dd>
+        </div>
+        <div>
+          <dt>{t("leaderboard.column.hours")}</dt>
+          <dd>{row.stats.hours == null ? "—" : t("leaderboard.hoursValue", { v: formatNumber(row.stats.hours, locale, 1) })}</dd>
+        </div>
+      </dl>
+    </li>
+  );
+});
+
 // FLIP: rows glide to their new positions on resort instead of swapping instantly.
 // Positions come from getBoundingClientRect, which stays reliable for table rows
 // under table-layout:fixed with a sticky thead (unlike offsetTop). Runs only when
@@ -126,31 +265,52 @@ export default function LeaderboardTable({
 }) {
   const { lang, t } = useI18n();
   const locale = lang === "ru" ? "ru-RU" : "en-US";
+  const sectionRef = useRef<HTMLElement>(null);
   const tbodyRef = useRef<HTMLTableSectionElement>(null);
   const cardsRef = useRef<HTMLOListElement>(null);
+  const refs = useMemo(() => ({ section: sectionRef, table: tbodyRef, cards: cardsRef }), []);
+  const progressive = rows.length > LEADERBOARD_ROW_BATCH;
+  const ready = useLeaderboardWindow(rows, refs, `${lang}:${meta.mode}:${meta.arenaMode ?? ""}`);
+  const slots = useMemo(() => leaderboardSlots(rows, ready), [rows, ready]);
   const flipPrev = useRef({ tbody: new Map<number, number>(), cards: new Map<number, number>() });
+  const complete = ready.size >= Math.ceil(rows.length / LEADERBOARD_ROW_BATCH);
   useLayoutEffect(() => {
+    // FLIP transforms can temporarily move a chunk's first marker across a
+    // different chunk. While gaps remain, use stable layout positions only.
+    // Once all rows exist the original resort animation is safe again.
+    if (sectionRef.current?.querySelector(".leaderboard-window-gap")) {
+      flipPrev.current = { tbody: new Map(), cards: new Map() };
+      return;
+    }
     flipPrev.current.tbody = flipRows(tbodyRef.current, flipPrev.current.tbody);
     flipPrev.current.cards = flipRows(cardsRef.current, flipPrev.current.cards);
     const elements = [tbodyRef.current, cardsRef.current].flatMap((container) =>
       Array.from(container?.querySelectorAll("[data-aid]") ?? []));
     return () => elements.forEach((element) => flipActive.get(element)?.cancel());
   }, [rows]);
+  useLayoutEffect(() => {
+    if (!complete) return;
+    // Capture positions exactly once when idle insertion finishes. Do not
+    // measure the whole table on each inserted block.
+    flipPrev.current.tbody = flipRows(tbodyRef.current, new Map());
+    flipPrev.current.cards = flipRows(cardsRef.current, new Map());
+  }, [complete]);
   const showBestArp = meta.mode === "arena" && meta.arenaMode === "blastGang";
   const rateLabel = meta.mode === "arena" ? t("leaderboard.column.killsPerMatch") : t("leaderboard.column.killsPerRaid");
   const killsLabel = meta.mode === "arena" ? t("leaderboard.column.arenaKills") : t("leaderboard.column.kills");
+  const rowProps = { meta, direction, locale, t, showBestArp, rateLabel, killsLabel, progressive, total: rows.length };
 
   return (
-    <section id={id} tabIndex={-1} className="leaderboard-list data-panel">
+    <section ref={sectionRef} id={id} tabIndex={-1} className="leaderboard-list data-panel" data-lb-progressive={progressive || undefined}>
       <div className="leaderboard-list__heading">
         <h2 className="section-heading">{title}</h2>
         <span>{t("leaderboard.total", { n: meta.rankedCount.toLocaleString(locale) })}</span>
       </div>
       <div className="leaderboard-table-wrap">
-        <table className="leaderboard-table">
+        <table className="leaderboard-table" aria-rowcount={progressive ? rows.length + 1 : undefined}>
           <caption className="sr-only">{title}</caption>
           <thead>
-            <tr>
+            <tr aria-rowindex={progressive ? 1 : undefined}>
               <th scope="col">{t("leaderboard.column.rank")}</th>
               <th scope="col" className="leaderboard-table__player">{t("leaderboard.column.player")}</th>
               {showBestArp && <th scope="col">{t("leaderboard.column.bestArp")}</th>}
@@ -162,126 +322,22 @@ export default function LeaderboardTable({
             </tr>
           </thead>
           <tbody ref={tbodyRef}>
-            {rows.map((row, index) => {
-              const focusParams = new URLSearchParams({ mode: meta.mode, sort: meta.sort, dir: direction, aid: String(row.aid) });
-              const profileParams = new URLSearchParams();
-              if (meta.mode === "arena" && meta.arenaMode) {
-                focusParams.set("arenaMode", meta.arenaMode);
-                if (meta.arenaPeriod) focusParams.set("arenaPeriod", meta.arenaPeriod);
-                profileParams.set("arenaMode", meta.arenaMode);
-              }
-              if (meta.mode === "pvp-season" && meta.cycleId) {
-                focusParams.set("cycle", meta.cycleId);
-                profileParams.set("cycle", meta.cycleId);
-              }
-              const profileQuery = profileParams.toString();
-              const profileHref = `/player/${meta.mode}/${row.aid}${profileQuery ? `?${profileQuery}` : ""}`;
-              const prestige = prestigeLevelOf(row);
-              const showPrestige = prestige != null && meta.mode !== "arena";
-              return (
-                <tr
-                  key={row.aid}
-                  data-aid={row.aid}
-                  style={{ "--lb-i": index } as CSSProperties}
-                  data-leaderboard-selected={row.selected ? "true" : undefined}
-                  aria-current={row.selected ? "true" : undefined}
-                  tabIndex={row.selected ? -1 : undefined}
-                >
-                  <td className="leaderboard-table__number">
-                    <RankCell row={row} sort={meta.sort} href={`/leaderboard?${focusParams}`} />
-                  </td>
-                  <th scope="row">
-                    <span className="leaderboard-player">
-                      <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-player__name"
-                        snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
-                      {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
-                    </span>
-                    {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}
-                  </th>
-                  {showBestArp && <td className="leaderboard-table__number">{formatNumber(row.stats.bestArp, locale)}</td>}
-                  <td className="leaderboard-table__number">{scoreValue(row, meta, locale)}</td>
-                  <td className="leaderboard-table__number">
-                    {row.stats.deathless ? formatNumber(row.stats.kills, locale) : formatNumber(row.stats.kd, locale, 2)}
-                  </td>
-                  <td className="leaderboard-table__number">{formatNumber(row.stats.killsPerMatch, locale, 2)}</td>
-                  <td className="leaderboard-table__number">{formatNumber(row.stats.kills, locale)}</td>
-                  <td className="leaderboard-table__number">{formatNumber(row.stats.hours, locale, 1)}</td>
-                </tr>
-              );
+            {slots.map((slot) => {
+              if (slot.type === "row") return <DesktopRow key={slot.row.aid} {...rowProps} row={slot.row} index={slot.index} />;
+              const prestige = meta.mode !== "arena" ? slot.rows.filter((row) => prestigeLevelOf(row) != null).length : 0;
+              const size = `calc((${slot.count - prestige} * var(--lb-row-height)) + (${prestige} * var(--lb-prestige-height)))`;
+              return <tr key={`gap-${slot.chunk}`} data-lb-chunk={slot.chunk} className="leaderboard-window-gap" aria-hidden="true"
+                style={{ "--lb-gap-height": size } as CSSProperties}>
+                <td colSpan={showBestArp ? 8 : 7} />
+              </tr>;
             })}
           </tbody>
         </table>
       </div>
       <ol ref={cardsRef} className="leaderboard-cards">
-        {rows.map((row, index) => {
-          const focusParams = new URLSearchParams({ mode: meta.mode, sort: meta.sort, dir: direction, aid: String(row.aid) });
-          const profileParams = new URLSearchParams();
-          if (meta.mode === "arena" && meta.arenaMode) {
-            focusParams.set("arenaMode", meta.arenaMode);
-            if (meta.arenaPeriod) focusParams.set("arenaPeriod", meta.arenaPeriod);
-            profileParams.set("arenaMode", meta.arenaMode);
-          }
-          if (meta.mode === "pvp-season" && meta.cycleId) {
-            focusParams.set("cycle", meta.cycleId);
-            profileParams.set("cycle", meta.cycleId);
-          }
-          const profileQuery = profileParams.toString();
-          const profileHref = `/player/${meta.mode}/${row.aid}${profileQuery ? `?${profileQuery}` : ""}`;
-          const rank = displayRank(row, meta.sort);
-          const prestige = prestigeLevelOf(row);
-          const showPrestige = prestige != null && meta.mode !== "arena";
-          return (
-            <li
-              key={row.aid}
-              data-aid={row.aid}
-              style={{ "--lb-i": index } as CSSProperties}
-              className="leaderboard-card"
-              data-leaderboard-selected={row.selected ? "true" : undefined}
-              aria-current={row.selected ? "true" : undefined}
-              tabIndex={row.selected ? -1 : undefined}
-            >
-              <div className="leaderboard-card__top">
-                <span className="leaderboard-card__player">
-                  <LeaderboardPreviewLink aid={row.aid} nickname={row.nickname} href={profileHref} className="leaderboard-card__name"
-                    snapshot={meta.arenaPeriod === "before-pve" ? row.stats : undefined} />
-                  {showPrestige && <PrestigeBadge key={prestige} level={prestige} label={t("player.prestigeLabel", { n: prestige })} />}
-                </span>
-                {row.selected && <span className="sr-only"> {t("leaderboard.selectedPlayer")}</span>}
-                <span className="leaderboard-card__rank">
-                  {rank === "—" ? rank : <Link href={`/leaderboard?${focusParams}`} prefetch={false}>{rank}</Link>}
-                </span>
-              </div>
-              <dl className="leaderboard-card__grid">
-                {showBestArp && (
-                  <div>
-                    <dt>{t("leaderboard.column.bestArp")}</dt>
-                    <dd>{formatNumber(row.stats.bestArp, locale)}</dd>
-                  </div>
-                )}
-                <div>
-                  <dt>{t("leaderboard.column.score")}</dt>
-                  <dd>{scoreValue(row, meta, locale)}</dd>
-                </div>
-                <div>
-                  <dt>{t("leaderboard.column.kd")}</dt>
-                  <dd>{row.stats.deathless ? formatNumber(row.stats.kills, locale) : formatNumber(row.stats.kd, locale, 2)}</dd>
-                </div>
-                <div>
-                  <dt>{rateLabel}</dt>
-                  <dd>{formatNumber(row.stats.killsPerMatch, locale, 2)}</dd>
-                </div>
-                <div>
-                  <dt>{killsLabel}</dt>
-                  <dd>{formatNumber(row.stats.kills, locale)}</dd>
-                </div>
-                <div>
-                  <dt>{t("leaderboard.column.hours")}</dt>
-                  <dd>{row.stats.hours == null ? "—" : t("leaderboard.hoursValue", { v: formatNumber(row.stats.hours, locale, 1) })}</dd>
-                </div>
-              </dl>
-            </li>
-          );
-        })}
+        {slots.map((slot) => slot.type === "row" ? <MobileCard key={slot.row.aid} {...rowProps} row={slot.row} index={slot.index} /> :
+          <li key={`gap-${slot.chunk}`} data-lb-chunk={slot.chunk} className="leaderboard-window-gap" aria-hidden="true"
+            style={{ "--lb-gap-height": `calc((${slot.count} * var(--lb-card-height)) + ${(slot.count - 1) * 10}px)` } as CSSProperties} />)}
       </ol>
     </section>
   );
