@@ -1302,7 +1302,11 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
               achv_count = COALESCE(?, achv_count), achievements = COALESCE(?, achievements),
               common_skills = COALESCE(?, common_skills), weapon_mastery = COALESCE(?, weapon_mastery),
               stats_json = CASE WHEN COALESCE(json_extract(?, '$.pvpStatsVersion'), 0) >=
-                COALESCE(json_extract(stats_json, '$.pvpStatsVersion'), 0) THEN ? ELSE stats_json END
+                COALESCE(json_extract(stats_json, '$.pvpStatsVersion'), 0) THEN
+                CASE WHEN json_type(?, '$.selectedSeasonalPerkIds') IS NULL AND json_type(stats_json, '$.selectedSeasonalPerkIds')='array'
+                  THEN json_set(?, '$.selectedSeasonalPerkIds', json_extract(stats_json, '$.selectedSeasonalPerkIds')) ELSE ? END
+                ELSE CASE WHEN json_type(stats_json, '$.selectedSeasonalPerkIds') IS NULL AND json_type(?, '$.selectedSeasonalPerkIds')='array'
+                  THEN json_set(stats_json, '$.selectedSeasonalPerkIds', json_extract(?, '$.selectedSeasonalPerkIds')) ELSE stats_json END END
               WHERE ${identityWhere} AND profile_updated_at = ?`).run(
               profile.side ?? null,
               ...(stats === undefined ? [] : [
@@ -1312,8 +1316,8 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
               achievementSnapshot.count, achievementSnapshot.value,
               commonSkillsSnapshot ?? null,
               weaponMasterySnapshot ?? null,
-              leaderboardSnapshot,
-              leaderboardSnapshot,
+              leaderboardSnapshot, leaderboardSnapshot, leaderboardSnapshot,
+              leaderboardSnapshot, leaderboardSnapshot, leaderboardSnapshot,
               ...identity, profile.profileUpdatedAt,
             );
           }

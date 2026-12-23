@@ -758,6 +758,7 @@ test("native Seasonal drain settles versioned work without the internal HTTP ser
   const http=createServer((req,res)=>{
     const url=new URL(req.url,"http://127.0.0.1");
     const aid=Number(/\/(\d+)\.json$/.exec(url.pathname)?.[1]);
+    if (url.pathname.startsWith('/pvp-season/season')) { res.writeHead(404).end(); return; }
     ready.push({aid,authorization:req.headers.authorization??null,nonce:url.searchParams.get("v")});
     if(aid===2){res.writeHead(404).end();return;}
     if(aid===4){res.writeHead(503).end();return;}
@@ -931,11 +932,20 @@ test("native Seasonal combined collector shares one lease and publishes operator
   const sample=JSON.parse(await readFile(new URL("fixtures/seasonal-direct-profile.json",import.meta.url),"utf8"));
   const now=Math.floor(Date.now()/1000)*1000,recent=now-60_000;
   const cycle={mode:"seasonal",cycleId:"seasonal-collector-fixture",upstreamContract:"direct_profile",startsAt:now-86_400_000*2,endsAt:now+86_400_000,enabled:true};
+  const perkIds=Array.from({length:130},(_,i)=>i.toString(16).padStart(24,"0"));
+  const catalogPaths=[];
   let mode="fresh";
   const calls=[];
   const server=createServer((req,res)=>{
     const url=new URL(req.url,"http://127.0.0.1");
     const lease=db.prepare("SELECT owner FROM seasonal_profile_sync_lease WHERE cycle_id=?").get(cycle.cycleId)?.owner;
+    if(url.pathname.startsWith("/pvp-season/season")){
+      catalogPaths.push(url.pathname);
+      const data=url.pathname.endsWith("/season")
+        ? {id:"0123456789abcdef01234567",start:cycle.startsAt,end:cycle.endsAt,perks:{common:[],personal:perkIds.map(id=>({id,name:"name",description:"desc",points:1}))}}
+        : {name:url.pathname.endsWith("_en")?"Future":"Будущий",desc:"test"};
+      res.end(JSON.stringify({data}));return;
+    }
     calls.push([url.pathname,lease,req.headers["if-none-match"]??null]);
     if(url.pathname==="/pvp-season/updated.json"){
       if(mode==="bad"){res.writeHead(503).end();return;}
@@ -944,7 +954,7 @@ test("native Seasonal combined collector shares one lease and publishes operator
       res.end(JSON.stringify({691:recent}));
     }else{
       const aid=Number(/\/(\d+)\.json$/.exec(url.pathname)?.[1]);
-      res.end(JSON.stringify({...sample,aid,updated:recent,skills:{Common:[]},achievements:{}}));
+      res.end(JSON.stringify({...sample,aid,updated:recent,skills:{Common:[]},achievements:{},selectedSeasonalPerkIds:aid===691?perkIds:[]}));
     }
   });
   try{
@@ -980,6 +990,12 @@ test("native Seasonal combined collector shares one lease and publishes operator
     assert.ok(typeof first.cohortIndexReady==="boolean");
     assert.deepEqual(calls.map(row=>row[0]),["/pvp-season/updated.json","/pvp-season/691.json","/pvp-season/692.json"]);
     assert.ok(calls[0][1]&&calls.every(row=>row[1]===calls[0][1]));
+    assert.deepEqual(catalogPaths.sort(),["/pvp-season/season","/pvp-season/season_en","/pvp-season/season_ru"]);
+    const storedCatalog=JSON.parse(db.prepare("SELECT definitions FROM seasonal_modifier_catalogs WHERE cycle_id=?").get(cycle.cycleId).definitions);
+    assert.equal(Object.keys(storedCatalog).length,130);assert.equal(storedCatalog[perkIds[129]].en.name,"Future");
+    const saved=db.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='seasonal' AND cycle_id=? AND aid=? AND profile_updated_at=?");
+    assert.deepEqual(JSON.parse(saved.get(cycle.cycleId,691,recent).stats_json).selectedSeasonalPerkIds,perkIds);
+    assert.deepEqual(JSON.parse(saved.get(cycle.cycleId,692,recent).stats_json).selectedSeasonalPerkIds,[]);
     assert.equal(meta("last_new_snapshots"),"2");
     assert.equal(meta("coverage_current"),"2");
     assert.equal(JSON.parse(meta("last_summary")).newSnapshots,2);
@@ -989,6 +1005,7 @@ test("native Seasonal combined collector shares one lease and publishes operator
     assert.equal(second.feedNotModified,true);
     assert.equal(second.attempted,0);
     assert.equal(second.materializationGeneration,3);
+    assert.equal(catalogPaths.length,3);
     assert.equal(calls.at(-1)[2],'"combined-season"');
     const prior=meta("last_summary"),count=calls.length;
     assert.equal((await run({PROFILE_QUEUE_DEADLINE_MS:"1"})).stopReason,"max_run_ms");

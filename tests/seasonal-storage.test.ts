@@ -56,7 +56,15 @@ test("Seasonal modifiers round-trip and refresh without creating another progres
     await store.captureSnapshot({ ...source, selectedSeasonalPerkIds: ids });
     const restored = await store.getProfile(identity);
     assert.deepEqual(restored.selectedSeasonalPerkIds, ids);
-    assert.equal(restored.snapshotCount, 1);
+    await store.captureSnapshot({ ...source, side: "Usec" });
+    assert.deepEqual((await store.getProfile(identity)).selectedSeasonalPerkIds, ids);
+    await store.captureSnapshot({ ...source, selectedSeasonalPerkIds: [] });
+    assert.deepEqual((await store.getProfile(identity)).selectedSeasonalPerkIds, []);
+    assert.equal((await store.getProfile(identity)).snapshotCount, 1);
+    const next = { ...source, profileUpdatedAt: source.profileUpdatedAt + 1 };
+    await store.upsertProfile(next);
+    await store.captureSnapshot(next);
+    assert.equal((await store.getProfile(identity)).selectedSeasonalPerkIds, undefined);
   } finally {
     db.close();
   }

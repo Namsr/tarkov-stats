@@ -238,6 +238,22 @@ pub(crate) async fn drain(
     let fence = |db: &Connection| lease.guard(db);
     let signal = stop();
     tokio::pin!(signal);
+    let timeout = until
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(8));
+    if time::timeout(
+        timeout,
+        crate::seasonal_perks::collect_catalog(&settings.path, cycle, source),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_none()
+    {
+        eprintln!(
+            "Seasonal catalog unavailable or not bound to this cycle; snapshot IDs are still captured"
+        );
+    }
     'work: loop {
         tokio::select! {
             biased;
@@ -423,24 +439,6 @@ async fn work(path: &Path, players: &Path) -> Result<Summary> {
     let cycle = Cycle::settings(now_ms()).ok_or("Seasonal JSON feed unavailable")?;
     let source = Source::connect().ok_or("Seasonal public source unavailable")?;
     let lease = Lease::take(&settings, cycle.id())?;
-    if cfg!(not(debug_assertions)) {
-        let timeout = until
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(8));
-        if time::timeout(
-            timeout,
-            crate::seasonal_perks::collect_catalog(&settings.path, &cycle, &source.client),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-        {
-            eprintln!(
-                "Seasonal catalog unavailable or not bound to this cycle; snapshot IDs are still captured"
-            );
-        }
-    }
     drain(&settings, &cycle, &lease, &source, until).await
 }
 pub(crate) fn run() -> i32 {

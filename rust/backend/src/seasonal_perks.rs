@@ -47,9 +47,14 @@ pub(crate) fn decorate(
     }
     Ok(())
 }
-async fn document(client: &reqwest::Client, suffix: &str) -> Option<Value> {
-    let url = format!("https://json.tarkov.dev/pvp-season/season{suffix}");
-    let mut res = client.get(&url).send().await.ok()?;
+async fn document(source: &crate::tracked_pve_http::Source, suffix: &str) -> Option<Value> {
+    let url = source.seasonal_profile_url(
+        url::Url::parse(&format!(
+            "https://json.tarkov.dev/pvp-season/season{suffix}"
+        ))
+        .ok()?,
+    );
+    let mut res = source.client.get(&url).send().await.ok()?;
     if !res.status().is_success() || res.url().as_str() != url {
         return None;
     }
@@ -89,7 +94,7 @@ fn definitions(meta: &Value, ru: &Value, en: &Value) -> Option<Value> {
 pub(crate) async fn collect_catalog(
     path: &Path,
     cycle: &crate::seasonal_operator::Cycle,
-    client: &reqwest::Client,
+    source: &crate::tracked_pve_http::Source,
 ) -> Option<()> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
     db.busy_timeout(std::time::Duration::from_millis(250))
@@ -106,9 +111,9 @@ pub(crate) async fn collect_catalog(
         return Some(());
     }
     let (meta, ru, en) = tokio::join!(
-        document(client, ""),
-        document(client, "_ru"),
-        document(client, "_en")
+        document(source, ""),
+        document(source, "_ru"),
+        document(source, "_en")
     );
     let meta = meta?;
     let data = &meta["data"];
