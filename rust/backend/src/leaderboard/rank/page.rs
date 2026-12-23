@@ -128,7 +128,6 @@ struct Orders<'a> {
     scope: &'a Scope,
     generation: i64,
     sort: &'a str,
-    exclusions: &'a str,
     bans: Vec<i64>,
 }
 impl<'a> Orders<'a> {
@@ -153,7 +152,6 @@ impl<'a> Orders<'a> {
             scope,
             generation,
             sort,
-            exclusions,
             bans,
         })
     }
@@ -207,14 +205,15 @@ impl<'a> Orders<'a> {
                 )
             }
         };
+        let excluded = super::super::excluded_predicate(self.scope, "o.aid");
         let sql=format!(
             "SELECT o.aid,m.nickname,o.ordinal,p.ordinal,m.status,m.score,m.stats_json,
                o.k1,o.k2,o.k3,o.k4,o.k5,o.stable_key,p.k1,p.k2,p.k3,p.k4,p.k5,p.stable_key
              FROM leaderboard_order o JOIN leaderboard_members m ON m.scope=o.scope AND m.generation=o.generation AND m.aid=o.aid
              LEFT JOIN leaderboard_order p ON p.scope=o.scope AND p.generation=o.generation AND p.aid=o.aid AND p.sort='primary'
              WHERE o.scope=?1 AND o.generation=?2 AND o.sort=?4 AND (?5 IS NULL OR o.aid<>?5)
-               AND NOT EXISTS(SELECT 1 FROM ({}) x WHERE x.aid=o.aid) {predicate}
-             ORDER BY {sort} LIMIT ?6",self.exclusions);
+               AND NOT ({excluded}) {predicate}
+             ORDER BY {sort} LIMIT ?6");
         self.db
             .prepare(&sql)?
             .query_map(params_from_iter(bind), Order::read)?
@@ -315,7 +314,7 @@ fn read_db(db: &Connection, scope: &Scope, query: Query<'_>) -> Result<Read, DbE
         show_missing,
     } = query;
     let exclusions = exclusions(scope);
-    let subject = subject(&tx, scope, generation, &saved, aid, exclusions)?;
+    let subject = subject(&tx, scope, generation, &saved, aid)?;
     if matches!(subject, Subject::Incompatible) {
         return Ok(Read::TemporarilyUnavailable);
     }
