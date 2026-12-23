@@ -1,0 +1,48 @@
+name: Native night Linux
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust/backend/**'
+      - 'rust/cohort-worker/**'
+      - 'ops/night/**'
+      - '.github/workflows/native-night.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Default checkout tests the proposed merge on PRs. No deployment, secrets, or SSH.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+      - name: Test the operator and Linux backend
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s ops/night -p 'test_night.py'
+          cargo +1.98.1 test --locked --release --manifest-path rust/backend/Cargo.toml --bin tarkov-backend
+      - name: Build an exact standalone archive only when requested on main
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 build --locked --release --manifest-path rust/backend/Cargo.toml --bin tarkov-backend
+          cargo +1.98.1 build --locked --release --manifest-path rust/cohort-worker/Cargo.toml --bin tarkov-cohort-worker
+          mkdir night
+          cp rust/backend/target/release/tarkov-backend rust/cohort-worker/target/release/tarkov-cohort-worker ops/night/night.py night/
+          git rev-parse HEAD > night/REVISION
+          cd night
+          sha256sum tarkov-backend tarkov-cohort-worker REVISION night.py > SHA256SUMS
+      - name: Save tested Night archive (never deploy)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-night-${{ github.sha }}
+          path: night/
+          if-no-files-found: error
+          retention-days: 7

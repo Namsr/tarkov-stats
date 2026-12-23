@@ -74,6 +74,11 @@ GEMINI.md
 !/docs/progression-materialization-benchmark.json
 !/docs/storage-format.md
 /ops/*
+!/ops/night/
+/ops/night/*
+!/ops/night/night.py
+!/ops/night/test_night.py
+!/ops/night/README.md
 !/ops/Caddyfile
 !/ops/deploy.sh
 !/ops/profile-challenge.mjs
