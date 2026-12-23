@@ -35,6 +35,9 @@ test("home builds without Next and seals responsive hero images with its own scr
         assert.equal(height, Math.round(width * 1546 / 2400));
       } else if (file.endsWith(".css")) {
         assert.match(body.toString(), /\.home-hero-art/u);
+        // The dashboard portrait and other positioned descendants must not paint
+        // over the hero's isolated search menus. Assert it in the shipped CSS.
+        assert.match(body.toString(), /\.home-search-hero\{[^}]*z-index:10(?:;|\})/u);
       } else {
         const js = body.toString();
         assert.match(js, /\/api\/home\/showcase/u);
