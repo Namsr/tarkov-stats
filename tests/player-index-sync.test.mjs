@@ -185,6 +185,8 @@ test("Rust Regular sync streams a disk-spooled index and matches Node while pres
   const dry = await run("--dry-run");
   assert.equal(dry.inserted, 60_000);
   assert.equal(dry.bytes, Buffer.byteLength(raw));
+  assert.equal(dry.lastPollAt, null);
+  assert.equal(dry.publishedAt, null);
   assert.equal(existsSync(file), false);
   await launch(old, url, "--force");
   const ts = new DatabaseSync(old, { readOnly: true });
@@ -195,7 +197,21 @@ test("Rust Regular sync streams a disk-spooled index and matches Node while pres
   const saved = db.prepare("SELECT aid,nickname,nickname_lower FROM player_index ORDER BY aid").all();
   assert.deepEqual(saved, ts.prepare("SELECT aid,nickname,nickname_lower FROM player_index ORDER BY aid").all());
   assert.deepEqual(fields.map(key => metadata(db,key)), fields.map(key => metadata(ts,key)));
-  assert.equal((await run()).unchanged, true);
+  assert.equal(first.mode, "regular");
+  assert.equal(first.cycleId, null);
+  assert.ok(first.publishedAt > 0);
+  assert.equal(first.publishedAt, Number(metadata(db, "synced_at")));
+  assert.equal(first.lastPollAt, Number(metadata(db, "last_poll_at")));
+  const dryPoll = await run("--dry-run");
+  assert.equal(dryPoll.unchanged, true);
+  assert.equal(dryPoll.lastPollAt, null);
+  assert.equal(dryPoll.publishedAt, null);
+  assert.equal(Number(metadata(db, "last_poll_at")), first.lastPollAt);
+  const poll = await run();
+  assert.equal(poll.unchanged, true);
+  assert.equal(poll.publishedAt, null);
+  assert.equal(poll.lastPollAt, Number(metadata(db, "last_poll_at")));
+  assert.equal(Number(metadata(db, "synced_at")), first.publishedAt);
   assert.equal(requests.at(-1)["if-none-match"], etag);
   assert.equal(requests.at(-1)["if-modified-since"], lastModified);
 

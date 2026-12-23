@@ -268,7 +268,18 @@ test("Rust PvE/Arena sync matches Node output and rolls back malformed or trunca
     const result = await run(mode, "--force");
     for (const key of ["inserted", "skipped", "sourceRows", "bytes", "url"]) assert.equal(result[key], expected[key], mode + ":" + key);
     assert.deepEqual(rows(file, mode + "_player_index"), rows(old, mode + "_player_index"));
-    assert.equal((await run(mode)).unchanged, true);
+    const verify = new DatabaseSync(file, { readOnly: true });
+    try {
+      const metadata = key => Number(verify.prepare("SELECT value FROM "+mode+"_player_index_meta WHERE key=?").get(key).value);
+      assert.equal(result.mode, mode);
+      assert.equal(result.publishedAt, metadata("synced_at"));
+      assert.equal(result.lastPollAt, metadata("last_poll_at"));
+      const poll = await run(mode);
+      assert.equal(poll.unchanged, true);
+      assert.equal(poll.publishedAt, null);
+      assert.equal(poll.lastPollAt, metadata("last_poll_at"));
+      assert.equal(result.publishedAt, metadata("synced_at"));
+    } finally { verify.close(); }
     assert.equal(requests.at(-1)["if-none-match"], etag);
     assert.equal(requests.at(-1)["if-modified-since"], updated);
   }
