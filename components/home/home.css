@@ -9,7 +9,8 @@ html[data-theme="light"] .home-page { --home-veil: 246, 246, 242; --profile-posi
 .home-page a:focus-visible, .home-page button:focus-visible, .home-page svg:focus-visible, .home-page select:focus-visible, .home-page summary:focus-visible, .home-page .disabled-control-hint:focus-visible { outline: 2px solid var(--foreground); outline-offset: 5px; }
 .home-page .search-unit__mode-option:focus-visible, .home-page .search-unit__result-mode:focus-visible, .home-page .search-unit__recent-link:focus-visible, .home-page .search-unit__recent-remove:focus-visible, .home-page .search-unit__result-hitarea:focus-visible { outline-offset: -2px; }
 .home-page .search-unit__mode-trigger:focus-visible { outline-offset: -2px; }
-.home-search-hero { position: relative; isolation: isolate; }
+/* Keep the isolated hero (including its search menus) above the dashboard cards. */
+.home-search-hero { position: relative; isolation: isolate; z-index: 10; }
 .home-hero-art { position: absolute; z-index: -2; inset: 0 0 0 30%; opacity: .95; mask-image: linear-gradient(90deg, transparent, #000 25%); overflow: hidden; }
 .home-hero-art img { object-fit: cover; object-position: center 7%; }
 .home-search-hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, rgba(var(--home-veil), 1) 0%, rgba(var(--home-veil), .94) 25%, rgba(var(--home-veil), .65) 46%, rgba(var(--home-veil), .18) 73%, rgba(var(--home-veil), .06)), linear-gradient(0deg, var(--background) 0%, rgba(var(--home-veil), .12) 55%, transparent); pointer-events: none; }
