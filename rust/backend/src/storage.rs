@@ -94,11 +94,12 @@ struct State {
     writer: Option<Connection>,
     analytics: Option<Connection>,
 }
-// The Rust writer owns only request events. The Next analytics reader initializes
-// the remaining admin tables when needed. Never switch an existing journal mode.
+// The Rust writer owns only request events in this single database. Accept the
+// existing durable DELETE or WAL journal without changing it. The attached-
+// database moderation transaction has its own, stricter journal-mode guard.
 fn initialize_analytics(db: &Connection) -> rusqlite::Result<()> {
     let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-    if !journal.eq_ignore_ascii_case("delete") {
+    if !journal.eq_ignore_ascii_case("delete") && !journal.eq_ignore_ascii_case("wal") {
         return Err(rusqlite::Error::InvalidQuery);
     }
     db.execute_batch("SAVEPOINT rust_request_events")?;
@@ -875,13 +876,72 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
-    fn analytics_does_not_switch_wal_and_can_retry_after_mode_is_restored() {
+    fn analytics_writes_to_existing_wal_without_switch_or_archive_loss() {
         let mut state = state();
         state.analytics_path = state.cache_path.clone();
         let db = Connection::open(&state.analytics_path).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep')").unwrap();
-        let event = serde_json::json!({"at":1,"operation":"player_search","outcome":"success","status":200,"total_ms":1});
-        assert!(state.event(&event).is_err());
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('keep');
+            CREATE TABLE analytics_monthly(month TEXT, events INTEGER);
+            INSERT INTO analytics_monthly VALUES('2026-09',42);
+            CREATE TABLE request_events(id INTEGER PRIMARY KEY,occurred_at INTEGER,host TEXT,operation TEXT,aid INTEGER,nickname TEXT,mode TEXT,cycle_id TEXT,outcome TEXT,status INTEGER,source TEXT,cache TEXT,latency_ms INTEGER);
+            INSERT INTO request_events(occurred_at,operation,outcome,status,latency_ms)VALUES(1,'old','success',200,0);").unwrap();
+        let event = serde_json::json!({"at":2,"operation":"player_search","host":"tarkovstats.ru","aid":42,"nickname":"Exact","outcome":"success","status":200,"source":"index","total_ms":1});
+        state.event(&event).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM request_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        // A live read transaction observes a stable snapshot as a WAL writer
+        // commits another event. No forced checkpoint or journal-mode change.
+        db.execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM request_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let next = serde_json::json!({"at":3,"operation":"player_search","outcome":"not_found","status":200,"total_ms":1});
+        state.event(&next).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM request_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute_batch("COMMIT").unwrap();
+        // Another writer still owns its transaction until it releases the lock.
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let later = serde_json::json!({"at":4,"operation":"average","outcome":"success","status":200,"total_ms":2});
+        assert!(state.event(&later).is_err());
+        db.execute_batch("ROLLBACK").unwrap();
+        state.event(&later).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM request_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM request_events WHERE occurred_at=4",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT nickname FROM request_events WHERE occurred_at=2",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Exact"
+        );
         assert_eq!(
             db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
                 .unwrap(),
@@ -892,12 +952,35 @@ mod tests {
                 .unwrap(),
             "keep"
         );
-        db.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
-        state.event(&event).unwrap();
+        assert_eq!(
+            db.query_row("SELECT events FROM analytics_monthly", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
         let path = state.analytics_path.clone();
         drop(state);
         drop(db);
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn analytics_rejects_non_durable_journal_without_schema_writes() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(initialize_analytics(&db).is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name='request_events'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
     }
     #[test]
     fn analytics_bad_legacy_schema_fails_without_changing_unrelated_data() {
