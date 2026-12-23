@@ -22,7 +22,7 @@ import type { WeaponMasteryProgress } from "@/types/tarkov";
 import { reissueEditedTriggers, sqliteTrigger } from "../sqlite-trigger-ddl.ts";
 import { seasonalPrestige } from "./prestige.ts";
 import { initializeRiskPopulationRevision } from "../risk-population-revision.ts";
-import { decodeStorageJson, encodeStorageJsonForWrite } from "../storage-json.ts";
+import { decodeStorageJson } from "../storage-json.ts";
 
 // This module intentionally uses the small synchronous node:sqlite surface that
 // the existing progression store already relies on. Keeping schema ownership in
@@ -1275,7 +1275,8 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
       // Keep personal history even when the account is excluded from population statistics.
       db.exec("BEGIN IMMEDIATE");
       try {
-        const previous = toSnapshot(db.prepare(`SELECT * FROM progression_snapshots WHERE ${identityWhere} ORDER BY profile_updated_at DESC LIMIT 1`).get(...identity));
+        const previousRow = db.prepare(`SELECT * FROM progression_snapshots WHERE ${identityWhere} ORDER BY profile_updated_at DESC LIMIT 1`).get(...identity);
+        const previous = toSnapshot(previousRow);
         const commonSkillsSnapshot = seasonalCommonSkillsSnapshotValue(profile);
         const weaponMasterySnapshot = seasonalWeaponMasterySnapshotValue(profile);
         if (previous && profile.profileUpdatedAt <= previous.profileUpdatedAt) {
@@ -1293,7 +1294,17 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
           )) {
             const stats = profile.seasonalStats;
             const achievementSnapshot = seasonalAchievementSnapshotValue(profile);
-            const leaderboardSnapshot = encodeStorageJsonForWrite(seasonalLeaderboardSnapshotValue(profile));
+            // Keep this compact Seasonal metadata as plain JSON, like the native writer.
+            // Decode old compressed rows before merging; never patch a compressed envelope's projection.
+            const saved = snapshotMetadata(previousRow!);
+            const incoming = JSON.parse(seasonalLeaderboardSnapshotValue(profile)) as Record<string, unknown>;
+            const savedIds = seasonalPerkIds(saved.selectedSeasonalPerkIds);
+            const incomingIds = seasonalPerkIds(incoming.selectedSeasonalPerkIds);
+            const acceptsStats = Number(incoming.pvpStatsVersion ?? 0) >= Number(saved.pvpStatsVersion ?? 0);
+            const merged = acceptsStats ? incoming : saved;
+            const ids = acceptsStats ? incomingIds ?? savedIds : savedIds ?? incomingIds;
+            if (ids !== undefined) merged.selectedSeasonalPerkIds = ids;
+            const leaderboardSnapshot = JSON.stringify(merged);
             const portraitAssignments = stats === undefined ? "" : `
               total_raids = ?, survived = ?, deaths = ?, total_kills = ?, run_through = ?,
               level = ?, prestige = ?, longest_win_streak = ?,`;
@@ -1301,12 +1312,7 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
               side = COALESCE(?, side),${portraitAssignments}
               achv_count = COALESCE(?, achv_count), achievements = COALESCE(?, achievements),
               common_skills = COALESCE(?, common_skills), weapon_mastery = COALESCE(?, weapon_mastery),
-              stats_json = CASE WHEN COALESCE(json_extract(?, '$.pvpStatsVersion'), 0) >=
-                COALESCE(json_extract(stats_json, '$.pvpStatsVersion'), 0) THEN
-                CASE WHEN json_type(?, '$.selectedSeasonalPerkIds') IS NULL AND json_type(stats_json, '$.selectedSeasonalPerkIds')='array'
-                  THEN json_set(?, '$.selectedSeasonalPerkIds', json_extract(stats_json, '$.selectedSeasonalPerkIds')) ELSE ? END
-                ELSE CASE WHEN json_type(stats_json, '$.selectedSeasonalPerkIds') IS NULL AND json_type(?, '$.selectedSeasonalPerkIds')='array'
-                  THEN json_set(stats_json, '$.selectedSeasonalPerkIds', json_extract(?, '$.selectedSeasonalPerkIds')) ELSE stats_json END END
+              stats_json = ?
               WHERE ${identityWhere} AND profile_updated_at = ?`).run(
               profile.side ?? null,
               ...(stats === undefined ? [] : [
@@ -1316,8 +1322,7 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
               achievementSnapshot.count, achievementSnapshot.value,
               commonSkillsSnapshot ?? null,
               weaponMasterySnapshot ?? null,
-              leaderboardSnapshot, leaderboardSnapshot, leaderboardSnapshot,
-              leaderboardSnapshot, leaderboardSnapshot, leaderboardSnapshot,
+              leaderboardSnapshot,
               ...identity, profile.profileUpdatedAt,
             );
           }
@@ -1368,7 +1373,7 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
           achievementSnapshot.value,
           commonSkillsSnapshot ?? null,
           weaponMasterySnapshot ?? null,
-          encodeStorageJsonForWrite(seasonalLeaderboardSnapshotValue(profile)));
+          seasonalLeaderboardSnapshotValue(profile));
         const snapshot = toSnapshot(db.prepare("SELECT * FROM progression_snapshots WHERE id = ?").get(Number(inserted.lastInsertRowid)))!;
         let interval: ProgressionIntervalRecord | null = null;
         if (previous && changes) {
