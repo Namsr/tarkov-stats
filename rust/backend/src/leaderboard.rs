@@ -294,12 +294,18 @@ enum ReadError {
     Runtime,
     Read,
 }
-fn open(config: &Scope) -> rusqlite::Result<Connection> {
-    let path = env::var("LEADERBOARD_SQLITE_PATH")
+fn leaderboard_path() -> String {
+    env::var("LEADERBOARD_SQLITE_PATH")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or("/data/leaderboards.db".into());
-    let players = env::var("SQLITE_PATH").unwrap_or_default();
+        .unwrap_or("/data/leaderboards.db".into())
+}
+fn players_path() -> String {
+    env::var("SQLITE_PATH").unwrap_or_default()
+}
+fn open(config: &Scope) -> rusqlite::Result<Connection> {
+    let path = leaderboard_path();
+    let players = players_path();
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,

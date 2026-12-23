@@ -526,14 +526,25 @@ impl ReaderState {
         Ok(db)
     }
     #[cfg(unix)]
-    fn moved(db: &rusqlite::Connection) -> bool {
+    fn moved(db: &rusqlite::Connection, configured: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
         let mut moved = 1;
-        db.file_control(
-            rusqlite::DEFAULT_NAME,
-            rusqlite::FileControl::HasMoved(&mut moved),
-        )
-        .is_err()
+        if db
+            .file_control(
+                rusqlite::DEFAULT_NAME,
+                rusqlite::FileControl::HasMoved(&mut moved),
+            )
+            .is_err()
             || moved != 0
+        {
+            return true;
+        }
+        // HAS_MOVED checks the original resolved path. Also detect a changed
+        // configured symlink even if the old SQLite file still exists.
+        !matches!(
+            (std::fs::metadata(configured), db.path().map(std::fs::metadata)),
+            (Ok(a), Some(Ok(b))) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+        )
     }
 
     fn run(&mut self, modes: Vec<Mode>, cycle: &str, name: &str) -> Result<Vec<Player>, u16> {
@@ -543,10 +554,20 @@ impl ReaderState {
         // Never keep a read handle to a replaced file across searches.
         #[cfg(unix)]
         {
-            if primary && self.primary.as_ref().is_some_and(Self::moved) {
+            if primary
+                && self
+                    .primary
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.primary_path))
+            {
                 self.primary = None;
             }
-            if seasonal && self.seasonal.as_ref().is_some_and(Self::moved) {
+            if seasonal
+                && self
+                    .seasonal
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.seasonal_path))
+            {
                 self.seasonal = None;
             }
         }
@@ -567,8 +588,16 @@ impl ReaderState {
         );
         #[cfg(unix)]
         {
-            let primary_moved = primary && self.primary.as_ref().is_some_and(Self::moved);
-            let seasonal_moved = seasonal && self.seasonal.as_ref().is_some_and(Self::moved);
+            let primary_moved = primary
+                && self
+                    .primary
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.primary_path));
+            let seasonal_moved = seasonal
+                && self
+                    .seasonal
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.seasonal_path));
             if primary_moved {
                 self.primary = None;
             }
@@ -1118,6 +1147,44 @@ mod index_tests {
                 .is_empty()
         );
         drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn search_reader_detects_switched_configured_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "search-symlink-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("a.db");
+        let b = root.join("b.db");
+        let link = root.join("players.db");
+        for (path, value) in [(&a, 1), (&b, 2)] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE marker(value INTEGER)")
+                .unwrap();
+            db.execute("INSERT INTO marker VALUES(?1)", [value])
+                .unwrap();
+        }
+        symlink(&a, &link).unwrap();
+        let configured = link.to_str().unwrap();
+        let old = ReaderState::open(configured, 250).unwrap();
+        assert!(!ReaderState::moved(&old, configured));
+        std::fs::remove_file(&link).unwrap();
+        symlink(&b, &link).unwrap();
+        assert!(ReaderState::moved(&old, configured));
+        let current = ReaderState::open(configured, 250).unwrap();
+        assert!(!ReaderState::moved(&current, configured));
+        assert_eq!(
+            current
+                .query_row("SELECT value FROM marker", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop((old, current));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
