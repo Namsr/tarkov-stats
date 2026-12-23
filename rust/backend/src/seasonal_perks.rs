@@ -128,7 +128,9 @@ pub(crate) async fn collect_catalog(
         || end <= start
         || end < scope_start
         || scope_end.is_some_and(|e| e < start)
-        || !pinned.map_or(start == scope_start, |x| x == id)
+        // Local collection may begin after the game season opened. Its start
+        // must belong to this exact upstream season, not just overlap it.
+        || !pinned.map_or((start..=end).contains(&scope_start), |x| x == id)
     {
         return None;
     }

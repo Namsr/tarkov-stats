@@ -942,7 +942,7 @@ test("native Seasonal combined collector shares one lease and publishes operator
     if(url.pathname.startsWith("/pvp-season/season")){
       catalogPaths.push(url.pathname);
       const data=url.pathname.endsWith("/season")
-        ? {id:"0123456789abcdef01234567",start:cycle.startsAt,end:cycle.endsAt,perks:{common:[],personal:perkIds.map(id=>({id,name:"name",description:"desc",points:1}))}}
+        ? {id:"0123456789abcdef01234567",start:cycle.startsAt-86_400_000,end:cycle.endsAt,perks:{common:[],personal:perkIds.map(id=>({id,name:"name",description:"desc",points:1}))}}
         : {name:url.pathname.endsWith("_en")?"Future":"Будущий",desc:"test"};
       res.end(JSON.stringify({data}));return;
     }
