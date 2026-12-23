@@ -4,6 +4,7 @@ pub(crate) mod preview;
 pub(crate) use preview::router as preview_router;
 mod rank;
 mod source;
+mod top_cache;
 pub use rank::get as rank;
 
 use axum::{
@@ -282,7 +283,7 @@ fn read(
     limit: usize,
 ) -> Result<Option<Value>, ReadError> {
     let db = open(config).map_err(|_| ReadError::Runtime)?;
-    read_after_movement(|| read_db(&db, config, sort, ascending, limit)).map_err(|error| {
+    read_after_movement(|| read_db(&db, config, sort, ascending, limit, None)).map_err(|error| {
         eprintln!("leaderboard read failed: {error}");
         ReadError::Read
     })
@@ -415,6 +416,21 @@ fn exclusions(config: &Scope) -> &'static str {
            WHERE mode='seasonal' AND cycle_id=?3 AND confirmed_banned=1"
     } else {
         "SELECT aid FROM players_db.excluded_players WHERE ?3 IS ?3"
+    }
+}
+
+// Single-account membership does not need to materialize the union of every
+// banned account. Keep exclusions() for the deduplicated aggregate queries.
+fn excluded_predicate(config: &Scope, aid: &str) -> String {
+    if config.mode == "pvp-season" {
+        format!(
+            "(EXISTS (SELECT 1 FROM players_db.excluded_players WHERE aid={aid})
+            OR EXISTS (SELECT 1 FROM progression_db.excluded_players WHERE aid={aid})
+            OR EXISTS (SELECT 1 FROM progression_db.player_profiles
+                WHERE mode='seasonal' AND cycle_id=?3 AND confirmed_banned=1 AND aid={aid}))"
+        )
+    } else {
+        format!("EXISTS (SELECT 1 FROM players_db.excluded_players WHERE aid={aid} AND ?3 IS ?3)")
     }
 }
 
@@ -577,7 +593,11 @@ fn read_db(
     sort: &str,
     ascending: bool,
     limit: usize,
+    mut cache: Option<&mut top_cache::Cache>,
 ) -> Result<PageRead, DbError> {
+    // data_version is compared only on the same connection. Observe before
+    // opening the snapshot and after closing it to avoid mismatched hits.
+    let version = cache.as_ref().and_then(|_| top_cache::data_version(db));
     // Read the list, counts and ban ordinals from one SQLite snapshot. The
     // post-commit fence rejects this snapshot if another publication won.
     let tx = db.unchecked_transaction()?;
@@ -613,6 +633,17 @@ fn read_db(
     let selected_bans = bans(sort)?;
     let other_bans = (sort != "primary").then(|| bans("primary")).transpose()?;
     let primary_bans = other_bans.as_deref().unwrap_or(&selected_bans);
+    let cache_key = version
+        .and_then(|version| top_cache::Key::new(version, &publication, ranked, &selected_bans));
+    if let (Some(key), Some(cache)) = (cache_key.as_ref(), cache.as_deref_mut())
+        && let Some(top) = cache.get(&config.mode, key)
+    {
+        tx.commit()?;
+        if !still_published(db, config, generation, generated)? || !key.current(db) {
+            return Ok(PageRead::Moved);
+        }
+        return Ok(PageRead::Ready(page_value(meta, top)));
+    }
     let (primary_ordinal, primary_join) = if sort == "primary" {
         ("o.ordinal", "")
     } else {
@@ -670,11 +701,20 @@ fn read_db(
     if !still_published(db, config, generation, generated)? {
         return Ok(PageRead::Moved);
     }
+    if let (Some(key), Some(cache)) = (cache_key, cache)
+        && key.current(db)
+    {
+        cache.put(&config.mode, key, &top);
+    }
+    Ok(PageRead::Ready(page_value(meta, top)))
+}
+
+fn page_value(meta: Value, top: Vec<Value>) -> Value {
     // Move the materialized rows instead of serializing each JSON value into another tree.
     let mut page = json!({"around": null, "subject": null});
     page["meta"] = meta;
     page["top"] = Value::Array(top);
-    Ok(PageRead::Ready(page))
+    page
 }
 pub async fn get(State(app): State<Arc<crate::http::App>>, RawQuery(raw): RawQuery) -> Response {
     let query = raw.as_deref().unwrap_or("");
@@ -727,9 +767,16 @@ fn worker() -> &'static mpsc::SyncSender<Work> {
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Work>(32);
         std::thread::spawn(move || {
+            let mut default_pages = top_cache::DefaultPages::default();
             while let Ok(work) = rx.recv() {
                 if !work.reply.is_closed() {
-                    let result = read(&work.scope, &work.sort, work.ascending, work.limit);
+                    let result =
+                        if top_cache::eligible(&work.scope, &work.sort, work.ascending, work.limit)
+                        {
+                            default_pages.read(&work.scope)
+                        } else {
+                            read(&work.scope, &work.sort, work.ascending, work.limit)
+                        };
                     let _ = work.reply.send(result);
                 }
             }
@@ -751,6 +798,56 @@ mod public_page_read_movement_tests {
     use super::{PageRead, read_after_movement};
     use serde_json::json;
 
+    #[test]
+    fn keyed_exclusions_match_the_deduplicated_union() {
+        use super::{Scope, excluded_predicate, exclusions};
+        use rusqlite::{Connection, params};
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("ATTACH ':memory:' AS players_db; ATTACH ':memory:' AS progression_db;
+            CREATE TABLE players_db.excluded_players(aid INTEGER PRIMARY KEY);
+            CREATE TABLE progression_db.excluded_players(aid INTEGER PRIMARY KEY);
+            CREATE TABLE progression_db.player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,confirmed_banned INTEGER,PRIMARY KEY(mode,cycle_id,aid));
+            INSERT INTO players_db.excluded_players VALUES(1),(2);
+            INSERT INTO progression_db.excluded_players VALUES(2),(3);
+            INSERT INTO progression_db.player_profiles VALUES('seasonal','current',3,1),('seasonal','current',4,1),('seasonal','retired',5,1),('regular','current',6,1),('seasonal','current',7,0);").unwrap();
+        for (mode, cycle) in [
+            ("regular", None),
+            ("pvp-season", Some("current".to_owned())),
+        ] {
+            let scope = Scope {
+                scope: mode.into(),
+                mode: mode.into(),
+                arena: None,
+                period: None,
+                cycle,
+                primary: "performance",
+                minimum: 6,
+                cutoff: 100,
+                arp_season_id: "initial".into(),
+                confirmed: false,
+            };
+            let union = exclusions(&scope);
+            let keyed = excluded_predicate(&scope, "?4");
+            for aid in 1..=8 {
+                let values = params![scope.scope, 1, scope.cycle, aid];
+                let expected: bool = db
+                    .query_row(
+                        &format!("SELECT EXISTS (SELECT 1 FROM ({union}) x WHERE x.aid=?4)"),
+                        values,
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let actual: bool = db
+                    .query_row(
+                        &format!("SELECT {keyed}"),
+                        params![scope.scope, 1, scope.cycle, aid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(actual, expected, "{mode} AID {aid}");
+            }
+        }
+    }
     #[test]
     fn one_movement_rereads_latest_generation() {
         let mut attempts = [PageRead::Moved, PageRead::Ready(json!({"generation":2}))].into_iter();

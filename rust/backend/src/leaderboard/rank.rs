@@ -207,10 +207,11 @@ fn insertion(
     old: Option<i64>,
     exclusions: &str,
 ) -> rusqlite::Result<i64> {
+    let excluded = super::excluded_predicate(scope, "o.aid");
     let preceding: Option<i64> = db.query_row(&format!(
         "SELECT o.ordinal FROM leaderboard_order o WHERE o.scope=?1 AND o.generation=?2 AND o.sort='primary'
            AND (o.k1,o.k2,o.k3,o.k4,o.k5,o.stable_key) > (?4,?5,?6,?7,?8,?9) AND o.aid<>?10
-           AND NOT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=o.aid)
+           AND NOT ({excluded})
          ORDER BY o.k1 ASC,o.k2 ASC,o.k3 ASC,o.k4 ASC,o.k5 ASC,o.stable_key ASC LIMIT 1"),
         params![scope.scope,generation,scope.cycle,k1,k2,k3,k4,k5,-aid,aid], |r|r.get(0),
     ).optional()?;
@@ -248,10 +249,10 @@ fn subject(
     generation: i64,
     saved: &Value,
     aid: i64,
-    exclusions: &str,
 ) -> Result<Subject, DbError> {
+    let predicate = super::excluded_predicate(scope, "?4");
     let excluded: bool = db.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM ({exclusions}) x WHERE x.aid=?4)"),
+        &format!("SELECT {predicate}"),
         params![scope.scope, generation, scope.cycle, aid],
         |row| row.get(0),
     )?;
@@ -348,7 +349,7 @@ fn read_db(db: &Connection, scope: &Scope, aid: i64) -> Result<Read, DbError> {
     };
     let (generation, generated) = (publication.generation, publication.generated);
     let exclusions = exclusions(scope);
-    let subject = subject(&tx, scope, generation, &saved, aid, exclusions)?;
+    let subject = subject(&tx, scope, generation, &saved, aid)?;
     let (removed_ranked, removed_group) = live_counts(&tx, scope, generation, exclusions)?;
     let counts = subject.counts(
         publication.ranked - removed_ranked,
