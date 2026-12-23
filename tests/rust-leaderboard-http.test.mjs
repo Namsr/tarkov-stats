@@ -156,6 +156,14 @@ test(name, { timeout: 90_000 }, async (t) => {
   const alternate = await compare("mode=pve&sort=hours");
   assert.equal(alternate.top.find((row) => row.aid === 1).primaryRank, null);
   assert.ok((await compare("mode=pve")).top.every((row) => row.aid !== 1));
+  // The default top page may now be cached. An external write on the same
+  // generation/timestamp must invalidate a reused SQLite reader too.
+  const hot = await compare("mode=regular");
+  const first = hot.top[0];
+  publication.prepare("UPDATE leaderboard_members SET nickname=? WHERE scope='regular' AND aid=?").run("changed without republish", first.aid);
+  assert.equal((await compare("mode=regular")).top[0].nickname,"changed without republish");
+  publication.prepare("UPDATE leaderboard_members SET nickname=? WHERE scope='regular' AND aid=?").run(first.nickname, first.aid);
+  assert.equal((await compare("mode=regular")).top[0].nickname,first.nickname);
   const seasonal = await compare("mode=pvp-season");
   assert.ok(seasonal.top.some((row) => row.aid === 5));
   assert.ok(seasonal.top.every((row) => ![2, 3, 4].includes(row.aid)));

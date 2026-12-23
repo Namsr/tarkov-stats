@@ -525,22 +525,90 @@ impl ReaderState {
         db.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
         Ok(db)
     }
+    #[cfg(unix)]
+    fn moved(db: &rusqlite::Connection, configured: &str) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let mut moved = 1;
+        if db
+            .file_control(
+                rusqlite::DEFAULT_NAME,
+                rusqlite::FileControl::HasMoved(&mut moved),
+            )
+            .is_err()
+            || moved != 0
+        {
+            return true;
+        }
+        // HAS_MOVED checks the original resolved path. Also detect a changed
+        // configured symlink even if the old SQLite file still exists.
+        !matches!(
+            (std::fs::metadata(configured), db.path().map(std::fs::metadata)),
+            (Ok(a), Some(Ok(b))) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+        )
+    }
+
     fn run(&mut self, modes: Vec<Mode>, cycle: &str, name: &str) -> Result<Vec<Player>, u16> {
-        if modes.iter().any(|mode| !matches!(mode, Mode::Seasonal)) && self.primary.is_none() {
+        let primary = modes.iter().any(|mode| !matches!(mode, Mode::Seasonal));
+        let seasonal = modes.iter().any(|mode| matches!(mode, Mode::Seasonal));
+        // A restored SQLite file may have the same path but a different inode.
+        // Never keep a read handle to a replaced file across searches.
+        #[cfg(unix)]
+        {
+            if primary
+                && self
+                    .primary
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.primary_path))
+            {
+                self.primary = None;
+            }
+            if seasonal
+                && self
+                    .seasonal
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.seasonal_path))
+            {
+                self.seasonal = None;
+            }
+        }
+        if primary && self.primary.is_none() {
             self.primary = Some(Self::open(&self.primary_path, 5000).map_err(|_| 503u16)?);
         }
-        if modes.iter().any(|mode| matches!(mode, Mode::Seasonal)) && self.seasonal.is_none() {
+        if seasonal && self.seasonal.is_none() {
             self.seasonal = Some(Self::open(&self.seasonal_path, 30000).map_err(|_| 503u16)?);
         }
         let collator = collator().map_err(|_| 503u16)?;
-        lookup(
+        let result = lookup(
             self.primary.as_ref(),
             self.seasonal.as_ref(),
             &modes,
             cycle,
             name,
             &collator,
-        )
+        );
+        #[cfg(unix)]
+        {
+            let primary_moved = primary
+                && self
+                    .primary
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.primary_path));
+            let seasonal_moved = seasonal
+                && self
+                    .seasonal
+                    .as_ref()
+                    .is_some_and(|db| Self::moved(db, &self.seasonal_path));
+            if primary_moved {
+                self.primary = None;
+            }
+            if seasonal_moved {
+                self.seasonal = None;
+            }
+            if primary_moved || seasonal_moved {
+                return Err(503);
+            }
+        }
+        result
     }
 }
 #[derive(Clone)]
@@ -1018,6 +1086,106 @@ mod index_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!path.exists(), "reader must release its SQLite handle");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_reader_observes_replaced_primary_and_seasonal_files() {
+        let root = std::env::temp_dir().join(format!(
+            "search-swap-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let primary = root.join("players.db");
+        let seasonal = root.join("seasonal.db");
+        for (path, name, aid) in [
+            (&primary, "before", 1),
+            (&root.join("players.new"), "after", 2),
+        ] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_previous(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_meta(key TEXT,value TEXT);").unwrap();
+            db.execute(
+                "INSERT INTO player_index VALUES(?1,?2,?2)",
+                rusqlite::params![aid, name],
+            )
+            .unwrap();
+        }
+        for (path, name, aid) in [
+            (&seasonal, "seasonbefore", 3),
+            (&root.join("seasonal.new"), "seasonafter", 4),
+        ] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE seasonal_player_index(cycle_id TEXT,aid INTEGER,nickname TEXT,nickname_lower TEXT); CREATE TABLE seasonal_player_index_previous(cycle_id TEXT,aid INTEGER,nickname TEXT,nickname_lower TEXT); CREATE TABLE seasonal_player_index_meta(cycle_id TEXT,key TEXT,value TEXT);").unwrap();
+            db.execute(
+                "INSERT INTO seasonal_player_index VALUES('s1',?1,?2,?2)",
+                rusqlite::params![aid, name],
+            )
+            .unwrap();
+        }
+        let reader = Reader::start_paths(
+            primary.to_string_lossy().into(),
+            seasonal.to_string_lossy().into(),
+        );
+        let search = |mode: Mode, name: &str| reader.lookup(vec![mode], "s1".into(), name.into());
+        assert_eq!(search(Mode::Regular, "before").await.unwrap()[0].aid, 1);
+        assert_eq!(
+            search(Mode::Seasonal, "seasonbefore").await.unwrap()[0].aid,
+            3
+        );
+        std::fs::rename(root.join("players.new"), &primary).unwrap();
+        std::fs::rename(root.join("seasonal.new"), &seasonal).unwrap();
+        assert_eq!(search(Mode::Regular, "after").await.unwrap()[0].aid, 2);
+        assert_eq!(
+            search(Mode::Seasonal, "seasonafter").await.unwrap()[0].aid,
+            4
+        );
+        assert!(search(Mode::Regular, "before").await.unwrap().is_empty());
+        assert!(
+            search(Mode::Seasonal, "seasonbefore")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn search_reader_detects_switched_configured_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "search-symlink-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("a.db");
+        let b = root.join("b.db");
+        let link = root.join("players.db");
+        for (path, value) in [(&a, 1), (&b, 2)] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("CREATE TABLE marker(value INTEGER)")
+                .unwrap();
+            db.execute("INSERT INTO marker VALUES(?1)", [value])
+                .unwrap();
+        }
+        symlink(&a, &link).unwrap();
+        let configured = link.to_str().unwrap();
+        let old = ReaderState::open(configured, 250).unwrap();
+        assert!(!ReaderState::moved(&old, configured));
+        std::fs::remove_file(&link).unwrap();
+        symlink(&b, &link).unwrap();
+        assert!(ReaderState::moved(&old, configured));
+        let current = ReaderState::open(configured, 250).unwrap();
+        assert!(!ReaderState::moved(&current, configured));
+        assert_eq!(
+            current
+                .query_row("SELECT value FROM marker", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop((old, current));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn seasonal_cycle_isolation_and_excluded_players() {

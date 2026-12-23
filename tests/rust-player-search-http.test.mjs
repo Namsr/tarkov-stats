@@ -133,7 +133,7 @@ test("native search records events in an existing WAL analytics database without
     if (server) await server.stop();
     analytics.close();
     db.close();
-    rmSync(directory, { recursive:true, force:true });
+    try { rmSync(directory, { recursive: true, force: true }); } catch {}
   });
   db.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_previous(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_meta(key TEXT,value TEXT); INSERT INTO player_index VALUES(42,'WalNeedle','walneedle')");
   analytics.exec("PRAGMA journal_mode=WAL; CREATE TABLE analytics_monthly(month TEXT, events INTEGER); INSERT INTO analytics_monthly VALUES('2026-09',42); CREATE TABLE request_events(id INTEGER PRIMARY KEY,occurred_at INTEGER,host TEXT,operation TEXT,aid INTEGER,nickname TEXT,mode TEXT,cycle_id TEXT,outcome TEXT,status INTEGER,source TEXT,cache TEXT,latency_ms INTEGER); INSERT INTO request_events(occurred_at,operation,outcome,status,latency_ms) VALUES(1,'old','success',200,0)");
