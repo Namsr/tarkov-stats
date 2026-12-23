@@ -45,16 +45,40 @@ const METRICS: [(&str, u8, bool); 5] = [
     ("headshot_rate", 1, true),
 ];
 
+pub(crate) struct Modes {
+    arena: bool,
+    seasonal: bool,
+    persistent: bool,
+}
+
+impl Modes {
+    /// A complete native site owns its leaderboard's card API. API-only pilots
+    /// remain opt-in, and an explicit per-mode override still takes precedence.
+    pub(crate) fn from_env(native_leaderboard: bool) -> Self {
+        let enabled = |name| match env::var_os(name) {
+            Some(value) => value == "true",
+            None => native_leaderboard,
+        };
+        Self {
+            arena: enabled("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED"),
+            seasonal: enabled("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED"),
+            persistent: enabled("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED"),
+        }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.arena || self.seasonal || self.persistent
+    }
+}
+
 struct Service {
     app: Arc<App>,
     header: String,
     limiter: Mutex<Limiter>,
     pending: Arc<Semaphore>,
-    arena_enabled: bool,
-    seasonal_enabled: bool,
-    persistent_enabled: bool,
+    modes: Modes,
 }
-pub(crate) fn router(app: Arc<App>) -> Router {
+pub(crate) fn router(app: Arc<App>, modes: Modes) -> Router {
     Router::new()
         .route(
             ROUTE,
@@ -68,13 +92,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             header: config::trusted_ip_header(env::var("TRUSTED_IP_HEADER").ok().as_deref()),
             limiter: Mutex::default(),
             pending: Arc::new(Semaphore::new(4)),
-            arena_enabled: env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
-                == Ok("true"),
-            seasonal_enabled: env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref()
-                == Ok("true"),
-            persistent_enabled: env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED")
-                .as_deref()
-                == Ok("true"),
+            modes,
         }))
 }
 
@@ -258,12 +276,11 @@ async fn preview(
         return invalid();
     }
     let cycle = value("cycle").filter(|_| mode == "pvp-season");
-    if (mode == "arena" && !state.arena_enabled)
-        || (mode == "pvp-season" && !state.seasonal_enabled)
-        || (matches!(mode, "regular" | "pve") && !state.persistent_enabled)
+    if (mode == "arena" && !state.modes.arena)
+        || (mode == "pvp-season" && !state.modes.seasonal)
+        || (matches!(mode, "regular" | "pve") && !state.modes.persistent)
     {
-        // These modes remain on the existing site route until their full card
-        // is native. Never dispatch to Node in the standalone server.
+        // An explicitly disabled mode must not fall through to a different runtime.
         return denied(StatusCode::SERVICE_UNAVAILABLE, "preview_unavailable");
     }
     let scope_query = match (mode, cycle) {

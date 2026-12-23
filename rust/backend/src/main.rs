@@ -947,11 +947,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = if env::var("RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
-        || env::var("RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
-        || env::var("RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED").as_deref() == Ok("true")
-    {
-        app.merge(leaderboard::preview_router(state.clone()))
+    let preview_modes = leaderboard::preview::Modes::from_env(site_entry_enabled && leaderboard_ui);
+    let app = if preview_modes.any() {
+        app.merge(leaderboard::preview_router(state.clone(), preview_modes))
     } else {
         app
     };

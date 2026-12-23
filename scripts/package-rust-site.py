@@ -188,8 +188,9 @@ def smoke(root, files):
         env[prefix + "SQLITE_PATH"] = str(data / (prefix + "fixture.db"))
     for page in PAGES:
         env[f"RUST_{page.upper()}_SSR_ENABLED"] = "true"
+    # Production relies on the native site + leaderboard selection for its card routes.
+    # Do not supply preview overrides: probe() must exercise that same configuration.
     for api in ("REGULAR_PROFILE", "PVE_PROFILE", "ARENA_PROFILE", "SEASONAL_PROFILE", "PERSISTENT_COHORT",
-                "ARENA_LEADERBOARD_PREVIEW", "SEASONAL_LEADERBOARD_PREVIEW", "PERSISTENT_LEADERBOARD_PREVIEW",
                 "FAVORITE_STATS", "ADMIN_BANS", "AXIS_MATCH_STATS", "AXIS_SUBMISSION"):
         env[f"RUST_{api}_API_ENABLED"] = "true"
     for selector in ("ARENA_UI", "ARENA_COHORT_API", "PLAYER_RISK_API", "PROGRESSION_TIMELINE_API", "HOME_COVERAGE_API"):
