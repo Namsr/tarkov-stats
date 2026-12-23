@@ -9,14 +9,21 @@ import "./profile-panels.css";
 const ProfileContext = createContext(false);
 export const useProfilePanels = () => useContext(ProfileContext);
 
-export function ProfilePanels({ children, perkIds }: {
+type Definitions = NonNullable<import("@/types/seasonal").SeasonalProfile["seasonalPerkDefinitions"]>;
+export function ProfilePanels({ children, perkIds, cycle, definitions, personalOnly }: {
   children: ReactNode;
   perkIds?: readonly string[];
+  cycle?: string; definitions?: Definitions; personalOnly?: boolean;
 }) {
+  const ru=useI18n().lang === "ru";
   return (
     <ProfileContext.Provider value>
       <div className="profile-panels">
-        {!!perkIds?.length && <Perks ids={perkIds} />}
+        {cycle && (perkIds?.length ? <Perks ids={perkIds} cycle={cycle} definitions={definitions} /> :
+          <section id="perks" className="panel-perks p-3"><strong>{ru ? "Модификаторы сезона" : "Season modifiers"}</strong>
+            <p>{!perkIds ? (ru ? "В этом снимке нет данных о модификаторах." : "This snapshot has no modifier data.") :
+              personalOnly ? (ru ? "Личные модификаторы не выбраны." : "No personal modifiers selected.") :
+              (ru ? "Модификаторы не выбраны." : "No modifiers selected.")}</p></section>)}
         {children}
       </div>
     </ProfileContext.Provider>
@@ -35,18 +42,25 @@ const seasonBenefits = new Set([
 function beneficial(perk: Perk) {
   return (perk.points ?? 0) < 0 || seasonBenefits.has(perk.id);
 }
-function Perks({ ids }: { ids: readonly string[] }) {
+function Perks({ ids, cycle, definitions }: { ids: readonly string[]; cycle: string; definitions?: Definitions }) {
   const ru = useI18n().lang === "ru";
   const [open, setOpen] = useState(false);
   const list: Perk[] = [];
+  const unknown: string[] = [];
   for (const id of ids) {
-    // Don't show misleading totals for a newer season with unknown costs.
-    if (!Object.hasOwn(catalog, id)) return null;
-    const entry = catalog[id as keyof typeof catalog];
+    // The bundled archive dictionary is for precisely one season. Never
+    // relabel future IDs with it or hide known choices because a new ID exists.
+    const entry = definitions?.[id] ?? (cycle === "kord-breach-s1" && Object.hasOwn(catalog,id)
+      ? catalog[id as keyof typeof catalog] : undefined);
+    if (!entry) { unknown.push(id); continue; }
     list.push({ id, points: entry.points, ...(ru ? entry.ru : entry.en) });
   }
   const personal = list.filter(x => x.points !== null);
-  if (!personal.length) return null;
+  if (unknown.length || !personal.length || cycle !== "kord-breach-s1") return <details id="perks" className="panel-perks p-3">
+    <summary>{ru ? "Модификаторы сезона" : "Season modifiers"} · {ids.length}</summary>
+    {list.map(x => <p key={x.id}><strong>{x.name}</strong> {x.points !== null && <small>{x.points > 0 ? "+" : ""}{x.points}</small>} {x.description}</p>)}
+    {unknown.map(id => <p key={id}>{ru ? "Модификатор без описания" : "Modifier without a catalog description"}: <code>{id}</code></p>)}
+  </details>;
   const season = list.filter(x => x.points === null);
   const columns = (items: Perk[]) => [
     { title: ru ? "Бонусы" : "Benefits", items: items.filter(beneficial) },

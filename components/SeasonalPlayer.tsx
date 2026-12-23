@@ -453,7 +453,9 @@ export default function SeasonalPlayer({
 
   return (
     <ProfileShell
-      seasonalPerkIds={profile.selectedSeasonalPerkIds}
+      seasonalPerkIds={profile.selectedSeasonalPerkIds ?? profile.personalSeasonalPerkIds}
+      perkDefinitions={profile.seasonalPerkDefinitions}
+      personalOnly={profile.selectedSeasonalPerkIds === undefined && profile.personalSeasonalPerkIds !== undefined}
       aid={aid}
       mode="seasonal"
       cycleId={cycleId}

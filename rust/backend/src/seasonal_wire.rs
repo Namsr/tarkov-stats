@@ -401,22 +401,21 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
     }
     Ok(result)
 }
+pub(crate) fn valid_perk_id(id: &str) -> bool {
+    id.len() == 24
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
 pub(crate) fn perk_ids(value: &Value) -> Option<Vec<&str>> {
-    let mut ids = Vec::new();
-    for id in value.as_array()?.iter().filter_map(Value::as_str) {
-        if id.len() == 24
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-        if ids.len() == 64 {
-            break;
-        }
-    }
-    Some(ids)
+    let list = value.as_array()?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| valid_perk_id(id) && seen.insert(*id))
+        .collect();
+    (list.is_empty() || !ids.is_empty()).then_some(ids)
 }
 #[derive(Deserialize)]
 struct Input {
