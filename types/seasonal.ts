@@ -131,6 +131,10 @@ export interface SeasonalProfile extends ProfileIdentity {
   weaponMastery?: WeaponMasteryProgress[] | null;
   seasonalStats?: SeasonalStats;
   selectedSeasonalPerkIds?: string[];
+  /** Personal-only archive observation; common choices were not recorded. */
+  personalSeasonalPerkIds?: string[];
+  seasonalPerkDefinitions?: Record<string, { group: "common" | "personal"; points: number | null;
+    ru: { name: string; description: string }; en: { name: string; description: string } }>;
   pvpEnrichment?: SeasonalPvpEnrichment;
   /** Optional single-profile signals consumed by the existing static risk model. */
   staticSignals?: {

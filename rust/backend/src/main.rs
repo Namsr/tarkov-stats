@@ -92,6 +92,7 @@ mod seasonal_lifecycle;
 mod seasonal_linked;
 mod seasonal_manual_capture;
 mod seasonal_operator;
+mod seasonal_perks;
 mod seasonal_population;
 mod seasonal_portrait;
 mod seasonal_profile_http;

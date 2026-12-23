@@ -185,6 +185,12 @@ jobs:
           name: ${{ needs.ui.outputs.artifact }}
       - if: needs.scope.outputs.full == 'true'
         run: tar -xf ui.tar
+      - name: Verify native one-pass Seasonal capture with a local upstream
+        if: needs.scope.outputs.full == 'true'
+        env:
+          RUST_BACKEND_TEST_BINARY: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
+          PVE_SYNC_HTTP_FIXTURE: '1'
+        run: node --experimental-strip-types --experimental-sqlite --test --test-name-pattern='native Seasonal' tests/seasonal-profile-sync.test.mjs
       - name: Install the Rust pilot toolchain
         if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true')
         run: |

@@ -238,6 +238,22 @@ pub(crate) async fn drain(
     let fence = |db: &Connection| lease.guard(db);
     let signal = stop();
     tokio::pin!(signal);
+    let timeout = until
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(8));
+    if time::timeout(
+        timeout,
+        crate::seasonal_perks::collect_catalog(&settings.path, cycle, source),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_none()
+    {
+        eprintln!(
+            "Seasonal catalog unavailable or not bound to this cycle; snapshot IDs are still captured"
+        );
+    }
     'work: loop {
         tokio::select! {
             biased;

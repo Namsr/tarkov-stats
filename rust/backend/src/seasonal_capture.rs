@@ -214,7 +214,14 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
           achv_count=COALESCE(?11,achv_count),achievements=COALESCE(?12,achievements),
           common_skills=COALESCE(?13,common_skills),weapon_mastery=COALESCE(?14,weapon_mastery),
           stats_json=CASE WHEN coalesce(json_extract(?15,'$.pvpStatsVersion'),0)>=
-           coalesce(json_extract(stats_json,'$.pvpStatsVersion'),0) THEN ?15 ELSE stats_json END
+           coalesce(json_extract(stats_json,'$.pvpStatsVersion'),0) THEN
+           CASE WHEN json_type(?15,'$.selectedSeasonalPerkIds') IS NULL
+             AND json_type(stats_json,'$.selectedSeasonalPerkIds')='array'
+             THEN json_set(?15,'$.selectedSeasonalPerkIds',json_extract(stats_json,'$.selectedSeasonalPerkIds'))
+             ELSE ?15 END ELSE CASE WHEN json_type(stats_json,'$.selectedSeasonalPerkIds') IS NULL
+             AND json_type(?15,'$.selectedSeasonalPerkIds')='array'
+             THEN json_set(stats_json,'$.selectedSeasonalPerkIds',json_extract(?15,'$.selectedSeasonalPerkIds'))
+             ELSE stats_json END END
           WHERE id=?1",params![previous.id,get("side"),integer(&s["totalRaids"]),integer(&s["survivedRaids"]),
           integer(&s["deaths"]),integer(&s["totalKills"]),integer(&s["runThrough"]),integer(&s["level"]),integer(&s["prestige"]),
           integer(&s["longestWinStreak"]),ach_count,achievements,common,mastery,stats_json])?;

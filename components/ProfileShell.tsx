@@ -103,7 +103,7 @@ export default function ProfileShell({
   notes,
   overviewCards,
   progression,
-  seasonalPerkIds,
+  seasonalPerkIds, perkDefinitions, personalOnly,
   risk,
   comparison,
   statistics,
@@ -127,6 +127,8 @@ export default function ProfileShell({
   overviewCards: readonly ProfileViewMetric[];
   progression: ReactNode;
   seasonalPerkIds?: readonly string[];
+  perkDefinitions?: import("@/types/seasonal").SeasonalProfile["seasonalPerkDefinitions"];
+  personalOnly?: boolean;
   risk: ReactNode;
   comparison: ReactNode;
   statistics: ReactNode;
@@ -182,7 +184,7 @@ export default function ProfileShell({
 
       {statusNotice}
 
-      <ProfilePanels perkIds={seasonalPerkIds}>
+      <ProfilePanels perkIds={seasonalPerkIds} cycle={mode === "seasonal" ? cycleId : undefined} definitions={perkDefinitions} personalOnly={personalOnly}>
         <div className="profile-content">
           <ProfileShellSection id="progression">{progression}</ProfileShellSection>
           {(hasSectionContent(risk) || hasSectionContent(comparison)) && (

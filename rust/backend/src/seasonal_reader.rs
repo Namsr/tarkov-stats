@@ -172,6 +172,8 @@ pub(crate) fn read(db: &Connection, cycle: &str, aid: i64) -> Result<Option<Valu
         if let Some(ids) = crate::seasonal_wire::perk_ids(&snapshot["perks"]) {
             profile["selectedSeasonalPerkIds"] = json!(ids);
         }
+        let version = profile["profileUpdatedAt"].as_i64().unwrap_or_default();
+        crate::seasonal_perks::decorate(db, cycle, aid, version, &mut profile)?;
         profile["commonSkills"] = json!(common(&snapshot["skills"]));
         profile["weaponMastery"] = json!(mastery(&snapshot["mastery"]));
         profile["seasonalAchievements"] = json!(achievements.map(|rows| {

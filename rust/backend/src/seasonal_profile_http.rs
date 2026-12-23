@@ -412,6 +412,19 @@ impl Service {
             );
         }
         after.nickname = parsed["nickname"].as_str().map(str::to_owned);
+        if version(&saved) == version(&parsed) {
+            for field in [
+                "selectedSeasonalPerkIds",
+                "personalSeasonalPerkIds",
+                "seasonalPerkDefinitions",
+            ] {
+                if parsed.get(field).is_none()
+                    && let Some(value) = saved.get(field)
+                {
+                    parsed[field] = value.clone();
+                }
+            }
+        }
         parsed["lifetimePvpHours"] = saved["lifetimePvpHours"].clone();
         parsed["pvpEnrichment"] = saved["pvpEnrichment"].clone();
         (
