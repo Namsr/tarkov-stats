@@ -8,6 +8,8 @@ import test from "node:test";
 import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { raw, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
 import { seedLeaderboardPageFixture } from "./fixtures/rust-leaderboard-page-snapshot.mjs";
+import { createArenaSeasonalFixture } from "./fixtures/rust-arena-seasonal-data.mjs";
+import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
 import { startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 test("the selected Rust leaderboard serves its own localized document, module and published ranks", async t => {
@@ -64,6 +66,51 @@ test("the selected Rust leaderboard serves its own localized document, module an
     assert.equal(meta.arenaPeriod,period);
     assert.deepEqual(top.map(row=>row.nickname),[`Fixture arena ${period}`]);
   }
+  await t.test("standalone leaderboard loads a published player's stored card without preview overrides", async t => {
+    const pathKeys = ["SQLITE_PATH","BANS_SQLITE_PATH","PROGRESSION_SQLITE_PATH","ADMIN_ANALYTICS_SQLITE_PATH",
+      "REPORTS_SQLITE_PATH","AVERAGE_PUBLICATION_SQLITE_PATH"];
+    const previous = pathKeys.map(key => process.env[key]);
+    t.after(() => pathKeys.forEach((key,i) => {
+      if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i];
+    }));
+    const fixture = await createArenaSeasonalFixture("native-board-card-");
+    const instances = [];
+    const startSite = async env => {
+      const instance = await startRustBackend({...settings,...env});
+      instances.push(instance);
+      return instance;
+    };
+    try {
+      // The published row is in settings.LEADERBOARD_SQLITE_PATH. Provide independent
+      // stored player data, so a table-row fallback cannot satisfy the card assertion.
+      fixture.seasonalDb.prepare(`INSERT INTO progression_snapshots
+        (mode,cycle_id,aid,profile_updated_at,upstream_updated_at,captured_at,local_date,stats_json,achievements)
+        VALUES ('regular','persistent',512,1,1,1,'2026-07-14',?,'[]')`)
+        .run(JSON.stringify({nickname:"Fixture regular",level:22,pmcRaids:673,hoursPlayed:100,profileUpdatedAt:1,kdRatio:7.25}));
+      const full = { ...Object.fromEntries(pathKeys.map(key => [key,process.env[key]])),
+        PATH:process.env.PATH, RUST_COHORT_BIN:rustCohortBinary(), RUST_SITE_ENTRY_ENABLED:"true",
+        RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED:undefined, RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED:undefined,
+        RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED:undefined };
+      const server = await startSite(full);
+      const listing = await fetch(server.base+"/api/leaderboard?mode=regular&limit=1");
+      assert.equal(listing.status,200);
+      const {top:[row],meta} = await listing.json();
+      const request = "/api/leaderboard/preview?"+new URLSearchParams({aid:String(row.aid),mode:meta.mode});
+      const response = await fetch(server.base+request);
+      assert.equal(response.status,200);
+      const card = await response.json();
+      assert.deepEqual([card.aid,card.nickname,card.mode,card.cycleId,card.arenaMode,card.level,card.raids],
+        [row.aid,row.nickname,meta.mode,null,null,22,673]);
+      assert.equal(card.metrics.find(m=>m.label==="metric.kd_ratio")?.value,7.25);
+      const disabled = await startSite({...full,RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED:"false"});
+      const denied = await fetch(disabled.base+request);
+      assert.equal(denied.status,503);
+      assert.deepEqual(await denied.json(),{error:"preview_unavailable"});
+    } finally {
+      try { await Promise.all(instances.map(instance=>instance.stop())); }
+      finally { fixture.close(); removeClosedFixture(t,fixture.directory); }
+    }
+  });
   assert.match(await startRejectedUi({ ...settings, LEADERBOARD_ENABLED:"false" }),/Leaderboard SSR requires the native leaderboard API/);
   const tampered = join(directory,"tampered");
   mkdirSync(join(tampered,browser.hash),{recursive:true});
