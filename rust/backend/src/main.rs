@@ -54,6 +54,7 @@ mod http;
 mod language;
 mod leaderboard;
 mod mastery_reference;
+mod night_ranges;
 mod nonregular_risk;
 mod operator_profile_sync;
 mod persistent;
@@ -161,7 +162,13 @@ mod pve_achievement_baseline;
 mod regular_risk_owner_publish;
 mod regular_risk_reference_backfill;
 
+mod night_scope;
+
 fn main() {
+    if night_scope::validate().is_err() {
+        eprintln!("offseason requires explicitly disabled Seasonal without a cycle ID");
+        std::process::exit(2);
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
@@ -718,6 +725,14 @@ fn main() {
                 std::process::exit(code);
             }
         }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stage-night-feeds")) {
+        if let Err(e) = night_ranges::stage() {
+            eprintln!("night feed staging failed: {e}");
+            std::process::exit(1)
+        }
+        println!("{}", serde_json::json!({"ok":true}));
         return;
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-nickname-index")) {

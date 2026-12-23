@@ -443,10 +443,14 @@ pub(crate) async fn download(
     } else if let Some(value) = &caller.last_modified {
         request = request.header(header::IF_MODIFIED_SINCE, value);
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| "public profile feed request failed")?;
+    let mut response = if crate::night_ranges::enabled() {
+        crate::night_ranges::feed(endpoint, caller.etag.as_deref())?
+    } else {
+        request
+            .send()
+            .await
+            .map_err(|_| "public profile feed request failed")?
+    };
     if response.status() == StatusCode::NOT_MODIFIED {
         if caller.etag.is_some() || caller.last_modified.is_some() {
             return Ok(Feed {

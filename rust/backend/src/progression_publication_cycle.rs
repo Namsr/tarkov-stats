@@ -26,10 +26,20 @@ fn read(path: &Path) -> Result<Connection, Failure> {
     Ok(db)
 }
 fn scope_config(db: &Connection) -> Result<Vec<(&'static str, String)>, Failure> {
+    publication_scopes(db, crate::night_scope::offseason())
+}
+
+fn publication_scopes(
+    db: &Connection,
+    offseason: bool,
+) -> Result<Vec<(&'static str, String)>, Failure> {
     let mut list = vec![
         ("regular", "persistent".into()),
         ("pve", "persistent".into()),
     ];
+    if offseason {
+        return Ok(list);
+    }
     let mut query = db.prepare(
         "SELECT cycle_id FROM season_cycles WHERE mode='seasonal' AND enabled=1 ORDER BY cycle_id",
     )?;
@@ -57,6 +67,25 @@ fn scope_config(db: &Connection) -> Result<Vec<(&'static str, String)>, Failure>
         }
     }
     Ok(list)
+}
+
+#[test]
+fn offseason_keeps_persisted_season_out_of_publications() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE season_cycles(mode,cycle_id,enabled);
+        INSERT INTO season_cycles VALUES('seasonal','kord-breach-s1',1);",
+    )
+    .unwrap();
+    let scopes = publication_scopes(&db, true).unwrap();
+    assert_eq!(
+        scopes,
+        vec![
+            ("regular", "persistent".into()),
+            ("pve", "persistent".into())
+        ]
+    );
+    assert_eq!(db.total_changes(), 1);
 }
 fn due(db: &Connection, mode: &str, cycle: &str, now: i64) -> Result<bool, Failure> {
     let current = db
