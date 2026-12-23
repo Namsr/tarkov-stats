@@ -42,7 +42,7 @@ uses the same subject and score, and joins the published top rows and up to
 100 neighboring rows for any supported sort or direction. It never writes
 the placement into SQLite. Routing and deployment remain unchanged.
 
-### Native hover preview pilots
+### Native leaderboard hover previews
 
 With `RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED=true` the standalone backend
 serves `GET /api/leaderboard/preview?mode=arena&aid=...`. It reads the saved
@@ -58,4 +58,7 @@ them. `RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED=true` covers Regular
 and PvE, including compressed progression snapshots and PvE's saved-profile
 alternative. It recovers up to eight recent snapshots, never refreshes from
 upstream, and computes matching groups in the native worker. The site proxy
-and production defaults remain unchanged.
+is unchanged. A standalone Rust site with both `RUST_SITE_ENTRY_ENABLED=true`
+and `RUST_LEADERBOARD_SSR_ENABLED=true` serves all three card scopes by default,
+so its browser can load the cards it displays. API-only pilots remain opt-in;
+an explicit per-scope `false` disables that scope even on the standalone site.
