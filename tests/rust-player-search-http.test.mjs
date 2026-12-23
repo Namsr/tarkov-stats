@@ -122,3 +122,31 @@ test("native player search matches the actual TS handler across modes, grouping,
   db.exec("ALTER TABLE excluded_players RENAME TO temporarily_missing_tombstones");
   try { await parity("name=ab&mode=regular"); } finally { db.exec("ALTER TABLE temporarily_missing_tombstones RENAME TO excluded_players"); }
 });
+
+test("native search records events in an existing WAL analytics database without changing the archive", { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "rust-search-analytics-wal-"));
+  const env = { NODE_ENV:"test", SQLITE_PATH:join(directory,"players.db"), PROGRESSION_SQLITE_PATH:join(directory,"seasonal.db"), ADMIN_ANALYTICS_SQLITE_PATH:join(directory,"analytics.db"), OBSERVABILITY_SAMPLE_RATE:"0", TRUSTED_IP_HEADER:"x-real-ip", SEASONAL_ENABLED:"false" };
+  const db = new DatabaseSync(env.SQLITE_PATH);
+  const analytics = new DatabaseSync(env.ADMIN_ANALYTICS_SQLITE_PATH);
+  let server;
+  t.after(async () => {
+    if (server) await server.stop();
+    analytics.close();
+    db.close();
+    rmSync(directory, { recursive:true, force:true });
+  });
+  db.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE player_index(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_previous(aid INTEGER PRIMARY KEY,nickname TEXT,nickname_lower TEXT); CREATE TABLE player_index_meta(key TEXT,value TEXT); INSERT INTO player_index VALUES(42,'WalNeedle','walneedle')");
+  analytics.exec("PRAGMA journal_mode=WAL; CREATE TABLE analytics_monthly(month TEXT, events INTEGER); INSERT INTO analytics_monthly VALUES('2026-09',42); CREATE TABLE request_events(id INTEGER PRIMARY KEY,occurred_at INTEGER,host TEXT,operation TEXT,aid INTEGER,nickname TEXT,mode TEXT,cycle_id TEXT,outcome TEXT,status INTEGER,source TEXT,cache TEXT,latency_ms INTEGER); INSERT INTO request_events(occurred_at,operation,outcome,status,latency_ms) VALUES(1,'old','success',200,0)");
+  server = await startRustBackend(env);
+  const response = await fetch(`${server.base}/api/player/search?name=WalNeedle&mode=regular`, { headers: {"x-real-ip":"wal-fixture","x-forwarded-host":"tarkovstats.ru"}, signal:AbortSignal.timeout(10000) });
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  assert.deepEqual((await response.json()).map(({aid,name}) => ({aid,name})),[{aid:42,name:"WalNeedle"}]);
+  await waitForCondition(() => {
+    return analytics.prepare("SELECT COUNT(*) AS n FROM request_events WHERE operation='player_search' AND aid=42 AND nickname='WalNeedle' AND host='tarkovstats.ru' AND outcome='success' AND status=200").get().n === 1;
+  }, "native search must commit the exact event to the existing WAL database");
+  assert.equal(analytics.prepare("PRAGMA journal_mode").get().journal_mode,"wal");
+  assert.equal(analytics.prepare("SELECT events FROM analytics_monthly").get().events,42);
+  assert.equal(analytics.prepare("SELECT COUNT(*) AS n FROM request_events WHERE operation='old'").get().n,1);
+  assert.equal(analytics.prepare("PRAGMA quick_check").get().quick_check,"ok");
+});
