@@ -90,7 +90,9 @@ export default function ProfileModeSwitch({
       params.delete("cycle");
     }
     const query = params.toString();
-    return `${base}${query ? `?${query}` : ""}${currentHash}`;
+    // A section hash belongs to this mode; carrying it to a new document can
+    // jump to a temporary skeleton or to a different section after loading.
+    return `${base}${query ? `?${query}` : ""}${mode === current ? currentHash : ""}`;
   }
 
   function warmProfile(mode: GameMode): void {
@@ -164,7 +166,7 @@ export default function ProfileModeSwitch({
             if (documentNavigation && !event.defaultPrevented && isPrimaryClick(event)) onNavigate();
           },
         };
-        const label = page === "player" && current !== "arena" && (mode === "regular" || mode === "seasonal")
+        const label = page === "player" && (mode === "regular" || mode === "seasonal")
           ? t(mode === "regular" ? "profile.pvp" : "profile.pvpSeason")
           : t("fav.mode." + mode);
         return documentNavigation ? (

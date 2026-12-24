@@ -41,13 +41,21 @@ export default function ProfileEmpty({ aid, mode, cycleId, nickname, missing, no
     : t("player.loadError");
 
   return (
-    <main className="page-frame profile-page profile-empty" data-profile-shell-mode={mode} data-profile-cycle={cycleId ?? "persistent"}>
-      <Link href="/" className="profile-back">{t("common.back")}</Link>
-      <header id="overview" className="profile-empty__header" tabIndex={-1}>
-        <div className="profile-header__name"><h1>{nickname || t("player.emptyProfile")}</h1><NicknameHistory key={`${mode}:${cycleId}:${aid}`} aid={aid} mode={mode} cycleId={cycleId} nickname={nickname} /></div>
-        <span>#{aid}</span>
+    <main className="page-frame profile-page profile-summary profile-empty" data-profile-shell-mode={mode} data-profile-cycle={cycleId ?? "persistent"}>
+      <div className="profile-summary__toolbar"><Link href="/" className="profile-back">{t("common.back")}</Link></div>
+      <header id="overview" className="profile-header profile-anchor-section" tabIndex={-1}>
+        <div className="profile-header__top">
+          <div className="profile-header__person">
+            <span className="profile-portrait" aria-hidden="true">{nickname?.slice(0, 2).toUpperCase() ?? "—"}</span>
+            <div className="profile-header__identity">
+              <div className="profile-header__title-row"><div className="profile-header__name"><h1 className="page-title break-words">{nickname || t("player.emptyProfile")}</h1><NicknameHistory key={`${mode}:${cycleId}:${aid}`} aid={aid} mode={mode} cycleId={cycleId} nickname={nickname} /></div></div>
+              <div className="profile-header__meta"><span>#{aid}</span></div>
+            </div>
+          </div>
+          <div className="profile-header__controls" aria-hidden="true" />
+        </div>
+        <div className="profile-header__bar"><div className="profile-header__mode"><ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={cycleId} /></div><div className="profile-header__activity" /></div>
       </header>
-      <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={cycleId} />
       <section className="profile-empty__panel" aria-labelledby="profile-empty-title">
         <span className="profile-empty__icon" data-error={!unavailable}>
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

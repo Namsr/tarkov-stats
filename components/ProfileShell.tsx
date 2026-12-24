@@ -22,63 +22,54 @@ export function ProfileSlotPlaceholder({ className = "min-h-44" }: { className?:
   return <div className={`data-panel ${className} skeleton rounded-xl`} aria-hidden="true" />;
 }
 
-export function ProfileShellLoading({ mode, aid, title, overviewCards }: {
+export function ProfileShellLoading({ mode, aid, title, overviewCards, seasonalCycle }: {
   mode: GameMode;
   aid?: number;
   title?: string;
   overviewCards?: readonly ProfileViewMetric[];
+  seasonalCycle?: string;
 }) {
   const { t } = useI18n();
-  const sectionIds = mode === "regular" || mode === "pve" || mode === "seasonal"
-    ? SECTION_IDS
-    : LEGACY_SECTION_IDS;
+  const arena = mode === "arena";
+  const sectionIds = arena ? ["arena-overview", "arena-comparison", "statistics", "arena-modes"] : SECTION_IDS.slice(1);
+  const sectionLabels = arena ? [t("profile.section.overview"), t("profile.section.statistics"), t("arena.combat.details"), t("arena.byMode")] : sectionIds.map(id => t("profile.section." + id));
   return (
-    <main className="page-frame profile-page" data-profile-shell-mode={mode}>
-      <div className="mb-8 h-5 w-20 skeleton rounded" />
-      <ProfileSectionNav
-        label={t("profile.sectionNav")}
-        items={sectionIds.map((id) => ({ id, label: t("profile.section." + id) }))}
-      />
+    <main className="page-frame profile-page profile-summary profile-shell-loading" data-profile-shell-mode={mode} aria-busy="true">
+      <div className="profile-summary__toolbar">
+        <Link href="/" className="profile-back">{t("common.back")}</Link>
+        <div className="profile-activity profile-loading-activity" aria-hidden="true">
+          <div className="profile-activity__times"><span className="profile-loading-time skeleton" /></div>
+          <span className="profile-loading-refresh skeleton" />
+        </div>
+      </div>
       <section id="overview" tabIndex={-1} className="profile-header surface profile-anchor-section">
         <div className="profile-header__top">
           <div className="profile-header__person">
             <div className="profile-portrait skeleton" aria-hidden="true" />
             <div className="profile-header__identity">
-              <div className="page-kicker">{aid == null ? <span className="inline-block h-4 w-24 skeleton rounded" /> : `#${aid}`}</div>
-              {title ? <h1 className="page-title break-words">{title}</h1> : <div className="mt-3 h-10 w-56 max-w-full skeleton rounded" />}
+              <div className="profile-header__title-row">
+                <h1 className="page-title break-words">{title ?? (aid == null ? t("common.loading") : `#${aid}`)}</h1>
+              </div>
+              <div className="profile-header__meta"><span>{aid == null ? "—" : `#${aid}`}</span><span className="profile-loading-meta skeleton" aria-hidden="true" /></div>
             </div>
           </div>
           <div className="profile-header__controls">
-            <div className="profile-header__actions">
-              <div className="h-12 w-full max-w-[520px] skeleton rounded" />
-            </div>
-            <div className="profile-header__mode">
-              {aid == null ? (
-                <div className="h-10 w-full max-w-[220px] skeleton rounded" aria-hidden="true" />
-              ) : (
-                <ProfileModeSwitch current={mode} page="player" aid={aid} />
-              )}
-            </div>
+            <div className="profile-header__actions profile-loading-actions" aria-hidden="true"><span className="skeleton" /></div>
           </div>
         </div>
-        {overviewCards ? <ProfileMetrics items={overviewCards} /> : <div className="detail-grid mt-7">
-          {Array.from({ length: 4 }).map((_, index) => (
-            <div key={index} className="metric-card h-24 skeleton rounded-lg" />
-          ))}
-        </div>}
+        <div className="profile-header__bar">
+          <div className="profile-header__mode">
+            {aid == null ? <div className="h-10 w-full max-w-[220px] skeleton rounded" aria-hidden="true" /> : <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={mode === "seasonal" ? seasonalCycle : undefined} />}
+          </div>
+          <div className="profile-header__activity">{!arena && <span className="profile-loading-time skeleton" aria-hidden="true" />}</div>
+        </div>
+        {!arena && (overviewCards
+          ? <ProfileMetrics items={overviewCards} notes={overviewCards.map(() => <span className="profile-loading-note skeleton" aria-hidden="true" />)} />
+          : <div className="profile-metrics" aria-hidden="true">{Array.from({ length: 4 }).map((_, index) => <div key={index} className="profile-metric profile-loading-metric"><span className="skeleton" /><span className="skeleton" /><span className="skeleton" /></div>)}</div>)}
+        <ProfileSectionNav label={t("profile.sectionNav")} items={sectionIds.map((id, i) => ({ id, label: sectionLabels[i] }))} />
       </section>
-      <div className="mt-5 space-y-5">
-        <ProfileShellLoadingSection id="progression" height="min-h-[320px]" />
-        <ProfileShellLoadingSection id="risk" height="min-h-[280px]" />
-        <ProfileShellLoadingSection id="comparison" height="min-h-[560px]" />
-        <ProfileShellLoadingSection id="statistics" height="min-h-[360px]" />
-        {(mode === "regular" || mode === "pve" || mode === "seasonal") && (
-          <ProfileShellLoadingSection id="achievements" height="min-h-[360px]" />
-        )}
-        {(mode === "regular" || mode === "pve" || mode === "seasonal") && (
-          <ProfileShellLoadingSection id="mastering" height="min-h-[240px]" />
-        )}
-        <ProfileShellLoadingSection id="skills" height="min-h-[240px]" />
+      <div className="profile-content" aria-label={t("common.loading")} role="status">
+        {sectionIds.map(id => <ProfileShellLoadingSection key={id} id={id} height={id === "progression" || id === "arena-overview" ? "min-h-[320px]" : "min-h-[280px]"} />)}
       </div>
     </main>
   );

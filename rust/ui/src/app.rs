@@ -237,10 +237,11 @@ pub fn PlayerApp(
     client_path: String,
     initial: String,
 ) -> impl IntoView {
-    let language = RwSignal::new(lang);
     let public: serde_json::Value = serde_json::from_str(&initial).unwrap_or_default();
-    let aid = public["aid"].as_str().unwrap_or("");
-    let unavailable = public["mode"] == "seasonal" && public["cycleId"].is_null();
+    let aid = public["aid"].as_str().unwrap_or("").to_owned();
+    let mode = public["mode"].as_str().unwrap_or("regular").to_owned();
+    let arena = mode == "arena";
+    let unavailable = mode == "seasonal" && public["cycleId"].is_null();
     let nickname = public["initialOverview"]["nickname"]
         .as_str()
         .filter(|name| !name.is_empty());
@@ -254,24 +255,121 @@ pub fn PlayerApp(
         ("player.pmcRaids", "pmcRaids", ""),
         ("metric.hours", "hoursPlayed", ""),
     ];
+    let tabs = [
+        ("regular", "regular", "profile.pvp"),
+        ("pve", "pve", "fav.mode.pve"),
+        ("arena", "arena", "fav.mode.arena"),
+        ("seasonal", "pvp-season", "profile.pvpSeason"),
+    ];
+    let query = return_to
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or("");
+    let tab_links = tabs
+        .into_iter()
+        .map(|(value, route, key)| {
+            let mut query_out = url::form_urlencoded::Serializer::new(String::new());
+            if value != "arena" {
+                for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
+                    if key != "cycle" {
+                        query_out.append_pair(&key, &val);
+                    }
+                }
+                if value == "seasonal" {
+                    if let Some(cycle) = public["cycleId"].as_str() {
+                        query_out.append_pair("cycle", cycle);
+                    }
+                }
+            }
+            let query = query_out.finish();
+            let href = format!("/player/{route}/{aid}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
+            view! { <a href=href class="mode-switch__item" aria-current=(mode == value).then_some("page")>{lang.t(key)}</a> }
+        })
+        .collect_view();
+    let sections = if arena {
+        vec![
+            ("arena-overview", "profile.section.overview"),
+            ("arena-comparison", "profile.section.statistics"),
+            ("statistics", "arena.combat.details"),
+            ("arena-modes", "arena.byMode"),
+        ]
+    } else {
+        vec![
+            ("progression", "profile.section.progression"),
+            ("risk", "profile.section.risk"),
+            ("comparison", "profile.section.comparison"),
+            ("statistics", "profile.section.statistics"),
+            ("achievements", "profile.section.achievements"),
+            ("mastering", "profile.section.mastering"),
+            ("skills", "profile.section.skills"),
+        ]
+    };
+    let section_links = sections
+        .iter()
+        .map(|(id, key)| {
+            view! {
+                <a href=format!("#{id}") class="scroll-mt-6">{lang.t(key)}</a>
+            }
+        })
+        .collect_view();
+    let placeholders = sections.into_iter().map(|(id, _)| view! {
+        <section id=id tabindex="-1" class="profile-anchor-section">
+            <div class="data-panel min-h-[280px] skeleton rounded-xl" aria-hidden="true"></div>
+        </section>
+    }).collect_view();
     view! {
         <ClientShell lang return_to>
             <div id="rust-player-client">
-                <main class=if unavailable {"page-frame"} else {"page-frame profile-page"} aria-busy=(!unavailable).then_some("true")>
-                    <h1 class="page-title">{move || if unavailable {language.get().t("seasonal.unavailable")} else {title.clone()}}</h1>
-                    {metric_data.map(|metrics| view! {
-                        <dl class="profile-metrics">
+                <main class=if unavailable {"page-frame profile-page profile-summary profile-empty"} else {"page-frame profile-page profile-summary profile-shell-loading"} data-profile-shell-mode=mode aria-busy=(!unavailable).then_some("true")>
+                    <div class="profile-summary__toolbar">
+                        <a href="/" class="profile-back">{lang.t("common.back")}</a>
+                        {(!unavailable).then(|| view! {
+                            <div class="profile-activity profile-loading-activity" aria-hidden="true">
+                                <div class="profile-activity__times"><span class="profile-loading-time skeleton"></span></div>
+                                <span class="profile-loading-refresh skeleton"></span>
+                            </div>
+                        })}
+                    </div>
+                    <section id="overview" tabindex="-1" class="profile-header surface profile-anchor-section">
+                        <div class="profile-header__top">
+                            <div class="profile-header__person">
+                                <div class=if unavailable {"profile-portrait"} else {"profile-portrait skeleton"} aria-hidden="true"></div>
+                                <div class="profile-header__identity">
+                                    <div class="profile-header__title-row"><h1 class="page-title">{title}</h1></div>
+                                    <div class="profile-header__meta"><span>{format!("#{aid}")}</span>
+                                        {(!unavailable).then(|| view!{ <span class="profile-loading-meta skeleton" aria-hidden="true"></span> })}
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="profile-header__controls">
+                                {(!unavailable).then(|| view! {<div class="profile-header__actions profile-loading-actions" aria-hidden="true"><span class="skeleton"></span></div>})}
+                            </div>
+                        </div>
+                        <div class="profile-header__bar">
+                            <div class="profile-header__mode"><nav class="mode-switch" aria-label=lang.t("mode.selectorAria")>{tab_links}</nav></div>
+                            <div class="profile-header__activity">
+                                {(!arena && !unavailable).then(|| view!{ <span class="profile-loading-time skeleton" aria-hidden="true"></span> })}
+                            </div>
+                        </div>
+                        {(!arena && !unavailable).then(|| view!{
+                            <div class="profile-metrics">
                             {labels.into_iter().map(|(key, field, suffix)| {
-                                let value = metrics.get(field).filter(|v| v.is_number()).map(|v| format!("{v}{suffix}"));
-                                view! { <div class="profile-metric"><dt>{move || language.get().t(key)}</dt>
-                                    <dd>{move || value.clone().unwrap_or_else(|| language.get().t("common.notAvailable"))}</dd></div> }
+                                if let Some(metrics) = metric_data.as_ref() {
+                                    let value = metrics.get(field).filter(|v| v.is_number()).map(|v| format!("{v}{suffix}")).unwrap_or_else(|| lang.t("common.notAvailable"));
+                                    view!{ <dl class="profile-metric"><dt>{lang.t(key)}</dt>
+                                        <dd>{value}</dd><dd class="profile-metric__note"><span class="profile-loading-note skeleton" aria-hidden="true"></span></dd></dl> }.into_any()
+                                } else {
+                                    view!{ <div class="profile-metric profile-loading-metric" aria-hidden="true"><span class="skeleton"></span><span class="skeleton"></span><span class="skeleton"></span></div> }.into_any()
+                                }
                             }).collect_view()}
-                        </dl>
-                    })}
+                            </div>
+                        })}
+                        {(!unavailable).then(|| view! { <nav class="profile-section-nav" aria-label=lang.t("profile.sectionNav")>{section_links}</nav> })}
+                    </section>
                     {if unavailable {
-                        view! { <a href="/" class="mt-6 inline-block text-[var(--accent)] hover:underline">{lang.t("common.back")}</a> }.into_any()
+                        view! { <section class="profile-empty__panel"><h2>{lang.t("seasonal.unavailable")}</h2></section> }.into_any()
                     } else {
-                        view! { <p role="status">{move || language.get().t("common.loading")}</p> }.into_any()
+                        view! {<div class="profile-content" role="status" aria-label=lang.t("common.loading")>{placeholders}</div>}.into_any()
                     }}
                 </main>
             </div>

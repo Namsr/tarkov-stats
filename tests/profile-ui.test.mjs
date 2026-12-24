@@ -1585,8 +1585,9 @@ test("PvE profiles use the persistent shell and mode-scoped UI data", async () =
   assert.match(regular, /<PlayerRadarComparison[\s\S]*?stats=\{stats\} mode=\{mode\} cycleId="persistent"/);
   assert.match(regular, /<ProfileAchievements[\s\S]*?mode=\{mode\}[\s\S]*?cycleId="persistent"/);
   assert.match(regular, /hasVisibleSkills\(regularSkillItems\)/);
-  assert.match(shell, /mode === "regular" \|\| mode === "pve" \|\| mode === "seasonal"/);
-  assert.match(shell, /\(mode === "regular" \|\| mode === "pve" \|\| mode === "seasonal"\) &&/);
+  assert.match(shell, /const arena = mode === "arena";/);
+  assert.match(shell, /const sectionIds = arena \? .* : SECTION_IDS\.slice\(1\)/);
+  assert.match(shell, /\{!arena && \(overviewCards/);
   assert.match(progression, /mode\?: "regular" \| "pve" \| "seasonal"/);
   assert.match(radar, /if \(mode === "arena"\)/);
   assert.doesNotMatch(radar, /if \(mode !== "regular" && mode !== "seasonal"\)/);
@@ -1954,4 +1955,21 @@ test("the runtime Arena rollout changes only population ingress to document navi
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow); else delete globalThis.window;
     globalThis.fetch = previousFetch;
   }
+});
+
+
+test("player mode tabs share the compact loading, populated and empty masthead", async () => {
+  const [shell, arena, empty, header, modes, css] = await Promise.all(
+    ["ProfileShell.tsx","ArenaPlayer.tsx","ProfileEmpty.tsx","ProfileHeader.tsx","ProfileModeSwitch.tsx","profile.css"].map(file => readFile(`components/${file}`, "utf8"))
+  );
+  for (const source of [shell, arena, empty]) assert.match(source, /page-frame profile-page profile-summary/);
+  const loading = shell.slice(shell.indexOf("export function ProfileShellLoading"), shell.indexOf("function ProfileShellLoadingSection"));
+  assert.match(loading, /profile-header__bar[\s\S]*<ProfileModeSwitch/);
+  assert.match(header, /profile-header__bar[\s\S]*<ProfileModeSwitch/);
+  assert.match(arena, /if \(loading && !profile && !legacyBody\) return <ProfileShellLoading mode="arena" aid=\{numericAid\}/);
+  assert.match(empty, /profile-header__bar[\s\S]*<ProfileModeSwitch/);
+  assert.match(modes, /page === "player" && \(mode === "regular" \|\| mode === "seasonal"\)/);
+  assert.match(modes, /mode === current \? currentHash : ""/);
+  assert.match(css, /\.profile-summary \.profile-header__top \{ min-height:/);
+  assert.match(css, /\.profile-summary \.mode-switch__item,\s*\.profile-summary \.mode-switch__item\[aria-current="page"\] \{ font-weight: 600/);
 });

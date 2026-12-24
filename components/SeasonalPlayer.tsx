@@ -394,7 +394,7 @@ export default function SeasonalPlayer({
     return request;
   }, [aid, cycleId, profile, t]);
 
-  if (loading) return <ProfileShellLoading mode="seasonal" aid={aid} title={displayNickname} overviewCards={initialOverview && regularProfileCards(initialOverview, t, lang, "seasonal")} />;
+  if (loading) return <ProfileShellLoading mode="seasonal" aid={aid} seasonalCycle={cycleId} title={displayNickname} overviewCards={initialOverview && regularProfileCards(initialOverview, t, lang, "seasonal")} />;
 
   const unknownValue = t("common.unknown");
   if (modeUnavailable || !profile) {

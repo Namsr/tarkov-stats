@@ -10,7 +10,7 @@ import ArenaDetailedStatistics from "@/components/ArenaDetailedStatistics";
 import FavoriteButton from "@/components/FavoriteButton";
 import CheaterReportButton from "@/components/CheaterReportButton";
 import ProfileHeader from "@/components/ProfileHeader";
-import { ProfileErrorNotice } from "@/components/ProfileShell";
+import { ProfileErrorNotice, ProfileShellLoading } from "@/components/ProfileShell";
 import ProfileSectionNav from "@/components/ProfileSectionNav";
 import StatCard from "@/components/StatCard";
 import RefreshButton, { type RefreshCheckResult } from "@/components/RefreshButton";
@@ -180,14 +180,15 @@ function ArenaLegacyIncomplete({
       : value.toLocaleString(undefined, { maximumFractionDigits: decimals });
   };
   return (
-    <main className="page-frame profile-page">
-      <Link href="/" className="mb-8 inline-block text-sm text-[var(--muted)] hover:text-[var(--foreground)]">{t("common.back")}</Link>
+    <main className="page-frame profile-page profile-summary" data-profile-shell-mode="arena">
+      <div className="profile-summary__toolbar"><Link href="/" className="profile-back">{t("common.back")}</Link></div>
       <ProfileHeader
+        summary
         aid={aid}
         mode="arena"
         kicker={`#${aid}`}
         title={nickname}
-        meta={<p className="text-sm text-[var(--muted)]">{t("arena.profile.legacyTitle")}</p>}
+        meta={<div className="profile-header__meta"><span>#{aid}</span><span>{t("arena.profile.legacyTitle")}</span></div>}
         actions={<ArenaProfileActions aid={aid} nickname={nickname} stale={stale} onCheck={onCheck} />}
       >
         {scopes}
@@ -441,7 +442,7 @@ export default function ArenaPlayer({ aid }: Props) {
   };
   const scopes = <ArenaScopes selected={selectedMode} onMode={changeMode} />;
 
-  if (loading && !profile && !legacyBody) return <ArenaProfileLoading />;
+  if (loading && !profile && !legacyBody) return <ProfileShellLoading mode="arena" aid={numericAid} />;
   if (legacyBody) return <ArenaLegacyIncomplete aid={numericAid} body={legacyBody} error={error} onCheck={refreshProfile} scopes={scopes} />;
   if (unavailable || !profile) {
     return <ProfileEmpty aid={numericAid} mode="arena" nickname={profile?.nickname}
@@ -455,15 +456,18 @@ export default function ArenaPlayer({ aid }: Props) {
   const comparedFavorite = showFavorite && canCompareFavorite && favoriteProfile?.aid === effectiveFavoriteAid ? favoriteProfile : null;
   const favoriteStats = selectedMode === "overall" ? comparedFavorite?.overall : comparedFavorite?.modes[selectedMode];
   const number = (value: number | null, digits = 0) => value == null || !Number.isFinite(value) ? "—" : value.toLocaleString(lang, { maximumFractionDigits: digits });
-  return <main className="page-frame profile-page" data-profile-shell-mode="arena">
-    <Link href="/" className="profile-back">{t("common.back")}</Link>
-    <ProfileHeader aid={numericAid} mode="arena" kicker={`#${aid}`} title={profile.nickname || t("arena.account.unknown")}
+  return <main className="page-frame profile-page profile-summary" data-profile-shell-mode="arena">
+    <div className="profile-summary__toolbar">
+      <Link href="/" className="profile-back">{t("common.back")}</Link>
+      <ProfileActivity aid={numericAid} mode="arena" updatedAt={profile.profileUpdatedAt} onCheck={refreshProfile} />
+    </div>
+    <ProfileHeader summary aid={numericAid} mode="arena" kicker={`#${aid}`} title={profile.nickname || t("arena.account.unknown")}
       comparisonArenaMode={selectedMode}
       leaderboardArenaMode={selectedMode === "overall" ? "blastGang" : selectedMode}
       leaderboardRevision={`${profile.profileUpdatedAt}:${profile.fetchedAt ?? "unknown"}:${profile.parserVersion}`}
-      meta={<div className="profile-header__meta"><span>{t("fav.mode.arena")}</span>{profile.overall.bestArp != null && <span>{t("arena.bestArp")}: {number(profile.overall.bestArp)}</span>}<span>{t("metric.hours")}: {number(profile.overall.hours)} {t("unit.h")}</span></div>}
+      meta={<div className="profile-header__meta"><span>#{aid}</span>{profile.overall.bestArp != null && <span>{t("arena.bestArp")}: {number(profile.overall.bestArp)}</span>}<span>{t("metric.hours")}: {number(profile.overall.hours)} {t("unit.h")}</span></div>}
       actions={<ProfilePrimaryActions aid={numericAid} mode="arena" cycleId="persistent" nickname={profile.nickname} />}
-      activity={<ProfileActivity aid={numericAid} mode="arena" updatedAt={profile.profileUpdatedAt} onCheck={refreshProfile} />}>
+      >
       <ProfileSectionNav label={t("profile.sectionNav")} items={[{ id: "arena-overview", label: t("profile.section.overview") }, { id: "arena-comparison", label: t("profile.section.statistics") }, { id: "statistics", label: t("arena.combat.details") }, { id: "arena-modes", label: t("arena.byMode") }]} />
       {scopes}
     </ProfileHeader>

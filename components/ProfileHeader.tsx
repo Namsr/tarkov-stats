@@ -90,7 +90,7 @@ export default function ProfileHeader({
         <div className="profile-header__mode">
           <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={seasonalCycleId} />
         </div>
-        {activity}
+        {summary ? <div className="profile-header__activity">{activity}</div> : activity}
       </div>
       {children}
     </section>
