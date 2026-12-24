@@ -255,17 +255,23 @@ test("native player publication updates real search/index and regular owners wit
     assert.deepEqual(result(call("regular",row("retired",version-10))),{state:"stale",profileUpdatedAt:version-10});
     assert.deepEqual(result(call("regular",row("less precise",version,false))),{state:"stale",profileUpdatedAt:version});
     assert.deepEqual(inspect(native),prior,"an older or lower-confidence profile does not rename the search entry");
+    const oldRegularName=native.prepare("SELECT nickname FROM players WHERE aid=?").get(aid).nickname;
+    const oldPveName=native.prepare("SELECT nickname FROM mode_players WHERE mode='pve' AND aid=?").get(aid).nickname;
     await parity("regular",{...row("next",version+1000),achievements:{z:12}},version+1010);
+    await parity("pve",row("NewPve",version+1000),version+1020);
+    assert.deepEqual(native.prepare("SELECT mode,nickname FROM nickname_history WHERE aid=? ORDER BY mode").all(aid).map(row=>[row.mode,row.nickname]),[["pve",oldPveName],["regular",oldRegularName]]);
     assert.deepEqual(native.prepare("SELECT ach_id FROM regular_risk_achievement_owners WHERE aid=?").all(aid).map(row=>row.ach_id),["z"]);
     assert.equal(result(call("regular",row("excluded",version,true,tombstone))).state,"excluded");
     assert.deepEqual(Object.values(inspect(native,tombstone)).map(rows=>rows.length),[0,0,0,0,0]);
     assert.equal(result(call("regular",row("cap",version,true,blocked),version,"false",file,"1")).state,"population_limit");
     const unchanged=inspect(native);
+    const aliasBefore=native.prepare("SELECT * FROM nickname_history WHERE aid=? ORDER BY mode,nickname").all(aid);
     native.exec("CREATE TRIGGER reject_native_index BEFORE UPDATE ON player_index WHEN NEW.nickname='blocked rename' BEGIN SELECT RAISE(ABORT,'index failure'); END");
     const failure=call("regular",row("blocked rename",version+2000));
     assert.equal(failure.status,1);
     assert.match(failure.stderr,/index failure/);
     assert.deepEqual(inspect(native),unchanged,"player, search and owner changes roll back together");
+    assert.deepEqual(native.prepare("SELECT * FROM nickname_history WHERE aid=? ORDER BY mode,nickname").all(aid),aliasBefore,"aliases roll back with failed publication");
     assert.equal(call("regular",row("missing schema"),version,"false",missing).status,1);
     assert.equal(existsSync(missing),false);
   } finally {Date.now=now;native?.close();reference.close();removeClosedFixture(t, dir);}
@@ -333,6 +339,11 @@ test("native tracked profile sync connects both databases, level reference and m
       {state:"updated",profileUpdatedAt:version+10,playersState:"updated"});
     assert.equal(playerDb.prepare("SELECT level FROM mode_players WHERE mode='pve' AND aid=?").get(a).level,1);
     assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='pve'").get().dirty_at,version+80);
+    const savedPveName=playerDb.prepare("SELECT nickname FROM mode_players WHERE mode='pve' AND aid=?").get(a).nickname;
+    assert.equal(db.prepare("SELECT nickname FROM progression_snapshots WHERE aid=? AND mode='pve'").get(a).nickname,savedPveName);
+    db.prepare("UPDATE progression_snapshots SET nickname=NULL WHERE aid=? AND mode='pve'").run(a);
+    assert.deepEqual(result(job("pve",profile(version+10),version+90,players,[{level:1,exp:0}])),{state:"duplicate",profileUpdatedAt:version+10,playersState:"updated"});
+    assert.equal(db.prepare("SELECT nickname FROM progression_snapshots WHERE aid=? AND mode='pve'").get(a).nickname,savedPveName);
 
     playerDb.exec("CREATE TRIGGER reject_native_tracked_sync BEFORE UPDATE ON players WHEN NEW.nickname='Refused' BEGIN SELECT RAISE(ABORT,'public row fixture failure'); END");
     const updated=profile(version+1200);
@@ -884,12 +895,21 @@ test("native Arena capture publishes current, search and normalized history in o
     assert.match(bad.stderr,/Arena profile sync lease was lost/);
     const limit=call(raw(91234,version,"over cap"),91234,version,at+1,[],{MAX_PLAYERS:"1"});
     assert.equal(JSON.parse(limit.stdout).state,"population_limit");
+    const previousArenaName=live.prepare("SELECT nickname FROM mode_players WHERE mode='arena' AND aid=?").get(profile.aid).nickname;
+    const rename=call(raw(profile.aid,version+1000,"ArenaNew"),profile.aid,version+1000,at+1001);
+    assert.equal(rename.status,0,rename.stderr);
+    assert.deepEqual(live.prepare("SELECT nickname FROM nickname_history WHERE mode='arena' AND aid=?").all(profile.aid).map(row=>row.nickname),[previousArenaName]);
     live.exec("CREATE TRIGGER rollback_arena_capture BEFORE INSERT ON arena_mode_stats_history WHEN NEW.arena_mode='checkpoint' BEGIN SELECT RAISE(ABORT,'forced atomic capture rollback'); END");
+    const oldAliases=live.prepare("SELECT * FROM nickname_history WHERE mode='arena' AND aid=?").all(profile.aid);
+    const failedRename=call(raw(profile.aid,version+2000,"ArenaFailed"),profile.aid,version+2000,at+2001);
+    assert.notEqual(failedRename.status,0);
+    assert.deepEqual(live.prepare("SELECT * FROM nickname_history WHERE mode='arena' AND aid=?").all(profile.aid),oldAliases);
+    assert.equal(live.prepare("SELECT nickname FROM mode_players WHERE mode='arena' AND aid=?").get(profile.aid).nickname,"ArenaNew");
     const abort=call(raw(91234,version,"rollback"),91234,version,at+1,["--lease-owner","live-run"]);
     assert.notEqual(abort.status,0);
     assert.match(abort.stderr,/forced atomic capture rollback/);
     assert.deepEqual(Object.values(image(live,91234)).map(rows=>rows.length),[0,0,0,0]);
-    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at);
+    assert.equal(average.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='arena'").get().dirty_at,at+1001);
     assert.equal(live.prepare("SELECT COUNT(*) AS n FROM mode_players WHERE mode='pve' AND aid=?").get(profile.aid).n,0);
   } finally { live?.close();old.close();average.close();removeClosedFixture(t, dir);}
 });

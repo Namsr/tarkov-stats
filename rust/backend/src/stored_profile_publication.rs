@@ -263,6 +263,14 @@ fn search(
         .get("nickname")
         .and_then(Value::as_str)
         .unwrap_or("Unknown");
+    crate::nickname_history::retain_index_name(
+        db,
+        index,
+        mode.unwrap_or("regular"),
+        "persistent",
+        input.aid,
+        nick,
+    )?;
     let saved = format!(
         "INSERT INTO {index} ({columns}) SELECT {prefix}?1,?2,?3,?4 WHERE EXISTS(
           SELECT 1 FROM {table} WHERE {where_mode} AND aid=?1 AND profile_updated_at=?5)
@@ -333,6 +341,12 @@ pub(crate) fn write(
         }
     }
     let cross_section = matches!(mode, Mode::Pve).then_some("pve");
+    let old_name = crate::nickname_history::previous_profile(
+        &tx,
+        cross_section.unwrap_or("regular"),
+        "persistent",
+        input.aid,
+    )?;
     let changed = upsert(
         &tx,
         cross_section,
@@ -341,6 +355,14 @@ pub(crate) fn write(
         env::var("STORAGE_JSON_COMPRESSION").as_deref() == Ok("true"),
     )?;
     if changed {
+        crate::nickname_history::retain_profile_name(
+            &tx,
+            cross_section.unwrap_or("regular"),
+            "persistent",
+            input.aid,
+            old_name,
+            input.stats["nickname"].as_str().unwrap_or("Unknown"),
+        )?;
         if matches!(mode, Mode::Regular) {
             owners(&tx, input)?;
         }
@@ -374,6 +396,7 @@ pub(crate) fn publish_arena_locked(
             return Ok("population_limit");
         }
     }
+    let old_name = crate::nickname_history::previous_profile(db, "arena", "persistent", input.aid)?;
     let changed = upsert(
         db,
         Some("arena"),
@@ -382,6 +405,14 @@ pub(crate) fn publish_arena_locked(
         env::var("STORAGE_JSON_COMPRESSION").as_deref() == Ok("true"),
     )?;
     if changed {
+        crate::nickname_history::retain_profile_name(
+            db,
+            "arena",
+            "persistent",
+            input.aid,
+            old_name,
+            input.stats["nickname"].as_str().unwrap_or("Unknown"),
+        )?;
         search(db, Some("arena"), input, at)?;
     }
     Ok(if changed { "updated" } else { "stale" })

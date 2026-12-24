@@ -558,6 +558,9 @@ test("normalized Arena Rust writer matches SQLite history, version ordering and 
     assert.equal(live.prepare("SELECT kills FROM arena_mode_stats_history WHERE aid=171 AND arena_mode='teamFight' AND upstream_version=?").get(version+2000).kills,44);
     const rawStorage=live.prepare("SELECT raw_json FROM arena_mode_stats WHERE aid=171 AND arena_mode='teamFight'").get().raw_json;
     assert.ok(Object.hasOwn(JSON.parse(rawStorage),"__tarkovstats_storage"));
+    const renamed=raw(171,version+3000,52);renamed.info.nickname="Arena Renamed";
+    compare(renamed,version+21000,[6,6,false]);
+    assert.deepEqual(live.prepare("SELECT nickname FROM nickname_history WHERE aid=171 AND mode='arena' ORDER BY observed_at DESC").all().map(row=>row.nickname),["Arena Renamed","Arena Example"],"one observed name per account, not per Arena statistic row");
     for(const db of [old,live]) db.exec("INSERT INTO excluded_players(aid) VALUES(172)");
     compare(raw(172,version,42),version+5000,[0,0,true]);
 
@@ -572,6 +575,7 @@ test("normalized Arena Rust writer matches SQLite history, version ordering and 
     assert.equal(error.status,1);
     assert.match(error.stderr,/forced normalized rollback/);
     assert.deepEqual(image(live),before);
+    assert.equal(live.prepare("SELECT COUNT(*) AS n FROM nickname_history WHERE aid=173").get().n,0,"failed capture does not retain names");
     live.exec("DROP TRIGGER reject_arena_history");
     assert.equal(exec(raw(173,version,40),version+5000,["--lease-owner","current-run"]).status,0);
     const none=exec(raw(174,version,40),version+5000,[],missing);

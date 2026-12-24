@@ -1119,3 +1119,19 @@ or a substitute for checking the intended Caddy upstream and saved data.
 The check is off by default for legacy configurations. This change does
 not alter a scheduled job, live proxy, readiness URL or worker result
 fallback. There is no separate public contract endpoint.
+
+**Observed nickname history.** The player disclosure reads only our saved data
+for the selected AID across PvP, PvE, Arena and publicly admitted Seasonal
+cycles. Each mode's current profile remains independent; a name observed in
+another mode is not evidence that the first mode changed its current name.
+No upstream request is made when it is opened. Existing progression snapshots, the Seasonal modifier observation archive
+(where it actually recorded nicknames), and current/previous search indexes
+provide historical evidence. Before an index generation is
+rotated away, names no longer carried by the current generation are retained
+in an additive `nickname_history` table in the same SQLite transaction.
+Accepted profile updates preserve the prior nickname as well. The history is
+keyed by mode/cycle/AID/name (not a nickname-based player identity); latest
+observations determine order. There is no bulk baseline backfill, and a failed
+publication does not commit its nickname changes. Only the ten latest distinct
+other names appear in the client. The UI does not claim exact change dates or
+recover names never observed by either feed or saved snapshots.

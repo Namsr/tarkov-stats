@@ -132,6 +132,9 @@ fn write(path: &Path, raw: &Value, at: i64, lease: Option<LeaseGuard<'_>>) -> An
     }
 
     write_rows(&tx, &parsed, at, &mut result)?;
+    if let Some(name) = parsed["stats"]["nickname"].as_str() {
+        crate::nickname_history::record_arena_observation(&tx, aid, name, at, upstream)?;
+    }
     tx.commit()?;
     Ok(result)
 }

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import ProfileModeSwitch from "@/components/ProfileModeSwitch";
+import NicknameHistory from "@/components/NicknameHistory";
 import RefreshButton, { type RefreshCheckResult } from "@/components/RefreshButton";
 import { useI18n } from "@/lib/i18n/context";
 import type { GameMode } from "@/types/seasonal";
@@ -43,7 +44,7 @@ export default function ProfileEmpty({ aid, mode, cycleId, nickname, missing, no
     <main className="page-frame profile-page profile-empty" data-profile-shell-mode={mode} data-profile-cycle={cycleId ?? "persistent"}>
       <Link href="/" className="profile-back">{t("common.back")}</Link>
       <header id="overview" className="profile-empty__header" tabIndex={-1}>
-        <h1>{nickname || t("player.emptyProfile")}</h1>
+        <div className="profile-header__name"><h1>{nickname || t("player.emptyProfile")}</h1><NicknameHistory key={`${mode}:${cycleId}:${aid}`} aid={aid} mode={mode} cycleId={cycleId} nickname={nickname} /></div>
         <span>#{aid}</span>
       </header>
       <ProfileModeSwitch current={mode} page="player" aid={aid} seasonalCycleId={cycleId} />

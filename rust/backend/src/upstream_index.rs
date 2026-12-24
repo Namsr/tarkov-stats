@@ -486,6 +486,7 @@ fn publish_nonseasonal(db: &mut Connection, idx: &Index, job: Publication<'_>) -
     }
     let columns = idx.index_columns();
     if old != 0 {
+        crate::nickname_history::retain_previous(&tx, table, previous, mode, "persistent")?;
         tx.execute_batch(&format!(
             "DROP TABLE IF EXISTS {previous}; ALTER TABLE {table} RENAME TO {previous};
            DROP INDEX IF EXISTS idx_{table}_nickname_lower;
@@ -538,6 +539,13 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
       SELECT i.cycle_id,i.aid,i.nickname,i.nickname_lower,i.synced_at FROM seasonal_player_index i
       WHERE i.cycle_id=?1 AND EXISTS(SELECT 1 FROM player_profiles p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",[cycle])?;
     if old != 0 {
+        crate::nickname_history::retain_previous(
+            &tx,
+            &idx.table,
+            &idx.previous,
+            "seasonal",
+            cycle,
+        )?;
         tx.execute(
             "DELETE FROM seasonal_player_index_previous WHERE cycle_id=?1",
             [cycle],
@@ -553,6 +561,7 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
         "DELETE FROM seasonal_player_index_next WHERE cycle_id=?1",
         [cycle],
     )?;
+    crate::nickname_history::mark_public_cycle(&tx, cycle, job.synced_at)?;
     write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
     check_deadline(job.until)?;
     tx.commit()?;
@@ -772,6 +781,9 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
             idx.set(&tx, "last_poll_at", Some(&crate::now_ms().to_string()))?;
             idx.set(&tx, "last_status", Some("unchanged"))?;
+            if let Some(cycle) = idx.cycle.as_deref() {
+                crate::nickname_history::mark_public_cycle(&tx, cycle, crate::now_ms())?;
+            }
             idx.set(
                 &tx,
                 "duration_ms",

@@ -125,6 +125,14 @@ fn upsert_profile(db: &Connection, profile: &Value, at: i64) -> Result<Option<f6
             [cycle],
         )?;
     }
+    crate::nickname_history::retain_index_name(
+        db,
+        "seasonal_player_index",
+        "seasonal",
+        cycle,
+        aid,
+        &name,
+    )?;
     db.execute(
         "INSERT INTO seasonal_player_index(cycle_id,aid,nickname,nickname_lower,synced_at)
       SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM excluded_players WHERE aid=?2)
@@ -204,12 +212,16 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
         selected_seasonal_perk_ids: profile.get("selectedSeasonalPerkIds"),
     })?;
     let get = |s: &str| profile[s].as_str();
+    // Nickname is part of the actual profile version, not inferred from a
+    // later directory. A repeat may fill a missing exact-version field, but
+    // must not rewrite a previously observed historical nickname.
+    let nickname = get("nickname").filter(|name| crate::nickname_history::valid_name(name));
     let achievements = serialized(&profile["seasonalAchievements"]);
     let common = serialized(&profile["commonSkills"]);
     let mastery = serialized(&profile["weaponMastery"]);
     let ach_count = s["achievementsCount"].as_i64();
     if let Some(previous) = before.as_ref().filter(|p| p.version == version) {
-        db.execute("UPDATE progression_snapshots SET side=COALESCE(?2,side),
+        db.execute("UPDATE progression_snapshots SET nickname=COALESCE(nickname,?16),side=COALESCE(?2,side),
           total_raids=?3,survived=?4,deaths=?5,total_kills=?6,run_through=?7,level=?8,prestige=?9,longest_win_streak=?10,
           achv_count=COALESCE(?11,achv_count),achievements=COALESCE(?12,achievements),
           common_skills=COALESCE(?13,common_skills),weapon_mastery=COALESCE(?14,weapon_mastery),
@@ -224,7 +236,7 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
              ELSE stats_json END END
           WHERE id=?1",params![previous.id,get("side"),integer(&s["totalRaids"]),integer(&s["survivedRaids"]),
           integer(&s["deaths"]),integer(&s["totalKills"]),integer(&s["runThrough"]),integer(&s["level"]),integer(&s["prestige"]),
-          integer(&s["longestWinStreak"]),ach_count,achievements,common,mastery,stats_json])?;
+          integer(&s["longestWinStreak"]),ach_count,achievements,common,mastery,stats_json,nickname])?;
         return Ok(("duplicate", false));
     }
     let date = DateTime::<Utc>::from_timestamp_millis(version)
@@ -252,13 +264,13 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
     db.execute("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,upstream_updated_at,
        captured_at,local_date,series_id,side,experience,total_raids,pmc_raids,scav_raids,survived,pmc_survived,
        deaths,pmc_deaths,pmc_kills,total_kills,killed_pmc,run_through,level,prestige,longest_win_streak,
-       achv_count,achievements,common_skills,weapon_mastery,stats_json)
-       VALUES('seasonal',?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+       achv_count,achievements,common_skills,weapon_mastery,stats_json,nickname)
+       VALUES('seasonal',?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
        params![cycle,aid,version,at,date,series,get("side"),integer(&c["experience"]),integer(&s["totalRaids"]),
           integer(&c["pmcRaids"]),integer(&c["scavRaids"]),integer(&s["survivedRaids"]),integer(&c["pmcSurvived"]),
           integer(&s["deaths"]),integer(&c["pmcDeaths"]),integer(&c["pmcKills"]),integer(&s["totalKills"]),
           integer(&c["killedPmc"]),integer(&s["runThrough"]),integer(&s["level"]),integer(&s["prestige"]),integer(&s["longestWinStreak"]),
-          ach_count,achievements,common,mastery,stats_json])?;
+          ach_count,achievements,common,mastery,stats_json,nickname])?;
     let current = db.last_insert_rowid();
     if let (Some(p), Some(d)) = (before.as_ref(), delta) {
         let days = (version - p.version) as f64 / 86_400_000.0;
@@ -359,7 +371,24 @@ pub(crate) fn store(
         }
         _ => {}
     }
+    let cycle = profile["cycleId"]
+        .as_str()
+        .ok_or("missing Seasonal cycle")?;
+    let old_name = crate::nickname_history::previous_profile(&tx, "seasonal", cycle, aid)?;
     let mut lifetime = upsert_profile(&tx, &profile, at)?;
+    let accepted_name: String = tx.query_row(
+        "SELECT nickname FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2",
+        params![cycle, aid],
+        |r| r.get(0),
+    )?;
+    crate::nickname_history::retain_profile_name(
+        &tx,
+        "seasonal",
+        cycle,
+        aid,
+        old_name,
+        &accepted_name,
+    )?;
     let (status, inserted) = snapshot(&tx, &profile, at)?;
     if let Some(lifecycle) = lifecycle {
         let cycle = profile["cycleId"]
