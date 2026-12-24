@@ -40,6 +40,8 @@ test("native nickname history survives real index rotations without visits, sepa
      CREATE TABLE player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,nickname TEXT,last_seen_at INTEGER,PRIMARY KEY(mode,cycle_id,aid));
      CREATE TABLE progression_snapshots(mode TEXT,cycle_id TEXT,aid INTEGER,nickname TEXT,captured_at INTEGER);
      CREATE INDEX snapshot_identity ON progression_snapshots(mode,cycle_id,aid,captured_at);
+     CREATE TABLE seasonal_profile_observations(cycle_id TEXT,aid INTEGER,profile_updated_at INTEGER,observed_at INTEGER,nickname TEXT,personal_perk_ids TEXT,PRIMARY KEY(cycle_id,aid,profile_updated_at));
+     INSERT INTO seasonal_profile_observations VALUES ('current-season',1,1,6,'ArchiveOnly','[]'), ('current-season',1,2,7,'SeasonSnapshot','[]'), ('current-season',1,3,8,'ArchiveOnly','[]'), ('other-season',1,4,50,'OtherArchive','[]'), ('current-season',2,5,50,'AnotherPlayer','[]');
      INSERT INTO progression_snapshots VALUES ('regular','persistent',1,'Исторический',10), ('regular','persistent',1,'Исторический',11), ('regular','persistent',1,'Unknown',20), ('pve','persistent',1,'PveSnapshot',10), ('seasonal','current-season',1,'SeasonSnapshot',10),('seasonal','other-season',1,'OtherSecret',10);
      INSERT INTO player_profiles VALUES ('seasonal','other-season',1,'OtherOnly',50);`);
   const env={PATH:"",SQLITE_PATH:playersPath,PROGRESSION_SQLITE_PATH:historyPath, NODE_ENV:"test",ADMIN_ANALYTICS_SQLITE_PATH:join(dir,"analytics.db"),
@@ -74,7 +76,7 @@ test("native nickname history survives real index rotations without visits, sepa
     const known = [prefix+"First",prefix+"Fourth",prefix+"Third",prefix+"Second"];
     if(mode==="regular") known.push("Исторический");
     if(mode==="pve") known.push("PveSnapshot");
-    if(mode==="seasonal") known.push("SeasonSnapshot");
+    if(mode==="seasonal") known.push("SeasonSnapshot","ArchiveOnly");
     assert.deepEqual(await read(mode),{names:known,truncated:false});
   }
   assert.deepEqual(await read("arena",2),{names:["Unchanged"],truncated:false});
@@ -95,5 +97,7 @@ test("native nickname history survives real index rotations without visits, sepa
   progression.exec("ALTER TABLE fixture_missing_moderation RENAME TO excluded_players");
   archivedBackend=await startRustBackend({...env,SEASONAL_ENABLED:"false"});
   assert.equal((await fetch(url("seasonal").replace(backend.base,archivedBackend.base))).status,404);
+  progression.exec("ALTER TABLE seasonal_profile_observations RENAME TO fixture_full_observations; CREATE TABLE seasonal_profile_observations(cycle_id TEXT,aid INTEGER,profile_updated_at INTEGER,personal_perk_ids TEXT,PRIMARY KEY(cycle_id,aid,profile_updated_at))");
+  assert.deepEqual(await read("seasonal"),{names:["SFirst","SFourth","SThird","SSecond","SeasonSnapshot"],truncated:false},"old perks-only archive is optional");
   assert.ok(existsSync(historyPath));
 });

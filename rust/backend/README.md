@@ -1122,8 +1122,9 @@ fallback. There is no separate public contract endpoint.
 
 **Observed nickname history.** The player disclosure reads only our saved data
 for the selected AID, mode and publicly available cycle; no upstream request
-is made when it is opened. Existing progression snapshots and current/previous
-search indexes provide historical evidence. Before an index generation is
+is made when it is opened. Existing progression snapshots, the Seasonal modifier observation archive
+(where it actually recorded nicknames), and current/previous search indexes
+provide historical evidence. Before an index generation is
 rotated away, names no longer carried by the current generation are retained
 in an additive `nickname_history` table in the same SQLite transaction.
 Accepted profile updates preserve the prior nickname as well. The history is

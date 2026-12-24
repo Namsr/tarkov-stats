@@ -293,6 +293,25 @@ fn read_history(
             .or_insert(at);
     }
     if let Some(history) = history {
+        // The earlier one-pass Seasonal modifier archive also recorded real
+        // nicknames. It predates nickname history, and some older compatible
+        // schemas have only perk IDs. Use it when both fields exist, in the
+        // same read snapshot and through the archive's (cycle_id, aid) key.
+        if mode == "seasonal"
+            && history.query_row(
+                "SELECT COUNT(*)=2 FROM pragma_table_info('seasonal_profile_observations') WHERE name IN ('nickname','observed_at')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            collect(
+                &history,
+                "seasonal_profile_observations",
+                "SELECT nickname,observed_at FROM seasonal_profile_observations WHERE cycle_id=?1 AND aid=?2",
+                &[&cycle, &aid],
+                &mut result,
+            )?;
+        }
         collect(
             &history,
             "progression_snapshots",
