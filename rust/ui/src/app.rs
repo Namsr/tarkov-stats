@@ -275,10 +275,8 @@ pub fn PlayerApp(
                         query_out.append_pair(&key, &val);
                     }
                 }
-                if value == "seasonal" {
-                    if let Some(cycle) = public["cycleId"].as_str() {
-                        query_out.append_pair("cycle", cycle);
-                    }
+                if value == "seasonal" && let Some(cycle) = public["cycleId"].as_str() {
+                    query_out.append_pair("cycle", cycle);
                 }
             }
             let query = query_out.finish();
