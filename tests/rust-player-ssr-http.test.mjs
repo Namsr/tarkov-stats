@@ -61,8 +61,8 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
     }
     // A real mode switch is available before React, including an unavailable
     // seasonal cycle. Geometry uses the same compact masthead as the client.
-    const modeNav = /<nav class="mode-switch"[^>]*>(.*?)<\/nav>/.exec(html)?.[1];
-    assert.ok(modeNav, path);
+    const modeNav = /<nav\b[^>]*\bclass="mode-switch"[^>]*>([\s\S]*?)<\/nav>/.exec(html)?.[1];
+    assert.ok(modeNav, `${path}: ${html.match(/<nav[^>]*mode-switch[^>]*>/)?.[0] ?? "missing nav"}`);
     assert.equal((modeNav.match(/class="mode-switch__item"/g) ?? []).length, 4, path);
     assert.equal((modeNav.match(/aria-current="page"/g) ?? []).length, 1, path);
     assert.ok(html.includes('class="profile-summary__toolbar"') && html.includes('class="profile-header__bar"'), path);
