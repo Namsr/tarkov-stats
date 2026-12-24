@@ -64,7 +64,7 @@ export function ProfileShellLoading({ mode, aid, title, overviewCards, seasonalC
           <div className="profile-header__activity">{!arena && <span className="profile-loading-time skeleton" aria-hidden="true" />}</div>
         </div>
         {!arena && (overviewCards
-          ? <ProfileMetrics items={overviewCards} notes={overviewCards.map(() => <span className="profile-loading-note skeleton" aria-hidden="true" />)} />
+          ? <ProfileMetrics items={overviewCards} notes={overviewCards.map(item => <span key={item.label} className="profile-loading-note skeleton" aria-hidden="true" />)} />
           : <div className="profile-metrics" aria-hidden="true">{Array.from({ length: 4 }).map((_, index) => <div key={index} className="profile-metric profile-loading-metric"><span className="skeleton" /><span className="skeleton" /><span className="skeleton" /></div>)}</div>)}
         <ProfileSectionNav label={t("profile.sectionNav")} items={sectionIds.map((id, i) => ({ id, label: sectionLabels[i] }))} />
       </section>
