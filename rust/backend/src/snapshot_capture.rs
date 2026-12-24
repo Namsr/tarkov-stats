@@ -184,6 +184,19 @@ fn record(
             ));
         }
         if input.upstream_updated_at == previous.version {
+            // A real nickname in a repeat of this exact version can complete
+            // an older nullable snapshot, without rewriting historical names.
+            if let Some(name) = input
+                .stats
+                .get("nickname")
+                .and_then(Value::as_str)
+                .filter(|name| crate::nickname_history::valid_name(name))
+            {
+                db.execute(
+                    "UPDATE progression_snapshots SET nickname=?2 WHERE id=?1 AND nickname IS NULL",
+                    params![previous.id, name],
+                )?;
+            }
             let update = || {
                 db.execute("UPDATE progression_snapshots SET stats_json=?2,achievements=?3,captured_at=?4 WHERE id=?1",
                 params![previous.id,data,achievements,input.captured_at])
@@ -256,7 +269,7 @@ fn record(
             input.captured_at,
             utc,
             series,
-            string("nickname"),
+            string("nickname").filter(|name| crate::nickname_history::valid_name(name)),
             string("side"),
             value("prestige"),
             value("level"),

@@ -339,6 +339,11 @@ test("native tracked profile sync connects both databases, level reference and m
       {state:"updated",profileUpdatedAt:version+10,playersState:"updated"});
     assert.equal(playerDb.prepare("SELECT level FROM mode_players WHERE mode='pve' AND aid=?").get(a).level,1);
     assert.equal(published.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='pve'").get().dirty_at,version+80);
+    const savedPveName=playerDb.prepare("SELECT nickname FROM mode_players WHERE mode='pve' AND aid=?").get(a).nickname;
+    assert.equal(db.prepare("SELECT nickname FROM progression_snapshots WHERE aid=? AND mode='pve'").get(a).nickname,savedPveName);
+    db.prepare("UPDATE progression_snapshots SET nickname=NULL WHERE aid=? AND mode='pve'").run(a);
+    assert.deepEqual(result(job("pve",profile(version+10),version+90,players,[{level:1,exp:0}])),{state:"duplicate",profileUpdatedAt:version+10,playersState:"updated"});
+    assert.equal(db.prepare("SELECT nickname FROM progression_snapshots WHERE aid=? AND mode='pve'").get(a).nickname,savedPveName);
 
     playerDb.exec("CREATE TRIGGER reject_native_tracked_sync BEFORE UPDATE ON players WHEN NEW.nickname='Refused' BEGIN SELECT RAISE(ABORT,'public row fixture failure'); END");
     const updated=profile(version+1200);

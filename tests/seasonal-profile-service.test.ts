@@ -357,7 +357,13 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
   }
   const compare=()=>{
     for(const table of ["player_profiles","seasonal_player_index","progression_snapshots","progression_intervals","progression_personal_revisions"]){
-      assert.deepEqual(rows(rust,table),rows(reference,table),table);
+      const actual=rows(rust,table), expected=rows(reference,table);
+      // The old TS capture deliberately omitted nickname. Rust now records
+      // it on the exact accepted snapshot; all other historical fields agree.
+      if(table==="progression_snapshots") {
+        for(const row of actual) row.nickname=null;
+      }
+      assert.deepEqual(actual,expected,table);
     }
   };
   try{
@@ -382,7 +388,10 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
       compare();
     };
     await write(original,captured);
+    assert.equal(rust.prepare("SELECT nickname FROM progression_snapshots WHERE aid=?").get(original.aid).nickname,original.profile.info.nickname);
+    rust.prepare("UPDATE progression_snapshots SET nickname=NULL WHERE aid=?").run(original.aid);
     await write(original,captured+1);
+    assert.equal(rust.prepare("SELECT nickname FROM progression_snapshots WHERE aid=?").get(original.aid).nickname,original.profile.info.nickname,"exact duplicate fills an absent nickname only");
     const second=structuredClone(original);
     const priorNickname=rust.prepare("SELECT nickname FROM player_profiles WHERE aid=?").get(original.aid).nickname;
     second.profile.info.nickname="RenamedSeason";
@@ -391,6 +400,7 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     second.profile.pmcStats.eft.overAllCounters.Items.find(({Key})=>Key.includes("Sessions")).Value+=1;
     second.profile.skills.Mastering=[{Id:"mastery-1",Progress:13.5}];
     await write(second,captured+20_000);
+    assert.deepEqual(rust.prepare("SELECT nickname FROM progression_snapshots WHERE aid=? ORDER BY profile_updated_at").all(original.aid).map(row=>row.nickname),[priorNickname,"RenamedSeason"]);
     assert.deepEqual(rust.prepare("SELECT nickname FROM nickname_history WHERE mode='seasonal' AND cycle_id=? AND aid=?").all(cycle.cycleId,original.aid).map(row=>row.nickname),[priorNickname]);
     const backfill=structuredClone(second);
     delete backfill.profile.achievements;

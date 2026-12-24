@@ -561,6 +561,7 @@ fn publish_seasonal(idx: &Index, path: &Path, job: Publication<'_>, cycle: &str)
         "DELETE FROM seasonal_player_index_next WHERE cycle_id=?1",
         [cycle],
     )?;
+    crate::nickname_history::mark_public_cycle(&tx, cycle, job.synced_at)?;
     write_metadata(idx, &tx, &job, counts, idx.count(&tx, &idx.table)?)?;
     check_deadline(job.until)?;
     tx.commit()?;
@@ -780,6 +781,9 @@ pub async fn run(args: &[String]) -> Result<Value> {
             }
             idx.set(&tx, "last_poll_at", Some(&crate::now_ms().to_string()))?;
             idx.set(&tx, "last_status", Some("unchanged"))?;
+            if let Some(cycle) = idx.cycle.as_deref() {
+                crate::nickname_history::mark_public_cycle(&tx, cycle, crate::now_ms())?;
+            }
             idx.set(
                 &tx,
                 "duration_ms",
