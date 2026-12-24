@@ -125,6 +125,14 @@ fn upsert_profile(db: &Connection, profile: &Value, at: i64) -> Result<Option<f6
             [cycle],
         )?;
     }
+    crate::nickname_history::retain_index_name(
+        db,
+        "seasonal_player_index",
+        "seasonal",
+        cycle,
+        aid,
+        &name,
+    )?;
     db.execute(
         "INSERT INTO seasonal_player_index(cycle_id,aid,nickname,nickname_lower,synced_at)
       SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM excluded_players WHERE aid=?2)
@@ -359,7 +367,24 @@ pub(crate) fn store(
         }
         _ => {}
     }
+    let cycle = profile["cycleId"]
+        .as_str()
+        .ok_or("missing Seasonal cycle")?;
+    let old_name = crate::nickname_history::previous_profile(&tx, "seasonal", cycle, aid)?;
     let mut lifetime = upsert_profile(&tx, &profile, at)?;
+    let accepted_name: String = tx.query_row(
+        "SELECT nickname FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2",
+        params![cycle, aid],
+        |r| r.get(0),
+    )?;
+    crate::nickname_history::retain_profile_name(
+        &tx,
+        "seasonal",
+        cycle,
+        aid,
+        old_name,
+        &accepted_name,
+    )?;
     let (status, inserted) = snapshot(&tx, &profile, at)?;
     if let Some(lifecycle) = lifecycle {
         let cycle = profile["cycleId"]

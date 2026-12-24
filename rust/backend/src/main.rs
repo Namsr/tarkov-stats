@@ -123,6 +123,7 @@ mod tracked_pve_http;
 mod ui;
 mod upstream_index;
 
+mod nickname_history;
 mod portrait;
 
 use axum::{
@@ -1255,7 +1256,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    let app = app.merge(support_content::router()).merge(portrait);
+    let app = app
+        .merge(support_content::router())
+        .merge(portrait)
+        .merge(nickname_history::router());
     let app = app.merge(admin_data_audit::router());
     let app = app
         .merge(admin_traffic::router())

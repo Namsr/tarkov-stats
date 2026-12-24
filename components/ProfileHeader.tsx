@@ -4,6 +4,7 @@ import LeaderboardRankLink from "@/components/LeaderboardRankLink";
 import ProfileModeSwitch from "@/components/ProfileModeSwitch";
 import ProfilePortrait from "@/components/ProfilePortrait";
 import ProfilePrestige from "@/components/ProfilePrestige";
+import NicknameHistory from "@/components/NicknameHistory";
 import type { ArenaModeKey, ArenaStoredMode } from "@/types/arena";
 import type { GameMode } from "@/types/seasonal";
 
@@ -63,6 +64,7 @@ export default function ProfileHeader({
               <div className="profile-header__title-row">
                 <div className="profile-header__name">
                   <h1 className="page-title break-words">{title}</h1>
+                  <NicknameHistory key={`${mode}:${seasonalCycleId}:${aid}`} aid={aid} mode={mode} cycleId={seasonalCycleId} nickname={title} />
                   <ProfilePrestige level={prestige} />
                 </div>
                 {!hideLeaderboardRank && <LeaderboardRankLink

@@ -384,11 +384,14 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     await write(original,captured);
     await write(original,captured+1);
     const second=structuredClone(original);
+    const priorNickname=rust.prepare("SELECT nickname FROM player_profiles WHERE aid=?").get(original.aid).nickname;
+    second.profile.info.nickname="RenamedSeason";
     second.profile.updated+=12_345;
     second.profile.info.experience+=1000;
     second.profile.pmcStats.eft.overAllCounters.Items.find(({Key})=>Key.includes("Sessions")).Value+=1;
     second.profile.skills.Mastering=[{Id:"mastery-1",Progress:13.5}];
     await write(second,captured+20_000);
+    assert.deepEqual(rust.prepare("SELECT nickname FROM nickname_history WHERE mode='seasonal' AND cycle_id=? AND aid=?").all(cycle.cycleId,original.aid).map(row=>row.nickname),[priorNickname]);
     const backfill=structuredClone(second);
     delete backfill.profile.achievements;
     delete backfill.profile.skills.Mastering;
@@ -401,6 +404,7 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     reset.profile.pmcStats.eft.overAllCounters.Items=[];
     reset.profile.scavStats.eft.overAllCounters.Items=[];
     await write(reset,captured+100_000);
+    assert.deepEqual(rust.prepare("SELECT nickname FROM nickname_history WHERE mode='seasonal' AND cycle_id=? AND aid=? ORDER BY nickname").all(cycle.cycleId,original.aid).map(row=>row.nickname),[priorNickname,"RenamedSeason"].sort());
     const banned=structuredClone(original);
     banned.aid=1234;
     for(const db of [reference,rust]) db.exec("INSERT INTO excluded_players VALUES(1234,'test',1)");

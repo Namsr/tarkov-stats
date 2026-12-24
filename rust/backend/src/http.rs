@@ -358,6 +358,7 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/average/metrics/"
             | "/api/support/"
             | "/api/player/portrait/"
+            | "/api/player/nickname-history/"
             | "/api/axis-league/match-photo/"
             | "/api/progression/average/"
             | "/api/support/payment/"
