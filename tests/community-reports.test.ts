@@ -168,7 +168,7 @@ test("both halves of the community report endpoint are rate limited", async () =
 });
 
 test("the store opener waits for the write lock and drops the handle when init fails", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const directory = mkdtempSync(join(tmpdir(), "community-reports-init-"));
@@ -206,10 +206,9 @@ test("the store opener waits for the write lock and drops the handle when init f
     console.warn = warn;
     if (previousPath === undefined) delete process.env.REPORTS_SQLITE_PATH;
     else process.env.REPORTS_SQLITE_PATH = previousPath;
+    // A failed initialization closes the handle, as asserted above.
+    try { rmSync(directory, { recursive: true, force: true }); } catch { /* Windows live handles must not mask a failed assertion. */ }
   }
-
-  // Left behind on purpose: the opener caches its handle for the life of the
-  // process, and Windows refuses to delete an open database file.
 });
 
 test("the store opener sets a busy timeout before running the schema", async () => {
@@ -222,16 +221,22 @@ test("the store opener sets a busy timeout before running the schema", async () 
 
   const exec = DatabaseSync.prototype.exec;
   const opened: DatabaseSync[] = [];
+  const beforeSchema: number[] = [];
   DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string) {
     if (!opened.includes(this)) opened.push(this);
+    if (/\bCREATE\s+TABLE\b/i.test(sql)) {
+      beforeSchema.push(Number((this.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout));
+    }
     return exec.call(this, sql);
   };
   try {
     const store = await getCommunityReportsStore();
     assert.ok(store, "the store opens against a fresh file");
     assert.equal(opened.length, 1, "the opener opened the database once");
-    // Read the effective value back off the live handle rather than matching the
-    // statement text: SQLite's default is 0, so 0 here is the defect.
+    assert.ok(beforeSchema.length > 0, "the schema was executed");
+    assert.ok(beforeSchema.every(timeout => timeout === 5000),
+      "the busy timeout must already be set when schema creation begins");
+    // It must remain set after initialization too.
     assert.equal(
       Number((opened[0].prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout),
       5000,

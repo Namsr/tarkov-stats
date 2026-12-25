@@ -107,8 +107,46 @@ mod tests {
     use super::*;
     #[test]
     fn padded_base64_is_required_and_invalid_format_rejected() {
-        assert!(matches!(from_base64("YQ"), Err(Invalid::Data)));
-        assert!(matches!(from_base64("YR=="), Err(Invalid::Data)));
+        // Isolate base64 validation from image validation. Use a valid PNG whose
+        // encoded bytes actually require padding, then alter only its encoding.
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let mut png = png.into_inner();
+        if png.len() % 3 == 0 {
+            // Add a valid tEXt ancillary chunk (keyword "x", empty value, CRC
+            // 0x0bc52d72) before IEND. This makes padding independent of how
+            // the PNG encoder compresses the image.
+            let iend = png.len() - 12;
+            assert_eq!(&png[iend..iend + 8], b"\0\0\0\0IEND");
+            png.splice(
+                iend..iend,
+                [
+                    0, 0, 0, 2, b't', b'E', b'X', b't', b'x', 0, 11, 197, 45, 114,
+                ],
+            );
+        }
+        let encoded = STANDARD.encode(png);
+        assert!(encoded.ends_with('='));
+        assert!(from_base64(&encoded).is_ok());
+        assert!(matches!(
+            from_base64(encoded.trim_end_matches('=')),
+            Err(Invalid::Data)
+        ));
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut noncanonical = encoded.as_bytes().to_vec();
+        let last = noncanonical.iter().position(|byte| *byte == b'=').unwrap() - 1;
+        let digit = alphabet
+            .iter()
+            .position(|byte| *byte == noncanonical[last])
+            .unwrap();
+        // Canonical padding has zero unused low bits; set one without changing the image bytes.
+        noncanonical[last] = alphabet[digit | 1];
+        assert!(matches!(
+            from_base64(std::str::from_utf8(&noncanonical).unwrap()),
+            Err(Invalid::Data)
+        ));
         assert!(matches!(from_base64("YQ=="), Err(Invalid::Data)));
         assert!(matches!(
             from_base64(&"A".repeat(MAX_ENCODED + 1)),

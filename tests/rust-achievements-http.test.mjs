@@ -6,12 +6,31 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createPopulationFixture } from "./fixtures/rust-population-data.mjs";
-import { startRustBackend, rustBackendBinary, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+import { startRustBackend, rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { createConnection } from "node:net";
 const { resetAveragePublicationForTests, writeStatisticsResponse } = await import("../lib/average-publication.ts");
 const PATH = "/api/average/achievements";
 const entry = (id, extra = {}) => ({ id, name: `English ${id}`, nameEn: `English ${id}`, nameRu: `Русское ${id}`, descriptionEn: "English description", descriptionRu: "Русское описание", imageUrl: "https://assets.tarkov.dev/achievement.png", side: "pmc", rarity: "rare", playersCompletedPercent: 1.25, adjustedPlayersCompletedPercent: 2.5, ...extra });
 const rows = () => [{ ach_id: "second", owners: 2, meanHours: 50.5, stdHours: 1, earlyHours: 0 }, { ach_id: "first", owners: 8, meanHours: 100, stdHours: 0, earlyHours: 5, unlockHours: 0 }, { ach_id: "tie", owners: 2, meanHours: 5, stdHours: 3, earlyHours: 2, unlockHours: null }, { ach_id: "unknown", owners: 0, meanHours: 0, stdHours: 0, earlyHours: 0 }];
 async function get(base, q = "", method = "GET") { const r = await fetch(`${base}${PATH}?${q}`, { method, signal: AbortSignal.timeout(15000) }); return { status: r.status, headers: r.headers, body: method === "HEAD" || r.status === 204 || r.status === 405 ? null : await r.json() }; }
+// Fetch and node:http can suppress HEAD bodies. Inspect the local wire
+// response to catch a server that accidentally sends body bytes anyway.
+async function headWire(base, path) {
+  const host = new URL(base);
+  const bytes = await new Promise((resolve, reject) => {
+    const socket = createConnection({ host: host.hostname, port: Number(host.port) }, () =>
+      socket.write(`HEAD ${path} HTTP/1.1\r\nHost: ${host.host}\r\nConnection: close\r\n\r\n`));
+    const chunks = [];
+    socket.setTimeout(5000, () => socket.destroy(new Error("HEAD fixture timed out")));
+    socket.on("data", chunk => chunks.push(chunk));
+    socket.once("error", reject);
+    socket.once("end", () => resolve(Buffer.concat(chunks)));
+    socket.once("close", hadError => { if (!hadError && !socket.readableEnded) reject(new Error("HEAD connection closed early")); });
+  });
+  const separator = bytes.indexOf("\r\n\r\n");
+  assert.ok(separator >= 0, "HTTP headers must terminate");
+  return { headers: bytes.subarray(0, separator).toString("utf8"), body: bytes.subarray(separator + 4) };
+}
 function parity(got, want, name = "achievements") {
   assert.equal(got.status, want.status, name); assert.deepEqual(got.body, want.body, name);
   for (const key of ["content-type", "cache-control", "retry-after", "x-statistics-stale", "server-timing"]) assert.equal(got.headers.get(key), want.headers.get(key), `${name}: ${key}`);
@@ -100,10 +119,11 @@ test("native achievements HTTP matches genuine TS publication/reference/cache be
     try { for (const path of paths) { resetAveragePublicationForTests(); process.env.AVERAGE_PUBLICATION_SQLITE_PATH = path; await writeStatisticsResponse("statistics-v1:achievement-baseline:pve", { key: "achievement-baseline:pve", value: baseline, generatedAt: at, expiresAt: at + 300000 }, at); } } finally { resetAveragePublicationForTests(); process.env.AVERAGE_PUBLICATION_SQLITE_PATH = oldPath; if (oldFlag === undefined) delete process.env.AVERAGE_PUBLICATIONS_ENABLED; else process.env.AVERAGE_PUBLICATIONS_ENABLED = oldFlag; }
     const extra = { NODE_ENV: "production", SQLITE_PATH: fixture.directory }, a = await native({ ...extra, AVERAGE_PUBLICATION_SQLITE_PATH: paths[0] }), b = await ts({ ...extra, AVERAGE_PUBLICATION_SQLITE_PATH: paths[1] });
     const value = await compare(a, b, "mode=pve"); assert.equal(value.status, 200); assert.equal(value.headers.get("x-statistics-stale"), "1"); assert.equal(value.body.achievements[0].name, "English first");
-    await waitForCondition(() => a.logs().includes('"event":"rust_api_ready"'), "native remains healthy");
+    const health = await fetch(a.base + "/healthz", { signal: AbortSignal.timeout(5000) });
+    assert.equal(health.status, 200, "native remains healthy after serving stale data");
   });
   await scenario("HEAD/OPTIONS/405 and security headers use the shared native HTTP boundary", async () => {
-    const a = await native(); const head = await get(a.base, "mode=pve", "HEAD"); assert.equal(head.status, 200); assert.equal(head.body, null); assert.ok(head.headers.has("content-security-policy")); assert.equal((await get(a.base, "mode=pve", "OPTIONS")).status, 204);
+    const a = await native(); const head = await headWire(a.base, PATH+"?mode=pve"); assert.match(head.headers, /^HTTP\/1\.1 200\b/); assert.equal(head.body.length, 0); assert.match(head.headers, /^content-security-policy:/im); assert.equal((await get(a.base, "mode=pve", "OPTIONS")).status, 204);
     const post = await get(a.base, "mode=pve", "POST"); assert.equal(post.status, 405); assert.equal(post.headers.get("allow"), null);
   });
 });

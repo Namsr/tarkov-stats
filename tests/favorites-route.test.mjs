@@ -61,13 +61,16 @@ test("setting the main flag succeeds for a favorite the caller owns", async () =
 });
 
 test("setting the main flag is refused for an AID the caller does not own", async () => {
+  assert.equal(await store.add(SUB, 33, "Owned for refusal", null), "ok");
+  assert.equal((await patch({ aid: 33, main: true })).status, 200);
+  assert.deepEqual(await mainAids(), [33]);
   // `useFavorites().setMain` paints the badge locally before the PATCH lands and
   // only rolls it back on a non-2xx answer, so a 200 for a mutation the store
   // never applied left the wrong main badge on screen until the next refresh.
   const response = await patch({ aid: 999_999, main: true });
   assert.deepEqual({ status: response.status, body: await response.json() }, { status: 404, body: { error: "Favorite not found" } });
   // The refused call must not have moved the flag off the caller's own favorite.
-  assert.deepEqual(await mainAids(), [22]);
+  assert.deepEqual(await mainAids(), [33]);
 });
 
 test("Rust favorites uses the existing SQLite rows and keeps authenticated reads and writes scoped to the owner", async () => {

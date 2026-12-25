@@ -19,11 +19,34 @@ function native(ops) {
   return JSON.parse(result.stdout);
 }
 function close(actual, expected, context) {
-  if (typeof expected === "number") { assert.ok(Math.abs(actual - expected) <= 1e-9 * Math.max(1, Math.abs(expected)), `${context}: ${actual} != ${expected}`); return; }
-  if (Array.isArray(expected)) { assert.equal(actual.length, expected.length, context); expected.forEach((v, i) => close(actual[i], v, `${context}[${i}]`)); return; }
-  if (expected && typeof expected === "object") { assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort()); for (const [k,v] of Object.entries(expected)) close(actual[k],v,`${context}.${k}`); return; }
+  if (typeof expected === "number") {
+    assert.equal(typeof actual, "number", context);
+    assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) <= 1e-9 * Math.max(1, Math.abs(expected)), `${context}: ${actual} != ${expected}`);
+    return;
+  }
+  if (Array.isArray(expected)) {
+    assert.ok(Array.isArray(actual), context);
+    assert.equal(actual.length, expected.length, context);
+    expected.forEach((v, i) => close(actual[i], v, `${context}[${i}]`));
+    return;
+  }
+  if (expected && typeof expected === "object") {
+    assert.ok(actual && typeof actual === "object" && !Array.isArray(actual), context);
+    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
+    for (const [k,v] of Object.entries(expected)) close(actual[k],v,`${context}.${k}`);
+    return;
+  }
   assert.equal(actual, expected, context);
 }
+
+test("numeric and array parity rejects coercible but invalid JSON shapes", () => {
+  close({ position: 0, slices: [[0, 0.5]] }, { position: 0, slices: [[0, 0.5]] }, "valid");
+  for (const invalid of [null, false, "0"]) {
+    assert.throws(() => close({ position: invalid }, { position: 0 }, "position"));
+  }
+  assert.throws(() => close({ 0: 0, length: 1 }, [0], "slices"));
+  assert.throws(() => close([0], { 0: 0 }, "object"));
+});
 
 test("Rust SSR/WASM range geometry matches the actual TypeScript across viewport widths and gaps", () => {
   const buckets = [{ min: 0, max: 10 }, { min: 10, max: 50 }, { min: 50, max: null }];

@@ -89,7 +89,6 @@ async function fixture(scenario) {
           while [ "$#" -gt 0 ] && [ "$1" != -e ]; do shift; done
           [ "$#" -ge 3 ] || return 99
           shift
-          if [ "$SCENARIO" = gzip-fail ]; then return 1; fi
           "$TEST_NODE" --experimental-strip-types --experimental-sqlite -e "$1" "$2";;
         *) return 99;;
       esac
@@ -106,7 +105,9 @@ async function fixture(scenario) {
     .replace('const source = `/data/${name}.db`;', 'const source = `${process.env.TEST_VOLUME}/${name}.db`;')
     .replace('const target = "/data/.tarkovstats-backup.db";', 'const target = `${process.env.TEST_VOLUME}/.tarkovstats-backup.db`;')
     .replace('require("/app/lib/arena/history-payloads.ts")', `require(require("node:url").fileURLToPath(${JSON.stringify(pathToFileURL(resolve('lib/arena/history-payloads.ts')).href)}))`)
-    .replace('const space = fs.statfsSync(target);', 'const space = process.env.SCENARIO === "compression-full" ? { bavail: 0, bsize: 4096 } : fs.statfsSync(target);');
+    .replace('const space = fs.statfsSync(target);', 'const space = process.env.SCENARIO === "compression-full" ? { bavail: 0, bsize: 4096 } : fs.statfsSync(target);')
+    .replace('const input = createGzip();', 'const input = createGzip(); if (process.env.SCENARIO === "gzip-fail") queueMicrotask(() => input.destroy(new Error("synthetic compression failure")));');
+  assert.ok(script.includes("synthetic compression failure"), "the fixture must inject into the actual Node compressor");
   for (const path of ['/opt/tarkovstats/backups', '/run/tarkovstats-data-sync.lock', '/run/tarkovstats-leaderboard.lock', '/usr/local/sbin/tarkovstats-run-background', '/data/']) {
     assert.ok(!script.includes(path), `backup sandbox left production path ${path}`);
   }
@@ -130,8 +131,15 @@ for (const scenario of ['success', 'snapshot-only-space', 'history-verified', 'h
       const calls = await readFile(join(f.dir, 'calls'), 'utf8');
       assert.match(calls, /renice -n 19 -p \d+/);
       assert.match(calls, /ionice -c 3 -p \d+/);
-      assert.ok(calls.indexOf('flock 8') < calls.indexOf('flock 7'));
-      assert.ok(calls.indexOf('flock 7') < calls.indexOf('docker volume'));
+      const dataLock = calls.indexOf('flock 8');
+      const boardLock = calls.indexOf('flock 7');
+      const inspect = calls.indexOf('docker volume');
+      assert.ok(dataLock >= 0 && boardLock > dataLock && inspect > boardLock,
+        "both locks must be held before inspecting the volume");
+      if (scenario === 'gzip-fail') {
+        assert.match(result.stderr, /synthetic compression failure/);
+        assert.doesNotMatch(calls, /gzip -t/, "incomplete compression cannot reach archive verification");
+      }
       assert.equal(await readFile(join(f.backups, 'source-before.tar.gz'), 'utf8'), 'unrelated operator archive');
       if (success) {
         if (scenario === 'history-verified') assert.match(result.stdout, /BACKUP_HISTORY_VERIFIED rows=2/);

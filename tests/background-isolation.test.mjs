@@ -289,7 +289,9 @@ test("VPS containers leave host headroom and all offline jobs use the shared bud
     assert.match(unit, /tarkovstats-run-background worker nice -n 19 node/);
   }
   const leaderboard = await readFile("ops/systemd/tarkovstats-leaderboard-materialize.service", "utf8");
-  assert.ok(leaderboard.indexOf("data-sync.lock") < leaderboard.indexOf("leaderboard.lock"));
+  const dataLock = leaderboard.indexOf("data-sync.lock");
+  const boardLock = leaderboard.indexOf("leaderboard.lock");
+  assert.ok(dataLock >= 0 && boardLock > dataLock, "both locks must be acquired in data/leaderboard order");
   assert.match(leaderboard, /tarkovstats-run-background worker/);
   const backup = await readFile("ops/backup-db.sh", "utf8");
   assert.match(backup, /tarkovstats-run-background worker nice -n 19 ionice -c 3 node/);

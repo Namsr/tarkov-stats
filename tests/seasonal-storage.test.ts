@@ -598,7 +598,12 @@ test("a concurrent write during the reinstall is serialized or journaled, never 
           try {
             writer.prepare("UPDATE player_profiles SET leaderboard_activity_at = 7 WHERE mode = 'seasonal' AND cycle_id = 's1' AND aid = 42").run();
             outcome = "committed";
-          } catch { outcome = "serialized"; }
+          } catch (error) {
+            // Node's SQLite binding reports the extended SQLite status in errcode.
+            const code = error instanceof Error && "errcode" in error ? Number(error.errcode) & 0xff : null;
+            if (code !== 5 && code !== 6) throw error; // SQLITE_BUSY / SQLITE_LOCKED
+            outcome = "serialized";
+          }
         }
         db.exec(sql);
       },
