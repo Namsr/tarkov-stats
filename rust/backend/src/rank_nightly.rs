@@ -99,20 +99,46 @@ fn jobs(paths: &[OsString; 3]) -> Result<Vec<Job>, Failure> {
     Ok(jobs)
 }
 
-fn generation(report: &Value) -> bool {
-    report["generation"].as_i64().is_some_and(|g| g > 0)
+fn committed_pointer(report: &Value) -> bool {
+    // An incremental ranking refresh can keep the generation ID. The
+    // publication timestamp is part of the persisted pointer, not a phase time.
+    ["generation", "generatedAt"].iter().all(|key| {
+        report[*key]
+            .as_i64()
+            .is_some_and(|value| (1..=9_007_199_254_740_991).contains(&value))
+    })
 }
 fn published(scope: &str, report: &Value) -> bool {
     if scope != "arena" {
-        return generation(report);
+        return committed_pointer(report);
     }
     report["scopes"].as_array().is_some_and(|rows| {
         let distinct = rows
             .iter()
             .filter_map(|row| row["scope"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        rows.len() == 10 && distinct.len() == 10 && rows.iter().all(generation)
+        rows.len() == 10 && distinct.len() == 10 && rows.iter().all(committed_pointer)
     })
+}
+
+#[test]
+fn rank_report_requires_both_parts_of_each_committed_pointer() {
+    let pointer = json!({"generation":123,"generatedAt":456});
+    assert!(published("regular", &pointer));
+    for malformed in [
+        json!({"generation":123}),
+        json!({"generatedAt":456}),
+        json!({"generation":123,"generatedAt":0}),
+        json!({"generation":123,"generatedAt":"456"}),
+    ] {
+        assert!(!published("seasonal", &malformed));
+    }
+    let mut arena = json!({"scopes":(0..10)
+        .map(|n| json!({"scope":format!("scope-{n}"),"generation":123,"generatedAt":456}))
+        .collect::<Vec<_>>()});
+    assert!(published("arena", &arena));
+    arena["scopes"][9]["generatedAt"] = Value::Null;
+    assert!(!published("arena", &arena));
 }
 
 async fn publish(
