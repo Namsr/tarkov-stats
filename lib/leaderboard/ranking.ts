@@ -78,9 +78,7 @@ export function compareOrderKeys(left: OrderKey, right: OrderKey): number {
   return 0;
 }
 
-export function performanceOrderKey(score: number, aid: number): OrderKey {
-  return orderKey([score], aid);
-}
+export function performanceOrderKey(score: number, aid: number): OrderKey { return metricOrderKey(score, aid); }
 
 export function arpOrderKey(input: {
   arp: number;

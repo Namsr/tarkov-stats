@@ -231,12 +231,6 @@ fn response(body: impl IntoResponse) -> Response {
         .insert("x-robots-tag", HeaderValue::from_static("noindex"));
     response
 }
-async fn options() -> Response {
-    let mut out = StatusCode::NO_CONTENT.into_response();
-    out.headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    out
-}
 async fn receive(State(state): State<Arc<Intake>>, request: Request) -> Response {
     let at = crate::now_ms();
     let ip = header(request.headers(), &state.trusted)
@@ -270,7 +264,7 @@ pub fn router() -> Router {
         .route(
             "/api/pageview",
             post(receive)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/pageview/", any(http::trailing))

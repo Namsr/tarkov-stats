@@ -9,9 +9,6 @@ fn query_ids<T: rusqlite::ToSql, U>(
     ids: &[T],
     mut map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<U>,
 ) -> rusqlite::Result<Vec<U>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut found = Vec::new();
     for ids in ids.chunks(500) {
         let marks = std::iter::repeat_n("?", ids.len())

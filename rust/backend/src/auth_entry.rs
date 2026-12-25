@@ -165,13 +165,6 @@ async fn logout() -> Response {
     );
     response
 }
-async fn logout_options() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    response
-}
 
 pub(crate) fn router(
     favorites_capture: Option<Drain>,
@@ -189,7 +182,7 @@ pub(crate) fn router(
         .route(
             "/api/auth/logout",
             post(logout)
-                .options(logout_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/auth/logout/", any(http::trailing))

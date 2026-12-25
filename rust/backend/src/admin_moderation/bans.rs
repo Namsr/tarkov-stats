@@ -4,8 +4,8 @@ use super::{App, SCHEMA, authorized_json, error, moderation, private};
 use crate::{config, now_ms};
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    http::StatusCode,
+    response::Response,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -326,10 +326,4 @@ pub(super) async fn confirm(State(app): State<Arc<App>>, req: Request) -> Respon
 }
 pub(super) async fn restore(State(app): State<Arc<App>>, req: Request) -> Response {
     route(app, req, true).await
-}
-pub(super) async fn options() -> Response {
-    let mut res = StatusCode::NO_CONTENT.into_response();
-    res.headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    res
 }

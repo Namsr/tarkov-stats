@@ -56,7 +56,7 @@ impl ArenaInitial {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChartBucket {
     pub geometry: Bucket,
     pub sample_n: f64,

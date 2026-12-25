@@ -28,9 +28,6 @@ fn read(path: &Path) -> Result<Connection, Failure> {
     db.busy_timeout(Duration::from_secs(5))?;
     Ok(db)
 }
-fn scope_config(db: &Connection) -> Result<Vec<(&'static str, String)>, Failure> {
-    publication_scopes(db, crate::night_scope::offseason())
-}
 
 fn publication_scopes(
     db: &Connection,
@@ -144,7 +141,7 @@ fn recently_published_old_interval_metric_version_is_due() {
 }
 fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
     let db = read(path)?;
-    let scopes = scope_config(&db)?;
+    let scopes = publication_scopes(&db, crate::night_scope::offseason())?;
     let label = path.to_str().ok_or("unsupported progression SQLite path")?;
     let now = crate::now_ms();
     let mut outcomes = Vec::new();

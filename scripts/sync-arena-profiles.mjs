@@ -444,12 +444,12 @@ function classifyArenaRows(rows, parserVersion) {
 
 function storedRowMatchesSnapshot(row, snapshot) {
   if (!validStoredSnapshot(snapshot, row.arena_mode)) return false;
-  if (!sameNullable(row.hours, snapshot.hours) || !sameNullable(row.best_arp, snapshot.bestArp)) return false;
+  if (row.hours !== snapshot.hours || row.best_arp !== snapshot.bestArp) return false;
   for (const [key, column] of Object.entries(ARENA_COUNTER_COLUMNS)) {
-    if (!sameNullable(row[column], snapshot.counters?.[key])) return false;
+    if (row[column] !== snapshot.counters?.[key]) return false;
   }
   for (const [key, column] of Object.entries(ARENA_METRIC_COLUMNS)) {
-    if (!sameNullable(row[column], snapshot.metrics?.[key])) return false;
+    if (row[column] !== snapshot.metrics?.[key]) return false;
   }
   if (row.arena_mode === "overall" && !["upstream", "complete_mode_sum", "unavailable"].includes(snapshot.source)) {
     return false;
@@ -466,9 +466,6 @@ function validStoredSnapshot(snapshot, mode) {
   return mode !== "overall" || Object.hasOwn(snapshot, "source");
 }
 
-function sameNullable(left, right) {
-  return left === right;
-}
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -640,7 +637,6 @@ async function loadFeed(startedAt) {
         feedUpdatedAt: Math.max(1, snapshot?.updatedAt ?? 0),
         schemaVersion: config.schemaVersion,
         kind: "index",
-        snapshotUpdatedAt: snapshot?.updatedAt ?? null,
       });
       counters.indexProfiles += 1;
     }
@@ -1076,7 +1072,6 @@ async function loadUpdatedFeedWithRetry(url, tracked, excluded, startedAt) {
             feedUpdatedAt,
             schemaVersion: config.schemaVersion,
             kind,
-            snapshotUpdatedAt: snapshot?.updatedAt ?? null,
           });
         }
       });

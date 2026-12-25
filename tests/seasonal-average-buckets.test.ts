@@ -92,7 +92,6 @@ test("the pmc_raids histogram buckets every dimension and carries the range metr
     { lo: 25, hi: 50, n: 1, sum: 100 },
     { lo: 1100, hi: 1150, n: 1, sum: 200 },
   ]);
-  assert.equal(median.buckets[0].sum / median.buckets[0].n, 6);
   // The response average spans the whole period, not the bucket: median of
   // [2,4,8,20,100,200] is 14.
   assert.equal(median.averages?.total_kills, 14);

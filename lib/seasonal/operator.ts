@@ -122,9 +122,6 @@ export function validateRefreshIdentifiers(runId: number, candidateId?: number, 
   if (aid !== undefined && (!Number.isSafeInteger(aid) || aid <= 0)) throw new Error("invalid refresh aid");
 }
 
-function createProgressionRefreshSchema(db: SqliteDatabase): void {
-  db.exec(PROGRESSION_REFRESH_SCHEMA);
-}
 
 export function validateScope(cycleId: string, owner: string): void {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(cycleId)) throw new Error("invalid cycleId");
@@ -157,7 +154,7 @@ export function normalizeProgressionRefreshCandidates(
 
 export function createSqliteSeasonalOperatorStore(db: SqliteDatabase) {
   db.exec(OPERATOR_SCHEMA);
-  createProgressionRefreshSchema(db);
+  db.exec(PROGRESSION_REFRESH_SCHEMA);
   const outcomeColumns = new Set((db.prepare("PRAGMA table_info(scan_task_outcomes)").all() as { name: string }[])
     .map((row) => row.name));
   if (!outcomeColumns.has("attempt")) {

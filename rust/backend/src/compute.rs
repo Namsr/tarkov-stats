@@ -223,11 +223,8 @@ impl Kind {
             | Self::PersistentCohort
             | Self::SeasonalMetrics => !value.is_null(),
             Self::SeasonalAverage => value.get("status").and_then(Value::as_str) == Some("ready"),
-            Self::AchievementBaseline => {
-                value.get("storage").and_then(Value::as_str) == Some("sqlite")
-            }
             Self::AchievementMetadata => value.as_array().is_some_and(|values| !values.is_empty()),
-            Self::PersistentAverage => {
+            Self::AchievementBaseline | Self::PersistentAverage => {
                 value.get("storage").and_then(Value::as_str) == Some("sqlite")
             }
         }

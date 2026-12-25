@@ -43,11 +43,11 @@ test("sparse Regular and PvE profile cards keep missing counts distinct from zer
   const source = await readFile("components/RegularPlayer.tsx", "utf8");
   const messages = JSON.parse(await readFile("lib/i18n/messages.json", "utf8"));
   const helper = source.includes("function formatStoredCount(")
-    ? sliceDeclaration(source, "function formatStoredCount(", "function ProfileActions(") : "";
+    ? sliceDeclaration(source, "function formatStoredCount(", "function LegacyPlayer(") : "";
   const raid = sliceDeclaration(source, "  const raidStats:", "  // MissingInAction");
   const progression = sliceDeclaration(source, "  const progressionStats:", "  const skills:");
   const overview = sliceDeclaration(source, "    const regularOverviewCards", "    const regularStatistics");
-  const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const coreStats:");
+  const visibility = sliceDeclaration(source, "  const pvpStatsKnown", "  const raidStats:");
   const { profileCards, regularProfileCards, regularProfileOverview, profileNumber } = await import("../lib/regular-profile-overview.ts");
   const render = Function("stats", "mode", "lang", "t", "regularProfileCards", "regularProfileOverview", "profileCards", "profileNumber",
     stripTypeScriptTypes(helper + visibility + raid + progression + overview) +
@@ -536,7 +536,9 @@ test("profile actions share a top edge and helper copy sits underneath", async (
   const favorite = await readFile("components/FavoriteButton.tsx", "utf8");
   const report = await readFile("components/CheaterReportButton.tsx", "utf8");
 
-  assert.match(regular, /className="profile-actions-grid"/);
+  const actions = await readFile("components/ProfileActions.tsx", "utf8");
+  assert.match(regular, /actions=\{<ProfilePrimaryActions/);
+  assert.match(actions, /className="profile-actions"/);
   assert.match(styles, /\.profile-header__top \{[^}]*grid-template-columns: minmax\(0, 1fr\) minmax\(420px, 520px\)/);
   assert.match(styles, /\.profile-action__button \{[^}]*height: 48px !important;[^}]*display: flex;[^}]*align-items: center;[^}]*justify-content: center/);
   assert.match(styles, /html \{ scroll-behavior: smooth; \}/);
@@ -982,7 +984,8 @@ test("average statistic switch keeps URL state and masks stale portrait values",
   assert.match(source, /new URLSearchParams\(searchParams\.toString\(\)\)/);
   assert.match(source, /params\.delete\("statistic"\)/);
   assert.match(source, /router\.replace\([\s\S]*?\{ scroll: false \}\)/);
-  assert.match(source, /new URLSearchParams\(\{ dimension, metric: yMetric, mode, statistic, period \}\)/);
+  assert.match(source, /new URLSearchParams\(\{ dimension, metric: yMetric, statistic, period \}\)/);
+  assert.match(source, /if \(mode !== "seasonal"\) params\.set\("mode", mode\);/);
   assert.match(source, /\.then\(\(json\) => \{\s*if \(controller\.signal\.aborted\) return;\s*setData\(json\)/);
   assert.match(source, /data\?\.statistic === statistic &&[\s\S]*?data\.period === period &&[\s\S]*?data\.dimension === dimension &&[\s\S]*?data\.metric === yMetric/);
   assert.match(source, /const terminalError = Boolean\(error\) && !loading && currentData === null/);
@@ -1060,21 +1063,87 @@ test("active navigation links go back only for an unmodified click at their dest
   assert.match(modes, /"aria-current": mode === current \? "page" as const : undefined/);
 });
 
+test("actual average and progression effects keep each request identity and selected range", async t => {
+  const page = await readFile("components/AveragePage.tsx", "utf8");
+  const progression = await readFile("components/RegularAverageProgression.tsx", "utf8");
+  // The anchors contain literal newlines. Normalize at extraction, not in the
+  // request assertions, so a Windows checkout exercises the same effect bodies.
+  function sliceEffect(source, start, end) {
+    return sliceDeclaration(source.replace(/\r\n/g, "\n"), start, end);
+  }
+  function runEffects(source, inputs) {
+    const calls = [];
+    const cleanups = [];
+    const ref = { current: null };
+    const noop = () => {};
+    const harness = {
+      ...inputs,
+      averageRequestRef: ref,
+      requestRef: ref,
+      t: key => key,
+      setLoading: noop, setError: noop, setData: noop, setBaseline: noop,
+      queueMicrotask: work => work(),
+      useEffect: effect => cleanups.push(effect()),
+      loadAverageJson: (url, options) => {
+        assert.ok(options.signal instanceof AbortSignal);
+        assert.equal(options.signal.aborted, false);
+        assert.equal(options.retryUnavailable, true);
+        calls.push(new URL(url, "http://local"));
+        return new Promise(() => {});
+      },
+    };
+    Function(...Object.keys(harness), stripTypeScriptTypes(source))(...Object.values(harness));
+    for (const cleanup of cleanups) if (cleanup) cleanup();
+    assert.equal(ref.current, null);
+    return calls;
+  }
+  for (const [name, newline] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
+    await t.test(name, () => {
+      const asCheckout = source => source.replace(/\r?\n/g, newline);
+      const averageEffects = sliceEffect(asCheckout(page),
+        '  useEffect(() => {\n    const controller = new AbortController();\n    averageRequestRef.current = controller;',
+        "  function cancelAverageRequests()");
+      const progressionEffect = sliceEffect(asCheckout(progression), "  useEffect(() => {", "  const currentData");
+      for (const mode of ["regular", "pve", "seasonal"]) {
+        const cycleId = mode === "seasonal" ? "cycle-s1" : "persistent";
+        for (const period of ["all", "90d"]) {
+          const inputs = { mode, cycleId, period, statistic: "median", dimension: "hours",
+            yMetric: "kd_ratio", requestedRange: { min: 40, max: 80 } };
+          const requests = runEffects(averageEffects, inputs);
+          assert.equal(requests.length, 2, mode);
+          for (const [index, url] of requests.entries()) {
+            assert.equal(url.pathname, mode === "seasonal" ? "/api/seasonal/average" : "/api/average");
+            assert.deepEqual(Object.fromEntries(url.searchParams), {
+              dimension: "hours", metric: "kd_ratio", statistic: "median", period,
+              ...(mode === "seasonal" ? { cycle: cycleId } : { mode }),
+              ...(index === 0 ? { min: "40", max: "80" } : {}),
+            });
+          }
+        }
+        const [url] = runEffects(progressionEffect, { mode, cycleId });
+        assert.equal(url.pathname, "/api/progression/average");
+        assert.deepEqual(Object.fromEntries(url.searchParams), mode === "regular" ? {} : { mode, cycle: cycleId });
+      }
+    });
+  }
+});
+
 test("regular average period switch keeps URL state and masks stale responses", async () => {
   const source = await readFile("components/AveragePage.tsx", "utf8");
   const header = await readFile("components/AveragePageHeader.tsx", "utf8");
 
-  assert.match(source, /mode === "regular" && searchParams\.get\("period"\) === "90d"/);
+  assert.match(source, /const urlPeriod: AveragePeriod = searchParams\.get\("period"\) === "90d"/);
   assert.match(source, /data\?\.mode === mode &&/);
   assert.match(source, /mode !== "seasonal" \|\| data\.cycleId === cycleId/);
   assert.match(source, /const \[selectedPeriod, setSelectedPeriod\] = useState<AveragePeriod>\(urlPeriod\)/);
   assert.match(source, /params\.set\("period", next\)/);
   assert.match(source, /params\.delete\("period"\)/);
   assert.match(source, /setSelectedPeriod\(next\);\s*setSelection\(null\);\s*setRequestedRange\(null\);\s*setData\(null\);/);
-  assert.match(source, /new URLSearchParams\(\{ dimension, metric: yMetric, mode, statistic, period \}\)/);
+  assert.match(source, /new URLSearchParams\(\{ dimension, metric: yMetric, statistic, period \}\)/);
+  assert.match(source, /if \(mode !== "seasonal"\) params\.set\("mode", mode\);/);
   assert.doesNotMatch(source, /setSelection\(\(current\)/);
   assert.match(source, /data\?\.statistic === statistic &&[\s\S]*?data\.period === period/);
-  assert.match(source, /mode === "regular" && \(/);
+  assert.match(source, /<AveragePageHeader[\s\S]*?period=\{period\}/);
   assert.match(header, /name="average-period"/);
 });
 
@@ -1145,8 +1214,13 @@ test("profile refresh checks automatically after returning without requiring F5"
   assert.match(profile, /requestGeneration\.current \+= 1/);
   assert.match(profile, /if \(generation !== requestGeneration\.current\) return "unchanged"/);
   assert.match(profile, /if \(refreshPromise\.current === request\) refreshPromise\.current = null/);
-  assert.ok((profile.match(/key=\{`\$\{aid\}:\$\{mode\}`\}/g) ?? []).length >= 2);
-  assert.ok((profile.match(/player\.profileUpdated/g) ?? []).length >= 1);
+  const actions = await readFile("components/ProfileActions.tsx", "utf8");
+  const empty = await readFile("components/ProfileEmpty.tsx", "utf8");
+  assert.match(profile, /<ProfileActivity[\s\S]*updatedAt=\{profileUpdatedAt\} onCheck=\{refreshProfile\}/);
+  assert.match(actions, /<RefreshButton key=\{`\$\{mode\}:\$\{aid\}`\}[\s\S]*onCheck=\{onCheck\}/);
+  assert.match(actions, /"profile.updatedShort"/);
+  assert.match(profile, /<ProfileEmpty[\s\S]*onCheck=\{refreshProfile\}/);
+  assert.match(empty, /<RefreshButton[\s\S]*onCheck=\{onCheck\}/);
 });
 
 test("Seasonal missing profiles keep the shell and refresh after returning", async () => {
@@ -1227,7 +1301,7 @@ test("unknown regular PvP stats are not rendered or scored as zero", async () =>
   const score = await readFile("components/CheaterScore.tsx", "utf8");
 
   assert.match(profile, /const pvpStatsKnown = stats\.pvpStatsKnown !== false/);
-  assert.match(profile, /pvpStatsKnown \? stats\.pmcKdRatio : t\("common\.notAvailable"\)/);
+  assert.match(profile, /profileNumber\(pvpStatsKnown \? stats\.pmcKdRatio : null, lang, 2, t\("common\.notAvailable"\)\)/);
   assert.match(profile, /pvpStatsKnown \? formatStoredCount\(stats\.killedPmc, t\("common\.notAvailable"\)\) : t\("common\.notAvailable"\)/);
   assert.match(profile, /regularProfileCards\(regularProfileOverview\(stats\), t, lang\)/);
   // The overview formatter decides whether to include a unit.
@@ -1302,7 +1376,7 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(panel, /ProgressionTimelineChart/);
   assert.match(panel, /ProgressionTimelineResponse/);
   assert.match(panel, /setData\(result\)/);
-  assert.match(panel, /function timelineHasPoints/);
+  assert.match(panel, /timelineHasPoints,[\s\S]*?from "@\/lib\/progression-timeline-response"/);
   assert.match(panel, /\[aid, attempt, cycleId, forceRefresh, mode, onRiskChange, profileUpdatedAt, refreshRevision\]/);
   assert.doesNotMatch(panel, /params\.(?:set|append)\("revision"/);
   assert.match(panel, /role="status"/);
@@ -1322,11 +1396,12 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(panel, /onChange=\{\(event\) => selectComparison\(event\.target\.value\)\}/);
   assert.match(panel, /validTimelineResponse\(result, \{ aid: favorite\.aid, mode, cycleId \}\)/);
   assert.match(panel, /if \(!validTimelineResponse\(result/);
-  assert.match(panel, /timeline\.identity\.aid === expected\.aid/);
-  assert.match(panel, /timeline\.identity\.mode === expected\.mode/);
-  assert.match(panel, /timeline\.identity\.cycleId === expected\.cycleId/);
-  assert.match(panel, /function timelineHasPlayerHistory/);
-  assert.match(panel, /timeline\.metrics\.xp, timeline\.metrics\.pvp_kd, timeline\.metrics\.ai_kd, timeline\.metrics\.survival/);
+  const timelineResponse = await readFile("lib/progression-timeline-response.ts", "utf8");
+  assert.match(timelineResponse, /timeline\.identity\.aid === expected\.aid/);
+  assert.match(timelineResponse, /timeline\.identity\.mode === expected\.mode/);
+  assert.match(timelineResponse, /timeline\.identity\.cycleId === expected\.cycleId/);
+  assert.match(panel, /timelineHasPlayerHistory,[\s\S]*?from "@\/lib\/progression-timeline-response"/);
+  assert.match(timelineResponse, /timeline\.metrics\.xp, timeline\.metrics\.pvp_kd, timeline\.metrics\.ai_kd, timeline\.metrics\.survival/);
   assert.match(panel, /progression\.compare\.(?:authRequired|noFavorites|noEligible|historyLoading|noHistory|error)/);
   assert.match(panel, /profile-select/);
   assert.match(panel, /role="status"/);
@@ -1352,10 +1427,10 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(dictionary, /"progression\.series\.overall": "Медианный игрок PvP"/);
   assert.match(dictionary, /"progression\.pointTipRange":/);
   assert.match(dictionary, /"progression\.timeline\.metric\.aiKd": "PvE K\/D"/);
-  assert.match(dictionary, /"progression\.timeline\.tooltip\.interval":/);
+  assert.match(dictionary, /"progression\.timeline\.axisPmcRaids":/);
   assert.match(dictionary, /"progression\.compare\.label":/);
   assert.match(dictionary, /"progression\.compare\.label":.*Сравнить прогрессию/);
-  assert.match(dictionary, /"progression\.timeline\.legend\.metricSelected":/);
+  assert.match(dictionary, /"progression\.timeline\.axisDays":/);
   assert.doesNotMatch(dictionary, /"progression\.timeline\.snapshotMarker":/);
   assert.doesNotMatch(`${panel}\n${chart}`, /observationDay|Observation day|День наблюдения/);
   assert.doesNotMatch(panel, /seasonal-risk data-panel/);
@@ -1452,13 +1527,14 @@ test("regular average mounts median raid progression and cumulative tooltips inc
     "regular progression should render after the selection comparison",
   );
   assert.match(average, /<AverageSelectionCompare[\s\S]*?selection=\{averages\}/);
-  assert.match(progression, /fetch\("\/api\/progression\/average"/);
+  assert.match(progression, /loadAverageJson<ProgressionAverageResponse>\(`\/api\/progression\/average/);
   assert.match(progression, /<AverageMetricOverlay mode=\{mode\} cycleId=\{cycleId\} \/>/);
   assert.match(progression, /data\?\.mode === mode/);
   assert.doesNotMatch(progression, /setData\(null\)/);
   assert.match(progression, /onUpdate: \(next\) => \{ setData\(next\); setError\(""\); \}/);
   assert.equal((progression.match(/averageOnly/g) ?? []).length, 1);
-  assert.equal((progression.match(/mode="regular"/g) ?? []).length, 3);
+  assert.match(progression, /mode = "regular"/);
+  assert.match(progression, /if \(mode !== "regular"\) \{\s*params\.set\("mode", mode\);\s*params\.set\("cycle", cycleId\);/);
   assert.match(chart, /levelAtExperience\(point\.value, levelBands\)/);
   assert.match(chart, /seasonal\.levelBand", \{ level: levelAtExperience\(value, levelBands\)/);
   assert.match(chart, /progression\.xpLevelValue/);
@@ -1489,7 +1565,8 @@ test("average dashboard publishes standard variants outside the web process and 
   assert.match(cache, /30 \* 60/);
   assert.match(cache, /s-maxage=\$\{AVERAGE_CACHE_TTL_SECONDS\}/);
   assert.match(average, /fallbackKey: dynamicKey/);
-  assert.match(average, /mode: CrossSectionMode/);
+  assert.match(average, /if \(!isGameMode\(rawMode\) \|\| rawMode === "seasonal"\)/);
+  assert.match(average, /computeAverageInBackground\(\s*rawMode,/);
   assert.match(seasonal, /fallbackKey: dynamicKey/);
   assert.match(progression, /getPublishedProgressionAverage\(mode, "persistent"\)/);
   assert.match(page, /showAverageProgression = mode === "regular" \|\| mode === "pve" \|\| mode === "seasonal"/);
@@ -1572,12 +1649,12 @@ test("PvE profiles use the persistent shell and mode-scoped UI data", async () =
   const radar = await readFile("components/PlayerRadarComparison.tsx", "utf8");
   const achievements = await readFile("components/ProfileAchievements.tsx", "utf8");
 
-  assert.match(regular, /if \(mode === "regular" \|\| mode === "pve"\)/);
+  assert.match(regular, /function LegacyPlayer\([\s\S]*?mode\?: "regular" \| "pve"/);
   assert.match(regular, /<ProfileShell[\s\S]*?mode=\{mode\}[\s\S]*?overviewCards=\{regularOverviewCards\}/);
   assert.match(regular, /<ProgressionPanel[\s\S]*?mode=\{mode\}[\s\S]*?cycleId="persistent"/);
   assert.match(regular, /<CheaterScore compact risk=\{mode === "regular" \? serverRisk : serverRisk \?\? progressionRisk\} mode=\{mode\}/);
   assert.match(regular, /<PlayerRadarComparison[\s\S]*?stats=\{stats\} mode=\{mode\} cycleId="persistent"/);
-  assert.match(regular, /<ProfileAchievements[\s\S]*?mode=\{mode\}[\s\S]*?cycleId="persistent"/);
+  assert.match(regular, /<ProfileAchievements\s+items=\{regularAchievementItems\}/);
   assert.match(regular, /hasVisibleSkills\(regularSkillItems\)/);
   assert.match(shell, /const arena = mode === "arena";/);
   assert.match(shell, /const sectionIds = arena \? .* : SECTION_IDS\.slice\(1\)/);
@@ -1585,7 +1662,7 @@ test("PvE profiles use the persistent shell and mode-scoped UI data", async () =
   assert.match(progression, /mode\?: "regular" \| "pve" \| "seasonal"/);
   assert.match(radar, /if \(mode === "arena"\)/);
   assert.doesNotMatch(radar, /if \(mode !== "regular" && mode !== "seasonal"\)/);
-  assert.match(achievements, /mode: "regular" \| "pve" \| "seasonal"/);
+  assert.match(achievements, /items: readonly unknown\[\] \| null \| undefined/);
 });
 
 test("PvE averages include the persistent progression charts", async () => {

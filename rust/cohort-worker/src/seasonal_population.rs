@@ -293,7 +293,7 @@ fn buckets(
         } else if input.statistic == "median" {
             let mut values = Vec::new();
             for p in &points[begin..end] {
-                budget.push(&mut values, p.value)?;
+                budget.push_item(&mut values, p.value)?;
             }
             let median = statistic(&mut values, true).unwrap_or(0.0);
             budget.release(&values);
@@ -387,7 +387,7 @@ fn from_rows(
         for row in rows.iter().filter(scoped) {
             let value = row[COLUMNS[i]];
             if value.is_finite() {
-                budget.push(&mut values, value)?;
+                budget.push_item(&mut values, value)?;
             }
         }
         counts.insert((*column).into(), json!(values.len()));

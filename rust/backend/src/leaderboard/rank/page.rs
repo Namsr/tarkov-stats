@@ -47,9 +47,6 @@ fn candidate_key(
     scope: &Scope,
     sort: &str,
 ) -> Option<Key> {
-    if sort == "primary" {
-        return candidate.key.map(|key| Key::new(key, input.aid));
-    }
     let active = input
         .activity_at
         .is_some_and(|at| at >= scope.cutoff as f64);

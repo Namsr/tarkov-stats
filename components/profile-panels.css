@@ -196,7 +196,6 @@
   .panel-factors{margin-top:16px}
   .panel-factor-score{display:flex;justify-content:space-between;align-items:baseline;color:var(--ink);font-weight:550;gap:12px}
   .panel-factor-score b{font-variant-numeric:tabular-nums}
-  .perk-trigger:focus-visible{outline-offset:-3px}
   .profile-progress-favorite .profile-chart-notice{margin:0;padding:0;line-height:1.5;font-size:14px;color:var(--ink);text-align:left}
   .profile-progress-favorite .profile-text-button{justify-self:start;min-height:34px;background:var(--ink);color:var(--background)}
   .profile-progress-favorite .profile-select{width:100%;min-width:0}
@@ -285,7 +284,6 @@
     .profile-progress-heading h2{font-size:20px}
     .profile-progress-heading{gap:4px;margin-bottom:6px}
     .profile-progress-controls .profile-segments{gap:0;justify-content:space-between;flex-wrap:nowrap}
-    .profile-progress-controls button{font-size:12px}
     .profile-progress-summary{gap:9px}
     .profile-chart-legend{gap:4px 12px}
     .profile-chart-legend i{width:14px}

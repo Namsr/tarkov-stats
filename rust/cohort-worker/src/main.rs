@@ -85,9 +85,6 @@ struct Input {
 
 impl Input {
     fn parse(job: &Job) -> Result<Self, String> {
-        if job.kind != "persistent" {
-            return Err("Only persistent cohorts are supported".into());
-        }
         let mode = match job.mode.as_str() {
             "regular" => Mode::Regular,
             "pve" => Mode::Pve,
@@ -223,9 +220,6 @@ struct VectorBudget {
 }
 
 impl VectorBudget {
-    fn push(&mut self, values: &mut Vec<f64>, value: f64) -> Result<(), String> {
-        self.push_item(values, value)
-    }
     fn release<T>(&mut self, values: &Vec<T>) {
         self.used = self.used.saturating_sub(values.capacity() * size_of::<T>());
     }
@@ -343,7 +337,7 @@ fn read_population(
                 if index == 4 && value <= 0.0 {
                     continue;
                 }
-                budget.push(&mut population.values[index], value)?;
+                budget.push_item(&mut population.values[index], value)?;
             }
         }
     }
@@ -1175,15 +1169,15 @@ mod tests {
         let mut first = Vec::new();
         let mut second = Vec::new();
         for value in 0..4 {
-            budget.push(&mut first, f64::from(value)).unwrap();
+            budget.push_item(&mut first, f64::from(value)).unwrap();
         }
         assert_eq!(budget.used, 4 * size_of::<f64>());
         assert_eq!(
-            budget.push(&mut first, 4.0).unwrap_err(),
+            budget.push_item(&mut first, 4.0).unwrap_err(),
             MEMORY_LIMIT_ERROR
         );
         assert_eq!(
-            budget.push(&mut second, 1.0).unwrap_err(),
+            budget.push_item(&mut second, 1.0).unwrap_err(),
             MEMORY_LIMIT_ERROR
         );
         assert_eq!(first, vec![0.0, 1.0, 2.0, 3.0]);

@@ -164,12 +164,6 @@ defaults to Next (`web:3000`). Change web/Caddy together after checking that
 both images support `org.tarkovstats.rust-player-risk-api=v1` and verifying
 poll freshness, error rates and latency across all modes under mixed load.
 
-`ARENA_COHORT_API_UPSTREAM=web:3001` opts the single-player Arena cohort GET
-(`/api/average/cohort?mode=arena`) into native HTTP without changing the UI or
-other modes. It defaults to `web:3000` (Next). The legacy Arena cohort batch
-still runs on Next; it and native HTTP share durable keys, not their in-memory
-cache or worker queue. Change web and Caddy together and use compatible images
-(label `org.tarkovstats.rust-arena-cohort-api=v1`) for both deploy and rollback.
 
 `PLAYER_SEARCH_API_UPSTREAM=web:3000|web:3001` selects the default Next or
 opt-in Rust player-search endpoint. See the [player search contract](docs/rust-player-search.md).

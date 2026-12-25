@@ -266,19 +266,12 @@ async fn route(State(state): State<Arc<Pve>>, request: Request) -> Response {
     };
     respond(status, data)
 }
-async fn options() -> Response {
-    let mut result = StatusCode::NO_CONTENT.into_response();
-    result
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    result
-}
 pub(crate) fn router() -> Router {
     Router::new()
         .route(
             PATH,
             post(route)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/operator/pve/profile-sync/", any(http::trailing))

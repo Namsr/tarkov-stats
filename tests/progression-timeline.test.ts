@@ -225,8 +225,6 @@ test("regular timeline read initializes a fresh SQLite database", async () => {
 });
 
 test("timeline exposes ten unique selectable metrics and a stable per-metric series shape", () => {
-  assert.equal(PROGRESSION_METRIC_KEYS.length, 10);
-  assert.equal(new Set(PROGRESSION_METRIC_KEYS).size, PROGRESSION_METRIC_KEYS.length);
   assert.deepEqual(PROGRESSION_METRIC_KEYS, [
     "xp",
     "xp_per_day",

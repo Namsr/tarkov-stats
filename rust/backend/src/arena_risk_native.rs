@@ -63,13 +63,12 @@ async fn refresh(aid: i64, at: i64) -> Result<Value, String> {
         return Ok(json!({"published":false,"risk":null}));
     }
     let path = configured_path(&["SQLITE_PATH"], "/data/players.db");
-    let published = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         publish(&path, &value).map(|p| json!({"published":p,"risk":value}))
     })
     .await
     .map_err(|_| "Arena risk persistence stopped")?
-    .map_err(|error| error.to_string())?;
-    Ok(published)
+    .map_err(|error| error.to_string())
 }
 pub(crate) fn run() -> i32 {
     let args = std::env::args_os().skip(2).collect::<Vec<_>>();

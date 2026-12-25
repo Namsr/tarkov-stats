@@ -49,25 +49,7 @@ export type ComparisonScopeResolution =
   | { status: "available"; scope: ComparisonScope }
   | { status: "unavailable"; scope: null };
 
-export type ComparisonIdentity =
-  | {
-      aid: number;
-      mode: Extract<GameMode, "regular" | "pve">;
-      cycleId: "persistent";
-      arenaMode: null;
-    }
-  | {
-      aid: number;
-      mode: "seasonal";
-      cycleId: string;
-      arenaMode: null;
-    }
-  | {
-      aid: number;
-      mode: "arena";
-      cycleId: "persistent";
-      arenaMode: ArenaStoredMode;
-    };
+export type ComparisonIdentity = ComparisonScope & { aid: number };
 
 export type PersistentComparisonMetrics = Record<PersistentComparisonMetricKey, number | null>;
 export type ArenaComparisonMetrics = Record<ArenaComparisonMetricKey, number | null>;

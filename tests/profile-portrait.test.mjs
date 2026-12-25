@@ -309,11 +309,9 @@ test("portrait retries after 30 and 60 seconds, stops after recovery or two fail
   assert.equal(removed.render().image, undefined, "unmounted images must cancel their retry timer");
 });
 
-const gear = { head: "68fb88b9d4b0e9617502c1c4", body: "5cc0858d14c02e000c6bea66",
-  feet: "5cc085bb14c02e000e67a5c5", hands: "5cc0876314c02e000c6bea6b" };
 const rustEquipment = { Id: "root", Items: [{ _id: "helmet", slotId: "Headwear" }] };
 const webp = Buffer.from([82, 73, 70, 70, 0, 255, 128, 0, 87, 69, 66, 80]);
-const rustProfile = (aid, mode) => ({ aid, customization: mode === "arena" ? { upperSuitId: "arena-suit" } : gear,
+const rustProfile = (aid, mode) => ({ aid, customization: mode === "arena" ? { upperSuitId: "arena-suit" } : customization,
   equipment: rustEquipment, info: { nickname: "Not sent to renderer" } });
 
 test("standalone Axum portrait serves renderer bytes, keeps mode boundaries and preserves cache/error semantics", async () => {

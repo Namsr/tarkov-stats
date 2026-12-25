@@ -107,10 +107,7 @@ export default function ProgressionTimelineChart({
         if (points) setFallback({ key: fallbackKey, points });
       },
     })
-      .then((body) => {
-        return body.mode === data.identity.mode && body.cycleId === data.identity.cycleId && Array.isArray(body.series?.cumulative?.overall)
-          ? body.series.cumulative.overall : null;
-      })
+      .then(pointsFrom)
       .then((points) => { if (points && !controller.signal.aborted) setFallback({ key: fallbackKey, points }); })
       .catch(() => undefined);
     return () => controller.abort();

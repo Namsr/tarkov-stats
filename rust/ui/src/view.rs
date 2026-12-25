@@ -61,20 +61,8 @@ fn domain(value: &Option<Value>, dimension: &str) -> Option<Bounds> {
         original
     })
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Bars(Vec<ChartBucket>);
-impl PartialEq for Bars {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).all(|(a, b)| {
-                a.geometry.min == b.geometry.min
-                    && a.geometry.max == b.geometry.max
-                    && a.sample_n == b.sample_n
-                    && a.metric_n == b.metric_n
-                    && a.value == b.value
-            })
-    }
-}
 fn range_title(bucket: Bucket, dimension: &str, lang: Lang) -> String {
     let unit = lang.t(if dimension == "hours" {
         "unit.h"

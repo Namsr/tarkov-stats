@@ -328,13 +328,6 @@ async fn claim(state: State<Arc<Reviews>>, request: Request) -> Response {
 async fn vote(state: State<Arc<Reviews>>, request: Request) -> Response {
     handle(state, request, Route::Vote).await
 }
-async fn options() -> Response {
-    let mut result = StatusCode::NO_CONTENT.into_response();
-    result
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    result
-}
 pub(crate) fn router() -> Router {
     let state = Arc::new(Reviews {
         path: env::var_os("REPORTS_SQLITE_PATH")
@@ -352,13 +345,13 @@ pub(crate) fn router() -> Router {
         .route(
             "/api/community/ban-reviews/claim",
             post(claim)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route(
             "/api/community/ban-reviews/vote",
             post(vote)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/community/ban-reviews/claim/", any(http::trailing))

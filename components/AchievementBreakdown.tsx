@@ -92,8 +92,6 @@ export default function AchievementBreakdown({
         <ProfileAchievements
           items={items}
           loading={loading || data === null}
-          mode={mode}
-          cycleId={cycleId ?? "persistent"}
           variant="average"
         />
       )}

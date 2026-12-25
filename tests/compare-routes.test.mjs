@@ -9,10 +9,7 @@ test("population routes delegate to the retained average implementation", async 
     readFile("components/AveragePage.tsx", "utf8"),
     readFile("app/average/[mode]/page.tsx", "utf8"),
   ]);
-  await Promise.all([
-    access("app/average/page.tsx"),
-    access("app/average/[mode]/page.tsx"),
-  ]);
+  await access("app/average/page.tsx");
 
   assert.match(populationPage, /import AveragePage from "@\/app\/average\/page"/);
   assert.match(populationPage, /export default AveragePage/);

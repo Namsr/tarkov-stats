@@ -108,7 +108,6 @@ test("OCR context returns only a bounded roster and deduplicates stored Arena ni
   const response = await get("?match=12");
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.deepEqual(Object.keys(await response.clone().json()).sort(), ["matchNumber", "participants"]);
   const context = await response.json();
   assert.deepEqual(Object.keys(context), ["matchNumber", "participants"]);
   assert.equal(context.matchNumber, 12);

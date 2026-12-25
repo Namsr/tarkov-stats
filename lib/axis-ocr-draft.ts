@@ -15,9 +15,7 @@ export function axisOcrRoundTouchKey(side: "a" | "b"): string {
 }
 
 function validText(value: string): boolean {
-  if (!/^\d{1,4}$/.test(value)) return false;
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number >= 0 && number <= 9999;
+  return /^\d{1,4}$/.test(value);
 }
 
 function validCandidate(value: number | null): value is number {

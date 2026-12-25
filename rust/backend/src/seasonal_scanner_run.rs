@@ -411,18 +411,12 @@ async fn route(State(app): State<Arc<App>>, request: Request) -> Response {
         ),
     }
 }
-async fn options() -> Response {
-    let mut res = StatusCode::NO_CONTENT.into_response();
-    res.headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    res
-}
 pub(crate) fn router() -> Router {
     Router::new()
         .route(
             PATH,
             post(route)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/operator/seasonal/run/", any(http::trailing))

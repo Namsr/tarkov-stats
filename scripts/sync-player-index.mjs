@@ -412,7 +412,6 @@ async function main() {
   swapImportTable(db, {
     syncedAt,
     url,
-    inserted: result.inserted,
     sourceRows: result.sourceRows,
     skipped: result.skipped,
     bytes: result.bytes,
@@ -422,7 +421,6 @@ async function main() {
     lastModified: downloaded.lastModified,
   });
 
-  db.exec("DROP TABLE IF EXISTS player_index_next");
   db.close();
 
   const seconds = ((Date.now() - started) / 1000).toFixed(1);

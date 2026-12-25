@@ -254,12 +254,11 @@ pub(super) fn read(
         SELECT aid,nickname,occurred_at,outcome,ROW_NUMBER() OVER(PARTITION BY aid ORDER BY occurred_at DESC,id DESC) AS rn
         FROM request_events WHERE {search}), searched AS (
         SELECT aid,MAX(CASE WHEN rn=1 THEN nickname END) AS nickname,
-            COUNT(*) AS request_count,MAX(occurred_at) AS last_requested_at,
-            SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS success_count
+            COUNT(*) AS request_count,MAX(occurred_at) AS last_requested_at
         FROM searched_events GROUP BY aid), profiles AS (
         SELECT aid,GROUP_CONCAT(DISTINCT mode) AS modes,SUM(CASE WHEN force=1 THEN 1 ELSE 0 END) AS refresh_count,
             GROUP_CONCAT(DISTINCT source) AS sources FROM request_events WHERE {profiles} GROUP BY aid), listed AS (
-        SELECT searched.aid,searched.nickname,searched.request_count,searched.last_requested_at,searched.success_count,
+        SELECT searched.aid,searched.nickname,searched.request_count,searched.last_requested_at,
             profiles.aid AS profile_aid,profiles.modes,profiles.refresh_count,profiles.sources,{snapshots} AS snapshot_count
         FROM searched LEFT JOIN profiles ON profiles.aid=searched.aid)
         SELECT * FROM listed {outside} ORDER BY listed.{column} DESC,listed.aid DESC LIMIT ?"))?;
@@ -267,12 +266,11 @@ pub(super) fn read(
         let texts=|key:&str|->rusqlite::Result<Vec<String>>{
             Ok(r.get::<_,Option<String>>(key)?.filter(|s|!s.is_empty()).map(|s|s.split(',').map(str::to_owned).collect()).unwrap_or_default())
         };
-        let successes=r.get::<_,i64>("success_count")?;
         Ok(json!({"aid":r.get::<_,i64>("aid")?,"nickname":r.get::<_,Option<String>>("nickname")?,
             "modes":texts("modes")?,"requestCount":r.get::<_,i64>("request_count")?,
             "lastRequestedAt":r.get::<_,i64>("last_requested_at")?,"refreshCount":r.get::<_,Option<i64>>("refresh_count")?.unwrap_or(0),
             "sources":texts("sources")?,"snapshotCount":r.get::<_,i64>("snapshot_count")?,
-            "outcomes":if successes>0{json!({"success":successes})}else{json!({})}}))
+            "outcomes":json!({"success":r.get::<_,i64>("request_count")?})}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let cursor = if rows.len() > q.limit {
         rows.pop();

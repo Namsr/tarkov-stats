@@ -77,7 +77,6 @@ async function fixture(scenario) {
     }
     gzip() {
       echo "gzip $*" >> calls
-      if [ "$SCENARIO" = gzip-fail ] && [ "$1" = -c ]; then return 1; fi
       if [ "$SCENARIO" = verify-fail ] && [ "$1" = -t ]; then return 1; fi
       command gzip "$@"
     }

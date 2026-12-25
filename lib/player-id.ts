@@ -6,7 +6,6 @@ export type ParsedPlayerInput = {
 /** Extracts the mode and account id from a numeric id or tarkov.dev profile URL. */
 export function parsePlayerInput(input: string): ParsedPlayerInput | null {
   const trimmed = input.trim();
-  if (!trimmed) return null;
 
   // tarkov.dev/players/<mode>/<aid> with optional protocol, query or hash.
   const urlMatch = trimmed.match(/players\/(regular|pve|arena|pvp-season)\/(\d{1,15})(?:[/?#]|$)/i);

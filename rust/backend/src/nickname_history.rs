@@ -356,17 +356,13 @@ fn public_cycles(db: &Connection, cfg: &config::Config, now: i64) -> rusqlite::R
 }
 fn scope(
     db: &Connection,
-    history: Option<&Connection>,
+    history: &Connection,
     mode: &str,
     cycle: &str,
     aid: i64,
     list: &mut List,
 ) -> rusqlite::Result<()> {
-    let scope_db = if mode == "seasonal" {
-        history.expect("seasonal history")
-    } else {
-        db
-    };
+    let scope_db = if mode == "seasonal" { history } else { db };
     collect(
         scope_db,
         "nickname_history",
@@ -409,20 +405,18 @@ fn scope(
     if let Some((name, version)) = previous_profile(scope_db, mode, cycle, aid)? {
         list.add(name, version, Some(version));
     }
-    if let Some(history) = history {
-        // Optional historical modifier archive. Old perks-only schemas are
-        // supported; a private cycle is never passed here.
-        if mode=="seasonal" && history.query_row("SELECT COUNT(*)=3 FROM pragma_table_info('seasonal_profile_observations') WHERE name IN ('nickname','observed_at','profile_updated_at')",[],|r|r.get::<_,bool>(0))? {
-            collect(history,"seasonal_profile_observations","SELECT nickname,observed_at,profile_updated_at FROM seasonal_profile_observations WHERE cycle_id=?1 AND aid=?2", &[&cycle,&aid],list)?;
-        }
-        collect(
-            history,
-            "progression_snapshots",
-            "SELECT nickname,MAX(captured_at),MAX(profile_updated_at) FROM progression_snapshots WHERE mode=?1 AND cycle_id=?2 AND aid=?3 AND nickname IS NOT NULL GROUP BY nickname COLLATE BINARY",
-            &[&mode, &cycle, &aid],
-            list,
-        )?;
+    // Optional historical modifier archive. Old perks-only schemas are
+    // supported; a private cycle is never passed here.
+    if mode=="seasonal" && history.query_row("SELECT COUNT(*)=3 FROM pragma_table_info('seasonal_profile_observations') WHERE name IN ('nickname','observed_at','profile_updated_at')",[],|r|r.get::<_,bool>(0))? {
+        collect(history,"seasonal_profile_observations","SELECT nickname,observed_at,profile_updated_at FROM seasonal_profile_observations WHERE cycle_id=?1 AND aid=?2", &[&cycle,&aid],list)?;
     }
+    collect(
+        history,
+        "progression_snapshots",
+        "SELECT nickname,MAX(captured_at),MAX(profile_updated_at) FROM progression_snapshots WHERE mode=?1 AND cycle_id=?2 AND aid=?3 AND nickname IS NOT NULL GROUP BY nickname COLLATE BINARY",
+        &[&mode, &cycle, &aid],
+        list,
+    )?;
     Ok(())
 }
 fn read_history(
@@ -442,10 +436,10 @@ fn read_history(
     }
     let mut list = List::default();
     for observed in ["regular", "pve", "arena"] {
-        scope(&db, Some(&history), observed, PERSISTENT, aid, &mut list)?;
+        scope(&db, &history, observed, PERSISTENT, aid, &mut list)?;
     }
     for cycle in public_cycles(&history, cfg, now)? {
-        scope(&db, Some(&history), "seasonal", &cycle, aid, &mut list)?;
+        scope(&db, &history, "seasonal", &cycle, aid, &mut list)?;
     }
     Ok(list.finish())
 }

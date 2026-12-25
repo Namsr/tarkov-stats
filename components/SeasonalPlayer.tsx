@@ -496,14 +496,6 @@ export default function SeasonalPlayer({
         <ProfileAchievements
           items={achievements}
           loading={achievements === null}
-          playerHours={profile.lifetimePvpHours ?? 0}
-          ownedIds={(achievements ?? []).flatMap((item) => {
-            if (typeof item === "string") return [item];
-            if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") return [(item as { id: string }).id];
-            return [];
-          })}
-          mode="seasonal"
-          cycleId={cycleId}
         />
       }
       mastering={hasVisibleMastery(masteryItems) ? <ProfileMastering items={masteryItems} /> : undefined}

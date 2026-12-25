@@ -345,17 +345,7 @@ export interface ProgressionSeriesResponse {
 }
 
 /** Individual lines available in the profile progression timeline. */
-export type ProgressionMetricKey =
-  | "xp"
-  | "xp_per_day"
-  | "pmc_raids_per_day"
-  | "pmc_kills_per_day"
-  | "non_pmc_kills_per_day"
-  | "survival"
-  | "pvp_kd"
-  | "ai_kd"
-  | "pmc_kills_per_raid"
-  | "non_pmc_kills_per_raid";
+export type ProgressionMetricKey = (typeof PROGRESSION_METRIC_KEYS)[number];
 
 export const PROGRESSION_METRIC_KEYS = [
   "xp",
@@ -368,7 +358,7 @@ export const PROGRESSION_METRIC_KEYS = [
   "ai_kd",
   "pmc_kills_per_raid",
   "non_pmc_kills_per_raid",
-] as const satisfies readonly ProgressionMetricKey[];
+] as const;
 
 export interface ProgressionMetricSeries {
   player: ProgressionPoint[];
@@ -437,8 +427,7 @@ export function normalizeCycleId(value: unknown, mode: GameMode): CycleId | null
 }
 
 function normalizeSeasonalNavigationCycle(value: unknown): CycleId | null {
-  const cycleId = normalizeCycleId(value, "seasonal");
-  return cycleId === LEGACY_IDENTITY.cycleId ? null : cycleId;
+  return normalizeCycleId(value, "seasonal");
 }
 
 export function seasonalCycleForNavigation(

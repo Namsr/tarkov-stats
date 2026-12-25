@@ -486,7 +486,7 @@ test("conditional feed requests skip the body on 304 but keep serving the queue"
   const initial = Date.now() - 60_000;
   const feed = { 1: initial };
   const ETAG = '"test-regular-etag-1"';
-  const seen = { hits: 0, conditional: 0, bodies: 0 };
+  const seen = { conditional: 0, bodies: 0 };
   const syncCalls = [];
   const apiDb = new DatabaseSync(dbPath);
   const progressionDb = new DatabaseSync(progressionDbPath);
@@ -508,7 +508,6 @@ test("conditional feed requests skip the body on 304 but keep serving the queue"
 
   const server = createServer(async (request, response) => {
     if (request.url?.startsWith("/profile/updated.json")) {
-      seen.hits += 1;
       if (request.headers["if-none-match"] === ETAG) {
         seen.conditional += 1;
         response.writeHead(304).end();

@@ -339,7 +339,6 @@ function ArenaHistogram({
     const high = bucket.max === null
       ? domain.max
       : Math.min(domain.max, discrete ? bucket.max - 1 : bucket.max);
-    setRange(low, Math.max(low, high));
     commitRange(low, Math.max(low, high));
   };
 

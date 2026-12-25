@@ -83,9 +83,6 @@ html[data-theme="light"] .home-hero-art { opacity: .65; }
 .home-segments { display: inline-flex; gap: 4px; padding: 4px; background: var(--input-bg); border-radius: 12px; border: 1px solid var(--card-border); max-width: 100%; }
 .home-segments button { border: 0; border-radius: 8px; background: transparent; color: var(--muted); padding: 11px 19px; font-size: 15px; font-weight: 550; white-space: nowrap; min-height: 44px; transition: background .15s, color .15s; }
 .home-segments button[aria-pressed="true"] { background: var(--foreground); color: var(--background); }
-.home-showcase-modes { margin-bottom: 26px; }
-.home-showcase-switching { opacity: .55; transition: opacity .15s; }
-.home-profile-top .profile-portrait { width: 72px; height: 72px; }
 .home-showcase-modes { margin-bottom: 22px; }
 .home-showcase-modes button { min-height: 38px; padding: 8px 14px; font-size: 14px; }
 .home-profile-top .profile-portrait { width: 88px; height: 88px; border-radius: 10px; }

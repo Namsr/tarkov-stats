@@ -822,8 +822,6 @@ test('startup reconciles known manual provenance before legacy backfill', () => 
 
 test("Axum admin review preserves the existing moderation and audit contract without touching bans", async (t) => {
   const { SignJWT } = await import("jose");
-  const { existsSync } = await import("node:fs");
-  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const f=fixture({walExclusions:true});
   const auth="synthetic test-only review session secret";
   const common={ADMIN_ANALYTICS_SQLITE_PATH:join(f.directory,"admin.db"),

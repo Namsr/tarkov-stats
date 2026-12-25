@@ -88,10 +88,8 @@ function normalizeRisk(value: RiskInput | null | undefined): NormalizedRisk | nu
         ? { key: factor, points: null, label: null }
         : {
             ...factor,
-            key: factor.key,
             points: factor.points == null ? null : factor.points,
             label: factor.label ?? null,
-            available: factor.available,
           }),
       available: value.available !== false && value.availability !== "unavailable" && value.score != null,
       partial: value.availability === "partial",

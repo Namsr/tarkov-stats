@@ -42,10 +42,8 @@ fn process(state: &Submit, token: &str, input: &Value) -> Reply {
     };
     let upload = input["photo"]["data"].as_str();
     let edit = if let Some(encoded) = upload {
-        let photo_request = &input["photo"];
         // Verify the mutation envelope before spending a CPU slot on native OCR.
-        if !axis_match_edits::valid_review_request(input) || photo_request.get("expected").is_none()
-        {
+        if !axis_match_edits::valid_review_request(input) {
             return invalid();
         }
         let roster = match axis_ocr_context::for_upload(&state.archive, &state.players, number) {

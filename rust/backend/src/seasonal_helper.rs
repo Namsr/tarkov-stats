@@ -327,14 +327,6 @@ fn skip_lease(path: &Path, sub: &str, cycle: &str, id: i64) -> rusqlite::Result<
     Ok(rows == 1)
 }
 
-async fn session_options() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    response
-}
-
 fn active(config: &Config, now: i64) -> bool {
     env::var("COMMUNITY_HELPER_ENABLED").as_deref() == Ok("true")
         && env::var("SEASONAL_COLLECTION_SOURCE").as_deref() != Ok("json_feed")
@@ -379,7 +371,7 @@ pub(crate) fn router(config: &Config) -> Router {
         .route(
             "/api/seasonal/helper/session",
             post(session)
-                .options(session_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/session/", any(http::trailing))
@@ -393,21 +385,21 @@ pub(crate) fn router(config: &Config) -> Router {
         .route(
             "/api/seasonal/helper/claim",
             post(claim::respond)
-                .options(session_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/claim/", any(http::trailing))
         .route(
             "/api/seasonal/helper/verify",
             post(verify::respond)
-                .options(session_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/verify/", any(http::trailing))
         .route(
             "/api/seasonal/helper/skip",
             post(skip)
-                .options(session_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/seasonal/helper/skip/", any(http::trailing))

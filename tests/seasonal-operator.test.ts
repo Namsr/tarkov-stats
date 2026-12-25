@@ -6,7 +6,7 @@ import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalOperatorStore } from "../lib/seasonal/operator.ts";
-import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
+import { createSqliteSeasonalStore, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
 
 function setup() {
   const db = new DatabaseSync(":memory:");
@@ -174,12 +174,9 @@ test("native explicit Seasonal refresh state matches the existing operator store
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary)return t.skip("full Rust executable required");
   const {execFileSync}=await import("node:child_process");
-  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {mkdtemp}=await import("node:fs/promises");
   const {tmpdir}=await import("node:os");
   const {join}=await import("node:path");
-  const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
-  const {createSqliteSeasonalOperatorStore}=await import("../lib/seasonal/operator.ts");
-  const {DatabaseSync}=await import("node:sqlite");
   const dir=await mkdtemp(join(tmpdir(),"native-seasonal-explicit-refresh-")),path=join(dir,"progression.db");
   const db=new DatabaseSync(path),reference=new DatabaseSync(":memory:");
   const nativeStore=createSqliteSeasonalStore(db),referenceStore=createSqliteSeasonalStore(reference);

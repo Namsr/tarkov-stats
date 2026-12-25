@@ -323,7 +323,6 @@ export function createLeaderboardReader(db: any, exclusionTable = "players_db.ex
         useFresh.member.status === "insufficient_sample" ? counts.ranked + 1 : null);
       top.push(subject);
       top.sort((left, right) => ((left.position ?? Number.MAX_SAFE_INTEGER) - (right.position ?? Number.MAX_SAFE_INTEGER)) * (direction === "asc" ? -1 : 1));
-      top = top.slice(0, requested);
       const tuple = freshSelected.key;
       const before = db.prepare(`SELECT o.*,m.nickname,m.status,m.score,m.stats_json,p.ordinal primary_ordinal,
         p.k1 pk1,p.k2 pk2,p.k3 pk3,p.k4 pk4,p.k5 pk5,p.stable_key pstable_key

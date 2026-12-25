@@ -7,7 +7,6 @@ import {
   kdValue,
   metricOrderKey,
   orderKey,
-  performanceOrderKey,
   performanceScore,
   type PerformanceFormula,
 }
@@ -124,13 +123,13 @@ export function materializeCandidate(
     orders.push({ sort: "kd", aid: row.aid, key: orderKey([kd.value ?? row.kills], row.aid) });
   }
   if (stats.performanceScore != null) {
-    orders.push({ sort: "score", aid: row.aid, key: performanceOrderKey(stats.performanceScore, row.aid) });
+    orders.push({ sort: "score", aid: row.aid, key: metricOrderKey(stats.performanceScore, row.aid) });
   }
   if (finalStatus === "ranked" && score != null) {
     const key = context.config.primaryMetric === "arp"
       ? arpOrderKey({ arp: score, blastGangMatches: row.matches, kills: row.kills, deaths: row.deaths,
         killsPerMatch: stats.killsPerMatch, aid: row.aid })
-      : performanceOrderKey(score, row.aid);
+      : metricOrderKey(score, row.aid);
     orders.push({ sort: "primary", aid: row.aid, key });
   }
   return { member, orders };

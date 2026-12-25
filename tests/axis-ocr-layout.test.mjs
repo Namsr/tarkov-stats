@@ -161,7 +161,6 @@ test("prepares Paddle BGR NCHW tensors with aspect-preserving dynamic width and 
   assert.equal(prepared.data[0], -1, "first BGR plane contains blue=0 for the red source pixel");
   assert.equal(prepared.data[2 * plane], 1, "third BGR plane contains red=255 for the red source pixel");
   assert.equal(prepared.data[48 * 320 + 96], 0, "unfilled right padding remains normalized zero");
-  assert.ok(Math.abs(prepared.data[0] + 1) < 1e-6);
   assert.throws(() => axisOcrPrepareTensor({ width: 2, height: 1, data }, { x: 0, y: 0, width: 3, height: 1 }, "number"), /outside the image/);
 
   const wide = new Uint8ClampedArray(100 * 20 * 4).fill(255);

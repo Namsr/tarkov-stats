@@ -317,17 +317,7 @@ interface AnalyticsStoreOptions {
   progressionDbPath?: string | null;
 }
 
-function whereFor(period: AdminPeriod, domain: AdminDomain, now: number): { sql: string; args: unknown[] } {
-  const args: unknown[] = [now - periodMilliseconds(period), now];
-  let sql = "occurred_at >= ? AND occurred_at < ?";
-  if (domain !== "all") {
-    sql += " AND host = ?";
-    args.push(domain);
-  }
-  return { sql, args };
-}
-
-function pageviewWhere(period: AdminPeriod, domain: AdminDomain, now: number, lookbackMs = 0): { sql: string; args: unknown[] } {
+function whereFor(period: AdminPeriod, domain: AdminDomain, now: number, lookbackMs = 0): { sql: string; args: unknown[] } {
   const args: unknown[] = [now - periodMilliseconds(period) - lookbackMs, now];
   let sql = "occurred_at >= ? AND occurred_at < ?";
   if (domain !== "all") {
@@ -336,6 +326,7 @@ function pageviewWhere(period: AdminPeriod, domain: AdminDomain, now: number, lo
   }
   return { sql, args };
 }
+
 
 const PHASE_COLUMNS = [
   ["profile", "profile_ms"], ["baseline", "baseline_ms"], ["metadata", "metadata_ms"], ["mastery", "mastery_ms"],
@@ -732,7 +723,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
     },
     visitorEngagement(period, domain, now = Date.now()) {
       const from = now - periodMilliseconds(period);
-      const wide = pageviewWhere(period, domain, now, PAGEVIEW_SESSION_GAP_MS);
+      const wide = whereFor(period, domain, now, PAGEVIEW_SESSION_GAP_MS);
       const hostFilter = domain === "all" ? "" : " AND host = ?";
       const hostArgs = domain === "all" ? [] : [domain];
       const row = db.prepare(`WITH ordered AS (
@@ -788,7 +779,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
       const from = now - periodMilliseconds(period);
       // Look back one session gap so visits continued from just before the
       // period are not miscounted as new; the inner filter below keeps totals strict.
-      const wide = pageviewWhere(period, domain, now, PAGEVIEW_SESSION_GAP_MS);
+      const wide = whereFor(period, domain, now, PAGEVIEW_SESSION_GAP_MS);
       const marked = `WITH ordered AS (
           SELECT occurred_at, host, path, visitor_id, referrer_host,
             LAG(occurred_at) OVER (PARTITION BY visitor_id ORDER BY occurred_at) AS prev
@@ -1048,11 +1039,10 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
       if (options.aids?.length === 0) return { accounts: [], nextCursor: null };
       const now = options.now ?? Date.now();
       const searchBase = whereFor(options.period, options.domain, now);
-      const profileBase = whereFor(options.period, options.domain, now);
       const searchConditions = [searchBase.sql, "aid IS NOT NULL", "operation = 'player_search'", "outcome = 'success'"];
-      const profileConditions = [profileBase.sql, "aid IS NOT NULL", "operation = 'player_profile'"];
+      const profileConditions = [searchBase.sql, "aid IS NOT NULL", "operation = 'player_profile'"];
       const searchArgs = [...searchBase.args];
-      const profileArgs = [...profileBase.args];
+      const profileArgs = [...searchBase.args];
       if (options.mode) { profileConditions.push("mode = ?"); profileArgs.push(options.mode); }
       if (options.source) { profileConditions.push("source = ?"); profileArgs.push(options.source); }
       if (options.aids) {
@@ -1089,8 +1079,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
           SELECT aid,
             MAX(CASE WHEN rn = 1 THEN nickname END) AS nickname,
             COUNT(*) AS request_count,
-            MAX(occurred_at) AS last_requested_at,
-            SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS success_count
+            MAX(occurred_at) AS last_requested_at
           FROM searched_events GROUP BY aid
         ), profiles AS (
           SELECT aid,
@@ -1100,7 +1089,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
           FROM request_events WHERE ${profileConditions.join(" AND ")} GROUP BY aid
         ), listed AS (
           SELECT searched.aid, searched.nickname, searched.request_count, searched.last_requested_at,
-            searched.success_count, profiles.aid AS profile_aid, profiles.modes,
+            profiles.aid AS profile_aid, profiles.modes,
             profiles.refresh_count, profiles.sources,
             ${snapshotCount.sql} AS snapshot_count
           FROM searched LEFT JOIN profiles ON profiles.aid = searched.aid
@@ -1116,9 +1105,7 @@ export function createAnalyticsStore(db: any, options: AnalyticsStoreOptions = {
         lastRequestedAt: Number(row.last_requested_at), refreshCount: Number(row.refresh_count),
         sources: row.sources ? String(row.sources).split(",") : [],
         snapshotCount: Number(row.snapshot_count ?? 0),
-        outcomes: Object.fromEntries([
-          ["success", row.success_count],
-        ].filter(([, value]) => Number(value) > 0).map(([key, value]) => [key, Number(value)])),
+        outcomes: { success: Number(row.request_count) },
       }));
       const last = accounts.at(-1);
       return {

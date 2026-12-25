@@ -221,7 +221,6 @@ export async function materializeDuePopulations(db, scopes, {
           WHERE s.mode = 'regular' AND s.cycle_id = 'persistent'
             AND (n.aid IS NULL OR n.version != ? OR n.revision != COALESCE(r.revision, 0))
           ORDER BY s.aid`).all(PERSISTENT_MATERIALIZATION_VERSION);
-        phase.normalizedPlayers = 0;
         for (const { aid } of aids) {
           // A stale WAL read snapshot must be rolled back and retried. Keep
           // already committed players instead of restarting the whole scope.
