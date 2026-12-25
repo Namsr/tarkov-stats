@@ -204,7 +204,16 @@ pub(crate) fn feed_entries(
     input: &mut dyn Read,
     visit: impl FnMut(String, &RawValue) -> Result<(), &'static str>,
 ) -> serde_json::Result<()> {
-    let mut input = BufReader::new(input);
+    bounded_entries(input, visit, LIMIT)
+}
+fn bounded_entries(
+    input: &mut dyn Read,
+    visit: impl FnMut(String, &RawValue) -> Result<(), &'static str>,
+    limit: u64,
+) -> serde_json::Result<()> {
+    // A staged file can grow after open; count bytes actually read, including trailing whitespace.
+    let mut bounded = input.take(limit + 1);
+    let mut input = BufReader::new(&mut bounded);
     {
         use std::io::BufRead;
         if input
@@ -218,7 +227,14 @@ pub(crate) fn feed_entries(
     let mut parser = serde_json::Deserializer::from_reader(input);
     use serde::de::Deserializer;
     parser.deserialize_map(Entries(visit))?;
-    parser.end()
+    parser.end()?;
+    if bounded.limit() == 0 {
+        return Err(serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "feed exceeded maximum size",
+        )));
+    }
+    Ok(())
 }
 fn parse(input: &mut dyn Read, scan: &Scan<'_>) -> serde_json::Result<Plan> {
     let mut plan = Plan::default();
@@ -392,7 +408,8 @@ pub(crate) struct Validators {
 }
 pub(crate) struct Feed {
     pub(crate) validators: Validators,
-    body: Option<(File, Spool)>,
+    // Only private HTTP/stdin spools have an unlink guard. Night owns its staged files.
+    body: Option<(File, Option<Spool>)>,
 }
 impl Feed {
     pub(crate) fn read(&mut self) -> Option<&mut File> {
@@ -414,7 +431,7 @@ pub(crate) fn spool_input(input: &mut dyn Read) -> AnyResult<Feed> {
     raw.rewind()?;
     Ok(Feed {
         validators: Validators::default(),
-        body: Some((raw, path)),
+        body: Some((raw, Some(path))),
     })
 }
 pub(crate) async fn download(
@@ -423,6 +440,21 @@ pub(crate) async fn download(
     caller: &Validators,
     now: i64,
 ) -> AnyResult<Feed> {
+    if crate::night_ranges::enabled() {
+        return match crate::night_ranges::feed(endpoint, caller.etag.as_deref())? {
+            None => Ok(Feed {
+                validators: Validators::default(),
+                body: None,
+            }),
+            Some((file, tag)) => Ok(Feed {
+                validators: Validators {
+                    etag: Some(tag),
+                    last_modified: None,
+                },
+                body: Some((file, None)),
+            }),
+        };
+    }
     let mut url = url::Url::parse(endpoint).map_err(|_| "invalid public feed endpoint")?;
     let params = url
         .query_pairs()
@@ -443,14 +475,10 @@ pub(crate) async fn download(
     } else if let Some(value) = &caller.last_modified {
         request = request.header(header::IF_MODIFIED_SINCE, value);
     }
-    let mut response = if crate::night_ranges::enabled() {
-        crate::night_ranges::feed(endpoint, caller.etag.as_deref())?
-    } else {
-        request
-            .send()
-            .await
-            .map_err(|_| "public profile feed request failed")?
-    };
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| "public profile feed request failed")?;
     if response.status() == StatusCode::NOT_MODIFIED {
         if caller.etag.is_some() || caller.last_modified.is_some() {
             return Ok(Feed {
@@ -492,7 +520,7 @@ pub(crate) async fn download(
     raw.rewind()?;
     Ok(Feed {
         validators,
-        body: Some((raw, path)),
+        body: Some((raw, Some(path))),
     })
 }
 fn tracked_players(mode: Mode) -> (&'static str, &'static str) {
@@ -556,7 +584,7 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     let mode = lease.mode;
     let name = mode.as_str();
     let unchanged = feed.body.is_none();
-    // Finish parsing the complete, bounded spool before obtaining a write lock.
+    // Finish parsing the bounded feed before obtaining a write lock.
     let (mut plan, count) = if let Some((raw, _)) = &mut feed.body {
         let current = tracked(&lease.db, mode)?;
         let blocked = excluded(&lease.db)?;
@@ -862,6 +890,17 @@ mod tests {
     }
 
     #[test]
+    fn bounded_body_counts_bom_and_trailing_whitespace_and_requires_exact_eof() {
+        let doc = b"\xef\xbb\xbf{\"1\":2}  ";
+        let parse = |mut bytes: &[u8], limit| bounded_entries(&mut bytes, |_, _| Ok(()), limit);
+        parse(doc, doc.len() as u64).unwrap();
+        assert!(parse(doc, doc.len() as u64 - 1).is_err());
+        assert!(parse(b"{} x", 4).is_err());
+        assert!(parse(b"[1]", 3).is_err());
+        assert!(parse(b"{\"1\":", 5).is_err());
+    }
+
+    #[test]
     fn not_modified_counts_unblocked_mode_profiles_and_still_reconciles_the_queue() {
         for mode in [Mode::Regular, Mode::Pve] {
             let db = Connection::open_in_memory().unwrap();
@@ -1043,6 +1082,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.validators.etag.as_deref(), Some("example"));
+        let owned_spool = result.body.as_ref().unwrap().1.as_ref().unwrap().0.clone();
+        assert!(owned_spool.is_file());
         let mut body = String::new();
         result
             .body
@@ -1052,6 +1093,8 @@ mod tests {
             .read_to_string(&mut body)
             .unwrap();
         assert_eq!(body, "{}");
+        drop(result);
+        assert!(!owned_spool.exists());
         server.join().unwrap();
 
         let (url, server) =
