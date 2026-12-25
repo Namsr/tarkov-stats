@@ -371,7 +371,10 @@ pub(super) fn stage(
         header.started_at,
         header.source_cursor,
     )?;
-    Ok(json!({"generation":generation,"rankedCount":ranked,"groupCount":groups}))
+    Ok(json!({
+        "generation":generation,"generatedAt":header.generated_at,
+        "rankedCount":ranked,"groupCount":groups
+    }))
 }
 fn assign_ordinals(
     tx: &Connection,

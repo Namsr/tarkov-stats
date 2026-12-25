@@ -11,8 +11,22 @@ use tokio::sync::watch;
 type Failure = Box<dyn std::error::Error>;
 const MAX_MS: i64 = 3 * 60 * 60_000;
 
+enum Scope {
+    Single(&'static str),
+    Arena(String),
+}
+
+impl Scope {
+    fn name(&self) -> &str {
+        match self {
+            Self::Single(name) => name,
+            Self::Arena(_) => "arena",
+        }
+    }
+}
+
 struct Job {
-    scope: &'static str,
+    scope: Scope,
     args: Vec<OsString>,
 }
 
@@ -44,7 +58,7 @@ fn jobs(paths: &[OsString; 3]) -> Result<Vec<Job>, Failure> {
         ("pve", "TARKOVSTATS_NATIVE_PVE_RANK_MIN_SAMPLE"),
     ] {
         jobs.push(Job {
-            scope,
+            scope: Scope::Single(scope),
             args: vec![
                 "refresh-leaderboard-standard".into(),
                 scope.into(),
@@ -56,7 +70,7 @@ fn jobs(paths: &[OsString; 3]) -> Result<Vec<Job>, Failure> {
         });
     }
     jobs.push(Job {
-        scope: "arena",
+        scope: Scope::Arena(arp_season.clone()),
         args: vec![
             "refresh-leaderboard-arena".into(),
             players.clone(),
@@ -79,7 +93,7 @@ fn jobs(paths: &[OsString; 3]) -> Result<Vec<Job>, Failure> {
                 .filter(|value| value.as_str() == cycle)
                 .ok_or("invalid explicit Seasonal rank cycle")?;
             jobs.push(Job {
-                scope: "seasonal",
+                scope: Scope::Single("seasonal"),
                 args: vec![
                     "refresh-leaderboard-seasonal".into(),
                     cycle.into(),
@@ -99,20 +113,51 @@ fn jobs(paths: &[OsString; 3]) -> Result<Vec<Job>, Failure> {
     Ok(jobs)
 }
 
-fn generation(report: &Value) -> bool {
-    report["generation"].as_i64().is_some_and(|g| g > 0)
+fn committed_pointer(report: &Value) -> bool {
+    // An incremental ranking refresh can keep the generation ID. The
+    // publication timestamp is part of the persisted pointer, not a phase time.
+    ["generation", "generatedAt"].iter().all(|key| {
+        report[*key]
+            .as_i64()
+            .is_some_and(|value| (1..=9_007_199_254_740_991).contains(&value))
+    })
 }
-fn published(scope: &str, report: &Value) -> bool {
-    if scope != "arena" {
-        return generation(report);
-    }
+fn published(scope: &Scope, report: &Value) -> bool {
+    let Scope::Arena(season) = scope else {
+        return committed_pointer(report);
+    };
     report["scopes"].as_array().is_some_and(|rows| {
         let distinct = rows
             .iter()
             .filter_map(|row| row["scope"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        rows.len() == 10 && distinct.len() == 10 && rows.iter().all(generation)
+        rows.len() == 10
+            && crate::leaderboard::arena_rank_scopes(season)
+                .all(|key| distinct.contains(key.as_str()))
+            && rows.iter().all(committed_pointer)
     })
+}
+
+#[test]
+fn rank_report_requires_both_parts_of_each_committed_pointer() {
+    let pointer = json!({"generation":123,"generatedAt":456});
+    assert!(published(&Scope::Single("regular"), &pointer));
+    for malformed in [
+        json!({"generation":123}),
+        json!({"generatedAt":456}),
+        json!({"generation":123,"generatedAt":0}),
+        json!({"generation":123,"generatedAt":"456"}),
+    ] {
+        assert!(!published(&Scope::Single("seasonal"), &malformed));
+    }
+    let scope = Scope::Arena("live".into());
+    let mut arena = json!({"scopes":crate::leaderboard::arena_rank_scopes("live")
+        .map(|key| json!({"scope":key,"generation":123,"generatedAt":456}))
+        .collect::<Vec<_>>()});
+    assert!(published(&scope, &arena));
+    assert!(!published(&Scope::Arena("retired".into()), &arena));
+    arena["scopes"][9]["generatedAt"] = Value::Null;
+    assert!(!published(&scope, &arena));
 }
 
 async fn publish(
@@ -133,10 +178,11 @@ async fn publish(
                 } else {
                     ("deadline", 75)
                 };
-                results.push(json!({"scope":job.scope,"status":status,"report":result.report}));
+                results
+                    .push(json!({"scope":job.scope.name(),"status":status,"report":result.report}));
                 return (json!({"ok":false,"reason":status,"scopes":results}), code);
             }
-            Ok(result) if result.success() && published(job.scope, &result.report) => {
+            Ok(result) if result.success() && published(&job.scope, &result.report) => {
                 ("published", result.report)
             }
             Ok(result) => {
@@ -148,7 +194,7 @@ async fn publish(
                 ("failed", Value::Null)
             }
         };
-        results.push(json!({"scope":job.scope,"status":status,"report":report}));
+        results.push(json!({"scope":job.scope.name(),"status":status,"report":report}));
     }
     (
         json!({"ok":!failed,"reason":if failed{"partial_failure"}else{"complete"},"scopes":results}),

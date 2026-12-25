@@ -195,21 +195,37 @@ def profiles(args):
     event("profiles", state="complete", rounds=report["collectors"]["rounds"], refreshed=warm["processed"])
 
 
+def rank_pointers():
+    return {scope: (gen, stamp) for scope, gen, stamp in query(RANKS,
+            "SELECT c.scope,c.generation,c.generated_at FROM leaderboard_current c "
+            "JOIN leaderboard_generations g USING(scope,generation,generated_at)")}
+
+
+def verify_publication(receipt, saved, previous, started):
+    require(isinstance(receipt, dict), "missing publication receipt")
+    gen, stamp = receipt.get("generation"), receipt.get("generatedAt")
+    require(type(gen) is int and gen > 0 and type(stamp) is int and stamp >= started
+            and (gen, stamp) == saved and all(type(n) is int for n in saved) and saved != previous, "publication pointer mismatch")
+
+
 def ranks(args):
+    before = rank_pointers()
     started, report = execute("ranks", ["run-native-ranks", PLAYERS, PROGRESS, RANKS], *args)
-    saved = pointers()["rank"]
+    after = rank_pointers()
     expected = {"arena:" + kind + suffix for kind in (
         "blastGang:" + args[0]["TARKOVSTATS_NATIVE_ARENA_ARP_SEASON"],
         "checkpoint", "lastHero", "shootOutDuo", "teamFight") for suffix in ("", ":after-pve")}
-    require(report["ok"] and [r["scope"] for r in report["scopes"]] == list(MODES), "wrong rank modes")
     rows = report["scopes"]
-    values = {r["scope"]: r["report"]["generation"] for r in rows[:2]}
+    require(report.get("ok") is True and [r["scope"] for r in rows] == list(MODES)
+            and all(r.get("status") == "published" for r in rows), "wrong rank modes")
     arena = rows[2]["report"]["scopes"]
-    require({r["scope"] for r in arena} == expected, "wrong Arena scopes")
-    values.update({r["scope"]: r["generation"] for r in arena})
-    for key, gen in values.items():
-        require(saved[key][0] == gen and saved[key][1] >= started, "rank pointer mismatch")
-    event("ranks", state="complete", generations=values)
+    require(len(arena) == len(expected) and {r["scope"] for r in arena} == expected, "wrong Arena scopes")
+    receipts = {r["scope"]: r["report"] for r in rows[:2]}
+    receipts.update({r["scope"]: r for r in arena})
+    for key, receipt in receipts.items():
+        verify_publication(receipt, after.get(key), before.get(key), started)
+    event("ranks", state="complete", generations={k: v["generation"] for k, v in receipts.items()},
+          published={k: {"generation": after[k][0], "generatedAt": after[k][1]} for k in receipts})
 
 
 def publications(args):
@@ -217,21 +233,39 @@ def publications(args):
     started, report = execute("publications", ["run-native-publications", "--without-tempo",
                                PLAYERS, PROGRESS, AVERAGES, APP / "tarkov-cohort-worker"], *args)
     after = pointers()
-    require(report["ok"] and [p["phase"] for p in report["phases"]] ==
-            ["averages", "achievementBaselines", "progression"], "incomplete publications")
+    require(report.get("ok") is True and [p["phase"] for p in report["phases"]] ==
+            ["averages", "achievementBaselines", "progression"]
+            and all(p.get("status") == "completed" for p in report["phases"]), "incomplete publications")
     for key, phase, names in zip(("average", "baseline", "progress"), report["phases"],
                                  (MODES, MODES[:2], MODES[:2])):
         rows = phase["report"]["modes" if key == "baseline" else "scopes"]
-        statuses = {r["scope" if key == "average" else "mode"]: r["status"] for r in rows}
-        require(set(statuses) == set(names) and len(rows) == len(names), "wrong publication scopes")
-        for mode, status in statuses.items():
+        by_mode = {r["scope" if key == "average" else "mode"]: r for r in rows}
+        require(set(by_mode) == set(names) and len(rows) == len(names), "wrong publication scopes")
+        published = {}
+        for mode, row in by_mode.items():
             name = mode + ":persistent" if key == "progress" else mode
-            gen, stamp = after[key][name]
-            if status == "skipped" or (key == "baseline" and mode == "regular" and status == "owners_rebuilt"):
-                require((gen, stamp) == before[key][name], "unexpected pointer drift")
+            require(key != "progress" or row.get("cycleId") == "persistent", "wrong progression cycle")
+            saved = after[key].get(name)
+            previous = before[key].get(name)
+            status = row["status"]
+            if status == "published":
+                receipt = row.get("publication")
+                verify_publication(receipt, saved, previous, started)
+                require(key != "baseline" or receipt.get("mode") == mode, "wrong baseline mode")
+                published[name] = {"generation": saved[0], "generatedAt": saved[1]}
             else:
-                require(status == "published" and stamp >= started and gen > 0, "stale publication")
-        event(key, statuses=statuses)
+                require(saved is not None and saved == previous and all(type(n) is int and n > 0 for n in saved),
+                        "missing or changed previous publication")
+                if status == "owners_rebuilt" and key == "baseline" and mode == "regular":
+                    owner = row["publication"]
+                    stamp, total = owner.get("generatedAt"), owner.get("total")
+                    require(owner.get("mode") == mode and type(stamp) is int and stamp >= started
+                            and type(total) is int and total >= 0
+                            and query(PLAYERS, "SELECT generated_at,total FROM regular_risk_reference_state WHERE id=1")
+                            == [(stamp, total)], "owner receipt mismatch")
+                else:
+                    require(status == "skipped" and "publication" not in row, "invalid publication status")
+        event(key, statuses={mode: row["status"] for mode, row in by_mode.items()}, published=published)
 
 
 def main():

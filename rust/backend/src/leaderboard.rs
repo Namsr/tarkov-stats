@@ -36,6 +36,16 @@ fn arena_scope(mode: &str, arp_id: &str, period: &str) -> String {
     scope
 }
 
+pub(crate) fn arena_rank_scopes(arp_id: &str) -> impl Iterator<Item = String> + '_ {
+    source::arena_source::MODES
+        .into_iter()
+        .flat_map(move |mode| {
+            ["before-pve", "after-pve"]
+                .into_iter()
+                .map(move |period| arena_scope(mode, arp_id, period))
+        })
+}
+
 struct Scope {
     scope: String,
     mode: String,
