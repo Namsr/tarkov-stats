@@ -65,6 +65,14 @@ for (const [mode, cycleId] of [["regular", "persistent"], ["pve", "persistent"],
         const stats = version === 1 ? { pmcKilledPmc: exact, pvpStatsKnown: true } : compressedStats(exact);
         updateStats.run(JSON.stringify(stats), version === 3 ? 42 : 12 + version, id);
       }
+      if (aid === 3) {
+        updateStats.run(JSON.stringify({pmcKilledPmc:version * 100,pmcKdRatio:version * 100,
+          pvpStatsVersion:1,pvpStatsKnown:version !== 2}), 10, id);
+      }
+      if (aid === 4) {
+        updateStats.run(JSON.stringify({pmcKilledPmc:-100+version*10,pmcKdRatio:[-10,-9,-1][version-1],
+          pvpStatsVersion:1,pvpStatsKnown:true}), 10, id);
+      }
       if (aid === 2 && version === 3) {
         const bad = compressedStats(200);
         bad.__tarkovstats_storage.sha256 = "0".repeat(64);
@@ -131,8 +139,13 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
       assert.ok(full.body.metrics.xp.player.length >= 3, query);
       assert.ok(full.body.metrics.xp.overall.length > 0, query);
       assert.equal(full.body.metrics.pvp_kd.player.at(-1).value, 3, query);
-      assert.equal(full.body.metrics.pmc_kills_per_day.player.at(-1).value, 5, query);
-      assert.equal(full.body.longTerm.pmcKillsPerDay, 5, query);
+      assert.equal(full.body.metrics.pmc_kills_per_day.player.at(-1).value, 22, query);
+      assert.equal(full.body.longTerm.pmcKillsPerDay, 21.5, query);
+      for (const aid of [3,4]) {
+        const unknown = await referenceOnly(query.replace("aid=1","aid="+aid));
+        assert.equal(unknown.body.metrics.pmc_kills_per_day.player.at(-1).value,5);
+        assert.equal(unknown.body.longTerm.pmcKillsPerDay,5);
+      }
       assert.ok(full.body.risk.markers.some((marker) => marker.reasons.includes("pmc_kills_per_raid")), query);
       assert.equal(home.body.metrics.xp.player.at(-1).level, 42, query);
       if (mode === "seasonal") assert.equal(full.body.cycleStartsAt, Date.parse(process.env.SEASONAL_STARTS_AT));
@@ -199,6 +212,14 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
     }
   });
 
+  for (const aid of [3,4]) {
+    const unknown = "mode=regular&cycle=persistent&aid="+aid;
+    const unknownReply = await request(backend.base, unknown);
+    compare(unknownReply, await request(reference.base, unknown), "unknown or negative exact interval endpoint");
+    assert.equal(unknownReply.body.metrics.pmc_kills_per_day.player.at(-1).value,5);
+    assert.equal(unknownReply.body.longTerm.pmcKillsPerDay,5);
+  }
+
   const mixed = "mode=regular&cycle=persistent&aid=2";
   const corrupt = await request(backend.base, mixed);
   compare(corrupt, await request(reference.base, mixed), "corrupt gzip checksum");
@@ -215,8 +236,8 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   }
 
   db.exec("DELETE FROM progression_population_current WHERE mode='regular'");
-  db.exec("DELETE FROM progression_personal_revisions WHERE mode='regular' AND aid=3");
-  const warming = "mode=regular&cycle=persistent&aid=3";
+  db.exec("DELETE FROM progression_personal_revisions WHERE mode='regular' AND aid=5");
+  const warming = "mode=regular&cycle=persistent&aid=5";
   const warmingResult = await request(backend.base, warming);
   compare(warmingResult, await request(reference.base, warming), "population warming");
   assert.equal(warmingResult.body.comparison.status, "warming");
@@ -233,7 +254,7 @@ test("timeline Rust HTTP matches the TypeScript GET over private SQLite data", a
   resetDynamicAverageCacheForTests();
   const cacheQuery = "mode=pve&cycle=persistent&aid=2";
   const savedByTs = await request(reference.base, cacheQuery);
-  const identity = ["progression-timeline-v2", "pve", "persistent", 2];
+  const identity = ["progression-timeline-v3", "pve", "persistent", 2];
   const cacheKey = "statistics-v1:" + JSON.stringify(identity);
   function revisionKey() {
     const revision = db.prepare("SELECT revision FROM progression_personal_revisions WHERE mode='pve' AND aid=2").get().revision;

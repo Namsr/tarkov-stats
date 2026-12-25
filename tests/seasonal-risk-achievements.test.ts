@@ -18,8 +18,8 @@ function reference(rows: Record<string, unknown>[], excludeAid?: number) {
       const group = groups.get(achievement.id) ?? { hours: [], days: [], owners: new Set<number>() };
       group.owners.add(Number(row.aid));
       const hours = Number(row.hours);
-      if (Number.isFinite(hours) && hours >= 0) group.hours.push(hours);
-      const day = achievement.unlockedAt === null ? NaN : (achievement.unlockedAt - Number(row.starts_at)) / 86_400_000;
+      if (row.hours != null && Number.isFinite(hours) && hours >= 0) group.hours.push(hours);
+      const day = achievement.unlockedAt === null || row.starts_at == null ? NaN : (achievement.unlockedAt - Number(row.starts_at)) / 86_400_000;
       if (Number.isFinite(day) && day >= 0) group.days.push(day);
       groups.set(achievement.id, group);
     }
@@ -80,4 +80,20 @@ test("excluding a player keeps percentiles exact across the 500-owner threshold"
     }));
     compare(rows, [undefined, 1, Math.ceil(count / 2), count, count + 1]);
   }
+});
+
+test("missing owner hours do not lower reference hours, but observed zero does", () => {
+  const prepared = prepareSeasonalRiskAchievements([
+    { aid: 1, hours: null, starts_at: 0, achievements: '["a"]' },
+    { aid: 2, hours: 0, starts_at: 0, achievements: '["a"]' },
+    { aid: 3, hours: 60, starts_at: 0, achievements: '["a"]' },
+  ], 0);
+  const overall = prepared().achievements[0];
+  assert.equal(overall.owners, 3);
+  assert.equal(overall.eligibleN, 3);
+  assert.equal(overall.meanHours, 30);
+  assert.equal(overall.stdHours, 30);
+  assert.equal(overall.earlyHours, 0);
+  assert.equal(prepared(1).achievements[0].meanHours, 30);
+  assert.equal(prepared(2).achievements[0].meanHours, 60);
 });

@@ -33,13 +33,14 @@ test("native Seasonal owner sample is exact across legacy JSON, owner exclusion,
     const snap = db.prepare("INSERT INTO progression_snapshots(mode,cycle_id,aid,profile_updated_at,pmc_raids,achievements) VALUES('seasonal',?,?,?,?,?)");
     const source = [];
     for (let aid = 1; aid <= 508; aid++) {
-      const hour = aid === 500 ? null : aid === 499 ? -2 : aid * 4.1 + (aid % 4) * 0.1;
+      const hour = aid === 500 ? null : aid === 499 ? -2 : aid === 502 ? 0 : aid * 4.1 + (aid % 4) * 0.1;
       player.run("owner-season", aid, hour, aid === 505 ? 1 : 0);
       snap.run("owner-season", aid, startsAt - day, 1, JSON.stringify(["old-only"]));
       const data = aid <= 501 ? ["common", { id: "common", unlockedAt: aid % 7 === 0 ? null : startsAt + (aid % 53) * day }] : [];
       if (aid % 7 === 1) data.push({ id: "clock", unlockedAt: startsAt + (1 + aid % 10) * day });
       if (aid % 7 === 2) data.push({ id: "clock", unlockedAt: startsAt - day });
       if (aid % 11 === 1) data.push("unknown-date");
+      if ([500, 501, 502].includes(aid)) data.push("hours-probe");
       if (aid === 503) data.push({ id: "malformed", unlockedAt: -1 });
       if (aid === 508) data.push("same-version-tie");
       const encoded = aid === 506 ? "[" : JSON.stringify(data);
@@ -68,6 +69,16 @@ test("native Seasonal owner sample is exact across legacy JSON, owner exclusion,
         else assert.equal(row[key], number, key);
       }
     }
+    // Independent numeric expectations, not only parity with the TS adapter.
+    const allHours = (await call("owner-season")).achievements.find(row => row.ach_id === "hours-probe");
+    const measured = source.find(row => row.aid === 501).hours;
+    assert.equal(allHours.owners, 3);
+    assert.equal(allHours.meanHours, measured / 2);
+    assert.equal(allHours.earlyHours, 0);
+    const missingExcluded = (await call("owner-season", 500)).achievements.find(row => row.ach_id === "hours-probe");
+    assert.equal(missingExcluded.meanHours, measured / 2);
+    const zeroExcluded = (await call("owner-season", 502)).achievements.find(row => row.ach_id === "hours-probe");
+    assert.equal(zeroExcluded.meanHours, measured);
     const next = await call("other-season");
     assert.equal(next.eligibleN, 1);
     assert.deepEqual(next.achievements.map(r => r.ach_id), ["other-only"]);

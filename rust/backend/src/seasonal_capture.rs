@@ -221,22 +221,41 @@ fn snapshot(db: &Connection, profile: &Value, at: i64) -> Result<(&'static str, 
     let mastery = serialized(&profile["weaponMastery"]);
     let ach_count = s["achievementsCount"].as_i64();
     if let Some(previous) = before.as_ref().filter(|p| p.version == version) {
+        // The offline compacting tool can leave v1 envelopes with an
+        // unprojected selectedSeasonalPerkIds array. Read only an exceptional
+        // bounded envelope; refuse a corrupt one instead of discarding history.
+        let stored_envelope: Option<String> = db.query_row(
+            "SELECT CASE WHEN json_valid(stats_json) THEN CASE WHEN json_type(stats_json,'$.__tarkovstats_storage')='object'
+             THEN CASE WHEN length(CAST(stats_json AS BLOB))<=12582912 THEN stats_json ELSE '' END END END
+             FROM progression_snapshots WHERE id=?1",
+            [previous.id], |r|r.get(0),
+        )?;
+        let decoded = stored_envelope
+            .as_deref()
+            .map(|raw| {
+                crate::progression_timeline::stats_json::decode(raw)
+                    .ok_or("Invalid Seasonal metadata envelope")
+                    .and_then(|stats| {
+                        serde_json::to_string(&stats).map_err(|_| "Invalid Seasonal metadata")
+                    })
+            })
+            .transpose()?;
         db.execute("UPDATE progression_snapshots SET nickname=COALESCE(nickname,?16),side=COALESCE(?2,side),
           total_raids=?3,survived=?4,deaths=?5,total_kills=?6,run_through=?7,level=?8,prestige=?9,longest_win_streak=?10,
           achv_count=COALESCE(?11,achv_count),achievements=COALESCE(?12,achievements),
           common_skills=COALESCE(?13,common_skills),weapon_mastery=COALESCE(?14,weapon_mastery),
           stats_json=CASE WHEN coalesce(json_extract(?15,'$.pvpStatsVersion'),0)>=
-           coalesce(json_extract(stats_json,'$.pvpStatsVersion'),0) THEN
+           coalesce(json_extract(coalesce(?17,stats_json),'$.pvpStatsVersion'),0) THEN
            CASE WHEN json_type(?15,'$.selectedSeasonalPerkIds') IS NULL
-             AND json_type(stats_json,'$.selectedSeasonalPerkIds')='array'
-             THEN json_set(?15,'$.selectedSeasonalPerkIds',json_extract(stats_json,'$.selectedSeasonalPerkIds'))
-             ELSE ?15 END ELSE CASE WHEN json_type(stats_json,'$.selectedSeasonalPerkIds') IS NULL
+             AND json_type(coalesce(?17,stats_json),'$.selectedSeasonalPerkIds')='array'
+             THEN json_set(?15,'$.selectedSeasonalPerkIds',json_extract(coalesce(?17,stats_json),'$.selectedSeasonalPerkIds'))
+             ELSE ?15 END ELSE CASE WHEN json_type(coalesce(?17,stats_json),'$.selectedSeasonalPerkIds') IS NULL
              AND json_type(?15,'$.selectedSeasonalPerkIds')='array'
-             THEN json_set(stats_json,'$.selectedSeasonalPerkIds',json_extract(?15,'$.selectedSeasonalPerkIds'))
+             THEN json_set(coalesce(?17,stats_json),'$.selectedSeasonalPerkIds',json_extract(?15,'$.selectedSeasonalPerkIds'))
              ELSE stats_json END END
           WHERE id=?1",params![previous.id,get("side"),integer(&s["totalRaids"]),integer(&s["survivedRaids"]),
           integer(&s["deaths"]),integer(&s["totalKills"]),integer(&s["runThrough"]),integer(&s["level"]),integer(&s["prestige"]),
-          integer(&s["longestWinStreak"]),ach_count,achievements,common,mastery,stats_json,nickname])?;
+          integer(&s["longestWinStreak"]),ach_count,achievements,common,mastery,stats_json,nickname,decoded])?;
         return Ok(("duplicate", false));
     }
     let date = DateTime::<Utc>::from_timestamp_millis(version)

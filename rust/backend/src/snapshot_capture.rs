@@ -198,8 +198,23 @@ fn record(
                 )?;
             }
             let update = || {
-                db.execute("UPDATE progression_snapshots SET stats_json=?2,achievements=?3,captured_at=?4 WHERE id=?1",
-                params![previous.id,data,achievements,input.captured_at])
+                // A higher parser generation can correct static values for this
+                // exact observation. Keep prior scalars when no new value is supplied.
+                let value = |key| input.stats.get(key).and_then(Value::as_f64);
+                db.execute(
+                    "UPDATE progression_snapshots SET stats_json=?2,achievements=?3,captured_at=?4,
+                    level=COALESCE(?5,level),prestige=COALESCE(?6,prestige),
+                    longest_win_streak=COALESCE(?7,longest_win_streak) WHERE id=?1",
+                    params![
+                        previous.id,
+                        data,
+                        achievements,
+                        input.captured_at,
+                        value("level"),
+                        value("prestige"),
+                        value("longestWinStreak")
+                    ],
+                )
             };
             if let Some(stats) = &previous.stats {
                 let present=db.query_row("SELECT 1 FROM player_profiles WHERE mode=?1 AND cycle_id='persistent' AND aid=?2",

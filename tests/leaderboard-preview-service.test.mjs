@@ -45,6 +45,13 @@ test("persistent preview uses the latest snapshot and the shared two-dimensional
   assert.deepEqual(state.calls.at(-1), ["regular", 100, 20, 42, "hours", "trimmed_mean", "all"]);
   state.snapshot.stats.pvpStatsVersion = 0;
   assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  Object.assign(state.snapshot.stats,{pvpStatsVersion:1,pvpStatsKnown:false,pmcKilledPmc:10});
+  assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  state.snapshot.stats.pvpStatsKnown = true;
+  for (const invalid of [-1, "10", null]) {
+    state.snapshot.stats.pmcKilledPmc = invalid;
+    assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  }
   state.snapshot = state.stored = null;
   assert.equal(await loadLeaderboardPreview(42, scope), null);
 });

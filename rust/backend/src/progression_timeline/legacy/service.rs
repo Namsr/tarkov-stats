@@ -23,7 +23,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 const TTL: f64 = 18_000_000.0;
-const VERSION: &str = "seasonal-legacy-series-rust-v1";
+const VERSION: &str = "seasonal-legacy-series-rust-v2";
 const DEADLINE: Duration = Duration::from_secs(8);
 const PATH: &str = "/api/seasonal/progression";
 #[derive(Clone)]
@@ -186,6 +186,15 @@ fn error(status: StatusCode, text: &str) -> Response {
     )
         .into_response()
 }
+fn failure_response(reason: &str) -> Option<Response> {
+    match reason {
+        "legacy_not_found" => Some(error(StatusCode::NOT_FOUND, "Season cycle not found")),
+        "legacy_unavailable" | "unavailable" | "compute_timeout" | "response_timeout" => Some(
+            error(StatusCode::SERVICE_UNAVAILABLE, "Progression unavailable"),
+        ),
+        _ => None,
+    }
+}
 fn valid(body: &Value, request: &Request) -> bool {
     body["identity"]["aid"].as_u64() == Some(request.key.aid)
         && body["identity"]["cycleId"].as_str() == Some(request.key.cycle.as_str())
@@ -280,17 +289,12 @@ async fn serve(State(app): State<App>, RawQuery(raw): RawQuery) -> Response {
                 return reply;
             }
             Err(failure) if failure.reason == "legacy_revision" => continue,
-            Err(failure) if failure.reason == "legacy_not_found" => {
-                return error(StatusCode::NOT_FOUND, "Season cycle not found");
+            Err(failure) => {
+                if let Some(reply) = failure_response(failure.reason) {
+                    return reply;
+                }
+                break;
             }
-            Err(failure)
-                if failure.reason == "legacy_unavailable"
-                    || failure.reason == "unavailable"
-                    || failure.reason == "compute_timeout" =>
-            {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "Progression unavailable");
-            }
-            _ => break,
         }
     }
     error(
@@ -318,4 +322,28 @@ pub(crate) fn router(config: Config, cache: Cache) -> Router {
             pending: Arc::new(Semaphore::new(8)),
             assembly: Arc::new(Semaphore::new(1)),
         })
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn cold_response_timeout_is_service_unavailable() {
+        for reason in [
+            "response_timeout",
+            "compute_timeout",
+            "legacy_unavailable",
+            "unavailable",
+        ] {
+            let response = failure_response(reason).unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(
+            failure_response("legacy_not_found").unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(failure_response("legacy_revision").is_none());
+        assert!(failure_response("unexpected").is_none());
+    }
 }

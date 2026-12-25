@@ -358,11 +358,6 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
   const compare=()=>{
     for(const table of ["player_profiles","seasonal_player_index","progression_snapshots","progression_intervals","progression_personal_revisions"]){
       const actual=rows(rust,table), expected=rows(reference,table);
-      // The old TS capture deliberately omitted nickname. Rust now records
-      // it on the exact accepted snapshot; all other historical fields agree.
-      if(table==="progression_snapshots") {
-        for(const row of actual) row.nickname=null;
-      }
       assert.deepEqual(actual,expected,table);
     }
   };
@@ -414,6 +409,35 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
     reset.profile.pmcStats.eft.overAllCounters.Items=[];
     reset.profile.scavStats.eft.overAllCounters.Items=[];
     await write(reset,captured+100_000);
+    const perks=["69c41a86383fc5c9ad03f3d5","6a578b8c5372fb646802e5fa"];
+    const {encodeStorageJson} = await import("../lib/storage-json.ts");
+    for (const db of [reference,rust]) {
+      const row = db.prepare("SELECT id,stats_json FROM progression_snapshots WHERE aid=? ORDER BY profile_updated_at DESC LIMIT 1").get(original.aid);
+      const encoded=encodeStorageJson(JSON.stringify({...JSON.parse(row.stats_json),selectedSeasonalPerkIds:perks,padding:"test".repeat(900)}));
+      assert.ok(JSON.parse(encoded).__tarkovstats_storage);
+      assert.equal(JSON.parse(encoded).selectedSeasonalPerkIds,undefined,"v1 envelope deliberately omits the array projection");
+      db.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(encoded,row.id);
+    }
+    const beforeReplay=JSON.parse(execFileSync(binary,["read-seasonal-profile",file,cycle.cycleId,String(original.aid)],{encoding:"utf8",timeout:8000,env:{...process.env,PATH:""}}));
+    assert.deepEqual(beforeReplay.selectedSeasonalPerkIds,perks);
+    const stored=rust.prepare("SELECT id,stats_json FROM progression_snapshots WHERE aid=? ORDER BY profile_updated_at DESC LIMIT 1").get(original.aid);
+    const invalid=JSON.parse(stored.stats_json);
+    invalid.__tarkovstats_storage.sha256="0".repeat(64);
+    rust.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(JSON.stringify(invalid),stored.id);
+    assert.throws(()=>run(reset,captured+100_500),/Invalid Seasonal metadata envelope/);
+    assert.equal(rust.prepare("SELECT stats_json FROM progression_snapshots WHERE id=?").get(stored.id).stats_json,JSON.stringify(invalid));
+    rust.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(stored.stats_json,stored.id);
+    // Reference DB underwent the same two metadata transitions: revisions must
+    // agree when the actual successful replay is compared.
+    reference.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(JSON.stringify(invalid),stored.id);
+    reference.prepare("UPDATE progression_snapshots SET stats_json=? WHERE id=?").run(stored.stats_json,stored.id);
+    const noPerks=structuredClone(reset);
+    delete noPerks.profile.selectedSeasonalPerkIds;
+    await write(noPerks,captured+101_000);
+    for(const db of [reference,rust]) {
+      const row=db.prepare("SELECT stats_json FROM progression_snapshots WHERE aid=? ORDER BY profile_updated_at DESC LIMIT 1").get(original.aid);
+      assert.deepEqual(JSON.parse(row.stats_json).selectedSeasonalPerkIds,perks);
+    }
     assert.deepEqual(rust.prepare("SELECT nickname FROM nickname_history WHERE mode='seasonal' AND cycle_id=? AND aid=? ORDER BY nickname").all(cycle.cycleId,original.aid).map(row=>row.nickname),[priorNickname,"RenamedSeason"].sort());
     const banned=structuredClone(original);
     banned.aid=1234;
@@ -470,6 +494,13 @@ test("native stored Seasonal reader matches legacy and current portrait projecti
     await compare(active); // current fields only before the first matching snapshot
     await store.captureSnapshot(v.profile,at);
     await compare(active); // native writer-compatible "unlockedAt" and skills/mastery
+    const partial = { ...v.profile, aid: 12345, pvpStatsVersion: 0,
+      counters: { ...v.profile.counters, pmcDeaths: 5, pmcKilledPmc: null, killedPmc: 0 },
+      seasonalStats: { ...v.profile.seasonalStats, pmcKdRatio: null } };
+    await store.upsertProfile(partial,at);
+    await store.captureSnapshot(partial,at);
+    await compare(active,partial.aid);
+    assert.equal(run(active,partial.aid).seasonalStats.pmcKdRatio,null);
     const archiveProfile={...v.profile,cycleId:archive,nickname:"archive only"};
     await store.upsertProfile(archiveProfile,at);
     await store.captureSnapshot(archiveProfile,at);

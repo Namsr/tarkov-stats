@@ -49,8 +49,8 @@ function saved(path, identity) {
   try { const row = db.prepare("SELECT payload_json FROM statistics_response_cache WHERE cache_key=?").get(identity); return row ? JSON.parse(row.payload_json) : null; } finally { db.close(); }
 }
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; } }
-const averageKey = (extra = {}) => { const v = { ...BASE, period: "all", min: null, max: null, ...extra }; return JSON.stringify([v.mode, v.dimension, v.metric, Number(v.maxBins), v.statistic, v.period, v.min, v.max, true]); };
-const metricsKey = (mode = "pve", statistic = "median", period = "all") => JSON.stringify(["metric-series-v1", mode, "persistent", statistic, period]);
+const averageKey = (extra = {}) => { const v = { ...BASE, period: "all", min: null, max: null, ...extra }; return JSON.stringify([v.mode, v.dimension, v.metric, Number(v.maxBins), v.statistic, v.period, v.min, v.max, true, ...(v.statistic === "median" && v.metric !== "players" ? ["median-v2"] : [])]); };
+const metricsKey = (mode = "pve", statistic = "median", period = "all") => JSON.stringify([statistic === "median" ? "metric-series-v2" : "metric-series-v1", mode, "persistent", statistic, period]);
 
 test("native persistent HTTP preserves actual TS average/metric routes, publications, caches, admission and failures", { timeout: 300000 }, async t => {
   assert.ok(existsSync(rustBackendBinary())); assert.ok(existsSync(rustCohortBinary()));
@@ -265,6 +265,27 @@ test("native persistent HTTP preserves actual TS average/metric routes, publicat
       const actual = await native({ ...extra, RUST_COHORT_BIN: resolve("missing-persistent-worker") });
       const restored = await get(actual.base, min === 16 ? query({ min: "0x10" }) : q); parity(restored, first, `numeric key ${min}`);
       assert.equal(restored.headers.get("x-statistics-generated-at"), first.headers.get("x-statistics-generated-at")); await actual.stop();
+    }
+  });
+  await t.test("old median recipe caches cannot be restored by a new backend", async () => {
+    for (const metrics of [false,true]) {
+      const path=await privateCache(), extra={NODE_ENV:"production",AVERAGE_PUBLICATIONS_ENABLED:"false",AVERAGE_PUBLICATION_SQLITE_PATH:path};
+      const endpoint=metrics?"/api/average/metrics":"/api/average", q=metrics?"mode=pve&statistic=median":query();
+      const source=await native(extra);
+      assert.equal((await get(source.base,q,endpoint)).status,200);
+      await source.stop();
+      const current=metrics?metricsKey():averageKey();
+      const old=metrics?current.replace("metric-series-v2","metric-series-v1"):JSON.stringify(JSON.parse(current).slice(0,-1));
+      const db=new DatabaseSync(path);
+      try {
+        const payload=saved(path,`statistics-v1:${current}`);
+        assert.ok(payload);
+        payload.key=JSON.stringify([old,0]);
+        db.prepare("UPDATE statistics_response_cache SET cache_key=?,payload_json=? WHERE cache_key=?").run(`statistics-v1:${old}`,JSON.stringify(payload),`statistics-v1:${current}`);
+      } finally {db.close();}
+      const restored=await native({...extra,RUST_COHORT_BIN:resolve("missing-persistent-worker")});
+      assert.equal((await get(restored.base,q,endpoint)).status,503);
+      await restored.stop();
     }
   });
   await t.test("durable stale fallback survives generation changes and failed refresh without poisoning good data", async () => {

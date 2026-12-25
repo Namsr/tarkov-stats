@@ -16,6 +16,7 @@ import { ARENA_MODE_KEYS, type ArenaStoredMode } from "@/types/arena";
 import { getProgressionStore } from "@/lib/progression-db";
 import { DynamicComputeTimeoutError, loadDynamicAverage, statisticsCacheHeaders, type StatisticsCacheResult } from "@/lib/average-dynamic-cache";
 import { arenaAverageCacheVersion, arenaCohortCacheKey } from "@/lib/arena-average-cache";
+import { killedPmcPerRaid } from "@/lib/killed-pmc-per-raid";
 
 export const runtime = "nodejs";
 
@@ -202,7 +203,7 @@ async function cohortResponse(request: NextRequest, timing: ReturnType<typeof cr
     let calculating = false;
     const loadingStarted = timing.now();
     try {
-      const identityKey = JSON.stringify(["cohort", "persistent", mode, aid, statistic, period]);
+      const identityKey = JSON.stringify(["cohort", "persistent-v2", mode, aid, statistic, period]);
       const loaded = await loadDynamicAverage(identityKey, async () => {
         if (process.env.PERSISTENT_COHORT_SNAPSHOT_BACKEND === "rust") {
           const nativeStarted = timing.now();
@@ -253,8 +254,7 @@ async function cohortResponse(request: NextRequest, timing: ReturnType<typeof cr
           kd_ratio: stats.kdRatio,
           pmc_kd_ratio: stats.pvpStatsKnown === true ? stats.pmcKdRatio : null,
           kills_per_raid: stats.killsPerRaid,
-          killed_pmc_per_raid: stats.pvpStatsVersion === 1 && stats.pmcRaids > 0 && stats.pmcKilledPmc != null
-            ? stats.pmcKilledPmc / stats.pmcRaids : null,
+          killed_pmc_per_raid: killedPmcPerRaid(stats),
           pmc_survival_rate: stats.pmcSurvivalRate,
           longest_win_streak: stats.longestWinStreak,
           level: stats.level,

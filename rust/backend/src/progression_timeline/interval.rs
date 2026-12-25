@@ -64,15 +64,16 @@ impl Counters {
         .then_some(counters)
     }
 
-    // The TypeScript long-term total seeds only the legacy counter fields.
-    pub fn add_legacy(&mut self, other: Self) {
+    // Sum the best known value per interval. Missing exact history continues
+    // to use the established legacy counter, never an invented exact zero.
+    pub fn add_interval(&mut self, other: Self) {
         self.experience += other.experience;
         self.raids += other.raids;
         self.scav_raids += other.scav_raids;
         self.survived += other.survived;
         self.deaths += other.deaths;
         self.kills += other.kills;
-        self.killed_pmc += other.killed_pmc;
+        self.killed_pmc += other.exact.unwrap_or(other.killed_pmc);
     }
 
     pub fn metrics(self, days: f64, exact: bool) -> Option<Metrics> {
@@ -128,6 +129,36 @@ pub fn chart(row: &Row) -> Option<Metrics> {
     if row.get("status").and_then(serde_json::Value::as_str) != Some("valid") {
         return None;
     }
-    // The chart's baseline has no exact-kills field. Detail scoring seeds it.
-    Counters::read(row, "delta_")?.metrics(number(row, "elapsed_days")?, false)
+    Counters::read(row, "delta_")?.metrics(number(row, "elapsed_days")?, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_and_legacy_interval_totals_keep_their_own_observations() {
+        let exact = Counters {
+            raids: 10.0,
+            deaths: 5.0,
+            kills: 20.0,
+            killed_pmc: 12.0,
+            exact: Some(8.0),
+            ..Counters::default()
+        };
+        let legacy = Counters {
+            raids: 10.0,
+            deaths: 5.0,
+            kills: 20.0,
+            killed_pmc: 4.0,
+            ..Counters::default()
+        };
+        let mut totals = Counters::default();
+        totals.add_interval(exact);
+        totals.add_interval(legacy);
+        let result = totals.metrics(2.0, false).unwrap();
+        assert_eq!(result.pvp_day, 6.0);
+        assert_eq!(result.pvp_raid, Some(0.6));
+        assert_eq!(result.other_day, 14.0);
+        assert_eq!(result.pvp_kd, 1.2);
+    }
 }

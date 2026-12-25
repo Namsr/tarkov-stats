@@ -140,9 +140,7 @@ pub(super) fn render(
     let raids = n(stats, "pmcRaids");
     let known = stats["pvpStatsKnown"] == true;
     let exact = n(stats, "pmcKilledPmc");
-    let pmc_ratio = (stats["pvpStatsVersion"].as_f64() == Some(1.))
-        .then(|| split(exact, raids))
-        .flatten();
+    let pmc_ratio = crate::persistent_profile_view::killed_pmc_per_raid(stats);
     let entries = [
         (
             "metric.pmc_kd_ratio",
@@ -194,4 +192,28 @@ pub(super) fn render(
     json!({"mode":mode,"cycleId":cycle,"arenaMode":null,"aid":aid,"nickname":name,"side":stats["side"],
       "level":n(stats,"level"),"prestige":n(stats,"prestige"),"updatedAt":n(stats,"profileUpdatedAt"),
       "hours":n(stats,"hoursPlayed"),"raids":raids,"metrics":metrics,"totals":totals})
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+    #[test]
+    fn preview_does_not_show_explicitly_unknown_exact_kills() {
+        let mut stats =
+            json!({"pmcRaids":10,"pmcKilledPmc":5,"pvpStatsVersion":1,"pvpStatsKnown":false});
+        let value = |stats: &Value| {
+            let card = render(1, "regular", None, stats, &json!({}));
+            card["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["label"] == "seasonal.metric.pmcKillsPerRaid")
+                .unwrap()["value"]
+                .clone()
+        };
+        assert!(value(&stats).is_null());
+        stats["pvpStatsKnown"] = json!(true);
+        stats["pmcKilledPmc"] = json!(0);
+        assert_eq!(value(&stats), 0.0);
+    }
 }

@@ -382,11 +382,9 @@ function bucketAggSql(
         COUNT(*) OVER (PARTITION BY lo, hi) AS bucket_n
       FROM bucketed
     ) SELECT lo, hi, MAX(bucket_n) AS n,
-      COALESCE(SUM(CASE WHEN rn IN (
+      COALESCE(AVG(CASE WHEN rn IN (
         CAST((bucket_n + 1) / 2 AS INTEGER), CAST((bucket_n + 2) / 2 AS INTEGER)
-      ) THEN value END) / NULLIF(COUNT(CASE WHEN rn IN (
-        CAST((bucket_n + 1) / 2 AS INTEGER), CAST((bucket_n + 2) / 2 AS INTEGER)
-      ) THEN 1 END), 0) * MAX(bucket_n), 0) AS s
+      ) THEN value END) * MAX(bucket_n), 0) AS s
       FROM ranked GROUP BY lo, hi ORDER BY lo`;
   }
   return (

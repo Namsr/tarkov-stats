@@ -66,6 +66,16 @@ fn number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| n.is_finite())
 }
 
+pub(crate) fn killed_pmc_per_raid(stats: &Value) -> Option<f64> {
+    if number(&stats["pvpStatsVersion"]) != Some(1.0) || stats["pvpStatsKnown"] == false {
+        return None;
+    }
+    let kills = number(&stats["pmcKilledPmc"]).filter(|n| *n >= 0.0)?;
+    let raids = number(&stats["pmcRaids"]).filter(|n| *n > 0.0)?;
+    let result = kills / raids;
+    result.is_finite().then_some(result)
+}
+
 fn timestamp(value: &Value) -> Option<f64> {
     tarkov_profile_parser::number(value)
         .filter(|n| *n > 0.0)
@@ -142,13 +152,7 @@ pub(crate) fn project(input: &Portrait<'_>) -> Value {
     let mastering = stats["weaponMastery"].as_array().into_iter().flatten().filter_map(|row| {
         Some(json!({"id": row["id"].as_str()?, "progress": number(&row["progress"])?, "weapon": null, "level": null}))
     }).collect::<Vec<_>>();
-    let killed_per_raid = (stat("pvpStatsVersion") == Some(1.0))
-        .then_some(())
-        .and(pmc_kills)
-        .filter(|n| *n >= 0.0)
-        .zip(pmc_raid.filter(|n| *n > 0.0))
-        .map(|(n, d)| n / d)
-        .filter(|n| n.is_finite());
+    let killed_per_raid = killed_pmc_per_raid(stats);
     let mut comparison = json!({
         "hoursPlayed": hours, "pmcRaids": pmc_raid, "kdRatio": stat("kdRatio"), "pmcKdRatio": pmc_kd,
         "killsPerRaid": stat("killsPerRaid"), "killedPmcPerRaid": killed_per_raid, "pmcSurvivalRate": pmc_survival,

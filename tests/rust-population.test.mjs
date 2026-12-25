@@ -56,9 +56,9 @@ test("native persistent population and metric batches match actual TS SQLite cal
     for(const mode of ["regular","pve"])fixture.seed(Array.from({length:85},(_,i)=>({aid:i+1,hours:points[i%points.length],pmc_raids:points[(i*3)%points.length],kd_ratio:i%9===0?null:(i%7-3)/10,profile_updated_at:i%6===0?null:Date.now(),pvp_stats_known:i%2})),mode);
     for(const mode of ["regular","pve"])for(const dimension of ["hours","pmc_raids"])for(const statistic of ["median","trimmed_mean"])for(const metric of ["players","kd_ratio"])for(const bins of [0,1,2,3.9,36,100])await average(mode,{dimension,statistic,metric,bins});
   });
-  await t.test("integer-valued median bucket SQL and current SQLite Number coercions stay exact", async () => {
+  await t.test("integer-valued median bucket SQL preserves fractional median and Number coercions", async () => {
     fixture.clear(); for(const mode of ["regular","pve"])fixture.seed([{aid:1,hours:100,pmc_raids:100,total_raids:1},{aid:2,hours:100,pmc_raids:100,total_raids:2}],mode);
-    for(const mode of ["regular","pve"]){const body=await average(mode,{metric:"total_raids",statistic:"median"});assert.equal(body.averages.total_raids,1.5);assert.equal(body.buckets[0].sum,2);await metrics(mode,"median");}
+    for(const mode of ["regular","pve"]){const body=await average(mode,{metric:"total_raids",statistic:"median"});assert.equal(body.averages.total_raids,1.5);assert.equal(body.buckets[0].sum,3);await metrics(mode,"median");}
     fixture.clear(); fixture.seed([{aid:1,hours:"not a number",pmc_raids:100,kd_ratio:"not numeric"},{aid:2,hours:"",pmc_raids:100,kd_ratio:Buffer.from("2")}]);
     // Compare JSONL/HTTP output: JSON.stringify maps JS NaN/Infinity to null.
     await average("pve",{metric:"kd_ratio",statistic:"trimmed_mean"}); await average("pve",{metric:"kd_ratio",statistic:"median"});

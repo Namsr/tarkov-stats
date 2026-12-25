@@ -33,9 +33,9 @@ export function initializeTempoExclusions(db: DatabaseSync) {
     db.exec("CREATE INDEX IF NOT EXISTS idx_tempo_confirmed_bans ON player_profiles(aid) WHERE confirmed_banned != 0");
     db.prepare("INSERT OR IGNORE INTO achievement_tempo_exclusions VALUES (1, ?, 0)").run(randomUUID());
     const missing = triggers.some(({ name }) => !db.prepare("SELECT 1 FROM sqlite_master WHERE name=? AND type='trigger'").get(name));
-    reissueEditedTriggers(db, triggers);
+    const reissued = reissueEditedTriggers(db, triggers);
     for (const { ddl } of triggers) db.exec(ddl);
-    if (missing) db.exec("UPDATE achievement_tempo_exclusions SET revision = revision + 1 WHERE id=1");
+    if (missing || reissued) db.exec("UPDATE achievement_tempo_exclusions SET revision = revision + 1 WHERE id=1");
     db.exec("RELEASE tempo_schema");
   } catch (error) {
     db.exec("ROLLBACK TO tempo_schema; RELEASE tempo_schema");

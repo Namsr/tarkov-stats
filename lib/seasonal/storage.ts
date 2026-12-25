@@ -813,6 +813,17 @@ export function moscowDate(timestamp: number): string {
   return `${value.year}-${value.month}-${value.day}`;
 }
 
+function observedNickname(name: unknown): string | null {
+  if (typeof name !== "string") return null;
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === "Unknown" || Buffer.byteLength(name, "utf8") > 128 ||
+      Array.from(name).some(char => {
+        const code = char.codePointAt(0)!;
+        return code <= 31 || (code >= 127 && code <= 159);
+      })) return null;
+  return name;
+}
+
 export function counterArgs(c: SeasonalCounters): number[] {
   return [c.experience, c.pmcRaids, c.scavRaids, c.pmcSurvived, c.pmcDeaths, c.pmcKills, c.killedPmc];
 }
@@ -1106,7 +1117,8 @@ export function toProfile(
       runThrough,
       survivalRate: percentage(survivedRaids, totalRaids),
       kdRatio: quotient(totalKills, deaths),
-      pmcKdRatio: quotient(profile.counters.killedPmc, profile.counters.pmcDeaths),
+      pmcKdRatio: profile.pvpStatsVersion === 1
+        ? quotient(profile.counters.pmcKilledPmc ?? null, profile.counters.pmcDeaths) : null,
       killsPerRaid: quotient(totalKills, totalRaids),
       pmcSurvivalRate: percentage(profile.counters.pmcSurvived, profile.counters.pmcRaids),
       level: nullableNumber(snapshot.level),
@@ -1279,7 +1291,12 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
         const previous = toSnapshot(previousRow);
         const commonSkillsSnapshot = seasonalCommonSkillsSnapshotValue(profile);
         const weaponMasterySnapshot = seasonalWeaponMasterySnapshotValue(profile);
+        const nickname = observedNickname(profile.nickname);
         if (previous && profile.profileUpdatedAt <= previous.profileUpdatedAt) {
+          if (profile.profileUpdatedAt === previous.profileUpdatedAt && nickname !== null) {
+            db.prepare(`UPDATE progression_snapshots SET nickname = ?
+              WHERE ${identityWhere} AND profile_updated_at = ? AND nickname IS NULL`).run(nickname, ...identity, profile.profileUpdatedAt);
+          }
           // A replayed JSON payload is also the idempotent portrait backfill
           // path: refresh only Seasonal-derived fields on the existing row and
           // never create a second progression point.
@@ -1354,8 +1371,8 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
           side, experience, total_raids, pmc_raids, scav_raids, survived, pmc_survived, deaths, pmc_deaths,
           pmc_kills, total_kills, killed_pmc, run_through, level, prestige, longest_win_streak, achv_count, achievements,
           common_skills, weapon_mastery
-          , stats_json
-        ) VALUES (${Array.from({ length: 29 }, () => "?").join(", ")})`).run(...identity, profile.profileUpdatedAt,
+          , stats_json, nickname
+        ) VALUES (${Array.from({ length: 30 }, () => "?").join(", ")})`).run(...identity, profile.profileUpdatedAt,
           profile.profileUpdatedAt, capturedAt, moscowDate(profile.profileUpdatedAt), seriesId,
           profile.side ?? null,
           profile.counters.experience, seasonalStats?.totalRaids ?? null, profile.counters.pmcRaids,
@@ -1373,7 +1390,7 @@ export function createSqliteSeasonalStore(db: SqliteDatabase): SeasonalStore {
           achievementSnapshot.value,
           commonSkillsSnapshot ?? null,
           weaponMasterySnapshot ?? null,
-          seasonalLeaderboardSnapshotValue(profile));
+          seasonalLeaderboardSnapshotValue(profile), nickname);
         const snapshot = toSnapshot(db.prepare("SELECT * FROM progression_snapshots WHERE id = ?").get(Number(inserted.lastInsertRowid)))!;
         let interval: ProgressionIntervalRecord | null = null;
         if (previous && changes) {

@@ -73,7 +73,8 @@ function normalizedTriggerDdl(ddl: string): string {
  * Names are source literals, never bound input. The trigger is a write path — the
  * journal cursor lives in the table, not the trigger — so the drop loses no state.
  */
-export function reissueEditedTriggers(db: TriggerDatabase, triggers: readonly TriggerDdl[]): void {
+export function reissueEditedTriggers(db: TriggerDatabase, triggers: readonly TriggerDdl[]): boolean {
+  let reissued = false;
   for (const { name, ddl } of triggers) {
     // An absent trigger needs no drop; the schema that follows creates it in order.
     const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
@@ -97,9 +98,11 @@ export function reissueEditedTriggers(db: TriggerDatabase, triggers: readonly Tr
       db.exec(`DROP TRIGGER IF EXISTS ${name};`);
       db.exec(ddl);
       db.exec("RELEASE reissue_trigger;");
+      reissued = true;
     } catch (error) {
       db.exec("ROLLBACK TO reissue_trigger; RELEASE reissue_trigger;");
       throw error;
     }
   }
+  return reissued;
 }

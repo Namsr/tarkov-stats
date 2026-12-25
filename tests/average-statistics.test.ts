@@ -530,7 +530,7 @@ test("a cached in-flight PvE cohort timeout retains its phase and stable failure
   process.env.DYNAMIC_COMPUTE_TIMEOUT_MS = "5";
   const delayed = new Promise((resolve) => setTimeout(() => resolve({}), 200));
   try {
-    await assert.rejects(loadDynamicAverage(JSON.stringify(["cohort", "persistent", "pve", aid, "median", "all"]), () => delayed), /timed out/);
+    await assert.rejects(loadDynamicAverage(JSON.stringify(["cohort", "persistent-v2", "pve", aid, "median", "all"]), () => delayed), /timed out/);
     const response = await getCohort(new NextRequest(`http://local/api/average/cohort?mode=pve&aid=${aid}&statistic=median`));
     assert.equal(response.status, 503);
     assert.match(response.headers.get("Server-Timing"), /cohort;dur=\d+/);

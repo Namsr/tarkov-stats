@@ -175,7 +175,7 @@ impl AverageQuery {
         json!({"kind":"persistent_average","mode":self.mode,"args":[self.dimension,self.metric,self.max_bins,self.statistic,self.period,self.min,self.max,self.max_inclusive]})
     }
     pub fn fallback_key(&self) -> String {
-        json_key(&json!([
+        let mut filters = json!([
             self.mode,
             self.dimension,
             self.metric,
@@ -185,7 +185,14 @@ impl AverageQuery {
             self.min,
             self.max,
             self.max_inclusive
-        ]))
+        ]);
+        if self.statistic == "median" && self.metric != "players" {
+            filters
+                .as_array_mut()
+                .expect("filter array")
+                .push(json!("median-v2"));
+        }
+        json_key(&filters)
     }
     pub fn cache_key(&self, generation: f64) -> String {
         json_key(&json!([self.fallback_key(), generation]))
@@ -284,7 +291,11 @@ impl MetricsQuery {
     }
     pub fn fallback_key(&self) -> String {
         json!([
-            "metric-series-v1",
+            if self.statistic == "median" {
+                "metric-series-v2"
+            } else {
+                "metric-series-v1"
+            },
             self.mode,
             "persistent",
             self.statistic,
