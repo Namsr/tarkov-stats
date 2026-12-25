@@ -262,11 +262,10 @@ pub async fn cohort(
             if loaded.value.get("available").and_then(Value::as_bool) != Some(true) {
                 return timing.finish(&app,Report{status:503,outcome:"error",storage:Some("unavailable"),..report},json!({"identity":identity,"code":"comparison_unavailable","error":"Comparison storage is unavailable"}),true,None);
             }
-            let result = loaded.value.get("result").cloned().unwrap_or(Value::Null);
+            let mut result = loaded.value.get("result").cloned().unwrap_or(Value::Null);
             if result.is_null() {
                 return timing.finish(&app,Report{status:404,outcome:"not_found",..report},json!({"identity":identity,"code":"profile_unavailable","error":"Seasonal profile is not available for comparison"}),true,None);
             }
-            let mut result = result;
             result["percentiles"] = Value::Null;
             result["statistic"] = json!(statistic);
             result["period"] = json!(period);
@@ -297,6 +296,13 @@ pub async fn options() -> Response {
     response
         .headers_mut()
         .insert("allow", HeaderValue::from_static("GET, HEAD, OPTIONS"));
+    response
+}
+pub(crate) async fn options_post() -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .headers_mut()
+        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
     response
 }
 pub async fn method_not_allowed() -> StatusCode {

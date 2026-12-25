@@ -55,7 +55,7 @@ pub(super) fn calculate(db: &Connection, mode: &str) -> Result<Value, String> {
                 if !sets.contains_key(id) && sets.len() >= 4096 {
                     return Ok(Value::Null);
                 }
-                budget.push(sets.entry(id.to_string()).or_default(), hours)?;
+                budget.push_item(sets.entry(id.to_string()).or_default(), hours)?;
             }
         }
     }

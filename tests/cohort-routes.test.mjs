@@ -69,8 +69,6 @@ test("persistent cohort SQL combines range counts and all metric distributions",
   // One aggregate statement, read once. The window is chosen before it runs, so
   // a too-small matched window is never aggregated and thrown away.
   assert.equal((compute.match(/input\.readAll\(/g) ?? []).length, 1);
-  // The window is chosen before the aggregate runs, so a matched cohort the
-  // counts already rejected is never aggregated and thrown away.
   assert.match(compute, /const selected = !matched && \(mode === "regular" \|\| mode === "pve"\)\s*\?\s*twoDimensionalPopulationWhere\(/);
   assert.match(compute, /:\s*twoDimensionalRangeWhere\(/);
   // Each metric sorts just its exact selected slice, with shared counts and
@@ -92,7 +90,6 @@ test("seasonal route delegates center lookup to the identity-scoped helper", () 
   assert.match(seasonalRoute, /querySeasonalComparisonCohort\(\{/);
   assert.match(seasonalRoute, /aid,\s*cycleId,/);
   assert.match(seasonalHelper, /SELECT lifetime_pvp_hours AS hours, pmc_raids FROM player_profiles\s+WHERE mode = 'seasonal' AND cycle_id = \? AND aid = \? LIMIT 1/);
-  assert.match(seasonalHelper, /WHERE mode = 'seasonal' AND cycle_id = \?/);
   assert.doesNotMatch(seasonalHelper, /progression_snapshots/);
   assert.doesNotMatch(seasonalHelper, /WITH latest AS/);
   assert.match(seasonalHelper, /COHORT_CACHE_TTL_MS = 5 \* 60_000/);
@@ -131,7 +128,6 @@ test("arena cohort caches repeated identical requests with a hit on the second",
   );
   assert.match(arenaBranch, /loadDynamicAverage\(\s*arenaCohortCacheKey\(aid, arenaMode, statistic, cacheVersion\),/);
   assert.match(arenaBranch, /const cacheVersion = await arenaAverageCacheVersion\(\)/);
-  assert.match(arenaBranch, /loadDynamicAverage\(/);
   assert.match(arenaBranch, /timing\.setRequestContext\(\{\s*aid\s*\}\)/);
   assert.match(arenaBranch, /cohortMs/);
   assert.match(arenaBranch, /storage:\s*"sqlite"/);
@@ -220,7 +216,6 @@ test("the Arena average and batch cohort routes share one LRU key, and a version
     assert.equal(batchAfterBump.response.status, 200);
     assert.notEqual(averageAfterBump.keys[0], populationKey);
     assert.equal(batchAfterBump.keys[1], averageAfterBump.keys[0]);
-    assert.notEqual(batchAfterBump.keys[1], populationKey);
     // Refresh is asynchronous: the first answer after a version bump is the
     // retained publication, followed by one shared compute for the new version.
     const deadline = Date.now() + 20_000;
@@ -387,7 +382,6 @@ test("both Arena average routes build the population key through the shared buil
   // dropped the trailing version, so the two never shared an entry and the
   // batch cohort outlived a sync.
   for (const route of [averageRoute, batchRoute]) {
-    assert.match(route, /arenaAverageCacheKey\(/);
     assert.match(route, /arenaAverageCacheVersion\(\)/);
     assert.doesNotMatch(route, /JSON\.stringify\(\["arena"/);
     assert.doesNotMatch(route, /getArenaAverage\(/);

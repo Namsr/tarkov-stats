@@ -173,9 +173,6 @@ pub(crate) fn full_profile(profile: &Value) -> Value {
         )
     };
     let mut data = overall.payload();
-    if complete && rated > 0. {
-        data["provisional"] = json!(rated < 50.);
-    }
     data["complete"] = json!(complete);
     data["ratedMatches"] = json!(rated);
     json!({"version":"0.1","referenceVersion":reference()["version"],"overall":data,"modes":modes})

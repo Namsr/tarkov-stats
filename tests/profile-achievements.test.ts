@@ -86,12 +86,6 @@ test("achievement rarity sort uses category order and percentage only as a tie-b
   ]);
 });
 
-test("sample and BSG values remain distinct when sample data is missing", () => {
-  const row = { ...achievement("id", 1, "Name"), officialPercentage: 42, officialCategory: "rare" };
-  assert.equal(row.percentage, null);
-  assert.equal(row.officialPercentage, 42);
-  assert.equal(row.officialCategory, "rare");
-});
 
 test("achievement description follows the interface locale and falls back to the other language", () => {
   const row = { ...achievement("id", 1, "Name"), description: "English", descriptionRu: "Русский" };

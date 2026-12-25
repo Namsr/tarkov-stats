@@ -51,7 +51,6 @@ function pixelLuma(data: Uint8Array | Uint8ClampedArray, offset: number): number
 function horizontalRule(
   data: Uint8Array | Uint8ClampedArray,
   imageWidth: number,
-  imageHeight: number,
   y: number,
   minLuma = 32,
 ): { x: number; width: number } {
@@ -145,7 +144,7 @@ function findAxisScoreboard(image: AxisOcrRgbaImage, minimumDivider: number, req
 
   let best: { x: number; width: number; ruleY: number; score: number } | null = null;
   for (let y = 0; y < height; y++) {
-    const rule = horizontalRule(data, width, height, y);
+    const rule = horizontalRule(data, width, y);
     if (rule.width < width * 0.55) continue;
     const scale = rule.width / 1584;
     if (y + 353 * scale > height + 2) continue;
@@ -159,7 +158,7 @@ function findAxisScoreboard(image: AxisOcrRgbaImage, minimumDivider: number, req
     for (let offset = -tolerance; offset <= tolerance; offset++) {
       const pairY = Math.round(expectedBottomRule + offset);
       if (pairY >= 0 && pairY < height) {
-        pairedRuleWidth = Math.max(pairedRuleWidth, horizontalRule(data, width, height, pairY, 20).width);
+        pairedRuleWidth = Math.max(pairedRuleWidth, horizontalRule(data, width, pairY, 20).width);
       }
     }
     const score = divider + 0.16 * Math.min(1, pairedRuleWidth / rule.width) + 0.08 * rule.width / width;
@@ -451,7 +450,6 @@ export function parseAxisOcrNumbers(text: unknown, count: number): number[] | nu
   for (const token of tokens) {
     if (!/^\d{1,4}$/.test(token)) return null;
     const value = Number(token);
-    if (!Number.isSafeInteger(value) || value < 0 || value > 9999) return null;
     numbers.push(value);
   }
   return numbers;

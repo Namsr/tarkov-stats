@@ -18,7 +18,6 @@ import type { AveragePeriod, AverageStatistic } from "@/lib/db";
 import { comparisonCohortMetricValue, finiteNonNegativeMetricValue } from "@/lib/profile-cohort";
 import type { GameMode } from "@/types/seasonal";
 
-type Dimension = "hours" | "pmc_raids";
 type MetricKey =
   | "kd_ratio"
   | "pmc_kd_ratio"
@@ -41,58 +40,24 @@ interface CohortResponse {
   twoDimensional?: boolean;
   period?: AveragePeriod;
   statistic?: AverageStatistic;
-  dimension?: Dimension;
-  center?: number;
-  targetN?: number;
-  target?: number;
-  required?: number;
-  percent?: number;
   n?: number;
   quality?: "sufficient" | "unavailable";
-  reason?: string;
-  bounds?: {
-    min?: number;
-    max?: number;
-    lo?: number;
-    hi?: number;
-  };
-  min?: number;
-  max?: number;
   averages?: Partial<Record<MetricKey, CohortMetric>>;
   ranges?: {
     hours?: { min?: number; max?: number; percent?: number };
     pmcRaids?: { min?: number; max?: number; percent?: number };
     raids?: { min?: number; max?: number; percent?: number };
   };
-  actualRanges?: {
-    hours?: { min?: number; max?: number } | null;
-    pmcRaids?: { min?: number; max?: number } | null;
-    raids?: { min?: number; max?: number } | null;
-  };
 }
 
 type ComparisonStats = ParsedPlayerStats | ProfileComparisonStats;
 
-interface CohortRange {
-  min: number;
-  max: number;
-  percent: number;
-}
 
 interface NormalizedCohort {
   requestId: string;
   strategy: "matched" | "population";
-  dimension: Dimension;
-  center: number;
-  targetN: number;
-  percent: number;
-  n: number;
   quality: "sufficient" | "unavailable";
-  required: number;
-  reason: string;
   twoDimensional: boolean;
-  hoursRange: CohortRange | null;
-  raidsRange: CohortRange | null;
   averages: Record<MetricKey, { value: number | null; count: number }>;
 }
 
@@ -177,14 +142,6 @@ function finiteNonNegative(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function rangeFromInput(input: { min?: number; max?: number; percent?: number } | undefined, fallbackPercent: number): CohortRange | null {
-  if (!input || !Number.isFinite(Number(input.min)) || !Number.isFinite(Number(input.max))) return null;
-  return {
-    min: Number(input.min),
-    max: Number(input.max),
-    percent: Number(input.percent ?? fallbackPercent),
-  };
-}
 
 function finiteCount(value: unknown): number {
   const count = Number(value);
@@ -217,30 +174,11 @@ function normalizeResponse(
           : { value: null, count: 0 };
   }
 
-  const rawTargetN = Number(input.required ?? input.targetN ?? input.target ?? 20);
-  const rawRequired = Number(input.required ?? input.targetN ?? input.target ?? 20);
   return {
     requestId: `${sourceAid}:${mode}:${cycleId}:${hoursCenter}:${raidsCenter}:${input.statistic ?? statistic}:${input.period ?? period}`,
-    dimension: "hours",
-    center: hoursCenter,
-    targetN: Math.max(20, finiteNonNegative(rawTargetN) ? rawTargetN : 20),
-    required: Math.max(20, finiteNonNegative(rawRequired) ? rawRequired : 20),
-    percent: Number(input.percent ?? 30),
-    n,
     quality: input.quality === "sufficient" ? "sufficient" : "unavailable",
     strategy: input.strategy === "population" ? "population" : "matched",
-    reason: input.reason ?? "insufficient",
     twoDimensional: input.twoDimensional === true || Boolean(input.ranges?.hours && (input.ranges.pmcRaids ?? input.ranges.raids)),
-    hoursRange: rangeFromInput(
-      input.actualRanges ? input.actualRanges.hours ?? undefined : input.ranges?.hours,
-      Number(input.percent ?? 30),
-    ),
-    raidsRange: rangeFromInput(
-      input.actualRanges
-        ? input.actualRanges.pmcRaids ?? input.actualRanges.raids ?? undefined
-        : input.ranges?.pmcRaids ?? input.ranges?.raids,
-      Number(input.percent ?? 30),
-    ),
     averages,
   };
 }
@@ -251,29 +189,11 @@ function demoCohort(
   statistic: AverageStatistic,
   period: AveragePeriod
 ): NormalizedCohort {
-  const percent = 15;
   return {
     requestId: `demo:${hoursCenter}:${raidsCenter}:${statistic}:${period}`,
     strategy: "matched",
-    dimension: "hours",
-    center: hoursCenter,
-    targetN: 20,
-    percent,
-    n: 184,
     quality: "sufficient",
-    required: 20,
-    reason: "",
     twoDimensional: true,
-    hoursRange: {
-      min: Math.floor(hoursCenter * (1 - percent / 100)),
-      max: Math.ceil(hoursCenter * (1 + percent / 100)),
-      percent,
-    },
-    raidsRange: {
-      min: Math.floor(raidsCenter * (1 - percent / 100)),
-      max: Math.ceil(raidsCenter * (1 + percent / 100)),
-      percent,
-    },
     averages: Object.fromEntries(
       METRICS.map((metric) => [metric.key, { value: DEMO_AVERAGES[metric.key], count: 184 }])
     ) as NormalizedCohort["averages"],

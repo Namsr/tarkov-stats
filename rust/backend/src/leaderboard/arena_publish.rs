@@ -120,12 +120,7 @@ fn publish(
         let confirmed = season.is_some() && settings.season_confirmed;
         for (period, tabs) in [("before-pve", &before), ("after-pve", &after)] {
             let at = now()?;
-            let scope = match (season, period) {
-                (Some(s), "before-pve") => format!("arena:{mode}:{s}"),
-                (Some(s), _) => format!("arena:{mode}:{s}:after-pve"),
-                (None, "before-pve") => format!("arena:{mode}"),
-                (None, _) => format!("arena:{mode}:after-pve"),
-            };
+            let scope = super::arena_scope(mode, settings.season, period);
             let config = Config {
                 primary_metric: primary,
                 minimum_sample: min as f64,

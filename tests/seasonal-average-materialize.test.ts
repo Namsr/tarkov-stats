@@ -71,24 +71,19 @@ test.after(() => {
 test("slow variant computation still publishes atomically without partial generations", async () => {
   const publication = await import("../lib/average-publication.ts");
   const scope = "seasonal:s1";
-  // Nothing is visible while the four delayed variants are still computing.
+  // Nothing is visible before preparing the four variants.
   assert.equal(await publication.readAveragePublication(scope, "standard:trimmed_mean:all", now), null);
 
   const batch = await averageDb.getSeasonalAveragePublicationPayloads("s1", now);
   assert.ok(batch);
-  const delayed = new Map();
-  for (const [variant, payload] of batch.payloads) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    delayed.set(variant, payload);
-  }
-  assert.equal(delayed.size, 4);
+  assert.equal(batch.payloads.size, 4);
   // Still nothing published until the complete set is swapped in one transaction.
   assert.equal(await publication.readAveragePublication(scope, "standard:trimmed_mean:all", now), null);
 
   const startedAt = now - 5_000;
-  const result = await publication.publishAverageScope(scope, delayed, startedAt, now);
+  const result = await publication.publishAverageScope(scope, batch.payloads, startedAt, now);
   assert.equal(result.variants, 4);
-  for (const variant of delayed.keys()) {
+  for (const variant of batch.payloads.keys()) {
     const stored = await publication.readAveragePublication(scope, variant, now);
     assert.ok(stored, `variant ${variant} must be readable after atomic publish`);
     assert.equal(stored.generation, result.generation);

@@ -234,8 +234,6 @@ html[data-theme="light"] .profile-risk__reading .home-risk-status--high { color:
 .profile-history-key::before { content: ""; width: 20px; border-top: 2px dotted var(--profile-other); }
 .profile-progress-details { margin-top: 20px; }
 .compare-progression.profile-page { width: 100%; margin: 0; padding: clamp(20px, 3vw, 32px); }
-.compare-progression .compare-progression__heading { margin-bottom: 20px; }
-.compare-progression .compare-progression__heading .section-heading { margin: 0; }
 .compare-progression .compare-progression__slots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 26px; }
 .compare-progression .compare-progression__slot { min-width: 0; padding: 16px 18px; border: 1px solid var(--card-border); border-radius: 12px; background: var(--input-bg); }
 .compare-progression .compare-progression__slot.is-ready { border-color: color-mix(in srgb, var(--profile-positive) 55%, var(--card-border)); }
@@ -505,7 +503,6 @@ html[data-theme="light"] .profile-risk__reading .home-risk-status--high { color:
 .profile-loading-metric > span:nth-child(3) { width: 80%; height: 14px; }
 @media (max-width: 760px) {
   .profile-summary .profile-header__title-row { min-height: 44px; }
-  .profile-summary .profile-header__person { min-height: 68px; }
   .profile-summary .mode-switch,
   .profile-summary.profile-empty .mode-switch { gap: 16px; }
   .profile-loading-actions { min-width: 0; width: 100%; }

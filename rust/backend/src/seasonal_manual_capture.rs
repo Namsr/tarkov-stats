@@ -342,19 +342,12 @@ async fn route(State(state): State<Arc<Operator>>, request: Request) -> Response
         Some(Some(Task::Linked)) => handle_linked(state, job, permit).await,
     }
 }
-async fn handles_options() -> Response {
-    let mut result = StatusCode::NO_CONTENT.into_response();
-    result
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    result
-}
 pub(crate) fn router() -> Router {
     Router::new()
         .route(
             PATH,
             post(route)
-                .options(handles_options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/operator/seasonal/profile/", any(http::trailing))

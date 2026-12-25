@@ -191,7 +191,6 @@ test("home, Arena cohort and timeline selectors validate independently and requi
     assert.match(invalid.stderr(), new RegExp(selector + " must be"));
     const missing = await fixture(t, { [selector]: "web:3001", RUST_API_BIN: resolve("missing-rust-http-server") });
     assert.equal((await missing.done).code, 1);
-    assert.notEqual(missing.child.exitCode, 0);
   }
 });
 

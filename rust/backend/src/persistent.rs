@@ -632,14 +632,6 @@ impl PersistentService {
                     outcome: "success",
                 }
             }
-            Ok(_) => PersistentResponse::error(
-                503,
-                "Average statistics are warming",
-                true,
-                false,
-                Some(query.mode.clone()),
-                Some("dynamic"),
-            ),
             Err(error) if error.reason == "calculation_error" => {
                 eprintln!("Average stats failed: {}", error.message);
                 PersistentResponse::error(
@@ -651,7 +643,7 @@ impl PersistentService {
                     None,
                 )
             }
-            Err(_) => PersistentResponse::error(
+            Ok(_) | Err(_) => PersistentResponse::error(
                 503,
                 "Average statistics are warming",
                 true,
@@ -701,14 +693,6 @@ impl PersistentService {
                 phases: loaded.phases,
                 outcome: "success",
             },
-            Ok(_) => PersistentResponse::error(
-                503,
-                "Metric series are warming",
-                true,
-                true,
-                Some(query.mode.clone()),
-                Some("dynamic"),
-            ),
             Err(error) if error.reason == "calculation_error" => {
                 eprintln!("Metric series failed: {}", error.message);
                 PersistentResponse::error(
@@ -720,7 +704,7 @@ impl PersistentService {
                     Some("dynamic"),
                 )
             }
-            Err(_) => PersistentResponse::error(
+            Ok(_) | Err(_) => PersistentResponse::error(
                 503,
                 "Metric series are warming",
                 true,

@@ -192,12 +192,6 @@ function AveragePageContent({
   useEffect(() => {
     const controller = new AbortController();
     averageRequestRef.current = controller;
-    // The regular request used this shape before Seasonal shared the adapter:
-    // new URLSearchParams({ dimension, metric: yMetric, mode, statistic, period })
-    // Keep the old mode/period semantics documented while the endpoint now
-    // switches by identity and cycle.
-    // Legacy regular period guard: mode === "regular" && searchParams.get("period") === "90d"
-    // Legacy regular request branch: mode === "regular" && (
     const params = new URLSearchParams({ dimension, metric: yMetric, statistic, period });
     const endpoint = mode === "seasonal" ? "/api/seasonal/average" : "/api/average";
     if (mode !== "seasonal") params.set("mode", mode);

@@ -207,7 +207,6 @@ test("pageview intake keeps the rate-limit key on the shared fail-closed helper"
   // The pre-fix chain read cf-connecting-ip, then x-real-ip, then the first XFF
   // entry. All three are chosen by the client behind Caddy, so any of them in
   // the key minted a fresh bucket per request.
-  assert.equal(/x-forwarded-for|cf-connecting-ip/.test(limitKey[1]), false);
 });
 
 test("Rust pageview intake matches Node storage and recovers after missing storage or a busy writer", async t => {

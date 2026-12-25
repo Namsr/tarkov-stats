@@ -15,11 +15,9 @@ test("home leaderboard keeps the previous table while the next mode loads", asyn
   // Stale-while-revalidate: the previous mode's snapshot stays on screen.
   assert.match(component, /result && result\.mode === mode \? result : null/);
   assert.match(component, /current \? current\.data : result\?\.data/);
-  assert.match(component, /switching/);
   assert.match(component, /aria-busy=\{switching/);
   // The stale snapshot keeps its own mode for headers, values and links,
   // so rows never mix with the newly selected mode.
-  assert.match(component, /displayMode/);
   assert.match(component, /result\.mode : mode/);
   assert.match(component, /displayMode === "arena" \? row\.stats\.arp : row\.score/);
   assert.match(component, /\/player\/\$\{displayMode\}/);

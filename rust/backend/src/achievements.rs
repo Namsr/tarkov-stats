@@ -219,9 +219,6 @@ impl AchievementsService {
             config: crate::config::Config::from_env(),
         }
     }
-    pub async fn load(&self, mode: &str, now: i64) -> AchievementResponse {
-        self.load_cycle(mode, None, now).await
-    }
     async fn load_cycle(&self, mode: &str, cycle: Option<&str>, now: i64) -> AchievementResponse {
         if !["regular", "pve", "arena", "seasonal"].contains(&mode) {
             return AchievementResponse::error(400, "Invalid game mode", None);
@@ -379,7 +376,6 @@ impl AchievementsService {
         let stage = match response.outcome {
             "success" => None,
             "invalid" => Some("request"),
-            "not_found" => Some("application"),
             _ => Some("application"),
         };
         let mut event = json!({"event":"request_timing_v1","entry":"api","at":crate::now_ms(),"pid":std::process::id(),"operation":"average_achievements","outcome":response.outcome,"status":status,"total_ms":elapsed});
@@ -450,7 +446,7 @@ pub async fn get(
             service.load_cycle("seasonal", Some(configured), now).await
         }
     } else {
-        service.load(&mode, crate::now_ms()).await
+        service.load_cycle(&mode, None, crate::now_ms()).await
     };
     service.record(&response, &headers, started.elapsed().as_millis() as u64);
     response.into_response()

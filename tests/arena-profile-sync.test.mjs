@@ -1170,11 +1170,10 @@ test("Arena conditional feed requests skip the body on 304 but keep index backfi
   `);
   const feed = { 2: initial + 100 };
   const ETAG = '"test-arena-etag-1"';
-  const seen = { hits: 0, conditional: 0, bodies: 0 };
+  const seen = { conditional: 0, bodies: 0 };
   const calls = [];
   const server = createServer(async (request, response) => {
     if (request.url?.startsWith("/arena/updated.json")) {
-      seen.hits += 1;
       if (request.headers["if-none-match"] === ETAG) {
         seen.conditional += 1;
         response.writeHead(304).end();

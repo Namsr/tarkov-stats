@@ -10,9 +10,9 @@ import { favoriteKey } from "@/lib/favorites/identity";
 import { useI18n } from "@/lib/i18n/context";
 import { loadAverageJson } from "@/lib/client-average-request";
 import {
-  timelineHasPlayerHistory as responseHasPlayerHistory,
-  timelineHasPoints as responseHasPoints,
-  validTimelineResponse as isValidTimelineResponse,
+  timelineHasPlayerHistory,
+  timelineHasPoints,
+  validTimelineResponse,
 } from "@/lib/progression-timeline-response";
 import type { LevelBand } from "@/lib/seasonal/ui";
 import type { ProgressionTimelineResponse } from "@/types/seasonal";
@@ -60,29 +60,6 @@ function validRisk(value: unknown): value is ProgressionRiskPayload {
     Array.isArray(risk.reasons);
 }
 
-function validTimelineResponse(
-  value: unknown,
-  expected: { aid: number; mode: string; cycleId: string },
-): value is ProgressionTimelineResponse {
-  if (!value || typeof value !== "object") return false;
-  const timeline = value as Partial<ProgressionTimelineResponse>;
-  if (!timeline.identity) return false;
-  return timeline.identity.aid === expected.aid &&
-    timeline.identity.mode === expected.mode &&
-    timeline.identity.cycleId === expected.cycleId &&
-    isValidTimelineResponse(value, expected);
-}
-
-function timelineHasPoints(timeline: ProgressionTimelineResponse | null): boolean {
-  return responseHasPoints(timeline);
-}
-
-function timelineHasPlayerHistory(timeline: ProgressionTimelineResponse | null): boolean {
-  if (!timeline) return false;
-  const metrics = [timeline.metrics.xp, timeline.metrics.pvp_kd, timeline.metrics.ai_kd, timeline.metrics.survival];
-  return metrics.some((metric) => Boolean(metric && Array.isArray(metric.player) && metric.player.length > 0)) &&
-    responseHasPlayerHistory(timeline);
-}
 
 export default function ProgressionPanel({
   aid,

@@ -1,7 +1,6 @@
 import { getArenaProfile } from "@/lib/arena/service";
 import { analyzeAxisOcrMappingSafety, type AxisOcrMappingSafety } from "./axis-ocr-mapping.ts";
 import { inferAxisOcrLeftTeam, matchAxisOcrRows, parseAxisOcrCounter, type AxisOcrContext, type AxisOcrResult } from "./axis-ocr.ts";
-import { axisMatchRosterFingerprintForMatch } from "./axis-match-submission.ts";
 import type { AxisMatch } from "./axis-history.ts";
 
 export class AxisOcrMatchMismatchError extends Error {}
@@ -99,6 +98,4 @@ export function axisOcrStatsPlayerIds(result: AxisOcrResult, validation: {
   return ids;
 }
 
-export function axisOcrRosterFingerprint(match: AxisMatch): string {
-  return axisMatchRosterFingerprintForMatch(match);
-}
+export { axisMatchRosterFingerprintForMatch as axisOcrRosterFingerprint } from "./axis-match-submission.ts";

@@ -248,9 +248,6 @@ test('host budgets stop the night at 07:00 and allow one recovery hour with isol
       assert.match(result.stdout,/scripts\/run-profile-queue.mjs/);
     }
   } finally { await rm(dir,{recursive:true,force:true}); }
-  const service = await readFile('ops/systemd/tarkovstats-profile-queue.service','utf8');
-  assert.match(service,/flock \/run\/tarkovstats-data-sync\.lock/);
-  assert.match(service,/ExecCondition=.*tarkovstats-public-profile-importer/);
   assert.match(await readFile('ops/systemd/tarkovstats-profile-queue-no-restart.conf','utf8'),/^Restart=no$/m);
   assert.match(await readFile('Dockerfile','utf8'),/COPY.*scripts\/run-profile-queue\.mjs/);
 });

@@ -167,7 +167,6 @@ test("arena route separates profile and risk timing phases and refreshes stale r
     route.indexOf("async function arenaProfileResponse"),
     route.indexOf("export async function GET"),
   );
-  assert.match(arenaFunction, /getStoredArenaProfileRisk/);
   assert.match(arenaFunction, /isArenaProfileRiskFresh/);
   assert.match(arenaFunction, /scheduleArenaRiskRefresh/);
   assert.match(arenaFunction, /after\(\(\) => refreshStoredArenaRisk\(aid\)\)/);

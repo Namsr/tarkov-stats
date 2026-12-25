@@ -20,7 +20,7 @@ export function seasonalCollectionSource(
   return null;
 }
 
-function tarkovStaticUrl(value: string | undefined, expectedPath?: string): boolean {
+function tarkovStaticUrl(value: string | undefined, expectedPath: string): boolean {
   if (!value) return false;
   try {
     const url = new URL(value);
@@ -30,7 +30,6 @@ function tarkovStaticUrl(value: string | undefined, expectedPath?: string): bool
       url.username !== "" ||
       url.password !== ""
     ) return false;
-    if (expectedPath === undefined) return true;
     const pathname = url.pathname.replace(/\/+$/, "");
     return pathname === `/${expectedPath}` || pathname.endsWith(`/${expectedPath}`);
   } catch {

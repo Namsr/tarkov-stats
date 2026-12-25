@@ -229,7 +229,7 @@ pub(super) fn compute(db: &mut Connection, input: &Input) -> Result<Value, Strin
                 .get::<_, Option<f64>>(index + 2)
                 .map_err(|e| e.to_string())?
             {
-                budget.push(&mut population.values[index], value)?;
+                budget.push_item(&mut population.values[index], value)?;
             }
         }
     }

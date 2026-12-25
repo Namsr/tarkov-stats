@@ -576,10 +576,7 @@ function percentileGrid(
   ]));
 }
 
-type PopulationRows<T> = Iterable<T> | (() => Iterable<T>);
-function populationRows<T>(source: PopulationRows<T>): Iterable<T> {
-  return typeof source === "function" ? source() : source;
-}
+type PopulationRows<T> = () => Iterable<T>;
 
 function buildPopulationSnapshotPayload(
   snapshotRows: PopulationRows<Record<string, unknown>>,
@@ -596,7 +593,7 @@ function buildPopulationSnapshotPayload(
   const metrics = Object.fromEntries(metricKeys.map((metric) => {
     function* normalizedRows() {
       const cumulative = metric === "xp" || metric === "survival" || metric === "pvp_kd" || metric === "ai_kd";
-      for (const raw of populationRows(cumulative ? snapshotRows : intervalRows)) {
+      for (const raw of (cumulative ? snapshotRows : intervalRows)()) {
         yield* metric === "xp" ? timelineSnapshotRows([raw])
           : metric === "survival" || metric === "pvp_kd" || metric === "ai_kd"
             ? timelineCumulativeMetricRows([raw], metric) : timelineLegacyMetricRows([raw], metric, true);
@@ -608,7 +605,7 @@ function buildPopulationSnapshotPayload(
     min: range.min,
     max: range.max,
     baseline: buildRiskBaseline((function* () {
-      for (const row of populationRows(riskRows)) {
+      for (const row of riskRows()) {
         const hours = finiteNumber(row.lifetime_pvp_hours);
         if (hours != null && hours >= range.min && (range.max == null || hours < range.max)) yield row;
       }
@@ -617,10 +614,10 @@ function buildPopulationSnapshotPayload(
   return {
     metrics,
     riskBaselines,
-    achievementBaseline: buildAchievementBaseline(populationRows(achievementRows), seasonStartsAt),
+    achievementBaseline: buildAchievementBaseline(achievementRows(), seasonStartsAt),
     progressionPercentiles: percentileGrid(buildProgressionPercentileDistributions(
       (function* () {
-        for (const row of populationRows(detailIntervalRows)) yield* detailRows([row], { ...identity, kind: "cumulative" });
+        for (const row of detailIntervalRows()) yield* detailRows([row], { ...identity, kind: "cumulative" });
       })(),
     )),
   };

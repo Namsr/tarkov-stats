@@ -82,7 +82,6 @@ test("Arena preview uses the profile's best ARP and the same neutral mode TSR as
   state.cohort = { quality: "sufficient", metrics: { kd_ratio: { value: 1.2, count: 20 } } };
   const card = await loadLeaderboardPreview(42, { mode: "arena", cycleId: null, arenaMode: "blastGang" });
   assert.equal(card.bestArp, 2380);
-  assert.equal(card.metrics.length, 6);
   assert.deepEqual(card.metrics.map(metric => metric.label), ["arena.metric.kd_ratio", "arena.metric.win_rate", "arena.metric.kills_per_match", "arena.metric.damage_per_match", "arena.metric.headshot_rate", "arena.tsr.title"]);
   const rating = card.metrics.at(-1);
   assert.equal(rating.value, rateArenaMode(counters, arenaTsReference.modes.blastGang).rating);

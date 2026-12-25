@@ -66,8 +66,6 @@ test("Arena UI keeps the five modes in a fixed sequential order", () => {
     assert.match(arenaTypes, new RegExp(`"${mode}"`));
     assert.match(dictionary, new RegExp(`arena\\.mode\\.${mode}`));
   }
-  assert.match(average, /ARENA_MODE_KEYS/);
-  assert.match(profile, /ARENA_MODE_KEYS/);
   assert.match(average, /ARENA_MODE_KEYS\.map/);
   const legacyStart = profile.indexOf("function ArenaLegacyIncomplete");
   const legacyEnd = profile.indexOf("export default function ArenaPlayer", legacyStart);
@@ -154,13 +152,11 @@ test("Arena histogram keeps full context, matches PvP bar sizing, and defers ran
   assert.match(average, /const buckets = result \? buildArenaHistogramBuckets\(result\.buckets, metric, fitBins\) : \[\]/);
   assert.match(average, /arenaBucketPosition\(buckets, domain, value, edge, discrete, chartWidth, ARENA_BAR_GAP_PX\)/);
   assert.match(average, /arenaBucketValueAtPosition\(buckets, domain, position, edge, discrete, chartWidth, ARENA_BAR_GAP_PX\)/);
-  assert.match(average, /ref=\{chartRef\}/);
   assert.match(average, /minVisualGap=\{chartWidth > 0 \? 20 \/ chartWidth : 0\}/);
   assert.match(average, /<RangeSlider/);
   assert.match(average, /average\.rangeFrom/);
   assert.match(average, /average\.rangeTo/);
   assert.match(average, /average-chart-toolbar/);
-  assert.match(average, /chart-panel data-panel/);
   assert.match(average, /className="overflow-x-auto"/);
   assert.doesNotMatch(average, /min-w-\[34rem\]|minWidth: `max\(34rem/);
   assert.match(average, /ref=\{chartRef\} className="chart-panel data-panel mt-4"/);

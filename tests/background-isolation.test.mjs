@@ -278,7 +278,6 @@ test("VPS containers leave host headroom and all offline jobs use the shared bud
   assert.match(slice, /^CPUQuota=50%$/m);
   assert.match(slice, /^IOReadBandwidthMax=\/dev\/vda 8M$/m);
   assert.match(slice, /^IOWriteBandwidthMax=\/dev\/vda 4M$/m);
-  assert.ok(1967 - 896 - 512 - 256 >= 300);
   for (const name of ["arena", "pve", "regular", "seasonal"]) {
     const unit = await readFile(`ops/systemd/tarkovstats-${name}-profile-sync.service`, "utf8");
     assert.match(unit, /tarkovstats-run-background .* worker nice -n 19 node/);

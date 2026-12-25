@@ -18,7 +18,6 @@ test("Seasonal refresh route uses the seasonal queue and captures only after a l
   assert.match(source, /recordProgressionRefreshOutcome/);
   assert.match(source, /fetchSeasonalPayload/);
   assert.match(source, /resolveSeasonalProfile/);
-  assert.match(source, /SUCCESSFUL_CAPTURE_STATES/);
   assert.match(source, /const SUCCESSFUL_CAPTURE_STATES = new Set\(\[/);
   assert.match(source, /"baseline"/);
   assert.match(source, /"stale"/);

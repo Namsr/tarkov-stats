@@ -151,12 +151,11 @@ fn legacy(db: &Connection, aid: i64) -> rusqlite::Result<Option<Legacy>> {
     }))
 }
 fn stored_risk(db: &Connection, aid: i64) -> Option<Value> {
-    let risk=db.query_row("SELECT risk_json FROM arena_risk_evaluations WHERE aid=?1 AND length(CAST(risk_json AS BLOB))<=1048576",
+    db.query_row("SELECT risk_json FROM arena_risk_evaluations WHERE aid=?1 AND length(CAST(risk_json AS BLOB))<=1048576",
         [aid],|row| {
             let Some(risk)=row.get_ref(0)?.as_str().ok().and_then(|raw|serde_json::from_str::<Value>(raw).ok()) else{return Ok(None);};
             Ok((risk["aid"].as_f64()==Some(aid as f64)).then_some(risk))
-        }).optional().ok().flatten().flatten()?;
-    Some(risk)
+        }).optional().ok().flatten().flatten()
 }
 fn stored(path: &Path, aid: i64) -> rusqlite::Result<Stored> {
     let mut db = Connection::open_with_flags(

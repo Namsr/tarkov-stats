@@ -98,18 +98,10 @@ impl Query {
         let statistic = get("statistic").unwrap_or("trimmed_mean");
         let period = get("period").unwrap_or("all");
         if !["median", "trimmed_mean"].contains(&statistic) {
-            return Err(if metrics {
-                "Invalid metric series query"
-            } else {
-                "Invalid statistic"
-            });
+            return Err("Invalid statistic");
         }
         if !["all", "90d"].contains(&period) {
-            return Err(if metrics {
-                "Invalid metric series query"
-            } else {
-                "Invalid period"
-            });
+            return Err("Invalid period");
         }
         let dimension = get("dimension").unwrap_or("hours");
         if !["hours", "pmc_raids"].contains(&dimension) {

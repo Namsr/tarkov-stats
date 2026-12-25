@@ -193,7 +193,7 @@ fn summary(
         COALESCE(SUM(json_extract(payload,'$.winner')=1),0),COUNT(CASE WHEN json_extract(payload,'$.winner') IN(0,1)
         THEN p.number END),AVG(CASE WHEN json_extract(payload,'$.winner') IN(0,1) THEN p.a END)
         FROM ({completed}) m LEFT JOIN axis_match_predictions p ON p.number=m.number AND ?");
-    let stat:Value = db.query_row(&sql,params_from_iter(args.iter().cloned().chain([Sql::Integer(i64::from(valid))])),|r|{
+    let mut stat:Value = db.query_row(&sql,params_from_iter(args.iter().cloned().chain([Sql::Integer(i64::from(valid))])),|r|{
         let count:i64=r.get(3)?;
         let a:Option<f64>=r.get(4)?;
         Ok(json!({"played":r.get::<_,i64>(0)?,"winsA":r.get::<_,i64>(1)?,"winsB":r.get::<_,i64>(2)?,
@@ -202,7 +202,6 @@ fn summary(
     let task=format!("SELECT name,COUNT(*) FROM (SELECT DISTINCT m.number,map.value AS name FROM ({completed}) m,
         json_each(m.payload,'$.maps') map WHERE map.type='text') GROUP BY name ORDER BY count(*) DESC,name COLLATE NOCASE,name");
     let mut stmt = db.prepare(&task)?;
-    let mut stat = stat;
     stat["maps"] = json!(
         stmt.query_map(params_from_iter(args), |r| Ok(
             json!({"name":r.get::<_,String>(0)?,"matches":r.get::<_,i64>(1)?})

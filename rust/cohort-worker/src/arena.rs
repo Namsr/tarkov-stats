@@ -188,7 +188,7 @@ impl Samples {
         }
         for index in 0..6 {
             if let Some(value) = row[if index == 5 { 1 } else { index + 2 }] {
-                budget.push(&mut self.values[index], value)?;
+                budget.push_item(&mut self.values[index], value)?;
             }
         }
         Ok(())
@@ -302,8 +302,6 @@ pub(super) fn cohort(db: &mut Connection, input: &CohortInput) -> Result<Value, 
     let Some((hours, matches, parser)) = target else {
         return Ok(empty_cohort(input));
     };
-    let hours = hours.filter(|n| n.is_finite());
-    let matches = matches.filter(|n| n.is_finite());
     if parser != Some(PARSER_VERSION as f64)
         || matches.is_none_or(|n| n < 1.0)
         || (input.mode != "overall" && hours.is_none())

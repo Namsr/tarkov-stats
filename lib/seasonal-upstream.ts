@@ -161,12 +161,10 @@ function extractDirectProfileContract(
   payload: UnknownRecord,
   cycleId: string,
 ): ExtractedContract {
-  const profile = requiredRecord(payload, "profile");
-  const aid = payload.aid ?? profile.aid;
   return {
-    aid: positiveAid(aid),
+    aid: positiveAid(payload.aid),
     cycleId,
-    profile,
+    profile: payload,
   };
 }
 

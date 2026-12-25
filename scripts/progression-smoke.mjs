@@ -25,7 +25,6 @@ try {
     const badNonRaidScores = count(`SELECT COUNT(*) AS n FROM progression_intervals
       WHERE mode = ? AND cycle_id = ? AND (status <> 'valid' OR pmc_raids <= 0)
         AND (tempo_score IS NOT NULL OR form_score IS NOT NULL OR score_sample_n IS NOT NULL)`, [mode, cycleId]);
-    const unprocessedRaidIntervals = badRaidIntervals;
     const intervalStats = db.prepare(`SELECT COUNT(*) AS all_intervals,
         MAX(ended_at) AS last_interval_at
       FROM progression_intervals WHERE mode = ? AND cycle_id = ?`).get(mode, cycleId);
@@ -41,7 +40,7 @@ try {
       mode,
       cycleId,
       allIntervalCount: Number(intervalStats.all_intervals ?? 0),
-      unprocessedRaidIntervals,
+      unprocessedRaidIntervals: badRaidIntervals,
       lastIntervalAt: intervalStats.last_interval_at == null ? null : Number(intervalStats.last_interval_at),
       generation: materialization?.generation == null ? 0 : Number(materialization.generation),
       materializedAt: materialization?.materialized_at == null ? null : Number(materialization.materialized_at),

@@ -6,9 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { encodeStorageJson } from "../lib/storage-json.ts";
-import "./fixtures/rust-cohort-data.mjs";
-import { rustBackendBinary, startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
+import { rustBackendBinary, startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
 
 const directory = mkdtempSync(join(tmpdir(), "timeline-http-parity-"));
 Object.assign(process.env, {

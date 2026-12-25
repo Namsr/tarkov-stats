@@ -95,12 +95,6 @@ test("a Seasonal cycle that has not rolled out answers 404, a bad cycle still an
 test("a rolled-out cycle without any saved baseline reports unavailable rather than caching an empty success", async (t) => {
   restoreSeasonalEnv(t);
 
-  // The gate must not cost the live case anything: with the gate fully on and
-  // the requested cycle equal to the configured one, this stays the 200 it was
-  // before the gate existed, with the same cache headers. Without this the fix
-  // would be indistinguishable from simply disabling the route. No DB and no
-  // network are needed: the baseline load degrades to storage: "unavailable"
-  // and getAchievements already swallows its own failure.
   const live = await request("mode=seasonal&cycle=test-cycle", ROLLED_OUT);
   assert.equal(live.status, 503);
   assert.equal(live.headers.get("cache-control"), "no-store");

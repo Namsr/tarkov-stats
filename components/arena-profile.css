@@ -54,7 +54,6 @@ html[data-theme="light"] .arena-combat-card[data-risk-tier="high"] { --arena-rin
 .arena-comparison-fill { display: block; height: 100%; background: var(--profile-positive); border-radius: 3px; }
 .arena-comparison-average { position: absolute; left: 50%; top: -5px; width: 2px; height: 16px; background: var(--foreground); transform: translateX(-50%); box-shadow: 0 0 0 3px var(--background); }
 .arena-comparison-favorite { position: absolute; top: -2px; width: 10px; height: 10px; transform: translateX(-50%) rotate(45deg); background: var(--muted-strong); box-shadow: 0 0 0 2px var(--background); }
-.arena-comparison-overflow { padding-top: 6px; }
 .arena-comparison-axis { display: flex; justify-content: space-between; margin-top: 10px; color: var(--muted); font-size: 11px; }
 .arena-combat-footnote { color: var(--muted); font-size: 12px; line-height: 1.7; margin-top: 12px; }
 .arena-detailed-statistics > .arena-combat-footnote { margin: -12px 0 24px; }

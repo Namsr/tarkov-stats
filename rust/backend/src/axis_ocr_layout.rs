@@ -51,11 +51,7 @@ fn divider_coverage(image: &Image, x: isize, y: usize, scale: f64) -> f64 {
         }
         total += 1;
     }
-    if total == 0 {
-        0.
-    } else {
-        lit as f64 / total as f64
-    }
+    lit as f64 / total as f64
 }
 fn contrast(image: &Image, crop: Crop, stride: usize, bright_min: f64, dark_min: f64) -> bool {
     let (mut bright, mut dark, mut total) = (0_usize, 0_usize, 0_usize);

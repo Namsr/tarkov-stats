@@ -73,8 +73,6 @@ test("a forced regular refresh degrades to the stored snapshot instead of 404 or
   const upstreamCall = regular.indexOf("const result = await getPublicProfile(aid, { force });");
   const upstreamCatch = regular.indexOf("} catch (error) {", upstreamCall);
   assert.ok(upstreamCall > 0 && upstreamCatch > upstreamCall, "getPublicProfile needs its own try");
-  const scoped = regular.slice(upstreamCall, upstreamCatch);
-  assert.ok(scoped.includes("await getPublicProfile(aid, { force })"));
   assert.match(
     regular.slice(upstreamCatch, upstreamCatch + 600),
     new RegExp(`${fallback.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*profileMs = timing\\.elapsedMs`),

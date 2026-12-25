@@ -357,13 +357,12 @@ async function loadFeed(startedAt) {
     counters.feedNotModified = true;
     counters.feedHttpStatus = 304;
     counters.maxFeedUpdatedAt = savedWatermark ?? 0;
-    counters.polledAt = Date.now();
   } else {
     counters.feedHttpStatus = 200;
     parser.append(feed.text);
     parser.finish();
-    counters.polledAt = Date.now();
   }
+  counters.polledAt = Date.now();
 
   let queuedRows;
   db.exec("BEGIN IMMEDIATE");

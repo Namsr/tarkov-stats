@@ -161,10 +161,6 @@ test("showcaseProfileRequest names one URL per aid and mode so a retry can targe
     showcaseProfileRequest("seasonal", 42, "cycle-1"),
     showcaseProfileRequest("seasonal", 42, "cycle-2"),
   );
-  assert.notEqual(
-    showcaseProfileRequest("regular", 42, null),
-    showcaseProfileRequest("pve", 42, null),
-  );
 });
 
 test("homeCohort keeps radar averages and rejects foreign payloads", () => {

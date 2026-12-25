@@ -28,7 +28,6 @@ export default async function CanonicalAveragePage({ params, searchParams }: Pro
     return <LegacyAveragePage mode={mode} levelBands={levelBands} seasonalCycleId={availableSeasonalCycle?.cycleId} />;
   }
   if (mode === "arena") return <ArenaAverage seasonalCycleId={availableSeasonalCycle?.cycleId} />;
-  if (mode !== "seasonal") return <LegacyAveragePage mode={mode} />;
   const cycle = availableSeasonalCycle;
   const requestedCycle = (await searchParams).cycle;
   if (!isSeasonalRolloutReady() || !cycle || Array.isArray(requestedCycle) || (requestedCycle && requestedCycle !== cycle.cycleId)) {

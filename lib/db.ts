@@ -411,19 +411,11 @@ function toBucketAggs(rows: { lo: number; hi: number | null; n: number; s: numbe
   }));
 }
 
-// Per-achievement baseline: for every achievement seen in the sample, how many
-// players own it and the mean/variance of THEIR playtime. `json_each` expands the
-// stored achievement-id array (one virtual row per id per player); grouping gives
-// owner count plus the moments needed for a (hours) z-score. mean_sq lets us
-// derive variance = mean_sq − mean² in one pass (Welford-free, good enough here).
-// achievements is always valid JSON (we write JSON.stringify of an array), but we
-// guard NULL/'' to be safe against any legacy rows.
 // Кап на рост таблицы: после лимита новые aid не добавляются (существующие
 // продолжают обновляться). Защищает диск VPS и датасет /average от
 // автоматического наполнения ботами. 0 = без лимита.
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS ?? 200_000) || 0;
 
-// Лимит избранного на пользователя — защита от раздувания таблицы одним аккаунтом.
 
 // Робастный портрет среднего игрока: по КАЖДОЙ метрике отбрасываем по TRIM_FRACTION
 // с обоих хвостов (триммированное среднее), чтобы читеры/боты с экстремальными
@@ -2038,13 +2030,12 @@ function favoriteIdentity(identity?: FavoriteIdentity): FavoriteIdentity {
 }
 
 const FAV_LIST_SQL =
-  "SELECT rowid AS source_rowid, mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
+  "SELECT mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
   "WHERE user_sub = ? AND mode = ? AND cycle_id = ? ORDER BY is_main DESC, created_at DESC";
 const FAV_LIST_ALL_SQL =
-  "SELECT rowid AS source_rowid, mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
+  "SELECT mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
   "WHERE user_sub = ? ORDER BY is_main DESC, created_at DESC";
 interface FavRow {
-  source_rowid: number;
   mode: ProfileIdentity["mode"];
   cycle_id: string;
   aid: number;
@@ -2059,30 +2050,12 @@ function toFavorites(rows: FavRow[]): Favorite[] {
     mode: r.mode,
     cycleId: r.cycle_id,
     aid: Number(r.aid),
-    nickname: r.nickname ?? null,
-    note: r.note ?? null,
+    nickname: r.nickname || null,
+    note: r.note || null,
     isMain: Number(r.is_main) === 1,
     createdAt: Number(r.created_at),
-    sourceRowId: Number(r.source_rowid),
-  } satisfies Favorite & { sourceRowId: number }));
-  const groups = Map.groupBy(mapped, (favorite) => favorite.aid);
-  const favorites = [...groups.values()].map((group) => {
-    const newest = [...group].sort((a, b) => b.createdAt - a.createdAt || b.sourceRowId - a.sourceRowId);
-    const canonical = [...group].sort((a, b) =>
-      Number(b.mode === "regular") - Number(a.mode === "regular")
-      || b.createdAt - a.createdAt
-      || b.sourceRowId - a.sourceRowId
-    )[0];
-    const { sourceRowId: _sourceRowId, ...favorite } = canonical;
-    void _sourceRowId;
-    return {
-      ...favorite,
-      nickname: newest.find((favorite) => favorite.nickname)?.nickname ?? null,
-      note: newest.find((favorite) => favorite.note)?.note ?? null,
-      isMain: group.some((favorite) => favorite.isMain),
-      createdAt: Math.min(...group.map((favorite) => favorite.createdAt)),
-    };
-  }).sort((a, b) => Number(b.isMain) - Number(a.isMain) || b.createdAt - a.createdAt || a.aid - b.aid);
+  } satisfies Favorite));
+  const favorites = mapped.sort((a, b) => Number(b.isMain) - Number(a.isMain) || b.createdAt - a.createdAt || a.aid - b.aid);
   const mainAid = favorites.find((favorite) => favorite.isMain)?.aid ?? null;
   return favorites.map((favorite) => ({ ...favorite, isMain: favorite.aid === mainAid }));
 }

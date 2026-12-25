@@ -3,26 +3,19 @@
 import ProfileEmpty from "@/components/ProfileEmpty";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
 import { PlayerProfile, ParsedPlayerStats, SkillEntry } from "@/types/tarkov";
 import StatCard from "@/components/StatCard";
 import PlayerRadarComparison from "@/components/PlayerRadarComparison";
 import CheaterScore from "@/components/CheaterScore";
 import ProgressionPanel, { type ProgressionRiskPayload } from "@/components/ProgressionPanel";
-import EarlyUnlocks from "@/components/EarlyUnlocks";
 import ProfileAchievements from "@/components/ProfileAchievements";
 import ProfileSkills, { hasVisibleSkills } from "@/components/ProfileSkills";
 import ProfileMastering, { hasVisibleMastery } from "@/components/ProfileMastering";
-import FavoriteButton from "@/components/FavoriteButton";
-import CheaterReportButton from "@/components/CheaterReportButton";
-import RefreshButton, { type RefreshCheckResult } from "@/components/RefreshButton";
+import type { RefreshCheckResult } from "@/components/RefreshButton";
 import { useI18n } from "@/lib/i18n/context";
 import { isReload } from "@/lib/is-reload";
-import ProfileHeader from "@/components/ProfileHeader";
-import ProfileSectionNav from "@/components/ProfileSectionNav";
 import ProfileShell, { ProfileErrorNotice, ProfileShellLoading } from "@/components/ProfileShell";
 import type { CrossSectionMode } from "@/lib/db";
-import { isProfileStale } from "@/lib/profile-refresh-policy";
 import type { PublicRiskView } from "@/types/profile-view";
 import { upsertRecentPlayer } from "@/lib/recent-players";
 import {
@@ -67,11 +60,6 @@ interface Props {
   initialOverview?: RegularProfileOverview;
 }
 
-interface ProfileSummary {
-  nickname: string;
-  side?: string;
-  prestige?: number;
-}
 
 interface ProfileCollectionsViewModel {
   risk?: PublicRiskView | null;
@@ -86,9 +74,7 @@ interface RegularProfileResponse {
   error?: string;
   profile?: PlayerProfile;
   stats?: ParsedPlayerStats;
-  achievementIds?: string[];
   profileUpdatedAt?: number | null;
-  profileSummary?: ProfileSummary;
   identity?: { aid?: number; mode?: string; cycleId?: string };
   risk?: PublicRiskView | null;
   viewModel?: ProfileCollectionsViewModel;
@@ -112,58 +98,13 @@ function formatStoredCount(value: unknown, unavailable: string, options?: Intl.N
     : unavailable;
 }
 
-function ProfileActions({
-  aid,
-  mode,
-  nickname,
-  stale = false,
-  missing = false,
-  onCheck,
-}: {
-  aid: number;
-  mode: CrossSectionMode;
-  nickname?: string;
-  stale?: boolean;
-  missing?: boolean;
-  onCheck: () => Promise<RefreshCheckResult>;
-}) {
-  const { t } = useI18n();
-  return (
-    <div className="profile-actions-grid">
-        <div className="profile-action-stack">
-          <RefreshButton
-            key={`${aid}:${mode}`}
-            aid={aid}
-            mode={mode}
-            stale={stale}
-            missing={missing}
-            direct={!missing && mode !== "arena"}
-            retry={!missing && !stale && mode !== "arena"}
-            onCheck={onCheck}
-            className="whitespace-nowrap"
-          />
-          {stale && (
-            <p className="max-w-56 text-xs font-medium leading-snug text-[var(--danger)]">
-              {t("player.refreshStaleMessage")}
-            </p>
-          )}
-        </div>
-        <FavoriteButton
-          aid={aid}
-          nickname={nickname}
-          identity={{ mode, cycleId: "persistent" }}
-        />
-        <CheaterReportButton aid={aid} mode={mode} cycle="persistent" />
-    </div>
-  );
-}
 
 function LegacyPlayer({
   aid,
   radarDemo: radarDemoValue,
   mode = "regular",
   initialOverview,
-}: Props & { mode?: CrossSectionMode }) {
+}: Props & { mode?: "regular" | "pve" }) {
   const { lang, t } = useI18n();
   const radarDemoParam = Array.isArray(radarDemoValue) ? radarDemoValue[0] : radarDemoValue;
   const radarDemo = process.env.NODE_ENV === "development" && radarDemoParam === "1";
@@ -173,14 +114,8 @@ function LegacyPlayer({
   const initialUpdatedAt = initialResponse?.profileUpdatedAt ?? null;
   const [profile, setProfile] = useState<PlayerProfile | null>(initialResponse?.profile ?? null);
   const [stats, setStats] = useState<ParsedPlayerStats | null>(initialResponse?.stats ?? null);
-  const [achievementIds, setAchievementIds] = useState<string[]>(
-    initialResponse?.achievementIds ??
-      (initialResponse?.profile?.achievements ? Object.keys(initialResponse.profile.achievements) : []),
-  );
   const [profileUpdatedAt, setProfileUpdatedAt] = useState<number | null>(initialUpdatedAt);
-  const [profileIsStale, setProfileIsStale] = useState(isProfileStale(initialUpdatedAt));
   const [modeUnavailable, setModeUnavailable] = useState(false);
-  const [profileSummary, setProfileSummary] = useState<ProfileSummary | null>(null);
   const [loading, setLoading] = useState(!initialResponse?.stats);
   const [error, setError] = useState("");
   const [retryAt, setRetryAt] = useState(0);
@@ -213,16 +148,13 @@ function LegacyPlayer({
     setLoading(!cached?.stats);
     setError("");
     setModeUnavailable(false);
-    setProfileSummary(null);
     setProgressionRisk(null);
     setForceProgressionRefresh(false);
     setViewModel(cached?.viewModel ?? null);
     if (!cached?.stats) {
       setProfile(null);
       setStats(null);
-      setAchievementIds([]);
       setProfileUpdatedAt(null);
-      setProfileIsStale(false);
       setServerRisk(null);
     }
 
@@ -241,18 +173,17 @@ function LegacyPlayer({
           if (unavailable) {
             if (!cancelled) {
               setModeUnavailable(true);
-              setProfileSummary(data.profileSummary ?? null);
             }
             return null;
           }
           if (status === 429 && data?.retryAfter) setRetryAt(Date.now() + data.retryAfter * 1000);
           throw new Error(status === 429 ? translate.current("player.rateLimited") : translate.current("player.loadError"));
         }
-        if ((mode === "regular" || mode === "pve") && (
+        if (
           data.identity?.aid !== Number(aid) ||
           data.identity?.mode !== mode ||
           data.identity?.cycleId !== "persistent"
-        )) {
+        ) {
           throw new Error(translate.current("player.loadError"));
         }
         return { ...data, stats: data.stats };
@@ -264,12 +195,8 @@ function LegacyPlayer({
         setProfile(data.profile ?? null);
         setStats(data.stats);
         setViewModel(data.viewModel ?? null);
-        setAchievementIds(
-          data.achievementIds ?? (data.profile?.achievements ? Object.keys(data.profile.achievements) : []),
-        );
         const updatedAt = data.profileUpdatedAt ?? null;
         setProfileUpdatedAt(updatedAt);
-        setProfileIsStale(isProfileStale(updatedAt));
         setServerRisk(data.viewModel?.risk ?? data.risk ?? null);
       })
       .catch((err) => {
@@ -326,7 +253,6 @@ function LegacyPlayer({
           if (data.code === "mode_profile_unavailable" ||
               isUncachedRegularProfile(status, data.identity, Number(aid), mode)) {
             setModeUnavailable(true);
-            setProfileSummary(data.profileSummary ?? null);
             setError("");
             return "unchanged";
           }
@@ -334,11 +260,11 @@ function LegacyPlayer({
           throw new Error(status === 429 ? t("player.rateLimited") : t("player.loadError"));
         }
 
-        if ((mode === "regular" || mode === "pve") && (
+        if (
           data.identity?.aid !== Number(aid) ||
           data.identity?.mode !== mode ||
           data.identity?.cycleId !== "persistent"
-        )) {
+        ) {
           throw new Error(t("player.loadError"));
         }
 
@@ -352,13 +278,8 @@ function LegacyPlayer({
         setProfile(data.profile ?? null);
         setStats(data.stats);
         setViewModel(data.viewModel ?? null);
-        setAchievementIds(
-          data.achievementIds ?? (data.profile?.achievements ? Object.keys(data.profile.achievements) : []),
-        );
         setProfileUpdatedAt(updatedAt);
-        setProfileIsStale(isProfileStale(updatedAt));
         setModeUnavailable(false);
-        setProfileSummary(null);
         setServerRisk(data.viewModel?.risk ?? data.risk ?? null);
         setError("");
         setProgressionRefreshRevision((current) => current + 1);
@@ -386,112 +307,13 @@ function LegacyPlayer({
     return <ProfileShellLoading mode={mode} aid={Number(aid)} title={stats?.nickname ?? initialOverview?.nickname} overviewCards={initialCards} />;
   }
 
-  if ((mode === "regular" || mode === "pve") && (modeUnavailable || !stats)) {
+  if (modeUnavailable || !stats) {
     return <ProfileEmpty aid={Number(aid)} mode={mode} nickname={stats?.nickname ?? initialOverview?.nickname}
       missing={modeUnavailable} error={error} onCheck={refreshProfile} retryAt={retryAt} />;
   }
 
-  if (modeUnavailable) {
-    const unavailableStats = mode === "arena"
-      ? [t("player.hoursPlayed"), t("arena.totalKills"), t("arena.totalDeaths"), t("arena.kdRatio")]
-      : [t("player.hoursPlayed"), t("player.pmcKd"), t("player.survivalRate"), t("player.killsPerRaid")];
-    return (
-      <main className="page-frame">
-        <Link
-          href="/"
-          className="text-sm text-[var(--muted)] hover:text-[var(--foreground)] transition-colors mb-8 inline-block"
-        >
-          {t("common.back")}
-        </Link>
 
-        <ProfileHeader
-          aid={Number(aid)}
-          mode={mode}
-          kicker={`#${aid}`}
-          title={profileSummary?.nickname}
-          prestige={mode !== "arena" ? profileSummary?.prestige : undefined}
-          meta={mode !== "arena" && profileSummary?.side ? (
-            <div className="profile-header__meta">
-              {profileSummary?.side && <span>{t("player.sideLabel", { side: profileSummary.side })}</span>}
-            </div>
-          ) : undefined}
-          actions={
-            <ProfileActions
-              aid={Number(aid)}
-              mode={mode}
-              nickname={profileSummary?.nickname}
-              missing
-              onCheck={refreshProfile}
-            />
-          }
-        >
-          <div className="detail-grid mt-7">
-            {unavailableStats.map((label) => <StatCard key={label} label={label} value="?" />)}
-          </div>
-        </ProfileHeader>
-
-        <section className="data-panel mt-5 flex flex-col items-center gap-4 p-6 text-center">
-          <p className="max-w-2xl text-[var(--danger)]">{t("player.modeUnavailable")}</p>
-          <RefreshButton
-            key={`${aid}:${mode}`}
-            aid={Number(aid)}
-            mode={mode}
-            missing
-            onCheck={refreshProfile}
-          />
-        </section>
-      </main>
-    );
-  }
-
-  if (!stats) {
-    return (
-      <main className="page-frame">
-        <Link href="/" className="text-sm text-[var(--muted)] hover:text-[var(--foreground)] transition-colors mb-8 inline-block">
-          {t("common.back")}
-        </Link>
-        <ProfileHeader
-          aid={Number(aid)}
-          mode={mode}
-          kicker={`#${aid}`}
-          title={profileSummary?.nickname}
-          actions={<ProfileActions aid={Number(aid)} mode={mode} nickname={profileSummary?.nickname} onCheck={refreshProfile} />}
-        >
-          <div className="detail-grid mt-7">
-            {Array.from({ length: 4 }).map((_, index) => <StatCard key={index} label={t("common.unknown")} value="?" />)}
-          </div>
-        </ProfileHeader>
-        <div className="data-panel mt-5 p-5 text-center text-[var(--danger)]" role="status">
-          {error || t("player.unknownError")}
-        </div>
-      </main>
-    );
-  }
-
-  const arena = stats.arena;
   const pvpStatsKnown = stats.pvpStatsKnown !== false;
-  const coreStats: { label: string; value: string | number; suffix?: string }[] =
-    mode === "arena"
-      ? [
-          { label: t("player.hoursPlayed"), value: stats.hoursPlayed },
-          { label: t("arena.totalKills"), value: arena?.totalKills.toLocaleString(lang) ?? "—" },
-          { label: t("arena.totalDeaths"), value: arena?.totalDeaths.toLocaleString(lang) ?? "—" },
-          { label: t("arena.kdRatio"), value: arena?.kdRatio ?? "—" },
-        ]
-      : mode === "pve"
-        ? [
-            { label: t("player.hoursPlayed"), value: stats.hoursPlayed },
-            { label: t("player.kdAll"), value: stats.kdRatio },
-            { label: t("player.survivalRate"), value: `${stats.survivalRate}`, suffix: "%" },
-            { label: t("player.killsPerRaid"), value: stats.killsPerRaid },
-          ]
-      : [
-          { label: t("player.hoursPlayed"), value: stats.hoursPlayed },
-          { label: t("player.pmcKd"), value: pvpStatsKnown ? stats.pmcKdRatio : t("common.notAvailable") },
-          { label: t("player.survivalRate"), value: `${stats.survivalRate}`, suffix: "%" },
-          { label: t("player.killsPerRaid"), value: stats.killsPerRaid },
-        ];
-
   const raidStats: { label: string; value: string | number; suffix?: string }[] = [
     { label: t("player.totalRaids"), value: stats.totalRaids },
     { label: t("player.pmcRaids"), value: stats.pmcRaids },
@@ -525,31 +347,7 @@ function LegacyPlayer({
 
   const skills: SkillEntry[] = profile?.skills?.Common ?? [];
   const lastPlayedAt = Number(stats.lastPlayedAt) || null;
-  const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZone: "Europe/Moscow",
-  });
-  const sectionLinks = mode === "arena"
-    ? [
-        { id: "overview", label: t("profile.section.overview") },
-        { id: "overall", label: t("profile.section.overall") },
-        { id: "statistics", label: t("profile.section.statistics") },
-      ]
-    : [
-        { id: "overview", label: t("profile.section.overview") },
-        ...(mode === "regular"
-          ? [{ id: "progression", label: t("profile.section.progression") }]
-          : []),
-        { id: "risk", label: t("profile.section.risk") },
-        { id: "comparison", label: t("profile.section.comparison") },
-        { id: "statistics", label: t("profile.section.statistics") },
-        ...(skills.length > 0
-          ? [{ id: "skills", label: t("profile.section.skills") }]
-          : []),
-      ];
 
-  if (mode === "regular" || mode === "pve") {
     const regularOverviewCards = mode === "pve"
       ? profileCards(mode, [stats.kdRatio, stats.survivalRate, stats.totalRaids, stats.hoursPlayed], t, lang)
       : regularProfileCards(regularProfileOverview(stats), t, lang);
@@ -622,202 +420,16 @@ function LegacyPlayer({
         achievements={
           <ProfileAchievements
             items={regularAchievementItems}
-            playerHours={stats.hoursPlayed}
-            ownedIds={achievementIds}
-            mode={mode}
-            cycleId="persistent"
           />
         }
         mastering={hasVisibleMastery(masteryItems) ? <ProfileMastering items={masteryItems} /> : undefined}
         skills={hasVisibleSkills(regularSkillItems) ? <ProfileSkills skills={regularSkillItems} /> : undefined}
       />
     );
-  }
 
-  return (
-    <main className="page-frame">
-      <Link
-        href="/"
-        className="text-sm text-[var(--muted)] hover:text-[var(--foreground)] transition-colors mb-8 inline-block"
-      >
-        {t("common.back")}
-      </Link>
-
-      <ProfileSectionNav label={t("profile.sectionNav")} items={sectionLinks} />
-
-      <ProfileHeader
-        aid={Number(aid)}
-        mode={mode}
-        kicker={`#${aid}`}
-        title={stats.nickname}
-        prestige={mode !== "arena" ? stats.prestige : undefined}
-        meta={
-          <div className="profile-header__meta">
-            {mode !== "arena" && <span>{t("player.sideLabel", { side: stats.side })}</span>}
-            {profileUpdatedAt !== null && (
-              <span>
-                {t("player.profileUpdated", {
-                  date: dateTimeFormatter.format(profileUpdatedAt),
-                })}
-              </span>
-            )}
-            {lastPlayedAt !== null && (
-              <span>
-                {t("player.lastPlayed", { date: dateTimeFormatter.format(lastPlayedAt) })}
-              </span>
-            )}
-          </div>
-        }
-        actions={
-          <ProfileActions
-            aid={Number(aid)}
-            mode={mode}
-            nickname={stats.nickname}
-            stale={profileIsStale}
-            onCheck={refreshProfile}
-          />
-        }
-      >
-        <div className="detail-grid mt-7">
-          {coreStats.map((item) => (
-            <StatCard key={item.label} {...item} />
-          ))}
-        </div>
-      </ProfileHeader>
-
-      {mode === "arena" ? (
-        <div className="mt-5 space-y-5">
-          <section id="overall" tabIndex={-1} className="profile-anchor-section">
-            <h2 className="section-heading mb-3">{t("arena.overall")}</h2>
-            <div className="data-ledger">
-              {[
-                { label: t("arena.currentKillStreak"), value: arena?.currentKillStreak ?? "—" },
-                { label: t("arena.maxKillStreak"), value: arena?.maxKillStreak ?? "—" },
-                { label: t("arena.maxWinStreak"), value: arena?.maxWinStreak ?? "—" },
-                { label: t("arena.bestArp"), value: arena?.bestArp ?? "—" },
-                { label: t("arena.currentLossStreak"), value: arena?.currentLossStreak ?? "—" },
-                { label: t("arena.maxLossStreak"), value: arena?.maxLossStreak ?? "—" },
-              ].map((item) => (
-                <StatCard key={item.label} {...item} />
-              ))}
-            </div>
-          </section>
-
-          <section id="statistics" tabIndex={-1} className="profile-anchor-section">
-            <h2 className="section-heading mb-3">{t("arena.byMode")}</h2>
-            <div className="data-panel overflow-x-auto">
-              <table className="w-full min-w-[760px] text-sm">
-                <thead>
-                  <tr className="border-b border-[var(--card-border)] text-left text-[var(--muted)]">
-                    <th scope="col" className="px-4 py-3 font-medium">{t("arena.mode")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.totalKills")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.totalDeaths")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.kdRatio")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.maxKillStreak")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.roundMvp")}</th>
-                    <th scope="col" className="px-3 py-3 text-right font-medium">{t("arena.matchMvp")}</th>
-                    <th scope="col" className="px-4 py-3 text-right font-medium">{t("arena.maxWinStreak")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(arena?.modes ?? []).map((row) => (
-                    <tr key={row.key} className="border-b border-[var(--card-border)] last:border-0">
-                      <th scope="row" className="px-4 py-3 text-left font-medium text-[var(--foreground)]">
-                        {t("arena.mode." + row.key)}
-                      </th>
-                      {[row.kills, row.deaths, row.kdRatio, row.maxKillStreak, row.roundMvp, row.matchMvp, row.maxWinStreak].map(
-                        (value, index) => (
-                          <td key={index} className="px-3 py-3 text-right tabular-nums text-[var(--muted-strong)] last:pr-4">
-                            {value}
-                          </td>
-                        ),
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-      ) : (
-        <>
-          <section id="risk" tabIndex={-1} className="profile-anchor-section mt-5">
-            <h2 className="section-heading mb-3">{t("cheater.heading")}</h2>
-            <CheaterScore
-              risk={serverRisk}
-              stats={stats}
-              ownedAchievementIds={achievementIds}
-              mode={mode}
-              cycleId="persistent"
-            />
-          </section>
-
-          <section id="comparison" tabIndex={-1} className="profile-anchor-section mt-5">
-            <PlayerRadarComparison aid={Number(aid)} stats={stats} mode={mode} demo={radarDemo} />
-          </section>
-
-          <div id="statistics" tabIndex={-1} className="profile-anchor-section mt-5 space-y-5">
-        <section>
-          <div className="mb-3 flex items-baseline justify-between gap-4">
-            <h2 className="section-heading">{t("player.raidStats")}</h2>
-          </div>
-          <div className="data-ledger">
-            {raidStats.map((item) => (
-              <StatCard key={item.label} {...item} />
-            ))}
-          </div>
-        </section>
-
-        <section>
-          <h2 className="section-heading mb-3">{t("profile.character")}</h2>
-          <div className="detail-grid detail-grid--compact">
-            {progressionStats.map((item) => (
-              <StatCard key={item.label} {...item} />
-            ))}
-          </div>
-        </section>
-      </div>
-
-          {skills.length > 0 ? (
-        <div id="skills" tabIndex={-1} className="profile-anchor-section page-grid mt-5">
-          <section className="data-panel p-5">
-            <h2 className="section-heading text-base mb-4">{t("player.skills")}</h2>
-            <div className="grid grid-cols-2 gap-x-3 gap-y-1 max-h-80 overflow-y-auto pr-1">
-              {skills
-                .filter((s) => s.Progress > 0)
-                .sort((a, b) => b.Progress - a.Progress)
-                .map((skill) => (
-                  <div
-                    key={skill.Id}
-                    className="flex min-w-0 justify-between gap-2 border-b border-[var(--card-border)] py-2 text-sm"
-                  >
-                    <span className="text-[var(--muted-strong)] truncate">
-                      {skill.Id.replace(/([A-Z])/g, " $1").trim()}
-                    </span>
-                    <span className="text-[var(--accent)] tabular-nums">
-                      {Math.floor(skill.Progress)}
-                    </span>
-                  </div>
-                ))}
-            </div>
-          </section>
-
-          <aside>
-            <EarlyUnlocks playerHours={stats.hoursPlayed} ownedIds={achievementIds} mode={mode} />
-          </aside>
-        </div>
-          ) : (
-        <div className="mt-5 ml-auto max-w-[360px]">
-          <EarlyUnlocks playerHours={stats.hoursPlayed} ownedIds={achievementIds} mode={mode} />
-        </div>
-          )}
-        </>
-      )}
-    </main>
-  );
 }
 
 export default function RegularPlayer(props: Props & { mode?: CrossSectionMode }) {
   if (props.mode === "arena") return <ArenaPlayer aid={props.aid} radarDemo={props.radarDemo} />;
-  return <LegacyPlayer {...props} />;
+  return <LegacyPlayer {...props} mode={props.mode} />;
 }

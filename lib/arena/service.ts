@@ -731,13 +731,9 @@ async function arenaRiskSamples(backend: Backend, aid: number, targets: Map<stri
         matches === null || matches < ARENA_MIN_TARGET_MATCHES || hours === null) continue;
     countQueries.push(arenaRangeCountQuery(aid, mode, hours, matches));
   }
-  const countRows: Row[] = [];
-  const batchSize = ARENA_MODE_KEYS.length;
-  for (let start = 0; start < countQueries.length; start += batchSize) {
-    const batch = countQueries.slice(start, start + batchSize);
-    countRows.push(...await all(backend, batch.map((query) => query.sql).join(" UNION ALL "),
-      batch.flatMap((query) => query.params)));
-  }
+  const countRows = countQueries.length === 0 ? [] : await all(backend,
+    countQueries.map((query) => query.sql).join(" UNION ALL "),
+    countQueries.flatMap((query) => query.params));
   const ranges = new Map(countRows.map((row) => [String(row.arena_mode), arenaSelectedRange(row, 30)]));
   const populationModes: ArenaStoredMode[] = [];
   const matchedRanges = new Map<string, { percent: 10 | 15 | 20 | 30 }>();

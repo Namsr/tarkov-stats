@@ -19,12 +19,9 @@ const { isSeasonalCollectorReady, loadSeasonalCycleConfig, seasonalUpstreamMode 
 const { ensureSeasonalCohortIndex, initializeSeasonalSchema } = await import("../lib/seasonal/storage.ts");
 
 const runId = randomUUID();
-const feedUrls = {
-  updated: (process.env.SEASONAL_PROFILE_UPDATED_URL || "").trim().replaceAll("{mode}", seasonalUpstreamMode()),
-};
 const config = {
   dbPath: process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db",
-  updatedUrl: feedUrls?.updated || "",
+  updatedUrl: (process.env.SEASONAL_PROFILE_UPDATED_URL || "").trim().replaceAll("{mode}", seasonalUpstreamMode()),
   endpoint: new URL(
     "/api/operator/seasonal/profile-sync",
     process.env.SEASONAL_PROFILE_SYNC_BASE_URL || process.env.REGULAR_PROFILE_SYNC_BASE_URL || "http://127.0.0.1:3000",
