@@ -1069,13 +1069,14 @@ test("active navigation links go back only for an unmodified click at their dest
   assert.match(modes, /"aria-current": mode === current \? "page" as const : undefined/);
 });
 
-test("actual average and progression effects keep each request identity and selected range", async () => {
+test("actual average and progression effects keep each request identity and selected range", async t => {
   const page = await readFile("components/AveragePage.tsx", "utf8");
   const progression = await readFile("components/RegularAverageProgression.tsx", "utf8");
-  const averageEffects = sliceDeclaration(page,
-    '  useEffect(() => {\n    const controller = new AbortController();\n    averageRequestRef.current = controller;',
-    "  function cancelAverageRequests()");
-  const progressionEffect = sliceDeclaration(progression, "  useEffect(() => {", "  const currentData");
+  // The anchors contain literal newlines. Normalize at extraction, not in the
+  // request assertions, so a Windows checkout exercises the same effect bodies.
+  function sliceEffect(source, start, end) {
+    return sliceDeclaration(source.replace(/\r\n/g, "\n"), start, end);
+  }
   function runEffects(source, inputs) {
     const calls = [];
     const cleanups = [];
@@ -1102,25 +1103,34 @@ test("actual average and progression effects keep each request identity and sele
     assert.equal(ref.current, null);
     return calls;
   }
-  for (const mode of ["regular", "pve", "seasonal"]) {
-    const cycleId = mode === "seasonal" ? "cycle-s1" : "persistent";
-    for (const period of ["all", "90d"]) {
-      const inputs = { mode, cycleId, period, statistic: "median", dimension: "hours",
-        yMetric: "kd_ratio", requestedRange: { min: 40, max: 80 } };
-      const requests = runEffects(averageEffects, inputs);
-      assert.equal(requests.length, 2, mode);
-      for (const [index, url] of requests.entries()) {
-        assert.equal(url.pathname, mode === "seasonal" ? "/api/seasonal/average" : "/api/average");
-        assert.deepEqual(Object.fromEntries(url.searchParams), {
-          dimension: "hours", metric: "kd_ratio", statistic: "median", period,
-          ...(mode === "seasonal" ? { cycle: cycleId } : { mode }),
-          ...(index === 0 ? { min: "40", max: "80" } : {}),
-        });
+  for (const [name, newline] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
+    await t.test(name, () => {
+      const asCheckout = source => source.replace(/\r?\n/g, newline);
+      const averageEffects = sliceEffect(asCheckout(page),
+        '  useEffect(() => {\n    const controller = new AbortController();\n    averageRequestRef.current = controller;',
+        "  function cancelAverageRequests()");
+      const progressionEffect = sliceEffect(asCheckout(progression), "  useEffect(() => {", "  const currentData");
+      for (const mode of ["regular", "pve", "seasonal"]) {
+        const cycleId = mode === "seasonal" ? "cycle-s1" : "persistent";
+        for (const period of ["all", "90d"]) {
+          const inputs = { mode, cycleId, period, statistic: "median", dimension: "hours",
+            yMetric: "kd_ratio", requestedRange: { min: 40, max: 80 } };
+          const requests = runEffects(averageEffects, inputs);
+          assert.equal(requests.length, 2, mode);
+          for (const [index, url] of requests.entries()) {
+            assert.equal(url.pathname, mode === "seasonal" ? "/api/seasonal/average" : "/api/average");
+            assert.deepEqual(Object.fromEntries(url.searchParams), {
+              dimension: "hours", metric: "kd_ratio", statistic: "median", period,
+              ...(mode === "seasonal" ? { cycle: cycleId } : { mode }),
+              ...(index === 0 ? { min: "40", max: "80" } : {}),
+            });
+          }
+        }
+        const [url] = runEffects(progressionEffect, { mode, cycleId });
+        assert.equal(url.pathname, "/api/progression/average");
+        assert.deepEqual(Object.fromEntries(url.searchParams), mode === "regular" ? {} : { mode, cycle: cycleId });
       }
-    }
-    const [url] = runEffects(progressionEffect, { mode, cycleId });
-    assert.equal(url.pathname, "/api/progression/average");
-    assert.deepEqual(Object.fromEntries(url.searchParams), mode === "regular" ? {} : { mode, cycle: cycleId });
+    });
   }
 });
 

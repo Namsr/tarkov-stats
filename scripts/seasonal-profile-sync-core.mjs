@@ -18,6 +18,7 @@ export function createStringObjectParser(onEntry) {
   let position = 0;
   let state = "start";
   let key = "";
+  let done = false;
 
   function readString() {
     if (buffer[position] !== '"') throw new Error("expected JSON string");
@@ -38,7 +39,7 @@ export function createStringObjectParser(onEntry) {
     for (;;) {
       while (/\s/.test(buffer[position] ?? "")) position += 1;
       if (position >= buffer.length) break;
-      if (state === "done") throw new Error("unexpected data after JSON object");
+      if (done) throw new Error("unexpected data after JSON object");
       if (state === "start") {
         if (buffer[position] === "<") throw new Error("index response returned HTML");
         if (buffer[position] !== "{") throw new Error("index JSON must be an object");
@@ -49,6 +50,7 @@ export function createStringObjectParser(onEntry) {
       if (state === "key") {
         if (buffer[position] === "}") {
           position += 1;
+          done = true;
           state = "done";
           continue;
         }
@@ -77,6 +79,7 @@ export function createStringObjectParser(onEntry) {
           state = "key";
         } else if (buffer[position] === "}") {
           position += 1;
+          done = true;
           state = "done";
         } else {
           throw new Error("expected ',' or '}' after nickname");
@@ -91,7 +94,7 @@ export function createStringObjectParser(onEntry) {
     }
     if (final) {
       while (/\s/.test(buffer[position] ?? "")) position += 1;
-      if (state !== "done" || position !== buffer.length) throw new Error("truncated or invalid index JSON");
+      if (!done || position !== buffer.length) throw new Error("truncated or invalid index JSON");
     }
   }
 
