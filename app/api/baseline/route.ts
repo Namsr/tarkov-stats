@@ -63,12 +63,13 @@ export async function GET(request: NextRequest) {
     return response;
   } catch (e) {
     console.error("baseline failed", e);
+    const status = e instanceof ComputeUnavailableError ? 503 : 500;
     timing.finish({
-      operation: "baseline", mode: rawMode, outcome: "error", status: 500,
+      operation: "baseline", mode: rawMode, outcome: "error", status,
       storage: "sqlite", baselineMs,
     });
     return NextResponse.json({ error: "Failed to compute baseline" }, {
-      status: e instanceof ComputeUnavailableError ? 503 : 500, headers: { "Cache-Control": "no-store" },
+      status, headers: { "Cache-Control": "no-store" },
     });
   }
 }

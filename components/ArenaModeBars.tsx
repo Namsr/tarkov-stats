@@ -68,11 +68,7 @@ export default function ArenaModeBars({ profile, selected, onSelect, aid, statis
         const cached = cacheRef.current.get(cacheKey);
         if (cached) apply(cached);
         const result = await loadArenaModeBaselines(aid, statistic, purpose, controller.signal, fetch, apply);
-        cacheRef.current.set(cacheKey, result);
-        if (!activeRequest) return;
-        setCohorts(result.cohorts);
-        setUnavailable(result.unavailable);
-        if (Object.values(result.cohorts).every((cohort) => cohort == null)) setError(t("arena.radar.error"));
+        apply(result);
       } catch (caught: unknown) {
         if (!activeRequest || (caught instanceof Error && caught.name === "AbortError")) return;
         setCohorts({});

@@ -409,3 +409,90 @@ test("leaving the showcase cancels timers and ignores an in-flight risk response
   await flushPoll();
   assert.equal(calls, 1);
 });
+
+test("blocking refreshes do not join background refreshes, but identical wait requests share", async () => {
+  const url = "/api/player/profile?mode=regular&aid=9900101&refresh=1";
+  const pending: Array<(r: Response) => void> = [];
+  const request = () => new Promise<Response>(resolve => pending.push(resolve));
+  const background = loadPlayerProfileResponse(url, { force: true, request });
+  const explicit = loadPlayerProfileResponse(url + "&wait=1", { force: true, request });
+  const second = loadPlayerProfileResponse(url + "&wait=1", { force: true, request });
+  assert.equal(pending.length, 2);
+  pending[1](Response.json({ revision: "fresh" }));
+  assert.deepEqual((await explicit).body, { revision: "fresh" });
+  assert.deepEqual((await second).body, { revision: "fresh" });
+  pending[0](Response.json({ revision: "stored" }));
+  assert.deepEqual((await background).body, { revision: "stored" });
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "fresh" });
+});
+
+test("an older ordinary response cannot replace a completed overlapping refresh", async () => {
+  const url = "/api/player/profile?mode=pve&aid=9900102";
+  let release!: (r: Response) => void;
+  const ordinary = loadPlayerProfileResponse(url, { request: () => new Promise(resolve => { release = resolve; }) });
+  const fresh = await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+    force: true, request: async () => Response.json({ revision: "fresh" }),
+  });
+  assert.deepEqual(fresh.body, { revision: "fresh" });
+  release(Response.json({ revision: "old" }));
+  await ordinary;
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "fresh" });
+});
+
+test("a failed overlapping refresh does not suppress a successful ordinary response", async () => {
+  const url = "/api/player/profile?mode=regular&aid=9900103";
+  let release!: (r: Response) => void;
+  const ordinary = loadPlayerProfileResponse(url, { request: () => new Promise(resolve => { release = resolve; }) });
+  const failed = await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+    force: true, request: async () => Response.json({ error: "unavailable" }, { status: 503 }),
+  });
+  assert.equal(failed.status, 503);
+  release(Response.json({ revision: "stored" }));
+  await ordinary;
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "stored" });
+});
+
+test("an aborted final consumer cannot overwrite the restarted request cache", async () => {
+  const url = "/api/player/profile?mode=arena&aid=9900104";
+  const controller = new AbortController();
+  let release!: (r: Response) => void;
+  const old = loadPlayerProfileResponse(url, {
+    signal: controller.signal, request: () => new Promise(resolve => { release = resolve; }),
+  });
+  controller.abort();
+  await assert.rejects(old, { name: "AbortError" });
+  await loadPlayerProfileResponse(url, { request: async () => Response.json({ revision: "new" }) });
+  release(Response.json({ revision: "aborted" }));
+  await new Promise(setImmediate);
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "new" });
+});
+
+test("a later refresh may replace an already completed blocking result while an older read drains", async () => {
+  const url = "/api/player/profile?mode=pve&aid=9900105";
+  let release!: (r: Response) => void;
+  const ordinary = loadPlayerProfileResponse(url, { request: () => new Promise(resolve => { release = resolve; }) });
+  await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+    force: true, request: async () => Response.json({ revision: "first refresh" }),
+  });
+  await loadPlayerProfileResponse(url + "&refresh=1", {
+    force: true, request: async () => Response.json({ revision: "later refresh" }),
+  });
+  release(Response.json({ revision: "old" }));
+  await ordinary;
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "later refresh" });
+});
+
+test("an unresolved blocking refresh still wins over successive overlapping background reads", async () => {
+  const url = "/api/player/profile?mode=pve&aid=9900106";
+  let release!: (r: Response) => void;
+  const blocking = loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+    force: true, request: () => new Promise(resolve => { release = resolve; }),
+  });
+  await loadPlayerProfileResponse(url, { request: async () => Response.json({ revision: "stored" }) });
+  await loadPlayerProfileResponse(url + "&refresh=1", {
+    force: true, request: async () => Response.json({ revision: "stored again" }),
+  });
+  release(Response.json({ revision: "blocking result" }));
+  await blocking;
+  assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, { revision: "blocking result" });
+});

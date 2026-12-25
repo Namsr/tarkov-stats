@@ -201,9 +201,14 @@ def promote(sha):
         raise
     print("Verified native web release "+sha+" on both domains",flush=True)
     # Prune only content-addressed, root-owned release directories created here.
-    for d in BASE.iterdir():
-        if SHA.fullmatch(d.name) and not d.is_symlink() and d.is_dir() and d not in (new,old) and d.stat().st_uid==0:
-            shutil.rmtree(d)
+    # Promotion is already committed and verified; cleanup must not report it
+    # as a failed promotion or trigger an unnecessary deployment retry.
+    try:
+        for d in BASE.iterdir():
+            if SHA.fullmatch(d.name) and not d.is_symlink() and d.is_dir() and d not in (new,old) and d.stat().st_uid==0:
+                shutil.rmtree(d)
+    except OSError as exc:
+        print("Warning: verified release active; stale release cleanup failed:", exc, file=sys.stderr, flush=True)
 
 def quiet_window():
     for timer in ("tarkovstats-host-night.timer","tarkovstats-host-retention.timer"):

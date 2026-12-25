@@ -158,7 +158,7 @@ export function createRequestTiming(options: Options = {}) {
     },
     /**
      * `Server-Timing` header value built from the phases of the last finished
-     * request, or null when no phase was measured. Call after `finish()`.
+     * request, including the total. Before `finish()` the value is null.
      */
     serverTiming(): string | null {
       if (!lastInput) return null;
@@ -169,14 +169,14 @@ export function createRequestTiming(options: Options = {}) {
           parts.push(`${name};dur=${roundedMs(value)}`);
         }
       }
-      parts.push(`total;dur=${roundedMs(lastInput.totalMs ?? now() - startedAt)}`);
+      parts.push(`total;dur=${lastInput.totalMs}`);
       return parts.join(", ");
     },
     finish(input: RequestTimingInput) {
       if (finished) return;
       finished = true;
-      lastInput = input;
       const totalMs = roundedMs(input.totalMs ?? now() - startedAt);
+      lastInput = { ...input, totalMs };
       const diagnostic = failureDiagnostic(input);
       if (options.recordAnalytics !== false) void recordRequestEvent({
         operation: input.operation,

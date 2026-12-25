@@ -926,18 +926,12 @@ test("a successful ban-review claim clears the stale load error", async () => {
   assert.doesNotMatch(claim.slice(0, claim.indexOf("await fetch(")), /setError\(""\)/);
 });
 
-test("community helper drops poll and request results after unmount", async () => {
+test("community helper rearms its mounted ref when its effect is set up again", async () => {
   const helper = await readFile("components/CommunityHelper.tsx", "utf8");
 
   assert.match(helper, /const mounted = useRef\(true\);/);
   assert.match(helper, /useEffect\(\(\) => \{\s*mounted\.current = true;\s*return \(\) => \{ mounted\.current = false; \};\s*\}, \[\]\);/);
-  for (const [setter, expected] of [["setStatus", 2], ["setError", 2], ["setStarting", 1], ["setChecking", 1]]) {
-    assert.equal(
-      (helper.match(new RegExp(`if \\(mounted\\.current\\) ${setter}\\(`, "g")) ?? []).length,
-      expected,
-      `${setter} must be guarded after each await`,
-    );
-  }
+  // Late request settlement and effect replay are exercised in ui-recovery.test.mjs.
 });
 
 test("the FAQ dialog takes focus, traps Tab behind an inert page, and gives it back", async () => {

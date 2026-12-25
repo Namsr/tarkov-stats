@@ -369,13 +369,7 @@ impl AchievementsService {
         }
     }
     fn record(&self, response: &AchievementResponse, headers: &HeaderMap, elapsed: u64) {
-        // Preserve the source route's catch timing: it records500 even for the
-        // AchievementBaselineUnavailableError whose actual HTTP status is503.
-        let status = if response.status == StatusCode::SERVICE_UNAVAILABLE {
-            500
-        } else {
-            response.status.as_u16()
-        };
+        let status = response.status.as_u16();
         let stage = match response.outcome {
             "success" => None,
             "invalid" => Some("request"),

@@ -48,6 +48,10 @@ test("the selected Rust leaderboard serves its own localized document, module an
   assertIndependentClientRoot(body, "leaderboard");
   assert.ok(!body.includes("/_next/"));
   assert.ok(body.includes("returnTo=%2Fleaderboard%3Fmode%3Darena%26arenaMode%3DblastGang%26arenaPeriod%3Dbefore-pve"));
+  const navLinks = [...body.matchAll(/<a\b[^>]*>/g)].map(([tag]) => tag).filter(tag => /\bclass="tactical-nav-link"/.test(tag));
+  const linksTo = href => navLinks.filter(tag => tag.includes(`href="${href}"`));
+  assert.ok(linksTo("/leaderboard").length > 0 && linksTo("/leaderboard").every(tag => tag.includes('aria-current="page"')), JSON.stringify(navLinks));
+  assert.ok(linksTo("/population").length > 0 && linksTo("/population").every(tag => !tag.includes('aria-current="page"')), JSON.stringify(navLinks));
   const moduleUrl = `/_rust/client/leaderboard/${browser.hash}/leaderboard.js`;
   assert.ok(body.includes(moduleUrl));
   const moduleReply = await raw(native.base,moduleUrl);

@@ -30,6 +30,8 @@ export default function HomeLeaderboard() {
     if (!visible) return;
     const controller = new AbortController();
     let timedOut = false;
+    let active = true;
+    setFailedMode((current) => (current === mode ? null : current));
     const timeout = setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -37,21 +39,23 @@ export default function HomeLeaderboard() {
     const params = new URLSearchParams({ mode, sort: "primary", dir: "desc", limit: "5" });
     if (mode === "arena") params.set("arenaMode", "blastGang");
     fetch(`/api/leaderboard?${params}`, { signal: controller.signal }).then(async (response) => {
-      const data = response.ok ? await response.json() as LeaderboardPageResponse : null;
-      if (!controller.signal.aborted) {
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json() as LeaderboardPageResponse;
+      if (active && !controller.signal.aborted) {
         setResult({ mode, data });
         setFailedMode((current) => (current === mode ? null : current));
       }
     }).catch(() => {
       // A timeout is our own abort: still record the failure so the banner
       // offers a retry. A navigation abort leaves the next request in charge.
-      if (controller.signal.aborted && !timedOut) return;
+      if (!active || (controller.signal.aborted && !timedOut)) return;
       // Keep the stale table instead of wiping to the error panel; the
       // banner below offers the retry.
       setResult((prev) => (prev?.data ? prev : { mode, data: null }));
       setFailedMode(mode);
     }).finally(() => clearTimeout(timeout));
     return () => {
+      active = false;
       clearTimeout(timeout);
       controller.abort();
     };
@@ -63,7 +67,7 @@ export default function HomeLeaderboard() {
   // mode for headers, values and links so rows never mix with the new mode.
   const current = result && result.mode === mode ? result : null;
   const data = current ? current.data : result?.data ?? undefined;
-  const switching = current == null && data != null;
+  const switching = current == null && data != null && failedMode !== mode;
   const displayMode: LeaderboardMode = current == null && result?.data ? result.mode : mode;
   const n = (value: number | null, digits = 0) => value == null ? "—" : value.toLocaleString(lang, { minimumFractionDigits: digits, maximumFractionDigits: digits });
   const leaderboardHref = `/leaderboard?mode=${mode}${mode === "arena" ? "&arenaMode=blastGang" : ""}`;

@@ -36,6 +36,14 @@ const CACHE_MAX = 64;
 const responseCache = new Map<string, CachedResponse>();
 const inFlight = new Map<string, ProfileInFlight>();
 
+// A successful response supersedes only weaker reads already in flight
+// (or older reads of the same class). A later request is unaffected, even
+// while an earlier superseded fetch is still draining.
+interface PublicationTicket {
+  requestClass: number;
+  superseded: boolean;
+}
+const pendingPublications = new Map<string, Set<PublicationTicket>>();
 export class PlayerProfileResponseError extends Error {
   constructor() {
     super("Invalid player profile response");
@@ -143,7 +151,6 @@ function attachProfile(
 
 async function parseProfileResponse(
   response: Response,
-  key: string,
 ): Promise<PlayerProfileJsonResponse<unknown>> {
   const text = await response.text();
   if (!text.trim()) throw new PlayerProfileResponseError();
@@ -153,9 +160,7 @@ async function parseProfileResponse(
   } catch {
     throw new PlayerProfileResponseError();
   }
-  const result = { ok: response.ok, status: response.status, body };
-  cacheResponse(key, result);
-  return result;
+  return { ok: response.ok, status: response.status, body };
 }
 
 export function loadPlayerProfileResponse<T>(
@@ -172,7 +177,8 @@ export function loadPlayerProfileResponse<T>(
     if (cached) return Promise.resolve(cached);
   }
 
-  const requestKey = options.force ? `${key}\0refresh` : key;
+  const waits = options.force && new URL(url, "http://local").searchParams.get("wait") === "1";
+  const requestKey = options.force ? `${key}\0refresh${waits ? ":wait" : ""}` : key;
   const existing = inFlight.get(requestKey);
   if (existing) {
     return attachProfile(existing, signal) as Promise<PlayerProfileJsonResponse<T>>;
@@ -180,10 +186,30 @@ export function loadPlayerProfileResponse<T>(
 
   const controller = new AbortController();
   const doFetch = options.request ?? fetch;
-  const network = doFetch(url, {
+  const fetched = doFetch(url, {
     cache: options.force ? "no-store" : "default",
     signal: controller.signal,
-  }).then((response) => parseProfileResponse(response, key));
+  });
+  const pending = pendingPublications.get(key) ?? new Set<PublicationTicket>();
+  pendingPublications.set(key, pending);
+  const ticket = { requestClass: waits ? 2 : options.force ? 1 : 0, superseded: false };
+  pending.add(ticket);
+  const network = fetched.then(parseProfileResponse).then((response) => {
+    if (response.ok && !controller.signal.aborted && !ticket.superseded) {
+      cacheResponse(key, response);
+      // Set iteration is insertion order. Equal-class requests started later
+      // still get to publish; weaker overlapping reads cannot overwrite this.
+      let older = true;
+      for (const other of pending) {
+        if (other === ticket) older = false;
+        else if (other.requestClass < ticket.requestClass ||
+          (older && other.requestClass === ticket.requestClass)) {
+          other.superseded = true;
+        }
+      }
+    }
+    return response;
+  });
   const entry: ProfileInFlight = {
     promise: null as unknown as Promise<PlayerProfileJsonResponse<unknown>>,
     controller,
@@ -192,6 +218,8 @@ export function loadPlayerProfileResponse<T>(
   };
   entry.promise = network.finally(() => {
     if (inFlight.get(requestKey) === entry) inFlight.delete(requestKey);
+    pending.delete(ticket);
+    if (pending.size === 0) pendingPublications.delete(key);
   });
   // Avoid unhandled rejection when the shared fetch fails before anyone attaches.
   entry.promise.catch(() => undefined);
