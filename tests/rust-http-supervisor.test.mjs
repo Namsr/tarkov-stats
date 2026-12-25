@@ -268,7 +268,6 @@ test("Arena UI-only and combined selectors start one real ready UI process and s
 test("Arena UI image CI verifies WASM and retains opt-in defaults", async () => {
   const workflow = await readFile(".github/workflows/vps-image.yml", "utf8");
   const compose = await readFile("ops/docker-compose.vps.yml", "utf8");
-  const docker = await readFile("Dockerfile", "utf8");
   assert.match(workflow, /rustup target add wasm32-unknown-unknown --toolchain 1\.98\.1/);
   assert.match(workflow, /wasm-bindgen-0\.2\.129-x86_64-unknown-linux-musl\.tar\.gz/);
   assert.ok(workflow.includes("82d12bb940e2d4e72e0d5605387fc1b8ca179044e012b620f0ce4e7440e8320e"));
@@ -276,25 +275,18 @@ test("Arena UI image CI verifies WASM and retains opt-in defaults", async () => 
   assert.match(workflow, /cargo clippy[^\n]*--features ssr[^\n]*rust\/ui\/Cargo\.toml/);
   assert.match(workflow, /cargo clippy[^\n]*--features hydrate --target wasm32-unknown-unknown[^\n]*rust\/ui\/Cargo\.toml/);
   assert.equal((compose.match(/ARENA_UI_UPSTREAM: \$\{ARENA_UI_UPSTREAM:-web:3000\}/g) || []).length, 2, "web and Caddy default to the legacy route");
-  assert.match(workflow, /assert\.equal\(services\.web\.environment\.ARENA_UI_UPSTREAM, "web:3000"\)/);
-  assert.match(workflow, /services\.caddy\.environment\.ARENA_UI_UPSTREAM, services\.web\.environment\.ARENA_UI_UPSTREAM/);
-  assert.match(docker, /LABEL org\.tarkovstats\.rust-arena-ui="v1"/);
-  assert.ok(workflow.includes('"org.tarkovstats.rust-arena-ui"'));
-  const start = workflow.indexOf("- name: Verify the independently enabled Rust Arena UI runtime");
-  const end = workflow.indexOf("- name: Select independent benchmark runners", start);
-  assert.ok(start >= 0 && end > start);
-  const smoke = workflow.slice(start, end);
-  for (const flag of ["SEASONAL_API_UPSTREAM", "HOME_SHOWCASE_API_UPSTREAM"]) assert.ok(smoke.includes(`--env ${flag}=web:3000`));
-  assert.ok(smoke.includes("--env ARENA_UI_UPSTREAM=web:3001"));
-  assert.ok(smoke.includes("--network none"));
-  assert.ok(smoke.includes("--read-only"));
-  assert.ok(smoke.includes("--env RUST_UI_RUNTIME_FIXTURE=true"));
-  assert.ok(smoke.includes("--entrypoint /app/rust/backend/target/release/tarkov-backend"));
-  assert.ok(smoke.includes("--env RUST_API_BIND=127.0.0.1:3001"));
-  assert.ok(smoke.includes("docker container inspect --format"));
-  assert.doesNotMatch(smoke, /\.next\/cache|start-web|server\.js/);
-  assert.ok(smoke.includes("SQLITE_PATH=/data/rust-arena-runtime-smoke.db"));
-  assert.ok(smoke.includes("scripts/verify-rust-http-runtime.mjs --arena-ui"));
+  assert.ok(workflow.includes("bash scripts/ci/smoke-runtime.sh http"));
+  const launcher = await readFile("scripts/ci/isolated.sh", "utf8");
+  for (const flag of ["PrivateNetwork=yes", "ProtectSystem=strict", "BindReadOnlyPaths=", "NoNewPrivileges=yes"]) {
+    assert.ok(launcher.includes(flag), flag);
+  }
+  const probe = await readFile("scripts/ci/probe.sh", "utf8");
+  const smoke = probe.split("  arena)")[1].split(";;")[0];
+  for (const flag of ["SEASONAL_API_UPSTREAM=web:3000", "HOME_SHOWCASE_API_UPSTREAM=web:3000",
+    "ARENA_UI_UPSTREAM=web:3001", "RUST_UI_RUNTIME_FIXTURE=true", "SQLITE_PATH=/data/rust-arena-runtime-smoke.db",
+    "scripts/verify-rust-http-runtime.mjs --arena-ui"]) assert.ok(smoke.includes(flag), flag);
+  assert.ok(probe.includes("RUST_API_BIND=127.0.0.1:3001"));
+  assert.doesNotMatch(smoke, /start-web|server\.js/);
 });
 
 test("the Arena image verifier refuses unguarded fixture writes before opening a database", { timeout: 10000 }, async (t) => {

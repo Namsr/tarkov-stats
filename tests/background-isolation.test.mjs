@@ -145,7 +145,7 @@ test("CI selector consumes NUL-delimited paths and writes only boolean step outp
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("workflow keeps scoped tests, full fallback and bundled image validation wired to the selector", async () => {
+test("workflow keeps scoped tests, full fallback and native runtime validation wired to the selector", async () => {
   const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
@@ -176,19 +176,15 @@ test("workflow keeps scoped tests, full fallback and bundled image validation wi
     assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
     assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.match(workflow, /needs: \[scope, checks, image, benchmark\]/);
+  assert.match(workflow, /needs: \[scope, checks, image, benchmark, release\]/);
   assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
-  assert.equal(workflow.match(/docker image save/g)?.length, 1);
-  assert.equal(workflow.match(/echo "\$DIGEST  web.tar.gz" \| sha256sum --check/g)?.length, 2);
+  assert.doesNotMatch(workflow, /docker|web\.tar\.gz|contents: write|gh release/i);
+  assert.match(workflow, /echo "\$DIGEST  runtime.tgz" \| sha256sum --check/);
+  assert.match(workflow, /uses: \.\/\.github\/workflows\/native-ocr-staging.yml/);
+  assert.match(workflow, /bash scripts\/ci\/compat-runtime.sh/);
   assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
-  assert.doesNotMatch(workflow, /docker\/setup-buildx-action/);
-  const productionImage = workflow.match(/- name: Build the production image\n([\s\S]*?)(?=\n      - )/);
-  assert.ok(productionImage);
-  assert.match(productionImage[1], /uses: docker\/build-push-action@/);
-  assert.match(productionImage[1], /load: true\s+platforms: linux\/amd64/);
-  assert.doesNotMatch(productionImage[1], /cache-(?:from|to):.*type=gha/);
-  assert.match(workflow, /name: Verify the runtime image\s+run:/);
+
 });
 
 const shell = process.platform === "win32"
@@ -200,7 +196,7 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   const scripts = JSON.parse(await readFile("package.json", "utf8")).scripts;
   const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
     ([, key, body]) => [key, body]));
-  assert.match(jobs.image, /needs: scope\n/);
+  assert.match(jobs.image, /needs: \[scope, native, ui\]/);
   assert.match(jobs.tests, /needs: \[scope, native, ui\]/);
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests\]/);
   const qualityGate = jobs.checks.split("run: ")[1];
@@ -235,7 +231,7 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ["[]", "skipped", "failure", false], ["", "success", "success", false],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", RELEASE: "success", CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }

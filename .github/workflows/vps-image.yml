@@ -1,4 +1,4 @@
-name: VPS image
+name: Native checks
 
 on:
   push:
@@ -84,7 +84,7 @@ jobs:
   ui:
     name: Rust UI and WebAssembly
     needs: scope
-    if: needs.scope.outputs.full == 'true'
+    if: needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -127,7 +127,7 @@ jobs:
   native:
     name: Rust backend, worker and AXIS
     needs: scope
-    if: needs.scope.outputs.full == 'true'
+    if: needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -293,201 +293,46 @@ jobs:
           RESULTS: ${{ needs.scope.result }},${{ needs.static.result }},${{ needs.audit.result }},${{ needs.tests.result }}
         run: test "$RESULTS" = success,success,success,success
 
-  image:
-    if: needs.scope.outputs.image == 'true'
+  release:
     needs: scope
+    if: github.event_name != 'push' && needs.scope.outputs.image == 'true'
+    uses: ./.github/workflows/native-ocr-staging.yml
+
+  image:
+    name: Native runtime and compatibility checks
+    needs: [scope, native, ui]
+    if: needs.scope.outputs.image == 'true' && success()
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
       artifact: ${{ steps.plan.outputs.artifact }}
       digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: npm
-      # Use the runner's bundled BuildKit; do not bootstrap a second engine from Docker Hub.
-      - name: Build the production image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          context: .
-          load: true
-          platforms: linux/amd64
-          tags: tarkovstats-web:${{ github.sha }}
-          build-args: SOURCE_REVISION=${{ github.sha }}
-      - name: Smoke test standalone Rust API without Node
+          name: ${{ needs.ui.outputs.artifact }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.native.outputs.artifact }}
+      - name: Prepare the comparison runtime
         run: |
-          docker buildx build --target rust-api --load --platform linux/amd64 \
-            --build-arg SOURCE_REVISION="$GITHUB_SHA" -t tarkovstats-api:smoke .
-          python3 - "$RUNNER_TEMP/players.db" <<'PY'
-          import sqlite3, sys
-          with sqlite3.connect(sys.argv[1]) as db:
-              db.executescript("""
-                CREATE TABLE players(aid INTEGER PRIMARY KEY, pmc_survival_rate REAL,
-                  pmc_kd_ratio REAL, pmc_kills_per_raid REAL, longest_win_streak INTEGER);
-                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
-                INSERT INTO players VALUES (1, 50, 2, 1, 3), (2, 60, 9, 2, 5);
-                INSERT INTO excluded_players VALUES (2);
-              """)
-          PY
-          chmod 644 "$RUNNER_TEMP/players.db"
-          id=$(docker run -d --read-only --tmpfs /tmp --tmpfs /data:uid=1001,gid=1001 \
-            -v "$RUNNER_TEMP/players.db:/fixtures/players.db:ro" -e SQLITE_PATH=/fixtures/players.db \
-            -p 127.0.0.1::3001 -e ARENA_BATCH_API_UPSTREAM=web:3001 \
-            -e BASELINE_API_UPSTREAM=web:3001 -e PLAYER_RISK_API_UPSTREAM=web:3001 tarkovstats-api:smoke)
-          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
-          base="http://$(docker port "$id" 3001/tcp)"
-          # Docker's port proxy can reset the connection before Axum binds, not merely refuse it.
-          rust_ready=false
-          for _ in {1..20}; do
-            if health=$(curl -fsS --connect-timeout 1 --max-time 2 "$base/healthz") &&
-              grep -q '"service":"rust-api"' <<< "$health"; then
-              rust_ready=true
-              break
-            fi
-            sleep .25
-          done
-          test "$rust_ready" = true
-          for route in baseline player/risk average/cohort/batch player/search; do
-            test "$(curl -sS -X OPTIONS -o /dev/null -w '%{http_code}' "$base/api/$route")" = 204
-          done
-          docker exec "$id" sh -ec '! command -v node && ! command -v npm'
-          curl -fsS "$base/api/baseline?mode=regular" | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)
-          assert data["n"] == 1 and data["metrics"]["pmc_kd_ratio"]["mean"] == 2, data'
-      - name: Validate the VPS worker configuration
-        run: |
-          touch ops/.env ops/.env.private
-          # The production profile-challenge env_file is mandatory. CI only
-          # validates Compose parsing, so provide an empty local fixture.
-          sudo install -d -m 755 /opt/tarkovstats-profile-challenge
-          sudo install -m 644 /dev/null /opt/tarkovstats-profile-challenge/runtime.env
-          docker compose --profile background -p image-config -f ops/docker-compose.vps.yml config --format json > /tmp/vps-compose.json
-          node -e '
-            const assert = require("node:assert/strict");
-            const { services } = require("/tmp/vps-compose.json");
-            assert.equal(services.web.environment.WEB_BACKGROUND_WORKERS, "false");
-            assert.equal(services.web.environment.SEASONAL_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.SEASONAL_API_UPSTREAM, services.web.environment.SEASONAL_API_UPSTREAM);
-            assert.equal(services.web.environment.HOME_SHOWCASE_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.HOME_SHOWCASE_API_UPSTREAM, services.web.environment.HOME_SHOWCASE_API_UPSTREAM);
-            assert.equal(services.web.environment.HOME_COVERAGE_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.HOME_COVERAGE_API_UPSTREAM, services.web.environment.HOME_COVERAGE_API_UPSTREAM);
-            assert.equal(services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.PERSISTENT_POPULATION_API_UPSTREAM, services.web.environment.PERSISTENT_POPULATION_API_UPSTREAM);
-            assert.equal(services.web.environment.SEASONAL_POPULATION_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.SEASONAL_POPULATION_API_UPSTREAM, services.web.environment.SEASONAL_POPULATION_API_UPSTREAM);
-            assert.equal(services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.PROGRESSION_TIMELINE_API_UPSTREAM, services.web.environment.PROGRESSION_TIMELINE_API_UPSTREAM);
-            assert.equal(services.web.environment.LEADERBOARD_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.LEADERBOARD_API_UPSTREAM, services.web.environment.LEADERBOARD_API_UPSTREAM);
-            assert.equal(services.web.environment.PLAYER_SEARCH_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.PLAYER_SEARCH_API_UPSTREAM, services.web.environment.PLAYER_SEARCH_API_UPSTREAM);
-            assert.equal(services.web.environment.ARENA_UI_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.ARENA_UI_UPSTREAM, services.web.environment.ARENA_UI_UPSTREAM);
-            assert.equal(services.web.environment.ARENA_COHORT_API_UPSTREAM, "web:3000");
-            assert.equal(services.caddy.environment.ARENA_COHORT_API_UPSTREAM, services.web.environment.ARENA_COHORT_API_UPSTREAM);
-            assert.equal(services.web.ports, undefined);
-            assert.equal(Number(services.web.mem_limit), 896 * 1024 ** 2);
-            assert.equal(Number(services.worker.mem_limit), 512 * 1024 ** 2);
-            assert.equal(Number(services.worker.memswap_limit), 768 * 1024 ** 2);
-            assert.equal(services.worker.cgroup_parent, "tarkovstats-background.slice");
-            assert.equal(services.worker.ports, undefined);
-          '
-      - name: Verify the runtime image
-        run: |
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-home-coverage"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-progression-timeline"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "tarkovstats-web:$GITHUB_SHA")" = "$GITHUB_SHA"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-arena-ui"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-seasonal-population-api"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-leaderboard-reads"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.tarkovstats.rust-player-search"}}' "tarkovstats-web:$GITHUB_SHA")" = "v1"
-          docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --experimental-strip-types --experimental-sqlite -e "require('node:sqlite'); require('discord.js'); require('node:fs').accessSync('/app/server.js'); require('node:fs').accessSync('/app/scripts/axis-discord-bot.mjs')"
-          docker run --rm --network none --entrypoint /app/rust/cohort-worker/target/release/tarkov-cohort-worker "tarkovstats-web:$GITHUB_SHA" < /dev/null
-          docker run --rm --network none --entrypoint node "tarkovstats-web:$GITHUB_SHA" --input-type=module -e '
-            import assert from "node:assert/strict";
-            import { execFileSync } from "node:child_process";
-            import { readFileSync } from "node:fs";
-            const version = execFileSync("/app/rust/cohort-worker/target/release/tarkov-leaderboard", ["--score-version"], { encoding: "utf8" });
-            assert.equal(version.trim(), "1");
-            const wasm = readFileSync("/app/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm");
-            const { instance } = await WebAssembly.instantiate(wasm);
-            assert.ok(Number.isFinite(instance.exports.leaderboard_score_v1(0.4, 0.3, 0.3, 20, 300, 1.5, 0.5, 6, 30, 45, 15, 90)));
-          '
-          docker network create image-smoke
-          trap 'docker logs image-smoke; docker rm --force image-smoke; docker network rm image-smoke' EXIT
-          docker run --detach --network image-smoke --network-alias web --memory 896m --memory-swap 1152m --env WEB_BACKGROUND_WORKERS=false --name image-smoke "tarkovstats-web:$GITHUB_SHA"
-          docker exec image-smoke node -e '
-            (async () => {
-              for (let attempt = 0; attempt < 30; attempt++) {
-                try { if ((await fetch("http://127.0.0.1:3000/healthz")).status === 200) return; } catch {}
-                await new Promise(resolve => setTimeout(resolve, 500));
-              }
-              process.exit(1);
-            })()'
-          # Use the effective Compose URLs, including its environment precedence.
-          node -e '
-            const { services } = require("/tmp/vps-compose.json");
-            for (const key of ["REGULAR_PROFILE_SYNC_BASE_URL", "PVE_PROFILE_SYNC_BASE_URL", "ARENA_PROFILE_SYNC_BASE_URL", "SEASONAL_PROFILE_SYNC_BASE_URL", "LEADERBOARD_WARMUP_BASE_URL"]) {
-              const value = services.worker.environment[key];
-              if (!value) throw new Error(`Missing worker endpoint: ${key}`);
-              console.log(`${key}=${value}`);
-            }
-          ' > /tmp/worker-endpoints.env
-          docker run --rm --network image-smoke --memory 512m --memory-swap 768m --cpus 0.5 --env-file /tmp/worker-endpoints.env --entrypoint node "tarkovstats-web:$GITHUB_SHA" -e '
-            (async () => {
-              for (const [key, base] of Object.entries(process.env).filter(([key]) => key.endsWith("_BASE_URL"))) {
-                const response = await fetch(new URL("/healthz", base), { signal: AbortSignal.timeout(5000) });
-                if (response.status !== 200) throw new Error(`${key}: HTTP ${response.status}`);
-                await response.body?.cancel();
-              }
-            })().catch(error => { console.error(error); process.exitCode = 1; })'
-          processes=$(docker top image-smoke -eo pid,args)
-          if printf '%s\n' "$processes" | grep -E 'materialize-(average|progression|achievement)'; then
-            echo "HTTP-only container launched an offline materializer"
-            exit 1
-          fi
-          # The same image also supports sequential one-shot jobs under the worker cap.
-          docker run --rm --network none --memory 512m --memory-swap 768m --cpus 0.5 --env AVERAGE_MATERIALIZE_ONCE=true --env PROGRESSION_MATERIALIZE_ONCE=true --entrypoint sh "tarkovstats-web:$GITHUB_SHA" -c '
-              nice -n 19 node --experimental-strip-types --experimental-sqlite --experimental-loader ./scripts/ts-alias-loader.mjs scripts/materialize-average-publications.mjs &&
-              nice -n 19 node --experimental-strip-types --experimental-sqlite scripts/materialize-progression-population.mjs &&
-              nice -n 19 node --experimental-strip-types --experimental-sqlite scripts/materialize-achievement-tempo.mjs
-            '
-      - name: Verify the full Rust HTTP runtime contract
-        if: needs.scope.outputs.runtime_contract == 'true'
-        run: |
-          docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700 \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-            --tmpfs /app/.next/cache:rw,noexec,nosuid,nodev,size=32m,uid=1001,gid=1001,mode=0700 \
-            --env WEB_BACKGROUND_WORKERS=false --env SEASONAL_API_UPSTREAM=web:3001 \
-            --env HOME_COVERAGE_API_UPSTREAM=web:3001 --env PROGRESSION_TIMELINE_API_UPSTREAM=web:3001 --env SEASONAL_ENABLED=false --name rust-http-smoke "tarkovstats-web:$GITHUB_SHA"
-          trap 'docker logs rust-http-smoke; docker rm --force rust-http-smoke' EXIT
-          docker exec rust-http-smoke node scripts/verify-rust-http-runtime.mjs
+          tar -xf ui.tar
+          tar -xf native.tar
+          npm ci
+          bash scripts/ci/compat-runtime.sh
+      - name: Check standalone API and one-shot workers
+        run: bash scripts/ci/smoke-runtime.sh
       - name: Verify the independently enabled Rust Arena UI runtime
         if: needs.scope.outputs.runtime_contract == 'true'
-        run: |
-          # Start Axum directly; Node is used only for the synthetic fixture and HTTP assertions.
-          docker run --detach --network none --memory 896m --memory-swap 896m --read-only --pids-limit 256 \
-            --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /data:rw,noexec,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700 \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
-            --entrypoint /app/rust/backend/target/release/tarkov-backend --env RUST_API_BIND=127.0.0.1:3001 \
-            --env SEASONAL_API_UPSTREAM=web:3000 \
-            --env HOME_SHOWCASE_API_UPSTREAM=web:3000 --env ARENA_UI_UPSTREAM=web:3001 \
-            --env SEASONAL_ENABLED=false --env AVERAGE_PUBLICATIONS_ENABLED=false \
-            --env RUST_UI_RUNTIME_FIXTURE=true --env SQLITE_PATH=/data/rust-arena-runtime-smoke.db \
-            --env AVERAGE_PUBLICATION_SQLITE_PATH=/data/rust-arena-runtime-cache.db \
-            --name rust-arena-ui-smoke "tarkovstats-web:$GITHUB_SHA"
-          trap 'docker logs rust-arena-ui-smoke; docker rm --force rust-arena-ui-smoke' EXIT
-          test "$(docker container inspect --format '{{.Path}} {{len .Args}}' rust-arena-ui-smoke)" = '/app/rust/backend/target/release/tarkov-backend 0'
-          docker exec rust-arena-ui-smoke node --experimental-strip-types --experimental-sqlite scripts/verify-rust-http-runtime.mjs --arena-ui
+        run: bash scripts/ci/smoke-runtime.sh http
       - name: Select independent benchmark runners
         id: plan
         env:
@@ -504,21 +349,22 @@ jobs:
             if (ARENA === "true") suites.push("arena");
             console.log("suites=" + JSON.stringify(suites));
           ' >> "$GITHUB_OUTPUT"
-          echo "artifact=vps-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - name: Package the verified image once
+          echo "artifact=comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Archive the tested comparison runtime
+        if: steps.plan.outputs.suites != '[]'
         id: pack
-        if: github.event_name != 'pull_request' || steps.plan.outputs.suites != '[]'
         run: |
-          docker image save "tarkovstats-web:$GITHUB_SHA" | gzip -1 > "$RUNNER_TEMP/web.tar.gz"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/web.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          cd "$RUNNER_TEMP"
+          tar -czf runtime.tgz -C comparison .
+          echo "digest=$(sha256sum runtime.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.pack.outcome == 'success'
+        if: steps.plan.outputs.suites != '[]'
         with:
           name: ${{ steps.plan.outputs.artifact }}
-          path: ${{ runner.temp }}/web.tar.gz
+          path: ${{ runner.temp }}/runtime.tgz
           compression-level: 0
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
   benchmark:
     needs: image
@@ -539,18 +385,20 @@ jobs:
         with:
           name: ${{ needs.image.outputs.artifact }}
           path: ${{ runner.temp }}
-      - name: Verify and load the smoke-tested image
+      - name: Verify and unpack the same runtime for every suite
         env:
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           cd "$RUNNER_TEMP"
-          echo "$DIGEST  web.tar.gz" | sha256sum --check
-          docker load -i web.tar.gz
-          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "tarkovstats-web:$GITHUB_SHA")" = "$GITHUB_SHA"
+          echo "$DIGEST  runtime.tgz" | sha256sum --check
+          mkdir comparison
+          tar -xzf runtime.tgz -C comparison
+          test "$(cat comparison/REVISION)" = "$GITHUB_SHA"
+          echo "RUNTIME_DIGEST=sha256:$DIGEST" >> "$GITHUB_ENV"
       - name: Benchmark isolated TypeScript and Rust API workloads
         if: matrix.suite == 'cohort'
         timeout-minutes: 20
-        run: bash scripts/benchmark-rust-container.sh "tarkovstats-web:$GITHUB_SHA" "$RUNNER_TEMP/rust-linux-benchmark"
+        run: bash scripts/ci/benchmark.sh cohort "$RUNNER_TEMP/rust-linux-benchmark"
       - name: Save synthetic Linux benchmark evidence
         if: always() && matrix.suite == 'cohort'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -560,12 +408,12 @@ jobs:
             ${{ runner.temp }}/rust-linux-benchmark/*.json
             ${{ runner.temp }}/rust-linux-benchmark/*.log
             ${{ runner.temp }}/rust-linux-benchmark/summary.md
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
       - name: Benchmark production Next and Rust HTTP endpoints
         if: matrix.suite == 'http'
         timeout-minutes: 12
-        run: bash scripts/benchmark-rust-http-container.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-http-benchmark"
+        run: bash scripts/ci/benchmark.sh http "$RUNNER_TEMP/rust-http-benchmark"
       - name: Save full HTTP benchmark evidence
         if: always() && matrix.suite == 'http'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -575,12 +423,12 @@ jobs:
             ${{ runner.temp }}/rust-http-benchmark/*.json
             ${{ runner.temp }}/rust-http-benchmark/*.log
             ${{ runner.temp }}/rust-http-benchmark/summary.md
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
       - name: Compare isolated production Regular and PvE population APIs
         if: matrix.suite == 'persistent'
         timeout-minutes: 28
-        run: bash scripts/benchmark-rust-persistent-http-container.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-persistent-http"
+        run: bash scripts/ci/benchmark.sh persistent "$RUNNER_TEMP/rust-persistent-http"
       - name: Save persistent API comparison evidence
         if: always() && matrix.suite == 'persistent'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -590,7 +438,7 @@ jobs:
             ${{ runner.temp }}/rust-persistent-http/*.json
             ${{ runner.temp }}/rust-persistent-http/*.log
             ${{ runner.temp }}/rust-persistent-http/summary.md
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
       - name: Compare Arena interfaces on the isolated Linux browser runner
         if: matrix.suite == 'arena'
@@ -606,7 +454,7 @@ jobs:
           mkdir "$RUNNER_TEMP/arena-caddy-bin"
           tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
           export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
-          bash scripts/benchmark-rust-arena-browser-image.sh --image "tarkovstats-web:$GITHUB_SHA" --output "$RUNNER_TEMP/rust-arena-browser"
+          bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/rust-arena-browser"
       - name: Save Arena browser correctness and measurement evidence
         if: always() && matrix.suite == 'arena'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -618,25 +466,25 @@ jobs:
             ${{ runner.temp }}/rust-arena-browser/evidence/*.md
             ${{ runner.temp }}/rust-arena-browser/evidence/*.log
             ${{ runner.temp }}/rust-arena-browser/evidence/*.png
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
   # Preserve the build gate even when the selector requested no benchmarks.
   build:
-    needs: [scope, checks, image, benchmark]
+    needs: [scope, checks, image, benchmark, release]
     if: always() && !cancelled() && needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: write
     steps:
       - name: Require every selected check before releasing
         env:
+          RELEASE: ${{ needs.release.result }}
           CHECKS: ${{ needs.checks.result }}
           IMAGE: ${{ needs.image.result }}
           SUITES: ${{ needs.image.outputs.suites }}
           BENCHMARK: ${{ needs.benchmark.result }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then test "$RELEASE" = skipped; else test "$RELEASE" = success; fi
           test "$CHECKS" = success
           test "$IMAGE" = success
           test -n "$SUITES"
@@ -645,29 +493,3 @@ jobs:
           else
             test "$BENCHMARK" = success
           fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: github.event_name != 'pull_request'
-        with:
-          name: ${{ needs.image.outputs.artifact }}
-      - name: Publish a revision-specific image
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DIGEST: ${{ needs.image.outputs.digest }}
-        run: |
-          echo "$DIGEST  web.tar.gz" | sha256sum --check
-          tag="container-$GITHUB_SHA"
-          # Published assets are never overwritten. Failed draft uploads can retry.
-          existing=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
-          if [ "$existing" = false ]; then
-            echo "Image already published for $GITHUB_SHA"
-            exit 0
-          fi
-          sha256sum web.tar.gz > web.tar.gz.sha256
-          if [ -z "$existing" ]; then
-            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
-              --title "VPS image $GITHUB_SHA" --notes "Production Docker image built by GitHub Actions from $GITHUB_SHA."
-          fi
-          gh release upload "$tag" web.tar.gz web.tar.gz.sha256 --clobber
-          gh release edit "$tag" --draft=false --prerelease --latest=false

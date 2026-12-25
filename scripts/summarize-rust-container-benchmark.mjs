@@ -1,3 +1,4 @@
+import { validateNativeEvidence } from "./ci/native-evidence.mjs";
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -8,18 +9,22 @@ const rounds = Number(process.argv[3] || 2);
 assert.ok(Number.isSafeInteger(rounds) && rounds >= 1 && rounds <= 3);
 assert.equal(paths.length, 8 * rounds, "every requested repetition must have all eight mode/backend reports");
 const summaries = [];
-const lines = ["# Isolated Linux cohort benchmark", "", "Synthetic API handler, fresh container per mode/backend/repetition. Limits: 0.5 CPU, 384 MiB, no additional swap. These are CI runner results, not production VPS or browser latency.", "",
+const lines = ["# Isolated Linux cohort benchmark", "", "Synthetic API handler, fresh isolated process group per mode/backend/repetition. Limits: 0.5 CPU, 384 MiB, no additional swap. These are CI runner results, not production VPS or browser latency.", "",
   "| Mode / repetition | Backend | Group / statistic | Concurrent | Cache | HTTP p50 ms | HTTP p95 ms |", "| --- | --- | --- | ---: | --- | ---: | ---: |"];
 for (const file of paths) {
   const [, mode, round, backend] = file.match(/^(regular|pve|arena|seasonal)-round([1-3])-(typescript|rust)\.json$/);
   const report = JSON.parse(readFileSync(join(directory, file), "utf8"));
   const inspect = JSON.parse(readFileSync(join(directory, file.replace(/\.json$/, ".inspect.json")), "utf8"));
-  assert.equal(inspect.exitCode, 0); assert.equal(inspect.oomKilled, false);
-  assert.equal(inspect.network, "none"); assert.equal(inspect.readOnly, true);
-  assert.equal(inspect.memory, 384 * 1024 ** 2); assert.equal(inspect.memorySwap, inspect.memory);
-  assert.equal(inspect.nanoCpus, 500_000_000);
-  assert.notEqual(inspect.user, "root"); assert.notEqual(inspect.user, "0"); assert.ok(inspect.user);
-  assert.ok(inspect.mounts.every((mount) => mount.Type !== "volume" && (mount.Type !== "bind" || mount.RW === false)));
+  if (inspect.kind === "systemd") {
+    validateNativeEvidence(inspect, "cohort");
+  } else {
+    assert.equal(inspect.exitCode, 0); assert.equal(inspect.oomKilled, false);
+    assert.equal(inspect.network, "none"); assert.equal(inspect.readOnly, true);
+    assert.equal(inspect.memory, 384 * 1024 ** 2); assert.equal(inspect.memorySwap, inspect.memory);
+    assert.equal(inspect.nanoCpus, 500_000_000);
+    assert.notEqual(inspect.user, "root"); assert.notEqual(inspect.user, "0"); assert.ok(inspect.user);
+    assert.ok(inspect.mounts.every((mount) => mount.Type !== "volume" && (mount.Type !== "bind" || mount.RW === false)));
+  }
   assert.equal(report.fixture.mode, mode); assert.equal(report.environment.os, "linux");
   assert.deepEqual(report.methodology.backendOrder, [backend]);
   assert.ok(report.resourceResults[0].available, "child resource counters must be available");

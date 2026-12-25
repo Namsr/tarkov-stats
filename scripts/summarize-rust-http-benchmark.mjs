@@ -1,3 +1,4 @@
+import { validateNativeEvidence } from "./ci/native-evidence.mjs";
 // Validate six fresh production-image runs, preserving each repetition's p95.
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -69,25 +70,29 @@ export function validateRun(report, inspect, backend, repetition) {
       generations.set(aid, generatedAt);
     });
   }
-  assert.match(inspect.id, /^[0-9a-f]{64}$/); assert.match(inspect.imageId, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(inspect.imageId, report.environment.imageId); assert.equal(inspect.image, inspect.imageId);
-  assert.equal(inspect.exitCode, 0); assert.equal(inspect.oomKilled, false);
-  assert.equal(inspect.network, "none"); assert.equal(inspect.ipcMode, "private"); assert.equal(inspect.readOnly, true);
-  assert.equal(inspect.memory, MEMORY_BYTES); assert.equal(inspect.memorySwap, MEMORY_BYTES); assert.equal(inspect.nanoCpus, 500_000_000);
-  assert.equal(inspect.pidsLimit, 128); assert.ok(inspect.user === "nextjs" || inspect.user === "1001");
-  assert.equal(inspect.privileged, false);
-  assert.ok(inspect.capAdd === null || (Array.isArray(inspect.capAdd) && inspect.capAdd.length === 0));
-  assert.ok(inspect.capDrop.includes("ALL"));
-  assert.ok(inspect.securityOpt.some((value) => /^no-new-privileges(?:(?:=|:)true)?$/.test(value)));
-  assert.ok(inspect.portBindings === null || Object.keys(inspect.portBindings).length === 0);
-  assert.deepEqual(Object.keys(inspect.tmpfs).sort(), ["/app/.next/cache", "/tmp"]);
-  for (const option of ["noexec", "nosuid", "nodev", "size=128m", "mode=1777"]) assert.ok(inspect.tmpfs["/tmp"].split(",").includes(option));
-  for (const option of ["noexec", "nosuid", "nodev", "size=32m", "mode=0700", "uid=1001", "gid=1001"]) assert.ok(inspect.tmpfs["/app/.next/cache"].split(",").includes(option));
-  const allowedBinds = ["/app/tests", "/app/scripts/benchmark-rust-http.mjs", "/app/scripts/benchmark-worker-resources.mjs"];
-  const binds = inspect.mounts.filter(({ Type }) => Type === "bind");
-  assert.deepEqual(binds.map(({ Destination }) => Destination).sort(), [...allowedBinds].sort());
-  assert.ok(binds.every(({ RW }) => RW === false));
-  assert.ok(inspect.mounts.every(({ Type, Destination }) => Type === "bind" || (Type === "tmpfs" && ["/tmp", "/app/.next/cache"].includes(Destination))), "unexpected data volume/mount");
+  if (inspect.kind === "systemd") {
+    validateNativeEvidence(inspect, "http", report.environment);
+  } else {
+    assert.match(inspect.id, /^[0-9a-f]{64}$/); assert.match(inspect.imageId, /^sha256:[0-9a-f]{64}$/);
+    assert.equal(inspect.imageId, report.environment.imageId); assert.equal(inspect.image, inspect.imageId);
+    assert.equal(inspect.exitCode, 0); assert.equal(inspect.oomKilled, false);
+    assert.equal(inspect.network, "none"); assert.equal(inspect.ipcMode, "private"); assert.equal(inspect.readOnly, true);
+    assert.equal(inspect.memory, MEMORY_BYTES); assert.equal(inspect.memorySwap, MEMORY_BYTES); assert.equal(inspect.nanoCpus, 500_000_000);
+    assert.equal(inspect.pidsLimit, 128); assert.ok(inspect.user === "nextjs" || inspect.user === "1001");
+    assert.equal(inspect.privileged, false);
+    assert.ok(inspect.capAdd === null || (Array.isArray(inspect.capAdd) && inspect.capAdd.length === 0));
+    assert.ok(inspect.capDrop.includes("ALL"));
+    assert.ok(inspect.securityOpt.some((value) => /^no-new-privileges(?:(?:=|:)true)?$/.test(value)));
+    assert.ok(inspect.portBindings === null || Object.keys(inspect.portBindings).length === 0);
+    assert.deepEqual(Object.keys(inspect.tmpfs).sort(), ["/app/.next/cache", "/tmp"]);
+    for (const option of ["noexec", "nosuid", "nodev", "size=128m", "mode=1777"]) assert.ok(inspect.tmpfs["/tmp"].split(",").includes(option));
+    for (const option of ["noexec", "nosuid", "nodev", "size=32m", "mode=0700", "uid=1001", "gid=1001"]) assert.ok(inspect.tmpfs["/app/.next/cache"].split(",").includes(option));
+    const allowedBinds = ["/app/tests", "/app/scripts/benchmark-rust-http.mjs", "/app/scripts/benchmark-worker-resources.mjs"];
+    const binds = inspect.mounts.filter(({ Type }) => Type === "bind");
+    assert.deepEqual(binds.map(({ Destination }) => Destination).sort(), [...allowedBinds].sort());
+    assert.ok(binds.every(({ RW }) => RW === false));
+    assert.ok(inspect.mounts.every(({ Type, Destination }) => Type === "bind" || (Type === "tmpfs" && ["/tmp", "/app/.next/cache"].includes(Destination))), "unexpected data volume/mount");
+  }
   const resources = report.containerResources;
   assert.ok(resources.available, `cgroup counters unavailable: ${resources.reason}`); assert.equal(resources.version, 2);
   assert.equal(resources.memory.maxBytes, MEMORY_BYTES); assert.equal(resources.memory.maxUnlimited, false);
@@ -133,7 +138,7 @@ export function summarizeDirectory(directory) {
       runs.find((row) => row.repetition === repetition && row.backend === after)));
   }
   const lines = ["# Production Seasonal HTTP benchmark", "",
-    `Image: ${runs[0].environment.imageId}; revision: ${runs[0].environment.sourceRevision}.`, "",
+    `Runtime digest: ${runs[0].environment.imageId}; revision: ${runs[0].environment.sourceRevision}.`, "",
     `${runs[0].fixture.peerAccounts} synthetic peers, ${runs[0].fixture.owners} distinct owners; ${runs[0].methodology.iterations} HTTP requests per series. Six fresh containers: TypeScript / Next+Rust / Rust, then reversed. Each has 0.5 CPU, 896 MiB and zero additional swap. Next frontend remains running in every container.`, "",
     "The TypeScript baseline uses production Next + TypeScript compute. Next+Rust changes only compute. Rust uses the complete Rust HTTP/cache path. No source API route is mounted into the production image.", "",
     "## HTTP latency", "", "| Repetition | Backend | Scenario / statistic / cache / concurrency | p50 ms | p95 ms | Worker jobs |", "| --- | --- | --- | ---: | ---: | ---: |"];

@@ -1,3 +1,4 @@
+import { validateNativeEvidence } from "./ci/native-evidence.mjs";
 // Gates correctness/isolation of four fresh image runs; never gates statistical speed.
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -65,16 +66,20 @@ export function validateRun(report, inspect, backend, repetition) {
   assert.equal(report.startup.filter(v => v.event === "web_critical_process_v1" && v.name === "Next.js").length, 1);
   assert.equal(report.startup.filter(v => v.event === "web_critical_process_v1" && v.name === "Rust API").length, backend === "rust" ? 1 : 0);
   assert.equal(report.startup.filter(v => v.event === "rust_api_ready").length, backend === "rust" ? 1 : 0);
-  assert.match(inspect.id, /^[a-f0-9]{64}$/); assert.match(inspect.imageId, /^sha256:[a-f0-9]{64}$/); assert.match(inspect.sourceRevision, /^[a-f0-9]{40}$/);
-  assert.equal(inspect.imageId, report.environment.imageId); assert.equal(inspect.image, inspect.imageId); assert.equal(inspect.sourceRevision, report.environment.sourceRevision);
-  assert.equal(inspect.exitCode, 0); assert.equal(inspect.running, false); assert.equal(inspect.oomKilled, false); assert.equal(inspect.network, "none"); assert.equal(inspect.ipcMode, "private"); assert.equal(inspect.readOnly, true);
-  assert.equal(inspect.memory, MEMORY_BYTES); assert.equal(inspect.memorySwap, MEMORY_BYTES); assert.equal(inspect.nanoCpus, 500000000); assert.equal(inspect.pidsLimit, 128);
-  assert.ok(["nextjs", "1001"].includes(inspect.user)); assert.equal(inspect.privileged, false); assert.ok(!inspect.capAdd?.length); assert.ok(inspect.capDrop.includes("ALL")); assert.ok(inspect.securityOpt.some(v => /^no-new-privileges(?:(?:=|:)true)?$/.test(v))); assert.ok(!inspect.portBindings || Object.keys(inspect.portBindings).length === 0);
-  assert.deepEqual(Object.keys(inspect.tmpfs).sort(), ["/app/.next/cache", "/tmp"]);
-  for (const option of ["noexec", "nosuid", "nodev", "size=384m", "mode=1777"]) assert.ok(inspect.tmpfs["/tmp"].split(",").includes(option));
-  for (const option of ["noexec", "nosuid", "nodev", "size=32m", "mode=0700", "uid=1001", "gid=1001"]) assert.ok(inspect.tmpfs["/app/.next/cache"].split(",").includes(option));
-  const binds = inspect.mounts.filter(v => v.Type === "bind"); assert.deepEqual(binds.map(v => v.Destination).sort(), [...BINDS].sort()); assert.ok(binds.every(v => !v.RW));
-  assert.ok(inspect.mounts.every(v => v.Type === "bind" || (v.Type === "tmpfs" && ["/tmp", "/app/.next/cache"].includes(v.Destination))));
+  if (inspect.kind === "systemd") {
+    validateNativeEvidence(inspect, "persistent", report.environment);
+  } else {
+    assert.match(inspect.id, /^[a-f0-9]{64}$/); assert.match(inspect.imageId, /^sha256:[a-f0-9]{64}$/); assert.match(inspect.sourceRevision, /^[a-f0-9]{40}$/);
+    assert.equal(inspect.imageId, report.environment.imageId); assert.equal(inspect.image, inspect.imageId); assert.equal(inspect.sourceRevision, report.environment.sourceRevision);
+    assert.equal(inspect.exitCode, 0); assert.equal(inspect.running, false); assert.equal(inspect.oomKilled, false); assert.equal(inspect.network, "none"); assert.equal(inspect.ipcMode, "private"); assert.equal(inspect.readOnly, true);
+    assert.equal(inspect.memory, MEMORY_BYTES); assert.equal(inspect.memorySwap, MEMORY_BYTES); assert.equal(inspect.nanoCpus, 500000000); assert.equal(inspect.pidsLimit, 128);
+    assert.ok(["nextjs", "1001"].includes(inspect.user)); assert.equal(inspect.privileged, false); assert.ok(!inspect.capAdd?.length); assert.ok(inspect.capDrop.includes("ALL")); assert.ok(inspect.securityOpt.some(v => /^no-new-privileges(?:(?:=|:)true)?$/.test(v))); assert.ok(!inspect.portBindings || Object.keys(inspect.portBindings).length === 0);
+    assert.deepEqual(Object.keys(inspect.tmpfs).sort(), ["/app/.next/cache", "/tmp"]);
+    for (const option of ["noexec", "nosuid", "nodev", "size=384m", "mode=1777"]) assert.ok(inspect.tmpfs["/tmp"].split(",").includes(option));
+    for (const option of ["noexec", "nosuid", "nodev", "size=32m", "mode=0700", "uid=1001", "gid=1001"]) assert.ok(inspect.tmpfs["/app/.next/cache"].split(",").includes(option));
+    const binds = inspect.mounts.filter(v => v.Type === "bind"); assert.deepEqual(binds.map(v => v.Destination).sort(), [...BINDS].sort()); assert.ok(binds.every(v => !v.RW));
+    assert.ok(inspect.mounts.every(v => v.Type === "bind" || (v.Type === "tmpfs" && ["/tmp", "/app/.next/cache"].includes(v.Destination))));
+  }
   validateIsolation(report.resources); assert.equal(report.resources.memory.maxUnlimited, false); assert.equal(report.resources.memory.swapUnlimited, false); assert.equal(report.resources.cpu.unlimited, false);
   assert.ok(report.resources.memory.peakBytes > 0 && report.resources.memory.peakBytes <= MEMORY_BYTES);
   for (const key of ["usageUs", "userUs", "systemUs"]) assert.ok(Number.isSafeInteger(report.resources.cpu[key]) && report.resources.cpu[key] >= 0);
@@ -93,10 +98,10 @@ export function summarizeDirectory(directory) {
   for (const file of ["summary.json", "summary.md"]) assert.ok(!existsSync(join(directory, file)), "refusing summary overwrite");
   const containerIds = [];
   const runs = [1, 2].flatMap(repetition => BACKENDS.map(backend => { const stem = join(directory, `persistent-round${repetition}-${backend}`); const inspect = JSON.parse(readFileSync(`${stem}.inspect.json`, "utf8")); containerIds.push(inspect.id); return validateRun(JSON.parse(readFileSync(`${stem}.json`, "utf8")), inspect, backend, repetition); }));
-  assert.equal(new Set(containerIds).size, 4, "four distinct fresh containers required");
+  assert.equal(new Set(containerIds).size, 4, "four distinct fresh runs required");
   assert.equal(new Set(runs.map(v => v.environment.imageId)).size, 1); assert.equal(new Set(runs.map(v => v.environment.sourceRevision)).size, 1); assert.equal(new Set(runs.map(v => v.fixture.normalizedSha256)).size, 1); assert.equal(new Set(runs.map(v => v.fixture.planSha256)).size, 1);
   const comparisons = [1, 2].flatMap(repetition => comparePair(runs.find(v => v.repetition === repetition && v.backend === "typescript"), runs.find(v => v.repetition === repetition && v.backend === "rust")));
-  const lines = ["# Production Regular/PvE population HTTP evidence", "", `Image: ${runs[0].environment.imageId}; revision: ${runs[0].environment.sourceRevision}.`, "", `${runs[0].rows} synthetic rows per mode; ${runs[0].iterations} observations per series. Four fresh containers: TypeScript/Rust, then Rust/TypeScript. Each: 0.5 CPU, 896 MiB, zero extra swap; Next frontend remains running in both.`, "", "Repeated latency series cover the default trimmed_mean/all filters for Regular/PvE selected ranges and full contexts. Median/90d receive one-off correctness probes; their repeated latency is not measured. Every Rust payload is checked against actual production Next HTTP for the same query. Counts/nulls/identity/labels must match exactly; calculated averages/sums use relative tolerance 1e-12. All statuses, stale flags and durable acknowledgements are gated. There is no statistical speed threshold.", "", "| Round | Backend | Mode/statistic/period/scope/cache/concurrency | p50 ms | p95 ms |", "|---|---|---|---:|---:|"];
+  const lines = ["# Production Regular/PvE population HTTP evidence", "", `Runtime digest: ${runs[0].environment.imageId}; revision: ${runs[0].environment.sourceRevision}.`, "", `${runs[0].rows} synthetic rows per mode; ${runs[0].iterations} observations per series. Four fresh containers: TypeScript/Rust, then Rust/TypeScript. Each: 0.5 CPU, 896 MiB, zero extra swap; Next frontend remains running in both.`, "", "Repeated latency series cover the default trimmed_mean/all filters for Regular/PvE selected ranges and full contexts. Median/90d receive one-off correctness probes; their repeated latency is not measured. Every Rust payload is checked against actual production Next HTTP for the same query. Counts/nulls/identity/labels must match exactly; calculated averages/sums use relative tolerance 1e-12. All statuses, stale flags and durable acknowledgements are gated. There is no statistical speed threshold.", "", "| Round | Backend | Mode/statistic/period/scope/cache/concurrency | p50 ms | p95 ms |", "|---|---|---|---:|---:|"];
   for (const run of runs) for (const row of run.results) lines.push(`|${run.repetition}|${run.backend}|${scenario(row)}|${row.http.p50Ms}|${row.http.p95Ms}|`);
   lines.push("", "## Paired changes", "", "Positive values are slower. Rounds are never averaged.", "", "| Round | Scenario | p50 delta ms (%) | p95 delta ms (%) |", "|---|---|---:|---:|");
   const delta = v => `${v.deltaMs} (${v.changePercent ?? "n/a"}%)`;

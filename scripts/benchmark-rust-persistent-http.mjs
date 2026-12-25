@@ -192,7 +192,11 @@ async function fixture(rows) {
 }
 export async function runBenchmark(options) {
   assert.equal(process.platform, "linux", "Linux CI only; no local desktop measurements");
-  assert.equal(process.env.BENCHMARK_RUST_PERSISTENT_HTTP_ISOLATED, "1"); assert.ok(existsSync("/.dockerenv"));
+  if (process.env.BENCHMARK_PROFILE) {
+    assert.equal(globalThis[Symbol.for("tarkov.nativeIsolation")], "persistent");
+  } else {
+    assert.equal(process.env.BENCHMARK_RUST_PERSISTENT_HTTP_ISOLATED, "1"); assert.ok(existsSync("/.dockerenv"));
+  }
   assert.equal(process.env.NODE_ENV, "production"); assert.ok(existsSync("server.js"));
   const before = snapshotContainerResources(); validateIsolation(before);
   const report = { formatVersion: 2, benchmark: "production-persistent-population-http", ...options, complete: false, failures: [], samples: [], cold: null, contexts: [], results: [], auxiliary: [], resources: null };
