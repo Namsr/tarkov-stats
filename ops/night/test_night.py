@@ -4,16 +4,57 @@ import night
 
 
 class Receipts(unittest.TestCase):
-    def test_index_304_needs_new_poll(self):
-        result = (10, {"dryRun": False, "unchanged": True})
-        meta = {"last_status": "unchanged", "last_poll_at": 9, "synced_at": 3}
-        with patch.object(night, "execute", return_value=result), \
-             patch.object(night, "metadata", return_value=meta), \
-             patch.object(night, "query", return_value=[(1,)]), patch.object(night, "event"):
-            with self.assertRaises(RuntimeError):
-                night.index("regular", ())
-            meta["last_poll_at"] = 11
-            night.index("regular", ())
+    def test_index_receipt_binds_poll_and_optional_publication_to_this_mode(self):
+        for unchanged in (False, True):
+            with self.subTest(unchanged=unchanged):
+                report = {"mode": "regular", "cycleId": None, "dryRun": False, "unchanged": unchanged,
+                          "lastPollAt": 17, "publishedAt": None if unchanged else 12, "inserted": 4}
+                meta = {"last_status": "unchanged" if unchanged else "updated", "last_poll_at": "17",
+                        "synced_at": "3" if unchanged else "12"}
+                with patch.object(night, "execute", return_value=(10, report)), \
+                     patch.object(night, "metadata", return_value=meta), \
+                     patch.object(night, "query", return_value=[(1,)]), patch.object(night, "event") as event:
+                    night.index("regular", ())
+                    self.assertEqual(event.call_args.kwargs["published_at"], report["publishedAt"])
+                    for field, wrong in (("mode", "pve"), ("cycleId", "old"), ("dryRun", True),
+                                         ("lastPollAt", 16), ("lastPollAt", True),
+                                         ("publishedAt", 3 if unchanged else 11)):
+                        with self.subTest(field=field, wrong=wrong), patch.dict(report, {field: wrong}):
+                            with self.assertRaises(RuntimeError):
+                                night.index("regular", ())
+                    for field in ("publishedAt", "cycleId"):
+                        with patch.dict(report):
+                            del report[field]
+                            with self.assertRaises(RuntimeError):
+                                night.index("regular", ())
+                    with patch.dict(report, lastPollAt=9), patch.dict(meta, last_poll_at="9"):
+                        with self.assertRaises(RuntimeError):
+                            night.index("regular", ())
+
+    def test_profile_receipts_bind_last_attempt_to_saved_summary_not_total_writes(self):
+        import json
+        modes = {mode: {"complete": True, "cycleId": None, "summaryAt": 12 + i,
+                        "lastAttempted": i, "lastCompleted": i} for i, mode in enumerate(night.MODES)}
+        meta = {mode + "_profile_sync_meta": {
+            "last_backlog": "0", "last_errors": "0", "last_feed_http_status": "304", "last_poll_at": "10",
+            "last_summary": json.dumps({"at": row["summaryAt"], "attempted": row["lastAttempted"],
+                                        "completed": row["lastCompleted"]})} for mode, row in modes.items()}
+        report = {"ok": True, "collectors": {"modes": modes, "rounds": 2},
+                  "legacyParserRefresh": {"stopped": False, "processed": 0}}
+        args = ({}, set(), "frozen")
+        with patch.object(night, "execute", return_value=(10, report)), \
+             patch.object(night, "metadata", side_effect=meta.__getitem__), patch.object(night, "event") as event:
+            night.profiles(args)
+            self.assertEqual(event.call_args.kwargs["modes"]["regular"],
+                             {"summaryAt": 12, "lastAttempted": 0, "lastCompleted": 0})
+            for field, bad in (("summaryAt", 11), ("lastAttempted", 1), ("lastCompleted", False),
+                               ("cycleId", "archived")):
+                with self.subTest(field=field), patch.dict(modes["regular"], {field: bad}):
+                    with self.assertRaises(RuntimeError):
+                        night.profiles(args)
+            with patch.dict(modes, {"seasonal": modes["regular"]}):
+                with self.assertRaises(RuntimeError):
+                    night.profiles(args)
 
     def test_stalled_tail_is_a_failure_and_only_known_modes_are_reported(self):
         import json

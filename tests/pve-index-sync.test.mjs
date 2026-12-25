@@ -260,15 +260,32 @@ test("Rust PvE/Arena sync matches Node output and rolls back malformed or trunca
     try { return db.prepare("SELECT mode,aid,nickname,nickname_lower FROM " + table + " ORDER BY aid").all(); }
     finally { db.close(); }
   }
-  const dry = await run("pve", "--dry-run");
-  assert.equal(dry.dryRun, true); assert.equal(dry.inserted, 5);
-  assert.equal(existsSync(file), false);
+  for (const mode of ["pve", "arena"]) {
+    const dry = await run(mode, "--dry-run");
+    assert.equal(dry.dryRun, true); assert.equal(dry.inserted, 5);
+    assert.deepEqual([dry.mode,dry.cycleId,dry.lastPollAt,dry.publishedAt], [mode,null,null,null]);
+    assert.equal(existsSync(file), false);
+  }
   for (const mode of ["pve", "arena"]) {
     const expected = await compareReference(mode, "--force");
     const result = await run(mode, "--force");
     for (const key of ["inserted", "skipped", "sourceRows", "bytes", "url"]) assert.equal(result[key], expected[key], mode + ":" + key);
     assert.deepEqual(rows(file, mode + "_player_index"), rows(old, mode + "_player_index"));
-    assert.equal((await run(mode)).unchanged, true);
+    const verify = new DatabaseSync(file, { readOnly: true });
+    try {
+      const metadata = key => Number(verify.prepare("SELECT value FROM "+mode+"_player_index_meta WHERE key=?").get(key).value);
+      assert.equal(result.mode, mode);
+      assert.equal(result.publishedAt, metadata("synced_at"));
+      assert.equal(result.lastPollAt, metadata("last_poll_at"));
+      const dryPoll = await run(mode, "--dry-run");
+      assert.deepEqual([dryPoll.unchanged,dryPoll.lastPollAt,dryPoll.publishedAt], [true,null,null]);
+      assert.equal(metadata("last_poll_at"), result.lastPollAt);
+      const poll = await run(mode);
+      assert.equal(poll.unchanged, true);
+      assert.equal(poll.publishedAt, null);
+      assert.equal(poll.lastPollAt, metadata("last_poll_at"));
+      assert.equal(result.publishedAt, metadata("synced_at"));
+    } finally { verify.close(); }
     assert.equal(requests.at(-1)["if-none-match"], etag);
     assert.equal(requests.at(-1)["if-modified-since"], updated);
   }
