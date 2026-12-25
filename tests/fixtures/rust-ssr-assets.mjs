@@ -37,7 +37,16 @@ export function assertDocumentMessages(html, lang, page) {
     assert.deepEqual(actual, expected);
     return;
   }
-  for (const [k,v] of Object.entries(actual)) assert.equal(v, expected[k], k);
+  assert.ok(page === "about" || page === "leaderboard", "unknown route fixture");
+  // Exercise the full catalog of dynamic FAQ, mode, API metric and rating
+  // keys in both languages; checking only visible happy-path labels misses
+  // runtime misses, and testing only required keys misses full-map regressions.
+  const shell = /^(nav|footer|auth|theme|common|faq|search|fav\.mode)\./;
+  const local = page === "about" ? /^about\./ : /^(leaderboard|arena|metric|player|seasonal\.metric)\./;
+  const singles = new Set(["home.search", "home.allModes", ...(page === "leaderboard" ?
+    ["home.openProfile", "axis.admin.unlinked", "profile.portrait", "profile.portraitUnavailable"] : [])]);
+  assert.deepEqual(actual, Object.fromEntries(Object.entries(expected)
+    .filter(([key]) => shell.test(key) || local.test(key) || singles.has(key))));
   const shared = ["nav.settings", "auth.logoutFailed", "common.close", "theme.toLight", "footer.navigation",
     "faq.q9", "faq.a4.before", "faq.a9.short", "search.indexUnavailable", "fav.mode.seasonal"];
   const needed = page === "about" ? ["about.title", "about.contact.github"] :
