@@ -55,8 +55,12 @@ test("native detailed diagnostics preserve successful percentiles, grouped risk,
         const {health}=store.summary(period,domain,now);
         const expected=health;
         const actual=await read({period,domain});
+        // Source diagnostics have separate fixtures. For this parity contract,
+        // select the documented diagnostics fields independently of the actual result.
         delete actual.sources;
-        assert.deepEqual(actual,Object.fromEntries(Object.keys(actual).map(key=>[key,expected[key]])),period+":"+domain);
+        const keys = ["bucketMs","p50Ms","p95Ms","p99Ms","status","statusSinceAt",
+          "activeIssueCount","recentIssueCount","issues","slowRequests","series","operations"];
+        assert.deepEqual(actual,Object.fromEntries(keys.map(key=>[key,expected[key]])),period+":"+domain);
       }
     }
     const data=await read({period:"7d",domain:"tarkovstats.online"});

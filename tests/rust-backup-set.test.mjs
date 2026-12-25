@@ -116,16 +116,18 @@ test("native restore verifies the full set before any scratch directory is visib
     await assert.rejects(restore(output), /destination already exists/);
     await assert.rejects(restore(bad, "18446744073709551615"), /insufficient free space/);
     const late = join(source, "admin-analytics.db.gz"), original = readFileSync(late);
-    writeFileSync(late, original.subarray(0, original.length - 6));
-    await assert.rejects(restore(bad), /unexpected end of file|corrupt gzip stream/);
-    writeFileSync(late, gzipSync(Buffer.alloc(0)));
-    await assert.rejects(restore(bad), /no complete SQLite header/);
-    writeFileSync(late, gzipSync(Buffer.alloc(4096, 9)));
-    await assert.rejects(restore(bad), /file is not a database/);
+    for (const [invalid, diagnostic] of [
+      [original.subarray(0, original.length - 6), /unexpected end of file|corrupt gzip stream/],
+      [gzipSync(Buffer.alloc(0)), /no complete SQLite header/],
+      [gzipSync(Buffer.alloc(4096, 9)), /file is not a database/],
+    ]) {
+      writeFileSync(late, invalid);
+      await assert.rejects(restore(bad), diagnostic);
+      assert.deepEqual(readFileSync(late), invalid, "a failed restore must preserve the input bytes");
+      assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch"],
+        "the source archives and verified scratch remain; no failed output or staging directory survives");
+    }
     writeFileSync(late, original);
-    assert.deepEqual(readdirSync(root).sort(), ["backup-fixture", "scratch"],
-      "the source archives and verified scratch remain; no failed output or staging directory survives");
-    assert.deepEqual(readFileSync(late), original);
     const concurrent = join(root, "scratch-race");
     const attempts = await Promise.allSettled([restore(concurrent), restore(concurrent)]);
     assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);

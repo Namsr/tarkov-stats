@@ -473,9 +473,9 @@ function banArchiveFixture() {
   const directory = mkdtempSync(join(tmpdir(), "ban-archive-"));
   const bansPath = join(directory, "bans.db");
   const previous = {
-    bans: process.env.BANS_SQLITE_PATH,
-    players: process.env.SQLITE_PATH,
-    progression: process.env.PROGRESSION_SQLITE_PATH,
+    BANS_SQLITE_PATH: process.env.BANS_SQLITE_PATH,
+    SQLITE_PATH: process.env.SQLITE_PATH,
+    PROGRESSION_SQLITE_PATH: process.env.PROGRESSION_SQLITE_PATH,
   };
   process.env.BANS_SQLITE_PATH = bansPath;
   process.env.SQLITE_PATH = join(directory, "players.db");
@@ -488,15 +488,28 @@ function banArchiveFixture() {
     progression,
     openBans: () => new DatabaseSync(bansPath),
     cleanup() {
-      progression.close();
-      rmSync(directory, { recursive: true, force: true });
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
+      try {
+        progression.close();
+        rmSync(directory, { recursive: true, force: true });
+      } finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
       }
     },
   };
 }
+
+test("ban archive fixture restores the actual database environment keys", () => {
+  const keys = ["BANS_SQLITE_PATH", "SQLITE_PATH", "PROGRESSION_SQLITE_PATH"];
+  const before = keys.map(key => process.env[key]);
+  const fixture = banArchiveFixture();
+  try {
+    assert.ok(keys.every((key, index) => process.env[key] !== before[index]));
+  } finally { fixture.cleanup(); }
+  assert.deepEqual(keys.map(key => process.env[key]), before);
+});
 
 // Every column the upstream payload omits stays NULL, exactly as the store
 // writes the rows.

@@ -66,17 +66,22 @@ test("cohort IPC preserves persistent modes, periods, statistics, percentiles an
   }
 });
 
-test("cohort IPC preserves Seasonal cycle, latest profiles, explicit time and population fallback", async (t) => {
-  const db = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+function seedSeasonalCohort(db, now) {
   initializeSeasonalSchema(db);
+  // A selected test must not depend on rows inserted by an earlier test.
+  db.exec("DELETE FROM player_profiles WHERE mode='seasonal' AND cycle_id IN ('s1','s2')");
   const insert = db.prepare(`INSERT INTO player_profiles (mode,cycle_id,aid,nickname,profile_updated_at,last_access_at,
     lifetime_pvp_hours,experience,pmc_raids,scav_raids,pmc_survived,pmc_deaths,pmc_kills,killed_pmc,first_seen_at,last_seen_at)
     VALUES ('seasonal', ?, ?, 'p', ?, 1, ?, 1000, ?, 0, 50, 50, 100, 20, 1, 1)`);
-  const now = Date.now();
   for (const cycle of ["s1", "s2"]) for (let aid = 1; aid <= 30; aid++) insert.run(cycle, aid,
     now - (aid % 2 ? 10 : 120) * 86400_000, cycle === "s2" ? 9000 : aid === 30 ? 1000 : 100, aid === 30 ? 1000 : 100);
-  db.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE aid=5");
-  db.close();
+  db.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE mode='seasonal' AND cycle_id IN ('s1','s2') AND aid=5");
+}
+
+test("cohort IPC preserves Seasonal cycle, latest profiles, explicit time and population fallback", async (t) => {
+  const db = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  const now = Date.now();
+  try { seedSeasonalCohort(db, now); } finally { db.close(); }
   const worker = new CohortComputeWorker();
   t.after(() => worker.stop());
   for (const aid of [1, 30, 999]) for (const cycleId of ["s1", "s2"]) for (const period of ["all", "90d"]) {
@@ -90,14 +95,16 @@ test("the Seasonal cross-section averages cross the IPC boundary byte for byte",
   // HTTP process. The child has to return exactly what the in-process adapter
   // returns, otherwise every range and bucket in the dashboard would change.
   // The cross-section joins the latest snapshot per profile, so the cohort
-  // fixture above (profiles only) has to gain snapshots for it to answer at all.
+  // fixture needs both profiles and snapshots for this case to answer at all.
   const seasonalDb = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
+  const now = Date.now();
+  seedSeasonalCohort(seasonalDb, now);
   const snapshot = seasonalDb.prepare(`INSERT INTO progression_snapshots (mode,cycle_id,aid,profile_updated_at,
     upstream_updated_at,captured_at,local_date,experience,total_raids,pmc_raids,scav_raids,survived,pmc_survived,
     deaths,pmc_deaths,pmc_kills,total_kills,killed_pmc,run_through,level,prestige,longest_win_streak,achv_count,achievements)
     VALUES ('seasonal','s1',?,?,?,?,'2026-01-01',1000,100,100,0,50,50,50,50,100,200,20,1,10,0,1,0,'[]')`);
   for (let aid = 1; aid <= 30; aid++) {
-    const updated = Date.now() - (aid % 2 ? 10 : 120) * 86400_000;
+    const updated = now - (aid % 2 ? 10 : 120) * 86400_000;
     snapshot.run(aid, updated, updated, updated);
   }
   seasonalDb.close();

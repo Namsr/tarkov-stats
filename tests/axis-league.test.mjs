@@ -696,17 +696,21 @@ test("malformed or incomplete history cannot replace a saved page", () => {
 });
 
 test("archive fetch uses a fixed server, bounded page size and newest-first order", async (t) => {
+  const calls = [];
   await refreshAxisArchive(store(t), async (url, options) => {
-    assert.equal(url.origin, "https://api.neatqueue.com");
-    assert.equal(url.pathname, `/api/v1/history/${AXIS_SERVER_ID}`);
-    assert.equal(url.searchParams.get("page"), "1");
-    assert.equal(url.searchParams.get("page_size"), "50");
-    assert.equal(url.searchParams.get("order"), "desc");
-    assert.equal(options.cache, "no-store");
-    assert.ok(options.signal instanceof AbortSignal);
+    calls.push({ url, options });
     const body = historyPage(1, 1); body.pagination.per_page = 50;
     return Response.json(body);
   }, AXIS_REFRESH_MS);
+  assert.equal(calls.length, 1);
+  const { url, options } = calls[0];
+  assert.equal(url.origin, "https://api.neatqueue.com");
+  assert.equal(url.pathname, `/api/v1/history/${AXIS_SERVER_ID}`);
+  assert.equal(url.searchParams.get("page"), "1");
+  assert.equal(url.searchParams.get("page_size"), "50");
+  assert.equal(url.searchParams.get("order"), "desc");
+  assert.equal(options.cache, "no-store");
+  assert.ok(options.signal instanceof AbortSignal);
 });
 
 test("history snapshots use current admin links even after a player leaves the standings", (t) => {

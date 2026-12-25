@@ -102,7 +102,10 @@ test("container orchestration only accepts local immutable images and cleans its
   for (const required of ["--context default", "unix://", "image inspect", "--pull never", "--network none", "--read-only", "--cpus 0.5", "--memory 896m", "--memory-swap 896m", "--pids-limit 128", "--kill-after=15s 720s", 'docker rm --force "$active_id"']) assert.ok(text.includes(required), required);
   assert.ok(text.includes('backends=(typescript rust)') && text.includes('backends=(rust typescript)'));
   assert.ok(!/dst=\/app\/(?:app|lib|types|server\.js|\.next)(?:,|\/)/.test(text.match(/--mount[^\n]*/g).join("\n")));
-  assert.ok(text.includes("readonly")); assert.ok(text.indexOf('active_id=$(docker create') > text.indexOf("trap cleanup EXIT"));
+  assert.ok(text.includes("readonly"));
+  const trap = text.indexOf("trap cleanup EXIT");
+  const create = text.indexOf('active_id=$(docker create');
+  assert.ok(trap >= 0 && create > trap, "register cleanup before creating a container");
 });
 
 

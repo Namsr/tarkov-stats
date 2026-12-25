@@ -366,10 +366,10 @@ test("Seasonal capture invalidates the average cache only after an inserted prof
   assert.match(source, /if \(result\.capture\.inserted === true\) \{\s*revalidateTag\(SEASONAL_AVERAGE_CACHE_TAG, "max"\);\s*await markAveragePublicationDirty\(seasonalPublicationScope\(cycle\.cycleId\)\);\s*\}/s);
   assert.doesNotMatch(source, /warmAverageCaches|after\(/);
   assert.equal((source.match(/revalidateTag\(/g) ?? []).length, 1);
-  assert.ok(
-    source.indexOf("if (!result.ok)") < source.indexOf("if (result.capture.inserted === true)"),
-    "failed captures must not invalidate the cache",
-  );
+  const failureGuard = source.indexOf("if (!result.ok)");
+  const insertionGuard = source.indexOf("if (result.capture.inserted === true)");
+  assert.ok(failureGuard >= 0 && insertionGuard > failureGuard,
+    "failed captures must not invalidate the cache");
   assert.ok(
     source.indexOf("result.capture.inserted === true") < source.indexOf("return Response.json({", source.indexOf("result.capture.inserted === true")),
     "duplicate/no-op captures must return through the normal response path without invalidation",

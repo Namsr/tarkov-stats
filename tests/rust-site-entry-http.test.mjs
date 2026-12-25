@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createUiFixture, raw, readBuiltAssets } from "./fixtures/rust-arena-ui.mjs";
+import { createUiFixture, raw, readBuiltAssets, startRejectedUi } from "./fixtures/rust-arena-ui.mjs";
+
+test("startup-rejection fixture distinguishes a nonzero exit from a logged error followed by a hang", async () => {
+  const diagnostic = "synthetic invalid configuration";
+  const print = `console.error(${JSON.stringify(diagnostic)});`;
+  const binary = process.execPath;
+  assert.match(await startRejectedUi({}, { binary, args: ["-e", print + "process.exit(2)"] }), /synthetic invalid configuration/);
+  await assert.rejects(startRejectedUi({}, {
+    binary, args: ["-e", print + "setInterval(() => {}, 1000)"], timeoutMs: 2000,
+  }), /timed out instead of rejecting startup:[\s\S]*synthetic invalid configuration/);
+});
 
 test("opt-in Rust site entry serves original brand files and localized document-only 404s", {timeout:30000}, async t=>{
   const assets = readBuiltAssets();

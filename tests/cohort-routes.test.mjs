@@ -224,11 +224,16 @@ test("the Arena average and batch cohort routes share one LRU key, and a version
     // Refresh is asynchronous: the first answer after a version bump is the
     // retained publication, followed by one shared compute for the new version.
     const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline) {
-      const refreshed = await getAverage(new NextRequest(averageUrl));
-      if (refreshed.headers.get("X-Statistics-Stale") === "0") break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    let refreshed = averageAfterBump.response;
+    while (refreshed.headers.get("X-Statistics-Stale") !== "0" && Date.now() < deadline) {
+      await refreshed.body?.cancel();
+      refreshed = await getAverage(new NextRequest(averageUrl));
+      if (refreshed.headers.get("X-Statistics-Stale") !== "0")
+        await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    assert.equal(refreshed.status, 200);
+    assert.equal(refreshed.headers.get("X-Statistics-Stale"), "0", "the new publication must actually become fresh");
+    await refreshed.body?.cancel();
     // The retired entry is not recomputed: both routes recomputed once, into
     // the new version, and nothing read the old key a second time.
     assert.equal(computesFor(populationKey), 1);
@@ -417,8 +422,20 @@ test("arena cohort invalid query stays 400 without cache interaction", async () 
   const invalidResponseSlice = arenaBranch.slice(0, loadAt);
   assert.doesNotMatch(invalidResponseSlice, /max-age=60/);
 
-  // Runtime: an invalid query never invokes the loader, so the next identical
-  // valid load is still a miss (no cache pollution).
+  // Drive the actual invalid route, with the same cache recorder used by the
+  // valid-route tests. No key should even be requested, let alone computed.
+  const recorder = await import("./fixtures/average-lru-recorder.mjs");
+  const { GET } = await import("../app/api/average/cohort/route.ts");
+  const { NextRequest } = await import("next/server");
+  recorder.resetAverageLruRecorder();
+  const invalid = await GET(new NextRequest("http://local/api/average/cohort?mode=arena&aid=12345&arenaMode=teamFight&statistic=invalid"));
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, "Invalid Arena cohort query");
+  assert.doesNotMatch(invalid.headers.get("cache-control") ?? "", /max-age=[1-9]/);
+  assert.deepEqual(recorder.requestedKeys, []);
+  assert.deepEqual(recorder.computedKeys, []);
+
+  // A subsequent valid cache load remains a miss.
   const { arenaCohortCacheKey } = await import("../lib/average-cache.ts");
   let calls = 0;
   const key = arenaCohortCacheKey(12345, "teamFight", "median", 0);

@@ -230,13 +230,24 @@ test("five parallel stale hits share a single risk recomputation", async () => {
   // The real computation is coalesced too: concurrent callers share one row write.
   const realAid = 50_005;
   await save(profile(realAid));
-  const realResults = await Promise.all(
-    Array.from({ length: 5 }, () => getArenaProfileRisk(realAid)),
-  );
-  assert.ok(realResults.every((result) => result && result.aid === realAid));
-  const evaluatedAt = realResults.map((result) => result.freshness.evaluatedAt);
-  assert.ok(
-    evaluatedAt.every((value) => value === evaluatedAt[0]),
-    "concurrent getArenaProfileRisk calls must share a single computation",
-  );
+  const audit = new DatabaseSync(process.env.SQLITE_PATH);
+  try {
+    audit.exec(`
+      CREATE TABLE fixture_risk_writes(aid INTEGER NOT NULL);
+      CREATE TRIGGER fixture_risk_insert BEFORE INSERT ON arena_risk_evaluations
+        WHEN NEW.aid = ${realAid} BEGIN INSERT INTO fixture_risk_writes VALUES(NEW.aid); END;
+    `);
+    const realResults = await Promise.all(
+      Array.from({ length: 5 }, () => getArenaProfileRisk(realAid)),
+    );
+    assert.ok(realResults.every((result) => result && result.aid === realAid));
+    assert.equal(audit.prepare("SELECT COUNT(*) AS n FROM fixture_risk_writes").get().n, 1,
+      "concurrent calls must attempt exactly one risk upsert, even if a duplicate would be a no-op");
+    const evaluatedAt = realResults.map((result) => result.freshness.evaluatedAt);
+    assert.ok(evaluatedAt.every((value) => value === evaluatedAt[0]));
+    assert.ok(readRiskRow(realAid), "the coalesced computation also persists a risk row");
+  } finally {
+    audit.exec("DROP TRIGGER IF EXISTS fixture_risk_insert; DROP TABLE IF EXISTS fixture_risk_writes");
+    audit.close();
+  }
 });

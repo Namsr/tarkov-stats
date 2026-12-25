@@ -49,7 +49,7 @@ function snapshot(updated, raids) {
   return makePlayerSnapshot(profile.aid, parseProfileStats(profile), [], updated);
 }
 
-test("Regular persistence is resilient publicly, strict operationally, and captures cache hits", async () => {
+test("Regular persistence is resilient publicly, strict operationally, and captures cache hits", async (t) => {
   const first = snapshot(1_700_000_000_000, 10);
   const originalError = console.error;
   console.error = () => {};
@@ -59,6 +59,7 @@ test("Regular persistence is resilient publicly, strict operationally, and captu
     console.error = originalError;
   }
   const players = new DatabaseSync(playersPath);
+  t.after(() => players.close());
   assert.equal(players.prepare("SELECT profile_updated_at FROM players WHERE aid = ?").get(first.aid).profile_updated_at, first.upstreamUpdatedAt);
   await assert.rejects(
     persistRegularProfileSnapshot(snapshot(first.upstreamUpdatedAt + 500, 11), { strict: true }),
@@ -78,6 +79,7 @@ test("Regular persistence is resilient publicly, strict operationally, and captu
   }))?.status, "duplicate");
 
   const progression = new DatabaseSync(progressionPath);
+  t.after(() => progression.close());
   assert.equal(players.prepare("SELECT profile_updated_at FROM players WHERE aid = ?").get(first.aid).profile_updated_at, first.upstreamUpdatedAt);
   assert.equal(progression.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE aid = ?").get(first.aid).n, 2);
 

@@ -82,6 +82,7 @@ test("profile queue passes all four real native collectors and bounds failure an
     ["/arena/updated.json","/profile/updated.json","/pve/updated.json","/pvp-season/updated.json"]);
   assert.equal(report.collectorsComplete,true);
   assert.equal(report.legacyParserRefresh,"not_run");
+  assert.deepEqual(Object.keys(report.modes).sort(), ["arena","pve","regular","seasonal"]);
   assert.ok(Object.values(report.modes).every(mode=>mode.feedHttpStatus===200&&mode.backlog===0));
   fail=true;
   await assert.rejects(result({env:{...env,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+7200)},timeout:12_000}),error=>{

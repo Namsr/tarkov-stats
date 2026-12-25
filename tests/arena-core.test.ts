@@ -683,11 +683,16 @@ test("Arena batched risk preserves mode metrics and handles unavailable targets"
 
   resetArenaData();
   await save(profile(955, { games: 1 }));
-  for (let aid = 956; aid <= 990; aid += 1) await save(profile(aid));
+  for (let aid = 956; aid <= 990; aid += 1) await save(profile(aid, { kills: 20 + aid % 5 }));
   const singleMatch = await getArenaProfileRisk(955);
-  const singleMatchLastHero = singleMatch?.modes.find((mode) => mode.mode === "lastHero");
-  assert.equal(singleMatchLastHero?.peerCount, 35);
-  assert.ok((singleMatch?.score ?? 0) >= 0);
+  assert.ok(singleMatch);
+  const singleMatchLastHero = singleMatch.modes.find((mode) => mode.mode === "lastHero");
+  assert.ok(singleMatchLastHero);
+  assert.equal(singleMatchLastHero.peerCount, 35);
+  assert.equal(typeof singleMatch.score, "number");
+  assert.equal(typeof singleMatchLastHero.score, "number");
+  assert.ok(singleMatchLastHero.metrics.kills_per_match.available);
+  assert.ok(singleMatchLastHero.score > 0, "one match is enough for the eligible target to receive a score");
 
   await save(profile(951));
   const staleDb = new DatabaseSync(process.env.SQLITE_PATH);

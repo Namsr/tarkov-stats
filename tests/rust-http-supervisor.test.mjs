@@ -125,6 +125,20 @@ test("opted-in Rust spawn failure prevents a falsely healthy Next server", { tim
   assert.equal(run.events().some((event) => event.event === "next_fixture_ready"), false);
 });
 
+function assertRustBeforeNext(events) {
+  const rust = events.findIndex(event => event.event === "rust_api_ready");
+  const next = events.findIndex(event => event.event === "next_fixture_ready");
+  assert.ok(rust >= 0 && next > rust, "Rust must announce readiness before Next starts");
+}
+
+test("readiness ordering rejects missing or reversed markers", () => {
+  const rust = { event: "rust_api_ready" }, next = { event: "next_fixture_ready" };
+  assertRustBeforeNext([rust, next]);
+  for (const events of [[next], [rust], [next, rust], []]) {
+    assert.throws(() => assertRustBeforeNext(events), /announce readiness before Next/);
+  }
+});
+
 test("both critical HTTP processes stop together and Rust readiness precedes Next startup", { timeout: 30000 }, async (t) => {
   assert.ok(existsSync(binary), "build the Rust HTTP backend before running supervisor integration tests");
   const run = await fixture(t, { SEASONAL_API_UPSTREAM: "web:3001" });
@@ -134,7 +148,7 @@ test("both critical HTTP processes stop together and Rust readiness precedes Nex
   assert.notEqual(preload.pid, run.child.pid);
   const native = run.events().find((event) => event.event === "web_critical_process_v1" && event.name === "Rust API");
   assert.ok(native);
-  assert.ok(run.events().findIndex((event) => event.event === "rust_api_ready") < run.events().findIndex((event) => event.event === "next_fixture_ready"));
+  assertRustBeforeNext(run.events());
   run.child.stdin.write("exit:7\n");
   assert.equal((await run.done).code, 7);
   assert.equal(stopped(next.pid), true);
@@ -205,7 +219,7 @@ test("home, Arena cohort, timeline and combined native selections start exactly 
     const next = await run.waitEvent((event) => event.event === "next_fixture_ready");
     const native = run.events().filter((event) => event.event === "web_critical_process_v1" && event.name === "Rust API");
     assert.equal(native.length, 1);
-    assert.ok(run.events().findIndex((event) => event.event === "rust_api_ready") < run.events().findIndex((event) => event.event === "next_fixture_ready"));
+    assertRustBeforeNext(run.events());
     run.child.stdin.write("exit:0\n");
     assert.equal((await run.done).code, 0);
     assert.equal(stopped(next.pid), true);
@@ -240,7 +254,7 @@ test("Arena UI-only and combined selectors start one real ready UI process and s
     assert.equal(native.length, 1);
     const ready = run.events().find((event) => event.event === "rust_api_ready");
     assert.ok(ready);
-    assert.ok(run.events().indexOf(ready) < run.events().findIndex((event) => event.event === "next_fixture_ready"));
+    assertRustBeforeNext(run.events());
     const response = await fetch(`http://${ready.address}/population/arena`, { method: "HEAD", signal: AbortSignal.timeout(5000) });
     assert.equal(response.status, 200, "Arena alone must enable the actual UI router");
     assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
