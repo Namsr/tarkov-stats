@@ -67,7 +67,9 @@ test("the native rank batch writes 13 generations, preserves failed-scope last-g
   function storage() {
     const db = new DatabaseSync(output, {readOnly:true});
     try {
-      return db.prepare("SELECT scope,generation,generated_at FROM leaderboard_current ORDER BY scope").all();
+      return db.prepare("SELECT c.scope,c.generation,c.generated_at FROM leaderboard_current c"+
+        " JOIN leaderboard_generations g ON g.scope=c.scope AND g.generation=c.generation"+
+        " AND g.generated_at=c.generated_at ORDER BY c.scope").all().map(row=>({...row}));
     } finally { db.close(); }
   }
   const rejected = run("progression.db", {TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY:"disabled"});
@@ -90,9 +92,17 @@ test("the native rank batch writes 13 generations, preserves failed-scope last-g
   assert.deepEqual(proof.scopes.map(item=>[item.scope,item.status]),
     [["regular","published"],["pve","published"],["arena","published"],["seasonal","published"]]);
   assert.equal(proof.scopes[2].report.scopes.length,10);
+  function committedPointers(report) {
+    return report.scopes.filter(job=>job.status==="published").flatMap(job=>{
+      if(job.scope==="arena")return job.report.scopes;
+      return [{...job.report,scope:job.scope==="seasonal"?"seasonal:"+SEASONAL_TEST_CYCLE:job.scope}];
+    }).map(row=>({scope:row.scope,generation:row.generation,generated_at:row.generatedAt}))
+      .sort((a,b)=>a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0);
+  }
   const previous = storage();
   assert.equal(previous.length,13);
-  assert.ok(previous.every(row=>row.generation>0));
+  assert.ok(previous.every(row=>row.generation>0&&row.generated_at>0));
+  assert.deepEqual(committedPointers(proof),previous);
   const history=()=>{
     const db=new DatabaseSync(output,{readOnly:true});
     try { return db.prepare("SELECT scope, generation, generated_at FROM leaderboard_generations ORDER BY scope,generation").all(); }
@@ -130,6 +140,9 @@ test("the native rank batch writes 13 generations, preserves failed-scope last-g
   assert.equal(after.find(row=>row.scope==="seasonal:"+SEASONAL_TEST_CYCLE).generation,
     priorByScope.get("seasonal:"+SEASONAL_TEST_CYCLE));
   assert.ok(after.filter(row=>!row.scope.startsWith("seasonal:")).every(row=>row.generation>priorByScope.get(row.scope)));
+  const seasonalScope="seasonal:"+SEASONAL_TEST_CYCLE;
+  assert.deepEqual(after.find(row=>row.scope===seasonalScope),previous.find(row=>row.scope===seasonalScope));
+  assert.deepEqual(committedPointers(JSON.parse(partial.stdout)),after.filter(row=>row.scope!==seasonalScope));
   await t.test("Arena reactivation catches the two stale BlastGang scopes up to the shared cursor",()=>{
     const file=join(source,"arp-synthetic.db"), target=join(source,"arp-publications.db");
     const players=new DatabaseSync(file), out=new DatabaseSync(target);
