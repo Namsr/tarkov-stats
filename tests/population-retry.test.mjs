@@ -85,7 +85,7 @@ test("failed population retries every 15 minutes, preserves old data and skips s
   const refresh = (_db, mode) => { calls.push(mode); if (mode === "regular" && fail) throw new Error("busy"); };
   const publish = (db, mode, cycle, now) => {
     db.prepare("INSERT OR REPLACE INTO progression_population_generations VALUES (?, ?, ?, ?, ?)")
-      .run(mode, cycle, now, now, JSON.stringify({ average: {} }));
+      .run(mode, cycle, now, now, JSON.stringify({ average: {}, intervalMetricVersion: 2 }));
     db.prepare("INSERT OR REPLACE INTO progression_population_current VALUES (?, ?, ?, ?)").run(mode, cycle, now, now);
     return { generation: now, generatedAt: now };
   };
@@ -182,6 +182,13 @@ test("population publisher repairs malformed payloads and future timestamps with
     const repaired = await materializeDuePopulations(db, scopes, { ...options, now: now + 1 });
     assert.deepEqual(repaired.errors, []);
     assert.deepEqual(repaired.published.map(({ mode }) => mode), ["regular"]);
+    db.exec(`UPDATE progression_population_generations SET payload=json_remove(payload,'$.intervalMetricVersion')
+      WHERE mode='regular' AND generation=(SELECT generation FROM progression_population_current WHERE mode='regular')`);
+    const upgraded = await materializeDuePopulations(db, scopes, { ...options, now: now + 2 });
+    assert.deepEqual(upgraded.errors, []);
+    assert.deepEqual(upgraded.published.map(({ mode }) => mode), ["regular"]);
+    const fresh = await materializeDuePopulations(db, scopes, { ...options, now: now + 3 });
+    assert.deepEqual(fresh.published, []);
   } finally { db.close(); }
 });
 

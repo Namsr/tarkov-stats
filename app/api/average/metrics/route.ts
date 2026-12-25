@@ -50,7 +50,7 @@ export async function GET(request: NextRequest) {
     return respond({ error: "Invalid cycle" }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   try {
-    const key = JSON.stringify(["metric-series-v1", mode, cycleId, statistic, period]);
+    const key = JSON.stringify([mode !== "seasonal" && statistic === "median" ? "metric-series-v2" : "metric-series-v1", mode, cycleId, statistic, period]);
     const publication = await readAveragePublication(mode === "seasonal" ? seasonalPublicationScope(cycleId) : mode, standardAverageVariant(statistic, period));
     const averagesStarted = timing.now();
     const loaded = await loadDynamicAverage(JSON.stringify([key, publication?.generation ?? 0]), async () => {

@@ -159,6 +159,7 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<St
     let starts_at = cycle.as_ref().and_then(|row| number(row, "starts_at"));
     let achievements = baseline::achievements(db, scope, starts_at)?;
     let payload = json!({
+        "intervalMetricVersion": super::INTERVAL_METRIC_VERSION,
         "metrics": timeline_metrics(db, scope)?,
         "riskBaselines": baseline::risk(db, scope)?,
         "achievementBaseline": achievements,

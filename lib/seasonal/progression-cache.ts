@@ -49,7 +49,7 @@ const loadProgressionBundle = unstable_cache(
     if (!bundle) throw new UncacheableProgressionResult("not-found");
     return { status: "ready", bundle };
   },
-  ["progression-bundle-v4"],
+  ["progression-bundle-v5"],
   { revalidate: PROGRESSION_CACHE_TTL_SECONDS },
 );
 
@@ -71,7 +71,7 @@ const loadProgressionTimeline = unstable_cache(
     if (!timeline) throw new UncacheableProgressionResult("not-found");
     return { status: "ready", timeline };
   },
-  ["progression-timeline-v2"],
+  ["progression-timeline-v3"],
   { revalidate: PROGRESSION_CACHE_TTL_SECONDS },
 );
 
@@ -89,9 +89,9 @@ export async function getCachedProgressionBundle(
     async () => {
       try {
         const loaded = await loadDynamicAverage(
-          JSON.stringify(["progression-bundle-v4", mode, cycleId, aid, revision]),
+          JSON.stringify(["progression-bundle-v5", mode, cycleId, aid, revision]),
           () => loadProgressionBundle(mode, cycleId, aid, revision), Date.now(), {
-            fallbackKey: JSON.stringify(["progression-bundle-v4", mode, cycleId, aid]),
+            fallbackKey: JSON.stringify(["progression-bundle-v5", mode, cycleId, aid]),
             ttlMs: PROGRESSION_CACHE_TTL_SECONDS * 1000,
           });
         return { ...loaded.value, stale: loaded.stale, generatedAt: loaded.generatedAt };
@@ -117,9 +117,9 @@ export async function getCachedProgressionTimeline(
     async () => {
       try {
         const loaded = await loadDynamicAverage(
-          JSON.stringify(["progression-timeline-v2", mode, cycleId, aid, personalRevision, populationGeneration]),
+          JSON.stringify(["progression-timeline-v3", mode, cycleId, aid, personalRevision, populationGeneration]),
           () => loadProgressionTimeline(mode, cycleId, aid, personalRevision, populationGeneration), Date.now(), {
-            fallbackKey: JSON.stringify(["progression-timeline-v2", mode, cycleId, aid]),
+            fallbackKey: JSON.stringify(["progression-timeline-v3", mode, cycleId, aid]),
             ttlMs: PROGRESSION_CACHE_TTL_SECONDS * 1000,
           });
         return { ...loaded.value, stale: loaded.stale, generatedAt: loaded.generatedAt };

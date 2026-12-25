@@ -3,7 +3,10 @@ use crate::{
     config,
     progression_aggregates::{self, AggregatePublication},
     progression_pending,
-    progression_timeline::population::{self, Publication},
+    progression_timeline::{
+        INTERVAL_METRIC_VERSION,
+        population::{self, Publication},
+    },
     snapshot_normalization::Mode,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -91,17 +94,53 @@ fn due(db: &Connection, mode: &str, cycle: &str, now: i64) -> Result<bool, Failu
     let current = db
         .query_row(
             "SELECT c.generated_at,
-        CASE WHEN json_valid(g.payload) THEN json_type(g.payload,'$.average') END
+        CASE WHEN json_valid(g.payload) THEN json_type(g.payload,'$.average') END,
+        CASE WHEN json_valid(g.payload) THEN
+          json_type(g.payload,'$.intervalMetricVersion')='integer'
+          AND json_extract(g.payload,'$.intervalMetricVersion')=?3 END
         FROM progression_population_current c JOIN progression_population_generations g
         ON c.mode=g.mode AND c.cycle_id=g.cycle_id AND c.generation=g.generation
         WHERE c.mode=?1 AND c.cycle_id=?2",
-            params![mode, cycle],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            params![mode, cycle, INTERVAL_METRIC_VERSION],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<bool>>(2)?,
+                ))
+            },
         )
         .optional()?;
-    Ok(current.is_none_or(|(generated, kind)| {
-        kind.as_deref() != Some("object") || !(0..INTERVAL).contains(&now.saturating_sub(generated))
+    Ok(current.is_none_or(|(generated, kind, compatible)| {
+        kind.as_deref() != Some("object")
+            || compatible != Some(true)
+            || !(0..INTERVAL).contains(&now.saturating_sub(generated))
     }))
+}
+
+#[test]
+fn recently_published_old_interval_metric_version_is_due() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE progression_population_current(mode,cycle_id,generation,generated_at);
+        CREATE TABLE progression_population_generations(mode,cycle_id,generation,payload);
+        INSERT INTO progression_population_current VALUES('regular','persistent',1,100);
+        INSERT INTO progression_population_generations VALUES('regular','persistent',1,'{\"average\":{}}');").unwrap();
+    assert!(due(&db, "regular", "persistent", 101).unwrap());
+    for (payload, expected) in [
+        (
+            json!({"average":{},"intervalMetricVersion":INTERVAL_METRIC_VERSION}),
+            false,
+        ),
+        (json!({"average":{},"intervalMetricVersion":1}), true),
+        (json!({"average":{},"intervalMetricVersion":"2"}), true),
+    ] {
+        db.execute(
+            "UPDATE progression_population_generations SET payload=?1",
+            [payload.to_string()],
+        )
+        .unwrap();
+        assert_eq!(due(&db, "regular", "persistent", 101).unwrap(), expected);
+    }
 }
 fn run_job(path: &Path) -> Result<(Value, i32), Failure> {
     let db = read(path)?;

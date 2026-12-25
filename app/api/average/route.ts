@@ -276,7 +276,8 @@ export async function GET(request: NextRequest) {
       timing.finish({ operation: "average", mode: rawMode, outcome: "success", status: 200, storage: "sqlite", source: "publication", cache: "hit" });
       return NextResponse.json(publication.payload, { headers: publicationHeaders(publication) });
     }
-    const dynamicKey = JSON.stringify([rawMode, dimension, metric.key, maxBins, statistic, period, parsedMin.value, parsedMax.value, true]);
+    const dynamicKey = JSON.stringify([rawMode, dimension, metric.key, maxBins, statistic, period, parsedMin.value, parsedMax.value, true,
+      ...(statistic === "median" && metric.key !== "players" ? ["median-v2"] : [])]);
     const published = await readAveragePublication(rawMode, standardAverageVariant(statistic, period));
     const averagesStarted = timing.now();
     const loaded = await loadDynamicAverage(JSON.stringify([dynamicKey, published?.generation ?? 0]), () => loadCachedAverage(

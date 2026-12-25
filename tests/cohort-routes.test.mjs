@@ -56,7 +56,7 @@ test("persistent cohort route derives both centers from a stored snapshot before
   assert.match(regularBranch, /computeCohortInBackground\(\{\s*kind: "persistent", mode,\s*args: \[centerHours, centerPmcRaids, aid, "hours", statistic, period, playerMetrics\]/);
   assert.doesNotMatch(regularBranch, /store\.cohort2d\(/);
   assert.match(regularBranch, /loadDynamicAverage\(/);
-  assert.match(regularBranch, /JSON\.stringify\(\["cohort", "persistent", mode, aid, statistic, period\]\)/);
+  assert.match(regularBranch, /JSON\.stringify\(\["cohort", "persistent-v2", mode, aid, statistic, period\]\)/);
   assert.doesNotMatch(regularBranch, /params\.get\("center"\)/);
   assert.doesNotMatch(regularBranch, /centerValue/);
 });

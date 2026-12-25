@@ -12,6 +12,8 @@ use tokio::{
 
 const REQUEST_LIMIT: usize = 65_536;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
+// Producer caps the stored result at 9 MiB; reserve space for its reply envelope.
+const STORED_PROFILE_RESPONSE_LIMIT: usize = 9 * 1024 * 1024 + 1024;
 
 #[derive(Clone, Debug)]
 pub struct Failure {
@@ -115,6 +117,12 @@ impl Kind {
             Self::StoredRegularProfile => "stored_pvp_snapshot_v2",
             Self::AchievementBaseline => "achievement_baseline",
             Self::AchievementMetadata => "achievement_metadata",
+        }
+    }
+    fn response_limit(self) -> usize {
+        match self {
+            Self::StoredRegularProfile => STORED_PROFILE_RESPONSE_LIMIT,
+            _ => RESPONSE_LIMIT,
         }
     }
     pub fn ttl_ms(self) -> f64 {
@@ -295,7 +303,8 @@ impl Session {
             .flush()
             .await
             .map_err(|error| Failure::new("worker_io", error.to_string()))?;
-        let frame = read_frame(&mut self.output).await?;
+        let limit = Kind::from_job(args).map_or(RESPONSE_LIMIT, Kind::response_limit);
+        let frame = read_frame(&mut self.output, limit).await?;
         let reply: Value = serde_json::from_slice(&frame)
             .map_err(|_| Failure::new("protocol", "Invalid worker JSON"))?;
         if reply.get("id").and_then(Value::as_u64) != Some(id) {
@@ -323,7 +332,10 @@ impl Session {
         let _ = self.child.wait().await;
     }
 }
-async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>, Failure> {
+async fn read_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> Result<Vec<u8>, Failure> {
     let mut frame = Vec::with_capacity(4096);
     loop {
         let bytes = reader
@@ -335,8 +347,11 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>,
         }
         let end = bytes.iter().position(|ch| *ch == b'\n');
         let count = end.map_or(bytes.len(), |i| i + 1);
-        if frame.len() + count > RESPONSE_LIMIT {
-            return Err(Failure::new("protocol", "Worker response exceeds1MiB"));
+        if frame.len() + count > limit {
+            return Err(Failure::new(
+                "protocol",
+                "Worker response exceeds frame limit",
+            ));
         }
         frame.extend_from_slice(&bytes[..count]);
         reader.consume(count);
@@ -529,20 +544,63 @@ mod tests {
     #[tokio::test]
     async fn reply_frames_are_bounded_and_preserve_following_frame() {
         let mut reader = BufReader::new(b"{\"id\":1}\nsecond\n".as_slice());
-        assert_eq!(read_frame(&mut reader).await.unwrap(), b"{\"id\":1}\n");
-        assert_eq!(read_frame(&mut reader).await.unwrap(), b"second\n");
+        assert_eq!(
+            read_frame(&mut reader, RESPONSE_LIMIT).await.unwrap(),
+            b"{\"id\":1}\n"
+        );
+        assert_eq!(
+            read_frame(&mut reader, RESPONSE_LIMIT).await.unwrap(),
+            b"second\n"
+        );
     }
     #[tokio::test]
     async fn truncated_and_oversized_replies_fail_closed() {
         let mut reader = BufReader::new(b"unfinished".as_slice());
         assert_eq!(
-            read_frame(&mut reader).await.unwrap_err().reason,
+            read_frame(&mut reader, RESPONSE_LIMIT)
+                .await
+                .unwrap_err()
+                .reason,
             "worker_exit"
         );
         let data = vec![b'x'; RESPONSE_LIMIT + 1];
         let mut reader = BufReader::new(data.as_slice());
         assert_eq!(
-            read_frame(&mut reader).await.unwrap_err().reason,
+            read_frame(&mut reader, RESPONSE_LIMIT)
+                .await
+                .unwrap_err()
+                .reason,
+            "protocol"
+        );
+    }
+    #[tokio::test]
+    async fn stored_profile_reply_uses_its_larger_bounded_frame() {
+        let job = json!({"kind":"stored_pvp_snapshot_v2","args":[1]});
+        let kind = Kind::from_job(&job).unwrap();
+        let response = json!({"aid":1,"id":2,"mode":"regular","stats":{"sample":"x".repeat(RESPONSE_LIMIT)},
+            "upstreamUpdatedAt":3,"capturedAt":4,"seriesId":1,"achievementIds":[]});
+        let mut frame = serde_json::to_vec(&json!({"id":1,"result":response})).unwrap();
+        frame.push(b'\n');
+        assert!(frame.len() > RESPONSE_LIMIT);
+        let mut small = BufReader::new(frame.as_slice());
+        assert_eq!(
+            read_frame(&mut small, Kind::Baseline.response_limit())
+                .await
+                .unwrap_err()
+                .reason,
+            "protocol"
+        );
+        let mut large = BufReader::new(frame.as_slice());
+        let reply = read_frame(&mut large, kind.response_limit()).await.unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert!(kind.valid_worker(&reply["result"], &job));
+        let oversized = vec![b'x'; kind.response_limit() + 1];
+        let mut reader = BufReader::new(oversized.as_slice());
+        assert_eq!(
+            read_frame(&mut reader, kind.response_limit())
+                .await
+                .unwrap_err()
+                .reason,
             "protocol"
         );
     }

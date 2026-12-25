@@ -50,7 +50,7 @@ test("all modes, periods and statistics dispatch one batch and isolate generatio
     assert.equal(state.timings.at(-1).cache,"miss"); assert.ok(state.timings.at(-1).averagesMs>=0);
     assert.deepEqual(state.calls.at(-1),{kind:"average_metrics",args:[{mode,statistic,period,cycleId}]});
     const [key,fallback]=state.keys.at(-1); assert.deepEqual(JSON.parse(key),[fallback,42]);
-    assert.deepEqual(JSON.parse(fallback),["metric-series-v1",mode,cycleId,statistic,period]);
+    assert.deepEqual(JSON.parse(fallback),[mode !== "seasonal" && statistic === "median" ? "metric-series-v2" : "metric-series-v1",mode,cycleId,statistic,period]);
   }
 });
 

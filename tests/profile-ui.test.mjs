@@ -1402,8 +1402,8 @@ test("progression uses revision-aware five-hour bundle and timeline caches", asy
 
   assert.match(cache, /unstable_cache\(/);
   assert.match(cache, /PROGRESSION_CACHE_TTL_SECONDS = 18_000/);
-  assert.match(cache, /\["progression-bundle-v4"\]/);
-  assert.match(cache, /\["progression-timeline-v2"\]/);
+  assert.match(cache, /\["progression-bundle-v5"\]/);
+  assert.match(cache, /\["progression-timeline-v3"\]/);
   assert.match(cache, /async \(\s*mode: ProgressionMode,\s*cycleId: string,\s*aid: number,\s*_personalRevision: number,\s*_populationGeneration: number,/);
   assert.doesNotMatch(cache, /kind: ProgressionKind/);
   assert.match(cache, /throw new UncacheableProgressionResult\("unavailable"\)/);

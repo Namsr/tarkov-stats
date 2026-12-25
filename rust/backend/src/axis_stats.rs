@@ -162,9 +162,15 @@ impl Combat {
         if self.ratios.len() < MIN_KDA_GAMES {
             return None;
         }
+        self.spread().filter(|s| s.mean > 0.0)
+    }
+    fn spread(&self) -> Option<Stability> {
+        if self.ratios.is_empty() {
+            return None;
+        }
         let count = self.ratios.len() as f64;
         let mean = self.ratios.iter().sum::<f64>() / count;
-        if !mean.is_finite() || mean <= 0.0 {
+        if !mean.is_finite() || mean < 0.0 {
             return None;
         }
         let variance = self
@@ -174,7 +180,7 @@ impl Combat {
             .sum::<f64>()
             / count;
         let sd = variance.sqrt();
-        let cv = sd / mean;
+        let cv = if mean > 0.0 { sd / mean } else { 0.0 };
         let low = mean * 0.75;
         let high = mean * 1.25;
         let in_band = self
@@ -632,7 +638,10 @@ fn compute(
     let combat_players: serde_json::Map<String, Value> = combat
         .iter()
         .map(|(id, c)| {
-            let stability = c.stability();
+            let spread = c.spread();
+            let stability = spread
+                .as_ref()
+                .filter(|s| c.ratios.len() >= MIN_KDA_GAMES && s.mean > 0.0);
             let kda = c.ratio();
             let record = records.get(id);
             (
@@ -646,12 +655,12 @@ fn compute(
                     "deaths": c.deaths,
                     "assists": c.assists,
                     "kda": kda,
-                    "meanKda": stability.as_ref().map_or(kda, |s| s.mean),
-                    "minKda": stability.as_ref().map_or(kda, |s| s.min),
-                    "maxKda": stability.as_ref().map_or(kda, |s| s.max),
-                    "sd": stability.as_ref().map_or(0.0, |s| s.sd),
-                    "stability": stability.as_ref().map(|s| s.score),
-                    "inBand": stability.as_ref().map(|s| s.in_band),
+                    "meanKda": spread.as_ref().map_or(kda, |s| s.mean),
+                    "minKda": spread.as_ref().map_or(kda, |s| s.min),
+                    "maxKda": spread.as_ref().map_or(kda, |s| s.max),
+                    "sd": spread.as_ref().map_or(0.0, |s| s.sd),
+                    "stability": stability.map(|s| s.score),
+                    "inBand": spread.as_ref().map(|s| s.in_band),
                     "vsAverage": average_kda.filter(|a| *a > 0.0).map(|a| kda / a),
                 }),
             )
@@ -1058,6 +1067,48 @@ mod tests {
         assert_eq!(result["awards"]["duo"]["winRate"], 75.0);
         assert_eq!(result["awards"]["nemesis"]["games"], 12);
         assert_eq!(result["awards"]["giantSlayer"]["value"], 9.0);
+    }
+    #[test]
+    fn incomplete_upload_sample_describes_observed_spread_without_award() {
+        let start = current_start();
+        let games: Vec<_> = (1..=12)
+            .map(|n| match_at(n, 0, ("a", "b"), start + n * 1000))
+            .collect();
+        let mut kda = HashMap::new();
+        kda.insert(
+            (1, "a".to_string()),
+            Kda {
+                kills: 2,
+                deaths: 1,
+                assists: 0,
+            },
+        );
+        kda.insert(
+            (2, "a".to_string()),
+            Kda {
+                kills: 6,
+                deaths: 1,
+                assists: 0,
+            },
+        );
+        let result = compute(
+            games,
+            &[],
+            &kda,
+            start + 30_000,
+            true,
+            start,
+            Window { start, end: None },
+        );
+        let row = &result["combat"]["players"]["a"];
+        assert_eq!(row["matches"], 2);
+        assert_eq!(row["meanKda"], 4.0);
+        assert_eq!(row["minKda"], 2.0);
+        assert_eq!(row["maxKda"], 6.0);
+        assert_eq!(row["sd"], 2.0);
+        assert_eq!(row["inBand"], 0.0);
+        assert!(row["stability"].is_null());
+        assert_ne!(result["awards"]["consistent"]["basis"], "kda");
     }
     #[test]
     fn steadiest_player_is_chosen_by_kda_spread() {

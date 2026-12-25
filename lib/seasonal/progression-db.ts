@@ -104,13 +104,23 @@ const DETAIL_INTERVAL_SQL = `SELECT i.aid, i.local_date, i.ended_at, i.elapsed_d
     i.experience, i.pmc_raids, i.scav_raids, i.pmc_survived, i.pmc_deaths,
     i.pmc_kills, i.killed_pmc,
     CASE
-      WHEN json_extract(to_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
-      WHEN json_extract(to_s.stats_json, '$.pmcKdRatio') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKdRatio') IS NOT NULL
+      WHEN json_type(to_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKilledPmc') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') >= 0
         AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
         AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
+      WHEN json_type(to_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKdRatio') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKdRatio') >= 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
         THEN json_extract(to_s.stats_json, '$.pmcKdRatio') * to_s.pmc_deaths
           - json_extract(from_s.stats_json, '$.pmcKdRatio') * from_s.pmc_deaths
       ELSE NULL
@@ -154,13 +164,23 @@ const TIMELINE_INTERVAL_SQL = `SELECT i.aid, i.id AS point_id, i.local_date,
     i.pmc_deaths AS delta_pmc_deaths, i.pmc_kills AS delta_pmc_kills,
     i.killed_pmc AS delta_killed_pmc,
     CASE
-      WHEN json_extract(to_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
-      WHEN json_extract(to_s.stats_json, '$.pmcKdRatio') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKdRatio') IS NOT NULL
+      WHEN json_type(to_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKilledPmc') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') >= 0
         AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
         AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
+      WHEN json_type(to_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKdRatio') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKdRatio') >= 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
         THEN json_extract(to_s.stats_json, '$.pmcKdRatio') * to_s.pmc_deaths
           - json_extract(from_s.stats_json, '$.pmcKdRatio') * from_s.pmc_deaths
       ELSE NULL
@@ -353,7 +373,7 @@ function intervalMetricValues(row: TimelineIntervalRow): Record<typeof TIMELINE_
   };
   if (!Object.values(changes).every(Number.isFinite)) return null;
   const interval = buildSequentialIntervals([
-    { profileUpdatedAt: 0, counters: zeroCounters() },
+    { profileUpdatedAt: 0, counters: { ...zeroCounters(), pmcKilledPmc: 0 } },
     { profileUpdatedAt: elapsedDays * DAY_MS, counters: changes },
   ])[0];
   const metrics = interval?.status === "valid" ? interval.metrics : null;
@@ -445,7 +465,12 @@ interface PopulationMetricSnapshot {
   freshnessAt: number | null;
 }
 
+export const INTERVAL_METRIC_VERSION = 2;
+const INTERVAL_REFERENCE_METRICS = new Set([
+  "pmc_kills_per_day", "non_pmc_kills_per_day", "pmc_kills_per_raid", "non_pmc_kills_per_raid",
+]);
 interface PopulationSnapshotPayload {
+  intervalMetricVersion?: number;
   metrics: Partial<Record<ProgressionMetricKey, PopulationMetricSnapshot>>;
   riskBaselines: Array<{ min: number; max: number | null; baseline: Baseline }>;
   achievementBaseline: {
@@ -615,6 +640,7 @@ function buildPopulationSnapshotPayload(
     })()),
   }));
   return {
+    intervalMetricVersion: INTERVAL_METRIC_VERSION,
     metrics,
     riskBaselines,
     achievementBaseline: buildAchievementBaseline(populationRows(achievementRows), seasonStartsAt),
@@ -966,8 +992,9 @@ async function details(
     trustedStaticScore: staticRisk.score,
     staticReasons: staticRisk.factors.filter((factor) => factor.points >= 1).map((factor) => factor.key),
     intervals: detailRows(intervals, input),
-    populationPercentiles: population?.payload.progressionPercentiles,
-    comparisonsReady: population !== null,
+    populationPercentiles: population?.payload.intervalMetricVersion === INTERVAL_METRIC_VERSION
+      ? population.payload.progressionPercentiles : undefined,
+    comparisonsReady: population?.payload.intervalMetricVersion === INTERVAL_METRIC_VERSION,
   });
 }
 
@@ -1020,8 +1047,10 @@ export async function assembleProgressionTimeline(
 ): Promise<ProgressionTimelineResponse> {
   const metrics = timelineMetricSeries(snapshotRows, intervalRows, input);
   const hours = finiteNumber(profile.lifetime_pvp_hours);
+  const compatible = population?.payload.intervalMetricVersion === INTERVAL_METRIC_VERSION;
   for (const [key, series] of Object.entries(metrics)) {
-    const shared = population?.payload.metrics[key as ProgressionMetricKey];
+    const shared = !compatible && INTERVAL_REFERENCE_METRICS.has(key)
+      ? undefined : population?.payload.metrics[key as ProgressionMetricKey];
     const nearby = hours == null ? null : shared?.byHours.find((entry) =>
       hours >= entry.min && (entry.max == null || hours < entry.max));
     series.overall = shared?.overall ?? [];
@@ -1050,7 +1079,7 @@ export async function assembleProgressionTimeline(
     n: targetPoints,
     confidence,
     freshnessAt: freshnessValues.length ? Math.max(...freshnessValues) : null,
-    comparison: population
+    comparison: population && compatible
       ? { status: "ready", generation: population.generation, generatedAt: population.generatedAt }
       : { status: "warming", generation: null, generatedAt: null },
   };

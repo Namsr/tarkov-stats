@@ -23,7 +23,7 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 
 const HOME_CACHE_VERSION: &str = "progression-timeline-home-v2";
-const CACHE_VERSION: &str = "progression-timeline-v2";
+const CACHE_VERSION: &str = "progression-timeline-v3";
 const CACHE_TTL_MS: f64 = 18_000_000.0;
 const PATH: &str = "/api/progression/timeline";
 
@@ -238,6 +238,20 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+fn failure_response(reason: &str) -> Option<Response> {
+    match reason {
+        "timeline_not_found" => Some(error(
+            StatusCode::NOT_FOUND,
+            "Progression profile not found",
+        )),
+        "timeline_unavailable" | "compute_timeout" | "response_timeout" => Some(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Progression unavailable",
+        )),
+        _ => None,
+    }
+}
+
 fn prepare_wire(value: &Value) -> Value {
     Value::String(
         String::from_utf8(encoding::json_bytes(&value["timeline"])).expect("timeline JSON UTF-8"),
@@ -372,23 +386,41 @@ async fn get_timeline(
             .await;
         match loaded {
             Ok(loaded) => return response(loaded, &headers, &app, !request.home).await,
-            Err(failure) => match failure.reason {
-                "timeline_revision" => continue,
-                "timeline_not_found" => {
-                    return error(StatusCode::NOT_FOUND, "Progression profile not found");
+            Err(failure) if failure.reason == "timeline_revision" => continue,
+            Err(failure) => {
+                if let Some(reply) = failure_response(failure.reason) {
+                    return reply;
                 }
-                "timeline_unavailable" => {
-                    return error(StatusCode::SERVICE_UNAVAILABLE, "Progression unavailable");
-                }
-                _ => {
-                    eprintln!("progression timeline query failed: {}", failure.message);
-                    break;
-                }
-            },
+                eprintln!("progression timeline query failed: {}", failure.message);
+                break;
+            }
         }
     }
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Failed to query progression timeline",
     )
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn cold_response_timeout_is_service_unavailable() {
+        for reason in [
+            "response_timeout",
+            "compute_timeout",
+            "timeline_unavailable",
+        ] {
+            let response = failure_response(reason).unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(
+            failure_response("timeline_not_found").unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(failure_response("timeline_revision").is_none());
+        assert!(failure_response("unexpected").is_none());
+    }
 }

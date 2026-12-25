@@ -68,14 +68,7 @@ impl Input {
         };
         let hours = mandatory("hoursPlayed")?;
         let raids = mandatory("pmcRaids")?;
-        let per_raid = if raids > 0. && stats["pvpStatsVersion"].as_f64() == Some(1.) {
-            stats["pmcKilledPmc"]
-                .as_f64()
-                .or_else(|| stats["pmcKilledPmc"].as_str().and_then(arena::number))
-                .map(|n| n / raids)
-        } else {
-            None
-        };
+        let per_raid = crate::persistent_profile_view::killed_pmc_per_raid(stats);
         let pmc_kd = if stats["pvpStatsKnown"] == true {
             stats["pmcKdRatio"].clone()
         } else {
@@ -309,7 +302,7 @@ pub(super) async fn respond(service: Arc<Service>, raw: &str, headers: &HeaderMa
     timing.aid = Some(input.aid);
     let key = serde_json::to_string(&json!([
         "cohort",
-        "persistent",
+        "persistent-v2",
         input.name(),
         input.aid,
         input.statistic,
@@ -417,4 +410,30 @@ fn with_timing(
         HeaderValue::from_str(&measurements.join(", ")).expect("numeric timing"),
     );
     response
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+    #[test]
+    fn exact_pmc_percentile_target_rejects_unknown_and_invalid_values() {
+        let input = Input {
+            aid: 1,
+            mode: Mode::Regular,
+            statistic: "median",
+            period: "all",
+        };
+        let mut stats = json!({"hoursPlayed":100,"pmcRaids":10,"pvpStatsVersion":1,"pvpStatsKnown":true,"pmcKilledPmc":0});
+        let target =
+            |stats: &Value| input.worker(stats).unwrap()["args"][6]["killed_pmc_per_raid"].clone();
+        assert_eq!(target(&stats), 0.0);
+        stats["pvpStatsKnown"] = json!(false);
+        stats["pmcKilledPmc"] = json!(5);
+        assert!(target(&stats).is_null());
+        stats["pvpStatsKnown"] = json!(true);
+        for bad in [json!(-1), json!("5"), Value::Null] {
+            stats["pmcKilledPmc"] = bad;
+            assert!(target(&stats).is_null());
+        }
+    }
 }

@@ -589,7 +589,7 @@ function trackedArenaProfiles() {
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'arena_mode_stats'"
   ).get();
   if (normalized) {
-    return new Map(db.prepare(`SELECT aid, MAX(upstream_version) AS upstream_version,
+    return new Map(db.prepare(`SELECT aid, MIN(upstream_version) AS upstream_version,
       MIN(parser_version) AS parser_version
       FROM arena_mode_stats
       GROUP BY aid

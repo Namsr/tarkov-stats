@@ -26,13 +26,23 @@ pub(super) const DETAIL_INTERVAL_SQL: &str = r#"SELECT i.aid, i.local_date, i.en
     i.experience, i.pmc_raids, i.scav_raids, i.pmc_survived, i.pmc_deaths,
     i.pmc_kills, i.killed_pmc,
     CASE
-      WHEN json_extract(to_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
-      WHEN json_extract(to_s.stats_json, '$.pmcKdRatio') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKdRatio') IS NOT NULL
+      WHEN json_type(to_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKilledPmc') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') >= 0
         AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
         AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
+      WHEN json_type(to_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKdRatio') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKdRatio') >= 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
         THEN json_extract(to_s.stats_json, '$.pmcKdRatio') * to_s.pmc_deaths
           - json_extract(from_s.stats_json, '$.pmcKdRatio') * from_s.pmc_deaths
       ELSE NULL
@@ -75,13 +85,23 @@ pub(super) const TIMELINE_INTERVAL_SQL: &str = r#"SELECT i.aid, i.id AS point_id
     i.pmc_deaths AS delta_pmc_deaths, i.pmc_kills AS delta_pmc_kills,
     i.killed_pmc AS delta_killed_pmc,
     CASE
-      WHEN json_extract(to_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') IS NOT NULL
-        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
-      WHEN json_extract(to_s.stats_json, '$.pmcKdRatio') IS NOT NULL
-        AND json_extract(from_s.stats_json, '$.pmcKdRatio') IS NOT NULL
+      WHEN json_type(to_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKilledPmc') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKilledPmc') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKilledPmc') >= 0
         AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
         AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        THEN json_extract(to_s.stats_json, '$.pmcKilledPmc') - json_extract(from_s.stats_json, '$.pmcKilledPmc')
+      WHEN json_type(to_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_type(from_s.stats_json, '$.pmcKdRatio') IN ('integer','real')
+        AND json_extract(to_s.stats_json, '$.pmcKdRatio') >= 0
+        AND json_extract(from_s.stats_json, '$.pmcKdRatio') >= 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsKnown'), 1) != 0
+        AND COALESCE(json_extract(to_s.stats_json, '$.pvpStatsVersion'), 1) = 1
+        AND COALESCE(json_extract(from_s.stats_json, '$.pvpStatsVersion'), 1) = 1
         THEN json_extract(to_s.stats_json, '$.pmcKdRatio') * to_s.pmc_deaths
           - json_extract(from_s.stats_json, '$.pmcKdRatio') * from_s.pmc_deaths
       ELSE NULL

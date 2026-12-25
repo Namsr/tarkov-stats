@@ -36,7 +36,7 @@ const { ARENA_PARSER_VERSION } = await import("../lib/arena/storage.ts");
 const arenaIdentity = (key) => JSON.stringify([ARENA_PARSER_VERSION, key]);
 const aid = 11;
 const cohort = { aid, mode: "lastHero", statistic: "trimmed_mean", sampleN: 25, required: 20, quality: "sufficient" };
-const persistentKey = JSON.stringify(["cohort", "persistent", "regular", aid, "trimmed_mean", "all"]);
+const persistentKey = JSON.stringify(["cohort", "persistent-v2", "regular", aid, "trimmed_mean", "all"]);
 const dynamicKey = JSON.stringify(["regular", "hours", "kd_ratio", MAX_HISTOGRAM_BINS, "trimmed_mean", "all", null, null, true]);
 const seasonalKey = JSON.stringify(["seasonal", "test-cycle", "all", "trimmed_mean", "hours", "kd_ratio", null, null]);
 
@@ -48,8 +48,8 @@ const cases = [
   ["dynamic average", "average", "mode=regular&metric=kd_ratio", dynamicKey, { storage: "sqlite", body: { total: 25 } }, "total"],
   ["Seasonal dynamic average", "seasonal/average", "cycle=test-cycle&metric=kd_ratio", seasonalKey, { status: "ready", result: { total: 25 } }, "total"],
   ["Arena dynamic average", "average", "mode=arena&arenaMode=lastHero&metric=kd_ratio", arenaIdentity(arenaAverageCacheKey("lastHero", "trimmed_mean", "matches", "kd_ratio", [null, null, null, null], 0)), { total: 25 }, "total"],
-  ["personal timeline", "progression/timeline", `mode=regular&cycle=persistent&aid=${aid}`, JSON.stringify(["progression-timeline-v2", "regular", "persistent", aid]), { status: "ready", timeline: { total: 25 } }, "total"],
-  ["Seasonal personal progression", "seasonal/progression", `cycle=test-cycle&aid=${aid}&kind=cumulative`, JSON.stringify(["progression-bundle-v4", "seasonal", "test-cycle", aid]), { status: "ready", bundle: { cumulative: { total: 25 } } }, "total"],
+  ["personal timeline", "progression/timeline", `mode=regular&cycle=persistent&aid=${aid}`, JSON.stringify(["progression-timeline-v3", "regular", "persistent", aid]), { status: "ready", timeline: { total: 25 } }, "total"],
+  ["Seasonal personal progression", "seasonal/progression", `cycle=test-cycle&aid=${aid}&kind=cumulative`, JSON.stringify(["progression-bundle-v5", "seasonal", "test-cycle", aid]), { status: "ready", bundle: { cumulative: { total: 25 } } }, "total"],
   ["baseline", "baseline", "mode=regular&minHours=100&maxHours=200", JSON.stringify(["baseline", "regular", 100, 200]), { n: 25, metrics: {} }, "n"],
   ["achievements", "average/achievements", "mode=regular", "achievement-baseline:regular", { total: 25, rows: [], ts: 1, storage: "sqlite" }, "total"],
 ];

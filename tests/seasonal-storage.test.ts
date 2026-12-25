@@ -255,6 +255,17 @@ test("isolates the same aid by cycle and deduplicates timestamps", async () => {
   await store.upsertProfile(first, 1700000000100);
   assert.equal((await store.captureSnapshot(first, 1700000000200)).status, "baseline");
   assert.equal((await store.captureSnapshot(first, 1700000000300)).status, "duplicate");
+  const savedName = () => db.prepare("SELECT nickname FROM progression_snapshots WHERE cycle_id='season-a' AND aid=42").get()?.nickname;
+  assert.equal(savedName(), first.nickname);
+  db.exec("UPDATE progression_snapshots SET nickname=NULL WHERE cycle_id='season-a' AND aid=42");
+  await store.captureSnapshot({...first,nickname:"Unknown"}, 1700000000301);
+  assert.equal(savedName(),null);
+  await store.captureSnapshot(first, 1700000000302);
+  assert.equal(savedName(),first.nickname);
+  await store.captureSnapshot({...first,nickname:"DifferentSameVersion"},1700000000303);
+  assert.equal(savedName(),first.nickname);
+  await store.captureSnapshot({...first,profileUpdatedAt:first.profileUpdatedAt-1,nickname:"Stale"},1700000000304);
+  assert.equal(savedName(),first.nickname);
 
   const second = profile("season-b", 1700000000000, 900);
   await store.upsertProfile(second, 1700000000100);

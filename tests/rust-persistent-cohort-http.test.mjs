@@ -46,7 +46,7 @@ test("Regular and PvE native HTTP cohort preserves the legacy contract", { timeo
   const progression = new DatabaseSync(process.env.PROGRESSION_SQLITE_PATH);
   const recode = progression.prepare("UPDATE progression_snapshots SET stats_json=json_set(stats_json,?1,?2) WHERE mode=?3 AND aid=9000");
   recode.run("$.pmcKilledPmc", 0, "regular");
-  progression.exec("UPDATE progression_snapshots SET stats_json=json_set(stats_json,'$.pvpStatsKnown',json('false'),'$.pvpStatsVersion',0) WHERE mode='pve' AND aid=9000");
+  progression.exec("UPDATE progression_snapshots SET stats_json=json_set(stats_json,'$.pvpStatsKnown',json('false'),'$.pvpStatsVersion',1,'$.pmcKilledPmc',10) WHERE mode='pve' AND aid=9000");
   progression.close();
 
   const noNodeEnv = {};
@@ -92,7 +92,10 @@ test("Regular and PvE native HTTP cohort preserves the legacy contract", { timeo
         assert.ok(response.n >= 20);
         assert.equal(response.identity.mode, mode);
         if (mode === "regular") assert.ok(response.percentiles.killed_pmc_per_raid.percentile !== null);
-        else assert.equal(response.percentiles.pmc_kd_ratio.percentile, null);
+        else {
+          assert.equal(response.percentiles.pmc_kd_ratio.percentile, null);
+          assert.equal(response.percentiles.killed_pmc_per_raid.percentile, null);
+        }
       }
     }
     await compare("aid=0x2328&center=0&dimension=bogus&excludeAid=2&cycle=%20persistent%20");

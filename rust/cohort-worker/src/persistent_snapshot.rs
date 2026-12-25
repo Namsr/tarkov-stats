@@ -145,20 +145,23 @@ pub(super) fn read(databases: &mut Databases, job: &Job) -> Result<Option<Input>
     } else {
         None
     };
-    let killed_per_raid =
-        if raids > 0.0 && stats.get("pvpStatsVersion").and_then(Value::as_f64) == Some(1.0) {
-            match stats.get("pmcKilledPmc") {
-                None | Some(Value::Null) => None,
-                Some(value) => {
-                    let Some(kills) = value.as_f64() else {
-                        return Ok(None);
-                    };
-                    Some(kills / raids)
-                }
+    let killed_per_raid = if raids > 0.0
+        && stats.get("pvpStatsVersion").and_then(Value::as_f64) == Some(1.0)
+        && stats.get("pvpStatsKnown").and_then(Value::as_bool) != Some(false)
+    {
+        match stats.get("pmcKilledPmc") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let Some(kills) = value.as_f64() else {
+                    return Ok(None);
+                };
+                let result = kills / raids;
+                (kills >= 0.0 && result.is_finite()).then_some(result)
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     cohort.args[0] = json!(hours);
     cohort.args[1] = json!(raids);
     cohort.args[6] = json!({

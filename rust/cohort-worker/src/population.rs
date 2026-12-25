@@ -572,7 +572,7 @@ fn bucket_sql(
         && statistic == "median"
     {
         return format!(
-            "WITH bucketed AS(SELECT {lo} AS lo,{hi} AS hi,{column} AS value FROM {source} WHERE {conditions}),ranked AS(SELECT lo,hi,value,ROW_NUMBER() OVER(PARTITION BY lo,hi ORDER BY value) AS rn,COUNT(*) OVER(PARTITION BY lo,hi) AS bucket_n FROM bucketed) SELECT lo,hi,MAX(bucket_n),COALESCE(SUM(CASE WHEN rn IN(CAST((bucket_n+1)/2 AS INTEGER),CAST((bucket_n+2)/2 AS INTEGER)) THEN value END)/NULLIF(COUNT(CASE WHEN rn IN(CAST((bucket_n+1)/2 AS INTEGER),CAST((bucket_n+2)/2 AS INTEGER)) THEN 1 END),0)*MAX(bucket_n),0) FROM ranked GROUP BY lo,hi ORDER BY lo"
+            "WITH bucketed AS(SELECT {lo} AS lo,{hi} AS hi,{column} AS value FROM {source} WHERE {conditions}),ranked AS(SELECT lo,hi,value,ROW_NUMBER() OVER(PARTITION BY lo,hi ORDER BY value) AS rn,COUNT(*) OVER(PARTITION BY lo,hi) AS bucket_n FROM bucketed) SELECT lo,hi,MAX(bucket_n),COALESCE(AVG(CASE WHEN rn IN(CAST((bucket_n+1)/2 AS INTEGER),CAST((bucket_n+2)/2 AS INTEGER)) THEN value END)*MAX(bucket_n),0) FROM ranked GROUP BY lo,hi ORDER BY lo"
         );
     }
     format!(
@@ -1247,7 +1247,7 @@ mod tests {
         assert!(parse_metrics("pve", &[json!("median"), json!("all"), Value::Null]).is_err());
     }
     #[test]
-    fn integer_bucket_sql_keeps_the_existing_division_and_safe_integer_reader_contract() {
+    fn integer_bucket_sql_preserves_fractional_median_and_safe_integer_reader_contract() {
         let db = database();
         db.execute_batch("INSERT INTO mode_players(mode,aid,hours,total_raids) VALUES('pve',1,100,1),('pve',2,100,2)").unwrap();
         // REAL affinity differs from the actual INTEGER total_raids column.
@@ -1255,7 +1255,7 @@ mod tests {
         let result =
             compute_average(&db, &input(json!({"1":"total_raids","3":"median"})), 0.0).unwrap();
         assert_eq!(result["body"]["averages"]["total_raids"], 1.5);
-        assert_eq!(result["body"]["buckets"][0]["sum"], 2.0);
+        assert_eq!(result["body"]["buckets"][0]["sum"], 3.0);
         assert!(sql_number(ValueRef::Integer(9_007_199_254_740_993)).is_err());
         assert!(js_text_number("\u{0085}").is_nan());
     }
