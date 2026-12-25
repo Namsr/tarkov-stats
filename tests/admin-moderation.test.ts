@@ -42,6 +42,34 @@ test("cold moderation storage reports contention without blocking HTTP for thirt
   }
 });
 
+test("moderation forAids batches every IN query and preserves order, deduplication and results", () => {
+  const f = fixture();
+  try {
+    f.store.saveRisk({ aid: 42, mode: "regular", cycleId: "persistent", score: 75, tier: "high",
+      factors: [], scoreVersion: 1, profileUpdatedAt: 1, evaluatedAt: 2 });
+    f.store.setReview({ aid: 42, status: "reviewed", note: "fixture" });
+    const ids = [...Array.from({ length: 901 }, (_, i) => 1000 + i), 42];
+    const nativePrepare = f.db.prepare.bind(f.db);
+    let largest = 0;
+    f.db.prepare = sql => {
+      if (/aid IN \(/.test(sql)) {
+        const parameters = (sql.match(/\?/g) ?? []).length;
+        largest = Math.max(largest, parameters);
+        assert.ok(parameters <= 900, "queries are bounded independently of SQLite build limits");
+      }
+      return nativePrepare(sql);
+    };
+    try {
+      const rows = f.store.forAids([...ids, -1, 42]);
+      assert.deepEqual(rows.map(row => row.aid), ids);
+      assert.equal(rows.at(-1).risk.score, 75);
+      assert.equal(rows.at(-1).review.note, "fixture");
+      assert.equal(rows.at(-1).sources.communityReports, 1);
+      assert.equal(largest, 900);
+    } finally { f.db.prepare = nativePrepare; }
+  } finally { f.db.close(); try { rmSync(f.directory, { recursive: true, force: true }); } catch {} }
+});
+
 test("cold public risk read does not wait for moderation migration writes", () => {
   const directory = mkdtempSync(join(tmpdir(), "risk-read-"));
   const file = join(directory, "admin.db");
@@ -794,8 +822,6 @@ test('startup reconciles known manual provenance before legacy backfill', () => 
 
 test("Axum admin review preserves the existing moderation and audit contract without touching bans", async (t) => {
   const { SignJWT } = await import("jose");
-  const { existsSync } = await import("node:fs");
-  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const f=fixture({walExclusions:true});
   const auth="synthetic test-only review session secret";
   const common={ADMIN_ANALYTICS_SQLITE_PATH:join(f.directory,"admin.db"),

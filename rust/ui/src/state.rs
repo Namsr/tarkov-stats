@@ -202,7 +202,8 @@ impl ArenaState {
         for (field, raw) in FIELDS.iter().zip(&filter.ranges) {
             let key = format!("arena_{mode}_{field}");
             let value = trim(raw);
-            if value.is_empty() {
+            // Omission restores the default of 10; preserve an explicit empty minimum.
+            if value.is_empty() && *field != "minMatches" {
                 self.params.remove(&key);
             } else {
                 self.params.set(&key, value);
@@ -314,6 +315,18 @@ mod tests {
         assert_eq!(number("+0x8"), None);
         assert_eq!(number("Infinity"), None);
         assert_eq!(number("\u{feff}"), None);
+    }
+    #[test]
+    fn cleared_minimum_survives_url_roundtrip() {
+        let mut state = ArenaState::read("");
+        let mut filter = state.filters[0].clone();
+        filter.ranges[2].clear();
+        state.update(filter);
+        let reopened = ArenaState::read(&state.params.query());
+        assert_eq!(reopened.filters[0].ranges[2], "");
+        assert_eq!(reopened.filters[1].ranges[2], "10");
+        assert_eq!(reopened.selected_request(), state.selected_request());
+        assert!(!reopened.selected_request().contains("minMatches"));
     }
     #[test]
     fn initial_selected_and_unfiltered_context_are_distinct() {

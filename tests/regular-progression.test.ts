@@ -433,6 +433,13 @@ test("persistent captures isolate equal AIDs by mode and reject PvE duplicates a
   assert.equal((await regular.recordSnapshot(capture(day, 100, 1))).status, "baseline");
   assert.equal((await pve.recordSnapshot(capture(day, 500, 5))).status, "baseline");
   assert.equal((await pve.recordSnapshot(capture(day, 500, 5))).status, "duplicate");
+  const correction = capture(day, 500, 5);
+  Object.assign(correction.stats, { pvpStatsParserVersion: 999, level: 8, prestige: 2, longestWinStreak: 7 });
+  assert.equal((await pve.recordSnapshot(correction)).status, "duplicate");
+  const scalar = () => Object.values(db.prepare("SELECT level,prestige,longest_win_streak FROM progression_snapshots WHERE mode='pve' AND aid=42").get());
+  assert.deepEqual(scalar(), [8,2,7]);
+  assert.equal((await pve.recordSnapshot(capture(day, 500, 5))).status, "duplicate");
+  assert.deepEqual(scalar(), [8,2,7]);
   assert.equal((await pve.recordSnapshot(capture(day - 1, 400, 4))).status, "stale");
   assert.equal((await pve.recordSnapshot(capture(2 * day, 600, 6))).status, "progression");
 
@@ -903,9 +910,17 @@ test("native snapshot capture matches stored contracts across repairs, resets, c
     await verify("pve",input(0,20),"baseline");
     assert.equal(JSON.parse(native.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='pve'").get().stats_json).__tarkovstats_storage,undefined);
     await verify("regular",input(60_000,8),"progression");
-    await verify("regular",input(60_000,8,{pvpStatsParserVersion:3,pmcKilledPmc:9}),"duplicate");
+    await verify("regular",input(60_000,8,{pvpStatsParserVersion:3,pmcKilledPmc:9,level:6,prestige:1,longestWinStreak:4}),"duplicate");
+    const staticValues = () => Object.values(native.prepare("SELECT level,prestige,longest_win_streak FROM progression_snapshots WHERE mode='regular' ORDER BY id DESC LIMIT 1").get());
+    assert.deepEqual(staticValues(), [6,1,4], "new accepted parser updates the denormalized snapshot");
     for (const db of [native,oracle]) db.prepare("UPDATE progression_snapshots SET stats_json=json_set(stats_json,'$.pvpStatsParserVersion','3') WHERE mode='regular' AND upstream_updated_at=?").run(versions+60_000);
     await verify("regular",input(60_000,8,{pvpStatsParserVersion:2,pmcKilledPmc:2}),"duplicate");
+    assert.deepEqual(staticValues(), [6,1,4], "older parser cannot overwrite accepted static values");
+    const noStatic = input(60_000,8,{pvpStatsParserVersion:4,pmcKilledPmc:9,level:undefined,prestige:null,longestWinStreak:undefined});
+    // The historic capture API accepts partially projected statistics. Omission
+    // is not a new scalar observation, not an instruction to erase known history.
+    await verify("regular",noStatic,"duplicate");
+    assert.deepEqual(staticValues(), [6,1,4], "absent optional fields preserve the previous scalars");
     assert.equal(decodeStorageJson(native.prepare("SELECT stats_json FROM progression_snapshots WHERE mode='regular' ORDER BY id DESC LIMIT 1").get().stats_json).pmcKilledPmc,9);
     await verify("regular",input(25_000,7),"stale");
     await verify("regular",input(day*2,10,{scavRaids:2}),"schema_anomaly");

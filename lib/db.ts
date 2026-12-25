@@ -82,8 +82,6 @@ CREATE TABLE IF NOT EXISTS players (
 CREATE INDEX IF NOT EXISTS idx_players_bracket ON players(bracket_key);
 CREATE INDEX IF NOT EXISTS idx_players_hours ON players(hours);
 CREATE INDEX IF NOT EXISTS idx_players_pmc_raids ON players(pmc_raids);
-CREATE INDEX IF NOT EXISTS idx_players_cohort ON players(${COHORT_INDEX_COLS}, ${COHORT_INDEX_METRICS.join(", ")});
-CREATE INDEX IF NOT EXISTS idx_players_cohort_regular ON players(pvp_stats_known, profile_updated_at, hours, pmc_raids);
 CREATE INDEX IF NOT EXISTS idx_players_nickname_nocase ON players(nickname COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS mode_players (
@@ -105,7 +103,6 @@ CREATE TABLE IF NOT EXISTS mode_players (
 CREATE INDEX IF NOT EXISTS idx_mode_players_bracket ON mode_players(mode, bracket_key);
 CREATE INDEX IF NOT EXISTS idx_mode_players_hours ON mode_players(mode, hours);
 CREATE INDEX IF NOT EXISTS idx_mode_players_pmc_raids ON mode_players(mode, pmc_raids);
-CREATE INDEX IF NOT EXISTS idx_mode_players_cohort ON mode_players(mode, ${COHORT_INDEX_COLS}, ${COHORT_INDEX_METRICS.join(", ")});
 
 CREATE VIEW IF NOT EXISTS pve_players AS SELECT * FROM mode_players WHERE mode = 'pve';
 CREATE VIEW IF NOT EXISTS arena_players AS SELECT * FROM mode_players WHERE mode = 'arena';
@@ -385,11 +382,9 @@ function bucketAggSql(
         COUNT(*) OVER (PARTITION BY lo, hi) AS bucket_n
       FROM bucketed
     ) SELECT lo, hi, MAX(bucket_n) AS n,
-      COALESCE(SUM(CASE WHEN rn IN (
+      COALESCE(AVG(CASE WHEN rn IN (
         CAST((bucket_n + 1) / 2 AS INTEGER), CAST((bucket_n + 2) / 2 AS INTEGER)
-      ) THEN value END) / NULLIF(COUNT(CASE WHEN rn IN (
-        CAST((bucket_n + 1) / 2 AS INTEGER), CAST((bucket_n + 2) / 2 AS INTEGER)
-      ) THEN 1 END), 0) * MAX(bucket_n), 0) AS s
+      ) THEN value END) * MAX(bucket_n), 0) AS s
       FROM ranked GROUP BY lo, hi ORDER BY lo`;
   }
   return (
@@ -411,19 +406,11 @@ function toBucketAggs(rows: { lo: number; hi: number | null; n: number; s: numbe
   }));
 }
 
-// Per-achievement baseline: for every achievement seen in the sample, how many
-// players own it and the mean/variance of THEIR playtime. `json_each` expands the
-// stored achievement-id array (one virtual row per id per player); grouping gives
-// owner count plus the moments needed for a (hours) z-score. mean_sq lets us
-// derive variance = mean_sq − mean² in one pass (Welford-free, good enough here).
-// achievements is always valid JSON (we write JSON.stringify of an array), but we
-// guard NULL/'' to be safe against any legacy rows.
 // Кап на рост таблицы: после лимита новые aid не добавляются (существующие
 // продолжают обновляться). Защищает диск VPS и датасет /average от
 // автоматического наполнения ботами. 0 = без лимита.
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS ?? 200_000) || 0;
 
-// Лимит избранного на пользователя — защита от раздувания таблицы одним аккаунтом.
 
 // Робастный портрет среднего игрока: по КАЖДОЙ метрике отбрасываем по TRIM_FRACTION
 // с обоих хвостов (триммированное среднее), чтобы читеры/боты с экстремальными
@@ -1354,8 +1341,8 @@ function initializeSqliteSchema(opened: any): void {
     opened.exec(SCHEMA);
     initializeFavoritesSchema(opened);
     // Lightweight migration for DBs created before the PMC score columns existed.
-    // CREATE TABLE IF NOT EXISTS won't add columns to an existing table, so add
-    // them here; a duplicate-column error on already-migrated DBs is expected.
+    // CREATE TABLE IF NOT EXISTS won't add columns to existing tables.
+    // Inspect the schema before adding missing columns, then build dependent indexes.
     for (const table of ["players", "mode_players"]) {
       for (const col of ["risk_raids", "risk_deaths", "risk_survived", "risk_kills", "risk_killed_pmc", "risk_streak", "risk_prestige", "risk_parser_version"]) {
         const columns = opened.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -1370,17 +1357,16 @@ function initializeSqliteSchema(opened: any): void {
       ["players", "pvp_stats_version", "INTEGER DEFAULT 0"],
       ["players", "pmc_killed_pmc", "INTEGER"],
       ["players", "last_played_at", "INTEGER"],
+      ["mode_players", "pmc_survival_rate", "REAL DEFAULT 0"],
+      ["mode_players", "pmc_kills_per_raid", "REAL DEFAULT 0"],
       ["mode_players", "profile_updated_at", "INTEGER DEFAULT 0"],
       ["mode_players", "pvp_stats_known", "INTEGER DEFAULT 0"],
       ["mode_players", "pvp_stats_version", "INTEGER DEFAULT 0"],
       ["mode_players", "pmc_killed_pmc", "INTEGER"],
       ["mode_players", "last_played_at", "INTEGER"],
     ]) {
-      try {
-        opened.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
-      } catch {
-        /* column already exists */
-      }
+      const columns = opened.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      if (!columns.some((entry) => entry.name === col)) opened.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
     }
     opened.exec(
       "CREATE INDEX IF NOT EXISTS idx_players_profile_updated_at ON players(profile_updated_at)"
@@ -1479,8 +1465,8 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
                     const insertOwner = rawDb.prepare("INSERT INTO regular_risk_achievement_owners(aid, ach_id, hours) VALUES (?, ?, ?)");
                     for (const id of wanted) insertOwner.run(aid, id, stats.hoursPlayed);
                   }
+                  updateSearchIndex(aid, stats, now);
                 }
-                updateSearchIndex(aid, stats, now);
                 rawDb.exec("COMMIT");
               } catch (error) {
                 rawDb.exec("ROLLBACK");
@@ -1502,10 +1488,10 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
                       throw new Error("Arena profile sync lease was lost");
                     }
                   }
-                  rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
+                  const saved = rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
                     .run(mode, ...argsFor(aid, stats, ids, now), encodedStats, aid);
                   upsertArenaSqlite(rawDb, stats.arenaProfile, now);
-                  updateSearchIndex(aid, stats, now);
+                  if (Number(saved.changes) > 0) updateSearchIndex(aid, stats, now);
                   rawDb.exec("COMMIT");
                 } catch (error) {
                   rawDb.exec("ROLLBACK");
@@ -1514,9 +1500,9 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
               } else {
                 rawDb.exec("BEGIN IMMEDIATE");
                 try {
-                  rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
+                  const saved = rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
                     .run(mode, ...argsFor(aid, stats, ids, now), encodedStats, aid);
-                  updateSearchIndex(aid, stats, now);
+                  if (Number(saved.changes) > 0) updateSearchIndex(aid, stats, now);
                   rawDb.exec("COMMIT");
                 } catch (error) {
                   rawDb.exec("ROLLBACK");
@@ -2038,13 +2024,12 @@ function favoriteIdentity(identity?: FavoriteIdentity): FavoriteIdentity {
 }
 
 const FAV_LIST_SQL =
-  "SELECT rowid AS source_rowid, mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
+  "SELECT mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
   "WHERE user_sub = ? AND mode = ? AND cycle_id = ? ORDER BY is_main DESC, created_at DESC";
 const FAV_LIST_ALL_SQL =
-  "SELECT rowid AS source_rowid, mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
+  "SELECT mode, cycle_id, aid, nickname, note, is_main, created_at FROM favorites " +
   "WHERE user_sub = ? ORDER BY is_main DESC, created_at DESC";
 interface FavRow {
-  source_rowid: number;
   mode: ProfileIdentity["mode"];
   cycle_id: string;
   aid: number;
@@ -2059,30 +2044,12 @@ function toFavorites(rows: FavRow[]): Favorite[] {
     mode: r.mode,
     cycleId: r.cycle_id,
     aid: Number(r.aid),
-    nickname: r.nickname ?? null,
-    note: r.note ?? null,
+    nickname: r.nickname || null,
+    note: r.note || null,
     isMain: Number(r.is_main) === 1,
     createdAt: Number(r.created_at),
-    sourceRowId: Number(r.source_rowid),
-  } satisfies Favorite & { sourceRowId: number }));
-  const groups = Map.groupBy(mapped, (favorite) => favorite.aid);
-  const favorites = [...groups.values()].map((group) => {
-    const newest = [...group].sort((a, b) => b.createdAt - a.createdAt || b.sourceRowId - a.sourceRowId);
-    const canonical = [...group].sort((a, b) =>
-      Number(b.mode === "regular") - Number(a.mode === "regular")
-      || b.createdAt - a.createdAt
-      || b.sourceRowId - a.sourceRowId
-    )[0];
-    const { sourceRowId: _sourceRowId, ...favorite } = canonical;
-    void _sourceRowId;
-    return {
-      ...favorite,
-      nickname: newest.find((favorite) => favorite.nickname)?.nickname ?? null,
-      note: newest.find((favorite) => favorite.note)?.note ?? null,
-      isMain: group.some((favorite) => favorite.isMain),
-      createdAt: Math.min(...group.map((favorite) => favorite.createdAt)),
-    };
-  }).sort((a, b) => Number(b.isMain) - Number(a.isMain) || b.createdAt - a.createdAt || a.aid - b.aid);
+  } satisfies Favorite));
+  const favorites = mapped.sort((a, b) => Number(b.isMain) - Number(a.isMain) || b.createdAt - a.createdAt || a.aid - b.aid);
   const mainAid = favorites.find((favorite) => favorite.isMain)?.aid ?? null;
   return favorites.map((favorite) => ({ ...favorite, isMain: favorite.aid === mainAid }));
 }

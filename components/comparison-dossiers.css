@@ -56,7 +56,6 @@
 .dossier-filter input { width: 17px; height: 17px; accent-color: var(--success); }
 .dossier-expand > summary, .dossier-arena-modes > details > summary { padding: 14px 0; min-height: 44px; cursor: pointer; color: var(--muted-strong); font-size: 14px; }
 .comparison-dossiers .compare-progression { margin: 0; }
-.comparison-dossiers .compare-progression__heading { display: none; }
 .dossier-arena-gauges { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .dossier-arena-gauges__player { display: contents; }
 .dossier-arena-gauges__player:first-child > article { grid-column: 1; }

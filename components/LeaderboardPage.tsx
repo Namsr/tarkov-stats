@@ -77,7 +77,6 @@ export default function LeaderboardPage({ searchParams, push }: {
   const [result, setResult] = useState<{
     key: string;
     data: LeaderboardPageResponse | null;
-    error: string;
   } | null>(null);
   const [mobileList, setMobileList] = useState<"top" | "around">("top");
   // Manual retry that re-issues the API request instead of reloading the page.
@@ -120,7 +119,7 @@ export default function LeaderboardPage({ searchParams, push }: {
         const body = await response.json() as LeaderboardPageResponse | LeaderboardErrorResponse;
         if (!response.ok || !("meta" in body)) throw new Error(tRef.current("leaderboard.error"));
         if (cancelled) return;
-        setResult({ key: requestUrl, data: body, error: "" });
+        setResult({ key: requestUrl, data: body });
         setFailedUrl((current) => (current === requestUrl ? null : current));
       } catch {
         if (cancelled) return;
@@ -130,10 +129,9 @@ export default function LeaderboardPage({ searchParams, push }: {
           await load(retriesLeft - 1);
           return;
         }
-        if (cancelled) return;
         // Keep the previous table on screen instead of wiping to the error
         // panel: mode tabs and controls stay usable while this fetch is down.
-        setResult((prev) => (prev?.data ? prev : { key: requestUrl, data: null, error: tRef.current("leaderboard.error") }));
+        setResult((prev) => (prev?.data ? prev : { key: requestUrl, data: null }));
         setFailedUrl(requestUrl);
       } finally {
         clearTimeout(timeout);

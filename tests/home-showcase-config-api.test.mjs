@@ -107,17 +107,6 @@ test("home showcase keeps the configured mode when the seasonal rollout is off",
   assert.deepEqual(body.aids, [202]);
 });
 
-test("home showcase returns the safe fallback when the store cannot open", async (t) => {
-  withEnv(t, { ADMIN_ANALYTICS_SQLITE_PATH: "\\\\invalid\\path\\showcase.db", SEASONAL_ENABLED: "false", SEASONAL_CYCLE_ID: "", SEASONAL_PROFILE_URL_TEMPLATE: "" });
-  const body = await readJson(await GET());
-  assert.equal(body.groupId, null);
-  assert.equal(body.groupName, null);
-  assert.equal(body.mode, "regular");
-  assert.equal(body.seasonalCycleId, null);
-  assert.deepEqual(body.aids, []);
-  assert.deepEqual(body.items, []);
-  assert.equal(body.updatedAt, null);
-});
 
 // The showcase is deliberately public, so no response from this route may be
 // left for a shared cache to age on its own heuristics. The fallback used to

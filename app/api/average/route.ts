@@ -4,10 +4,6 @@ import {
   parseAverageStatistic,
   parseDimension,
   parseNonNegative,
-  type AveragePeriod,
-  type AverageStatistic,
-  type CrossSectionMode,
-  type RangeDimension,
 } from "@/lib/db";
 import { MAX_HISTOGRAM_BINS } from "@/lib/histogram";
 import { resolveY } from "@/lib/metrics";
@@ -49,19 +45,6 @@ function isDynamicComputeTimeout(error: unknown): boolean {
     (error as { name?: unknown }).name === "DynamicComputeTimeoutError";
 }
 
-const loadCachedAverage = (
-  async (
-    mode: CrossSectionMode,
-    dimension: RangeDimension,
-    metricKey: string,
-    maxBins: number,
-    statistic: AverageStatistic,
-    period: AveragePeriod,
-    min: number | null,
-    max: number | null,
-    maxInclusive: boolean,
-  ) => computeAverageInBackground(mode, dimension, metricKey, maxBins, statistic, period, min, max, maxInclusive)
-);
 
 function isArenaMode(value: string | null): value is ArenaModeKey {
   return value !== null && (ARENA_MODE_KEYS as readonly string[]).includes(value);
@@ -276,10 +259,11 @@ export async function GET(request: NextRequest) {
       timing.finish({ operation: "average", mode: rawMode, outcome: "success", status: 200, storage: "sqlite", source: "publication", cache: "hit" });
       return NextResponse.json(publication.payload, { headers: publicationHeaders(publication) });
     }
-    const dynamicKey = JSON.stringify([rawMode, dimension, metric.key, maxBins, statistic, period, parsedMin.value, parsedMax.value, true]);
+    const dynamicKey = JSON.stringify([rawMode, dimension, metric.key, maxBins, statistic, period, parsedMin.value, parsedMax.value, true,
+      ...(statistic === "median" && metric.key !== "players" ? ["median-v2"] : [])]);
     const published = await readAveragePublication(rawMode, standardAverageVariant(statistic, period));
     const averagesStarted = timing.now();
-    const loaded = await loadDynamicAverage(JSON.stringify([dynamicKey, published?.generation ?? 0]), () => loadCachedAverage(
+    const loaded = await loadDynamicAverage(JSON.stringify([dynamicKey, published?.generation ?? 0]), () => computeAverageInBackground(
       rawMode,
       dimension,
       metric.key,

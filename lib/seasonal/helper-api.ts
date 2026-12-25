@@ -50,7 +50,6 @@ export async function parseTaskId(request: NextRequest): Promise<number | null> 
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().startsWith("application/json")) return null;
   const body = await request.json().catch(() => null) as unknown;
-  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   return parseHelperTaskId(body);
 }
 

@@ -121,6 +121,21 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal(actual.data.risk.score, 12);
   assert.equal(actual.data.capture.status, "stored");
 
+  await t.test("large valid stored worker response preserves the profile", async () => {
+    const stored = progress.prepare("SELECT stats_json FROM progression_snapshots WHERE aid=2100 AND mode='regular'").get().stats_json;
+    const save = progress.prepare("UPDATE progression_snapshots SET stats_json=? WHERE aid=2100 AND mode='regular'");
+    const { decodeStorageJson } = await import("../lib/storage-json.ts");
+    const padding = "x".repeat(1_100_000);
+    save.run(JSON.stringify({ ...decodeStorageJson(stored), auditPadding: padding }));
+    try {
+      const app = await start();
+      const reply = await request(app, 2100);
+      assert.equal(reply.status, 200, app.logs());
+      assert.equal(reply.data.capture.status, "stored");
+      assert.equal(reply.data.stats.auditPadding?.length, padding.length);
+    } finally { save.run(stored); }
+  });
+
   await t.test("stored profile with empty collections does not fetch a cold achievements catalogue", async (st) => {
     // The cohort fixture already contains a second account (2101).
     progress.prepare(`UPDATE progression_snapshots SET captured_at=?,achievements='["first_raid"]',

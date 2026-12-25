@@ -6,6 +6,7 @@ import {
   intervalAnomaly,
   percentileRank,
   progressionRisk,
+  pvpKillsFor,
   type AnomalyMetric,
   type AnomalyPercentiles,
   type IntervalAnomalyResult,
@@ -205,7 +206,10 @@ function buildLongTerm(rows: readonly { row: ProgressionDetailIntervalRow; metri
     (sum, entry) => {
       sum.days += entry.row.elapsedDays;
       for (const key of Object.keys(sum.changes) as (keyof SeasonalCounters)[]) {
-        sum.changes[key] = Number(sum.changes[key] ?? 0) + Number(entry.row.changes[key] ?? 0);
+        // Use the exact delta when present, preserving the existing legacy
+        // fallback on intervals whose original exact counter is unavailable.
+        const delta = key === "killedPmc" ? pvpKillsFor(entry.row.changes) : Number(entry.row.changes[key] ?? 0);
+        sum.changes[key] = Number(sum.changes[key] ?? 0) + delta;
       }
       return sum;
     },

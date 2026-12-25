@@ -5,10 +5,6 @@ import { useI18n } from "@/lib/i18n/context";
 import { tarkovDevMode, type GameMode } from "@/types/seasonal";
 import { isProfileStale, PROFILE_STALE_MS } from "@/lib/profile-refresh-policy";
 
-/** tarkov.dev profile URL (regular mode) for an account id. */
-function tarkovDevUrl(aid: number, mode: GameMode): string {
-  return `https://tarkov.dev/players/${tarkovDevMode(mode)}/${aid}`;
-}
 
 export type RefreshCheckResult = "updated" | "unchanged";
 
@@ -104,7 +100,7 @@ export default function RefreshButton({
         </button>
       ) : (
         <a
-          href={tarkovDevUrl(aid, mode)}
+          href={`https://tarkov.dev/players/${tarkovDevMode(mode)}/${aid}`}
           target="_blank"
           rel="noopener noreferrer"
           title={t(missing ? "player.refreshMissingHint" : isStale ? "player.refreshStaleHint" : "player.refreshHint")}

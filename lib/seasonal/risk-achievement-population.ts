@@ -57,14 +57,14 @@ export function prepareSeasonalRiskAchievements(
     if (achievements === null) continue;
     const aid = Number(row.aid);
     eligible.add(aid);
-    const hours = Number.isFinite(Number(row.hours)) ? Number(row.hours) : null;
-    const startsAt = Number.isFinite(Number(row.starts_at)) ? Number(row.starts_at) : null;
+    const hours = row.hours == null ? null : Number(row.hours);
+    const startsAt = row.starts_at == null ? null : Number(row.starts_at);
     for (const achievement of achievements) {
       const owners = groups.get(achievement.id) ?? new Map<number, Contribution>();
       const day = achievement.unlockedAt !== null && startsAt !== null
         ? (achievement.unlockedAt - startsAt) / 86_400_000 : null;
       owners.set(aid, {
-        hours: hours !== null && hours >= 0 ? hours : null,
+        hours: hours !== null && Number.isFinite(hours) && hours >= 0 ? hours : null,
         day: day !== null && Number.isFinite(day) && day >= 0 ? day : null,
       });
       groups.set(achievement.id, owners);

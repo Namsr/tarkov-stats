@@ -75,8 +75,6 @@ test("a zero-length checkpoint is named and replaced instead of failing every la
   assert.equal(result.checkpointReset, true);
   assert.equal(parsed.version, 1);
   assert.equal(parsed.modes.regular.lastAid, 1, "the healed file records this run's progress, not just its shape");
-  assert.equal(Array.isArray(parsed.skipped), false);
-  assert.equal(typeof parsed.skipped, "object");
   assert.deepEqual(parsed.skipped, {}, "a fresh checkpoint carries no skipped records");
 });
 

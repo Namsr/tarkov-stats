@@ -262,7 +262,6 @@ test("explicit zero PMC kills is known while a missing counter remains unknown",
   assert.equal(freshMissing.pvpStatsParserVersion, 2);
   assert.equal(needsPvpStatsParserRefresh({}), true);
   assert.equal(needsPvpStatsParserRefresh(freshMissing), false);
-  assert.equal(needsPvpStatsParserRefresh(freshMissing), false);
   assert.equal(parseProfileStats(profile([])).pmcKilledPmc, null);
   for (const invalid of ["bad", null, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.equal(parseProfileStats(profile(complete(invalid))).pvpStatsKnown, false);

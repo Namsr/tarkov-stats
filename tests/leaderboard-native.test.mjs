@@ -148,7 +148,6 @@ function checkNativeMode(scope) {
         const result = run(store, backend, binary, ["--full"]);
         assert.equal(result.status, 0, result.stderr);
       }
-      parity();
     }
     const beforeDelta = parity();
     const table = scope === "pve" ? "mode_players" : "players";

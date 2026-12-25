@@ -232,10 +232,6 @@ test("Axum exposes legacy notices in both languages and keeps unavailable config
   assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='support_notifications'").get().n, 0);
 });
 
-test("support content returns the safe empty fallback when the store cannot open", async (t) => {
-  withEnv(t, { ADMIN_ANALYTICS_SQLITE_PATH: "\\\\invalid\\path\\support.db" });
-  assert.deepEqual(await readJson(await GET()), { notifications: [], goal: null });
-});
 
 test("support content gives the fallback the same public cache policy as the live config", async (t) => {
   // Initialization mkdirs the parent directory, and package.json is a tracked

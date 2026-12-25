@@ -217,7 +217,7 @@ export default function AxisLeagueStatistics({ players, averageKda }: { players?
                 <div><dt>{t("axis.stats.kdaRange")}</dt><dd>{decimal(mvpCombat.minKda)}–{decimal(mvpCombat.maxKda)}</dd></div>
                 <div><dt>{t("axis.stats.deviation")}</dt><dd>±{decimal(mvpCombat.sd)}</dd></div>
                 <div><dt>{t("axis.stats.statsMatches")}</dt><dd>{number(mvpCombat.matches)}</dd></div>
-                <div><dt>{t("axis.stats.inBand")}</dt><dd>{percent(mvpCombat.inBand ?? 0)}</dd></div>
+                <div><dt>{t("axis.stats.inBand")}</dt><dd>{mvpCombat.inBand == null ? "—" : percent(mvpCombat.inBand)}</dd></div>
               </dl>}
               <p className="axis-stat-hero-note">{t("axis.stats.mvpWhy", { rank: number(main.mvp.rank ?? 0), winrate: number(ratio(main.mvp.wins ?? 0, main.mvp.losses ?? 0), 1), games: number(main.mvp.games) })}</p>
             </>}
@@ -241,7 +241,7 @@ export default function AxisLeagueStatistics({ players, averageKda }: { players?
                 <div><dt>{t("axis.stats.kdaRange")}</dt><dd>{decimal(stableCombat.minKda)}–{decimal(stableCombat.maxKda)}</dd></div>
                 <div><dt>{t("axis.stats.deviation")}</dt><dd>±{decimal(stableCombat.sd)}</dd></div>
                 <div><dt>{t("axis.stats.statsMatches")}</dt><dd>{number(stableCombat.matches)}</dd></div>
-                <div><dt>{t("axis.stats.inBand")}</dt><dd>{percent(stableCombat.inBand ?? 0)}</dd></div>
+                <div><dt>{t("axis.stats.inBand")}</dt><dd>{stableCombat.inBand == null ? "—" : percent(stableCombat.inBand)}</dd></div>
               </dl>
               <p className="axis-stat-hero-note">{t("axis.stats.stableWhy", {
                 mean: decimal(stableCombat.meanKda), min: decimal(stableCombat.minKda),

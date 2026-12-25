@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
-import { DatabaseSync } from "node:sqlite";
-import fs from "node:fs";
 import path from "node:path";
 
 const { fetchTarkovJson } = await import("../lib/tarkov-api.ts");
-const { argValue, hasArg, isClearlyTruncatedIndex } = await import("./seasonal-profile-sync-core.mjs");
+const { argValue, hasArg, indexTableExists, isClearlyTruncatedIndex, openIndexDatabase } = await import("./seasonal-profile-sync-core.mjs");
 
 const DEFAULT_URL = "https://players.tarkov.dev/profile/index.json";
 const NICKNAME_RE = /^[a-zA-Z0-9_-]{1,15}$/;
@@ -23,6 +21,7 @@ Options:
 }
 
 function getMeta(db, key) {
+  if (!indexTableExists(db, "player_index_meta")) return null;
   const row = db
     .prepare("SELECT value FROM player_index_meta WHERE key = ?")
     .get(key);
@@ -120,7 +119,7 @@ async function downloadIndex(url, db, force, dryRun) {
 }
 
 function skipWs(buffer, pos) {
-  while (pos < buffer.length && /\s/.test(buffer[pos])) pos += 1;
+  while (pos < buffer.length && /[ \t\r\n]/.test(buffer[pos])) pos += 1;
   return pos;
 }
 
@@ -134,6 +133,7 @@ function readJsonString(buffer, start) {
     const ch = buffer[i];
     if (ch === "\"") return { value: out, next: i + 1 };
     if (ch !== "\\") {
+      if (ch.charCodeAt(0) < 0x20) throw new Error("unescaped control character in JSON string");
       out += ch;
       i += 1;
       continue;
@@ -188,8 +188,8 @@ function createIndexParser(onEntry) {
         continue;
       }
 
-      if (state === "keyOrEnd") {
-        if (buffer[pos] === "}") {
+      if (state === "keyOrEnd" || state === "keyRequired") {
+        if (state === "keyOrEnd" && buffer[pos] === "}") {
           pos += 1;
           state = "done";
           done = true;
@@ -223,7 +223,7 @@ function createIndexParser(onEntry) {
       if (state === "commaOrEnd") {
         if (buffer[pos] === ",") {
           pos += 1;
-          state = "keyOrEnd";
+          state = "keyRequired";
           continue;
         }
         if (buffer[pos] === "}") {
@@ -377,14 +377,10 @@ async function main() {
   const started = Date.now();
 
   const resolved = path.resolve(file);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
   // Index replacement can exceed the worker's /tmp tmpfs; use the writable data volume.
-  process.env.SQLITE_TMPDIR ||= path.dirname(resolved);
-  const db = new DatabaseSync(resolved);
-  db.exec("PRAGMA busy_timeout = 30000");
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA synchronous = NORMAL");
-  initMeta(db);
+  if (!dryRun) process.env.SQLITE_TMPDIR ||= path.dirname(resolved);
+  const db = openIndexDatabase(resolved, dryRun);
+  if (!dryRun) initMeta(db);
 
   console.log(`syncing player index from ${url}`);
   console.log(`sqlite: ${resolved}`);
@@ -416,7 +412,6 @@ async function main() {
   swapImportTable(db, {
     syncedAt,
     url,
-    inserted: result.inserted,
     sourceRows: result.sourceRows,
     skipped: result.skipped,
     bytes: result.bytes,
@@ -426,7 +421,6 @@ async function main() {
     lastModified: downloaded.lastModified,
   });
 
-  db.exec("DROP TABLE IF EXISTS player_index_next");
   db.close();
 
   const seconds = ((Date.now() - started) / 1000).toFixed(1);

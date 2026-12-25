@@ -74,7 +74,7 @@ type Snapshot = (i64, i64);
 type Pending = BTreeMap<i64, (i64, bool)>;
 fn stored(db: &Connection) -> rusqlite::Result<HashMap<i64, Snapshot>> {
     let mut q = db.prepare(
-        "SELECT aid,MAX(upstream_version),MIN(parser_version) FROM arena_mode_stats
+        "SELECT aid,MIN(upstream_version),MIN(parser_version) FROM arena_mode_stats
       GROUP BY aid HAVING COUNT(DISTINCT arena_mode)=6 AND SUM(arena_mode='overall')=1",
     )?;
     q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -477,5 +477,41 @@ pub(crate) fn run() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+    #[test]
+    fn feed_gate_does_not_skip_an_incomplete_version() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,upstream_version INTEGER,parser_version INTEGER);").unwrap();
+        for mode in [
+            "overall",
+            "teamFight",
+            "lastHero",
+            "checkpoint",
+            "blastGang",
+            "shootOutDuo",
+        ] {
+            db.execute(
+                "INSERT INTO arena_mode_stats VALUES(1,?1,?2,?3)",
+                params![
+                    mode,
+                    if mode == "lastHero" { 10 } else { 20 },
+                    PARSER_VERSION
+                ],
+            )
+            .unwrap();
+        }
+        let known = stored(&db).unwrap();
+        assert_eq!(known[&1], (10, PARSER_VERSION));
+        db.execute(
+            "UPDATE arena_mode_stats SET upstream_version=20 WHERE aid=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stored(&db).unwrap()[&1], (20, PARSER_VERSION));
     }
 }

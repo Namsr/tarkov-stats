@@ -128,6 +128,24 @@ test("ban and restoration invalidate immediately; stable initialization never in
   } finally { db.close(); }
 });
 
+test("repairing an existing exclusion trigger invalidates the previous publication", () => {
+  const db = fixture();
+  try {
+    materializeTempo(db.source, db.output, scope, { now });
+    const old = tempoExclusions(db.source);
+    db.source.exec("DROP TRIGGER tempo_exclusions_insert; CREATE TRIGGER tempo_exclusions_insert AFTER INSERT ON excluded_players BEGIN SELECT 1; END; INSERT INTO excluded_players VALUES(1,'manual',1)");
+    assert.equal(tempoExclusions(db.source), old);
+    initializeTempoExclusions(db.source);
+    const repaired = tempoExclusions(db.source);
+    assert.notEqual(repaired, old);
+    assert.equal(readTempoReport(db.source, db.output, scope, 3, now).reason, "exclusions_changed");
+    initializeTempoExclusions(db.source);
+    assert.equal(tempoExclusions(db.source), repaired);
+    db.source.exec("INSERT INTO excluded_players VALUES(2,'manual',2)");
+    assert.notEqual(tempoExclusions(db.source), repaired);
+  } finally { db.close(); }
+});
+
 test("failed publication and deadline retain the previous generation and normalized profiles atomically", () => {
   const db = fixture();
   try {

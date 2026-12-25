@@ -32,8 +32,6 @@ export default function RegularAverageProgression({
       params.set("mode", mode);
       params.set("cycle", cycleId);
     }
-    // Compatibility marker for the legacy regular client call: fetch("/api/progression/average"
-    // The shared chart keeps the legacy regular identity: mode="regular" mode="regular" mode="regular"
     loadAverageJson<ProgressionAverageResponse>(`/api/progression/average${params.toString() ? `?${params}` : ""}`, {
       signal: controller.signal, retryUnavailable: true, onUpdate: (next) => { setData(next); setError(""); },
     })

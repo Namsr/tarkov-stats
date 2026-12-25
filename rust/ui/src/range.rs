@@ -5,7 +5,7 @@ pub struct Bounds {
     pub min: f64,
     pub max: f64,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bucket {
     pub min: f64,
     pub max: Option<f64>,

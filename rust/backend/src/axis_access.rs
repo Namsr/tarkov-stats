@@ -41,9 +41,7 @@ fn allow(methods: &'static str) -> Response {
     response
 }
 
-pub(crate) async fn options_post() -> Response {
-    allow("OPTIONS, POST")
-}
+pub(crate) use crate::http::options_post;
 
 pub(crate) async fn options_read_write() -> Response {
     allow("GET, HEAD, OPTIONS, POST")

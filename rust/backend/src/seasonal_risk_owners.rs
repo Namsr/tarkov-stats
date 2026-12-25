@@ -124,7 +124,7 @@ impl Population {
 }
 fn number(value: ValueRef<'_>) -> Option<f64> {
     Some(match value {
-        ValueRef::Null => 0.0,
+        ValueRef::Null => return None,
         ValueRef::Real(v) => v,
         ValueRef::Integer(v) => v as f64,
         ValueRef::Text(s) => crate::arena::number(std::str::from_utf8(s).ok()?)?,

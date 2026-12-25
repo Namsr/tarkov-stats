@@ -140,7 +140,6 @@ async function batchResponse(request: NextRequest, timing: ReturnType<typeof cre
     return NextResponse.json({ error: "Invalid Arena baselines query" }, { status: 400 });
   }
   timing.setRequestContext({ aid });
-  const selectedPurpose: ArenaModeBaselinesPurpose = purpose;
   let cohortMs: number | undefined;
   try {
     // One read per request, shared by the per-aid cohort keys and by the
@@ -155,7 +154,7 @@ async function batchResponse(request: NextRequest, timing: ReturnType<typeof cre
           aid,
           mode,
           statistic,
-          selectedPurpose === "matches",
+          purpose === "matches",
           cacheVersion,
           metadata,
           modes.length > 1 ? "batch" : "interactive",
@@ -184,7 +183,7 @@ async function batchResponse(request: NextRequest, timing: ReturnType<typeof cre
       schemaVersion: ARENA_PARSER_VERSION,
       aid,
       statistic,
-      purpose: selectedPurpose,
+      purpose: purpose,
       cohorts,
       unavailable,
     }, {

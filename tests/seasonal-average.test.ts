@@ -123,11 +123,17 @@ test("Seasonal cross-section keeps cycle, snapshot, freshness, and enrichment bo
     addRiskPlayer(202, "s2", 100, 5);
     riskFixture.prepare("INSERT INTO excluded_players (aid, reason, created_at) VALUES (201, 'admin_manual', ?)")
       .run(now);
+    // Distinguish an observed zero from the other older, missing static fields.
+    riskFixture.prepare("UPDATE progression_snapshots SET prestige=0,longest_win_streak=0 WHERE cycle_id='s1' AND aid=1").run();
     riskFixture.close();
 
     const riskBaseline = await getSeasonalRiskBaseline("s1", { hours: 100, pmcRaids: 5 }, 5);
     assert.equal(riskBaseline?.n, 37);
     assert.equal(riskBaseline?.metrics.pmc_survival_rate?.n, 37);
+    assert.equal(riskBaseline?.metrics.prestige?.n, 36);
+    assert.equal(riskBaseline?.metrics.prestige?.mean, 35 / 36);
+    assert.equal(riskBaseline?.metrics.longest_win_streak?.n, 36);
+    assert.equal(riskBaseline?.metrics.longest_win_streak?.mean, 175 / 36);
     for (const [counts, expected] of [
       [{ 10: 30, 15: 30, 20: 30, 30: 30 }, 10],
       [{ 10: 29, 15: 30, 20: 30, 30: 30 }, 15],

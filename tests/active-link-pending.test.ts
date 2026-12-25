@@ -178,11 +178,8 @@ test("regression: a second tab click during the first tab's load reaches the sec
   // without the pending flag the second click is hijacked into router.back().
   markNavigationPending(); // the first tab click started a navigation
 
-  const stalePathname = "/leaderboard";
-  const atDestination = stalePathname === "/leaderboard";
-  assert.equal(atDestination, true, "the stale pathname still reports the old route");
 
-  const action = activeLinkAction(plainClick, atDestination, 4, isNavigationPending());
+  const action = activeLinkAction(plainClick, true, 4, isNavigationPending());
   assert.equal(action, null, "the second click must not become router.back()");
 });
 
@@ -282,14 +279,11 @@ test("regression: a nav click during a footer-initiated navigation reaches its d
   assert.equal(isNavigationPending(), true, "the footer click must have marked a navigation");
 
   // The nav bar still reads the previous route while that navigation loads.
-  const stalePathname = "/leaderboard";
-  const atDestination = stalePathname === "/leaderboard";
-  assert.equal(atDestination, true, "the stale pathname still reports the old route");
 
   const calls: string[] = [];
   const router = { back: () => calls.push("back"), replace: (href: string) => calls.push(`replace:${href}`) };
   let prevented = false;
-  handleActiveLinkClick({ ...plainClick, preventDefault: () => { prevented = true; } }, atDestination, router);
+  handleActiveLinkClick({ ...plainClick, preventDefault: () => { prevented = true; } }, true, router);
 
   assert.deepEqual(calls, [], "the nav click must not become router.back()");
   assert.equal(prevented, false, "the nav click must be left to the router");

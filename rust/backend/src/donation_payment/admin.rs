@@ -11,8 +11,8 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    http::StatusCode,
+    response::Response,
     routing::{any, post},
 };
 use http_body_util::LengthLimitError;
@@ -148,13 +148,6 @@ async fn route(State(state): State<Arc<Service>>, request: Request) -> Response 
         _ => unavailable(),
     }
 }
-async fn options() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .insert("allow", HeaderValue::from_static("OPTIONS, POST"));
-    response
-}
 pub(super) fn router() -> Router {
     let state = Arc::new(Service {
         path: crate::tracked_pve_http::configured_path(
@@ -169,7 +162,7 @@ pub(super) fn router() -> Router {
         .route(
             "/api/admin/support-payment",
             post(route)
-                .options(options)
+                .options(crate::http::options_post)
                 .fallback(http::method_not_allowed),
         )
         .route("/api/admin/support-payment/", any(http::trailing))

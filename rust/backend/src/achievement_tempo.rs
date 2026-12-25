@@ -261,7 +261,7 @@ fn initialize(source: &mut Connection) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS achievement_tempo_exclusions (id INTEGER PRIMARY KEY CHECK(id=1), seed TEXT NOT NULL, revision INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS idx_tempo_confirmed_bans ON player_profiles(aid) WHERE confirmed_banned != 0;
   INSERT OR IGNORE INTO achievement_tempo_exclusions VALUES (1, lower(hex(randomblob(16))), 0);")?;
-    let mut missing = false;
+    let mut repaired = false;
     for (event, check) in [
         ("insert", "NEW.confirmed_banned != 0"),
         (
@@ -296,13 +296,12 @@ fn initialize(source: &mut Connection) -> Result<()> {
                     continue;
                 }
                 tx.execute_batch(&format!("DROP TRIGGER {name};"))?;
-            } else {
-                missing = true;
             }
             tx.execute_batch(&ddl)?;
+            repaired = true;
         }
     }
-    if missing {
+    if repaired {
         tx.execute(
             "UPDATE achievement_tempo_exclusions SET revision=revision+1 WHERE id=1",
             [],
@@ -530,4 +529,39 @@ pub fn run() -> Result<bool> {
         json!({"event":"achievement_tempo_publication","durationMs":start.elapsed().as_millis(),"results":results,"errors":errors})
     );
     Ok(errors.is_empty())
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    #[test]
+    fn repairing_existing_exclusion_trigger_changes_revision_once() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE player_profiles(aid INTEGER,confirmed_banned INTEGER);
+            CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        initialize(&mut db).unwrap();
+        let revision = |db: &Connection| {
+            db.query_row(
+                "SELECT revision FROM achievement_tempo_exclusions WHERE id=1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let old = revision(&db);
+        db.execute_batch("DROP TRIGGER tempo_exclusions_insert;
+            CREATE TRIGGER tempo_exclusions_insert AFTER INSERT ON excluded_players BEGIN SELECT 1; END;
+            INSERT INTO excluded_players VALUES (1);").unwrap();
+        assert_eq!(revision(&db), old);
+        initialize(&mut db).unwrap();
+        assert_eq!(revision(&db), old + 1);
+        initialize(&mut db).unwrap();
+        assert_eq!(revision(&db), old + 1);
+        db.execute("INSERT INTO excluded_players VALUES (2)", [])
+            .unwrap();
+        assert_eq!(revision(&db), old + 2);
+    }
 }

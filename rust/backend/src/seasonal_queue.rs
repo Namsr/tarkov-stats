@@ -411,9 +411,6 @@ pub(crate) async fn drain(
             }
             outcome
         };
-        if summary.stop_reason.is_some() {
-            break;
-        }
         lease.save(aid, target, &result)?;
         match result.kind {
             "completed" => summary.completed += 1,

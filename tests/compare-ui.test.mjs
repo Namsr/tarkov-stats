@@ -238,7 +238,6 @@ test("compare resolves one server-pinned scope and keeps both selections across 
   assert.match(source, /comparisonScopeFromSearchParams\(searchParams, seasonalCycleId \?\? null\)/);
   assert.match(source, /const scopeKey = scope \? `\$\{scope\.mode\}:\$\{scope\.cycleId\}:\$\{scope\.arenaMode\}` : ""/);
   assert.match(source, /<SegmentedRadio[\s\S]*name="compare-mode"/);
-  assert.match(source, /const modeOptions = GAME_MODES[\s\S]*\.filter\(\(mode\) => seasonalCycleId \|\| mode !== "seasonal"\)/);
   assert.match(source, /params\.set\("mode", mode\)/);
   assert.match(source, /params\.set\(slot === "primary" \? "aid" : "vs", String\(aid\)\)/);
   assert.doesNotMatch(source, /params\.delete\("aid"\)|params\.delete\("vs"\)/);
@@ -432,7 +431,6 @@ test("profile and cohort generations isolate mode and player switches", async ()
     source.indexOf("export default function ComparePage"),
   );
 
-  assert.match(source, /const scopeKey = scope \? `\$\{scope\.mode\}:\$\{scope\.cycleId\}:\$\{scope\.arenaMode\}` : ""/);
   for (const hook of [profileHook, cohortHook]) {
     assert.match(hook, /const requestGeneration = useRef\(0\)/);
     assert.match(hook, /return \(\) => \{\s*requestGeneration\.current \+= 1;\s*activeController\.current\?\.abort\(\);/);

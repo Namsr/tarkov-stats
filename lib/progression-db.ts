@@ -253,13 +253,18 @@ export function createSqliteProgressionStore(
       const previous = toSnapshot(previousRow);
       const previousUpdatedAt = previousRow ? Number(previousRow.upstream_updated_at) : null;
       if (previousRow && input.upstreamUpdatedAt === previousUpdatedAt) {
+        const value = (metric: number | undefined) => typeof metric === "number" && Number.isFinite(metric) ? metric : null;
+        const updateSnapshot = (id: number) => db.prepare(`UPDATE progression_snapshots SET
+          stats_json = ?, achievements = ?, captured_at = ?, level=COALESCE(?,level),
+          prestige=COALESCE(?,prestige), longest_win_streak=COALESCE(?,longest_win_streak)
+          WHERE id = ?`).run(encodeStorageJsonForWrite(input.stats), JSON.stringify(input.achievementIds),
+          input.capturedAt, value(input.stats.level), value(input.stats.prestige), value(input.stats.longestWinStreak), id);
         if (!previous) {
           // The row still owns its version even when its JSON cannot be read.
           // Repair it in place and rebuild its intervals in one transaction.
           db.exec("SAVEPOINT repair_persistent_snapshot");
           try {
-            db.prepare(`UPDATE progression_snapshots SET stats_json = ?, achievements = ?, captured_at = ?
-              WHERE id = ?`).run(encodeStorageJsonForWrite(input.stats), JSON.stringify(input.achievementIds), input.capturedAt, previousRow.id);
+            updateSnapshot(previousRow.id);
             materializePersistentProgression(db, mode, input.aid, { refreshAggregates: false });
             db.exec("RELEASE repair_persistent_snapshot");
           } catch (error) {
@@ -280,8 +285,7 @@ export function createSqliteProgressionStore(
         const previousParser = Number(previous.stats.pvpStatsParserVersion) || 0;
         const incomingParser = Number(input.stats.pvpStatsParserVersion) || 0;
         if (incomingParser > previousParser) {
-          db.prepare(`UPDATE progression_snapshots SET stats_json = ?, achievements = ?, captured_at = ?
-            WHERE id = ?`).run(encodeStorageJsonForWrite(input.stats), JSON.stringify(input.achievementIds), input.capturedAt, previous.id);
+          updateSnapshot(previous.id);
         }
         return {
           inserted: false, status: "duplicate", previousUpdatedAt: previous.upstreamUpdatedAt,

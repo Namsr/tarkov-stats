@@ -12,10 +12,10 @@ import type { ParsedPlayerStats } from "@/types/tarkov";
 import type { LeaderboardPreview, LeaderboardPreviewMetric, LeaderboardPreviewScope } from "@/types/leaderboard-preview";
 import type { ComparisonCohortResult } from "@/lib/profile-cohort";
 import { finiteNonNegativeMetricValue as finite } from "@/lib/profile-cohort";
+import { killedPmcPerRaid } from "@/lib/killed-pmc-per-raid";
 
 function persistentMetrics(stats: Partial<ParsedPlayerStats>, cohort: ComparisonCohortResult | null): LeaderboardPreviewMetric[] {
-  const killedPerRaid = stats.pvpStatsVersion === 1 && stats.pmcKilledPmc != null && (stats.pmcRaids ?? 0) > 0
-    ? stats.pmcKilledPmc / stats.pmcRaids! : null;
+  const killedPerRaid = killedPmcPerRaid(stats);
   const values = [
     ["metric.pmc_kd_ratio", stats.pvpStatsKnown === true ? stats.pmcKdRatio : null, "pmc_kd_ratio", 2],
     ["metric.kd_ratio", stats.kdRatio, "kd_ratio", 2],

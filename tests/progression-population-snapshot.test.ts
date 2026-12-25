@@ -231,6 +231,7 @@ test("materialized percentiles prevent self-ranking and preserve achievement ris
     generation: 9,
     generatedAt: 9,
     payload: {
+      intervalMetricVersion: 2,
       metrics: {},
       riskBaselines: [{ min: 100, max: 200, baseline: { n: 0, metrics: {} } }],
       progressionPercentiles: { "2026-08-12": percentileValues },
@@ -265,6 +266,12 @@ test("materialized percentiles prevent self-ranking and preserve achievement ris
   const ready = await assembleProgressionTimeline(...args);
   assert.ok((ready.risk.progression ?? 0) > 0, "shared percentiles rank the extreme interval above its population");
   assert.ok(ready.risk.markers.length > 0);
+  const outdated = structuredClone(args);
+  Reflect.deleteProperty(outdated[8].payload, "intervalMetricVersion");
+  const warming = await assembleProgressionTimeline(...outdated);
+  assert.equal(warming.comparison.status,"warming");
+  assert.equal(warming.risk.progression,null);
+  assert.equal(warming.risk.static,ready.risk.static);
 
   const withoutAchievement = structuredClone(args);
   withoutAchievement[4].achievements = "[]";
@@ -289,7 +296,7 @@ test("materializer phase timings preserve skip, publication success and per-scop
     assert.equal(failed.published.length, 0); assert.match(failed.errors[0].error, /fixture refresh/); assert.equal(failed.phases.length, 1);
     db.prepare("INSERT INTO progression_population_current VALUES ('regular','persistent',?,?)").run(now,now);
     db.prepare("INSERT INTO progression_population_generations VALUES ('regular','persistent',?,?,?)")
-      .run(now, now, JSON.stringify({ average: {} }));
+      .run(now, now, JSON.stringify({ average: {}, intervalMetricVersion: 2 }));
     const skipped = await materializeDuePopulations(db, [{ mode: "regular", cycleId: "persistent" }], { now });
     assert.equal(skipped.phases.length, 0);
     db.exec("CREATE TABLE players (aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT);CREATE TABLE mode_players (mode TEXT,aid INTEGER,hours REAL,achievements TEXT)");

@@ -326,14 +326,14 @@ pub(crate) fn router() -> Router {
             .route(
                 "/api/admin/bans",
                 post(bans::confirm)
-                    .options(bans::options)
+                    .options(crate::http::options_post)
                     .fallback(http::method_not_allowed),
             )
             .route("/api/admin/bans/", any(http::trailing))
             .route(
                 "/api/admin/bans/restore",
                 post(bans::restore)
-                    .options(bans::options)
+                    .options(crate::http::options_post)
                     .fallback(http::method_not_allowed),
             )
             .route("/api/admin/bans/restore/", any(http::trailing));

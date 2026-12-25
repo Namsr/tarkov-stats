@@ -14,6 +14,20 @@ use serde_json::{Map, Value, json};
 pub use service::router;
 use std::collections::HashMap;
 
+pub(crate) const INTERVAL_METRIC_VERSION: i64 = 2;
+fn current_interval_reference(payload: &Value) -> bool {
+    payload["intervalMetricVersion"].as_i64() == Some(INTERVAL_METRIC_VERSION)
+}
+fn interval_reference_metric(key: &str) -> bool {
+    matches!(
+        key,
+        "pmc_kills_per_day"
+            | "non_pmc_kills_per_day"
+            | "pmc_kills_per_raid"
+            | "non_pmc_kills_per_raid"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineRequest {
     pub mode: String,
@@ -108,7 +122,12 @@ fn add_comparison(metrics: &mut Map<String, Value>, payload: Option<&Value>, hou
     let empty = Value::Null;
     let shared = payload.map(|p| &p["metrics"]).unwrap_or(&empty);
     for (key, series) in metrics {
-        let shared = &shared[key.as_str()];
+        let shared =
+            if interval_reference_metric(key) && !payload.is_some_and(current_interval_reference) {
+                &empty
+            } else {
+                &shared[key.as_str()]
+            };
         let nearby = hours
             .and_then(|hours| {
                 shared["byHours"].as_array()?.iter().find(|entry| {
@@ -149,7 +168,7 @@ pub fn full(
     let (static_score, static_reasons) = static_risk::score(&source.profile, payload);
     let (risk, long_term) = details::details(
         &source.detail_intervals,
-        payload,
+        payload.filter(|p| current_interval_reference(p)),
         static_score,
         static_reasons,
     )?;
@@ -169,7 +188,9 @@ pub fn full(
         .values()
         .filter_map(|m| m["freshnessAt"].as_f64())
         .reduce(f64::max);
-    let comparison = if let Some(population) = population {
+    let comparison = if let Some(population) =
+        population.filter(|p| current_interval_reference(&p.payload))
+    {
         json!({"status": "ready", "generation": population.generation, "generatedAt": population.generated_at})
     } else {
         json!({"status": "warming", "generation": null, "generatedAt": null})
@@ -233,7 +254,12 @@ mod tests {
                     "pmc_kills":50,"killed_pmc":20,"series_id":2,"stats_json":"{}"}),
                 ),
             ],
-            intervals: vec![],
+            intervals: vec![row(json!({
+                "aid":42,"point_id":8,"local_date":"2026-10-02","observed_at":2,"pmc_raids":20,"series_id":2,
+                "period_start_at":1,"elapsed_days":1,"status":"valid","delta_experience":50,"delta_pmc_raids":10,
+                "delta_scav_raids":0,"delta_pmc_survived":5,"delta_pmc_deaths":5,"delta_pmc_kills":30,
+                "delta_killed_pmc":11,"delta_pmc_killed_pmc":6
+            }))],
             detail_intervals: vec![row(json!({
                 "aid":42,"local_date":"2026-10-02","ended_at":2,"elapsed_days":1,"status":"valid",
                 "experience":50,"pmc_raids":10,"scav_raids":0,"pmc_survived":5,"pmc_deaths":5,
@@ -246,18 +272,34 @@ mod tests {
         let warming = full(&request, &source, None).unwrap();
         assert_eq!(warming["comparison"]["status"], "warming");
         assert_eq!(warming["risk"]["progression"], Value::Null);
-        assert_eq!(warming["longTerm"]["pmcKillsPerDay"].as_f64(), Some(11.0));
+        assert_eq!(warming["longTerm"]["pmcKillsPerDay"].as_f64(), Some(6.0));
 
         let payload = json!({
             "metrics": { "xp": {
                 "overall":[{"value":80}],"freshnessAt":3,
                 "byHours":[{"min":100,"max":200,"points":[{"value":75}],"n":100,"confidence":0.8}]
-            } },
+            }, "pmc_kills_per_day":{"overall":[{"value":11}],"freshnessAt":3} },
             "riskBaselines":[],
             "progressionPercentiles":{"2026-10-02":{"killedPmcPerRaid":[0.1,0.2]}}
         });
         source.population = Some(row(
             json!({"generation":1,"generated_at":3,"payload":payload.to_string()}),
+        ));
+        let old_reference = full(&request, &source, None).unwrap();
+        assert_eq!(old_reference["comparison"]["status"], "warming");
+        assert_eq!(
+            old_reference["metrics"]["xp"]["overall"],
+            json!([{"value":80}])
+        );
+        assert_eq!(
+            old_reference["metrics"]["pmc_kills_per_day"]["overall"],
+            json!([])
+        );
+        assert_eq!(old_reference["risk"]["progression"], Value::Null);
+        let mut current = payload;
+        current["intervalMetricVersion"] = json!(INTERVAL_METRIC_VERSION);
+        source.population = Some(row(
+            json!({"generation":2,"generated_at":3,"payload":current.to_string()}),
         ));
         let ready = full(&request, &source, None).unwrap();
         assert_eq!(ready["comparison"]["status"], "ready");

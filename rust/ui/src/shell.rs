@@ -16,6 +16,7 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
     let user = RwSignal::new(None::<User>);
     let auth_loading = RwSignal::new(true);
     let logging_out = RwSignal::new(false);
+    let logout_failed = RwSignal::new(false);
     let unseen = RwSignal::new(false);
     let faq = RwSignal::new(0_u8); // closed / open / closing
     let question = RwSignal::new(None::<usize>);
@@ -45,10 +46,15 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
             })
         });
     }
+    let pathname = return_to.split(['?', '#']).next().unwrap_or("").to_owned();
     let nav = move |href: &'static str, key: &'static str, icon: &'static str| {
         let support = href == "/support";
+        let active = pathname == href
+            || pathname
+                .strip_prefix(href)
+                .is_some_and(|tail| tail.starts_with('/'));
         view! {
-            <a href=href class="tactical-nav-link" aria-current=(href == "/population").then_some("page")>
+            <a href=href class="tactical-nav-link" aria-current=active.then_some("page")>
                 {(!icon.is_empty()).then(||view!{<HeaderIcon name=icon/>})}
                 {move ||lang.get().t(key)}
                 {move || (support && unseen.get()).then(||view!{<span class="tactical-nav-link__dot" role="img" aria-label=move ||lang.get().t("nav.supportUnread")></span>})}
@@ -130,9 +136,11 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
                     {move ||user.get().is_some().then(||view!{
                         <button disabled=move ||logging_out.get() on:click=move |_|{
                             logging_out.set(true);
-                            #[cfg(feature="hydrate")] browser::logout(logging_out);
+                            logout_failed.set(false);
+                            #[cfg(feature="hydrate")] browser::logout(logging_out, logout_failed);
                         }>{move ||if logging_out.get(){"...".into()}else{lang.get().t("auth.logout")}}</button>
                     })}
+                    {move ||logout_failed.get().then(||view!{<p role="alert">{move ||lang.get().t("auth.logoutFailed")}</p>})}
                 </div>
             </div>
         </div></header>
@@ -368,7 +376,7 @@ mod browser {
             let _ = storage.set_item("tarkov-stats-theme", value);
         }
     }
-    pub fn logout(logging_out: RwSignal<bool>) {
+    pub fn logout(logging_out: RwSignal<bool>, logout_failed: RwSignal<bool>) {
         spawn_local(async move {
             let options = RequestInit::new();
             options.set_method("POST");
@@ -377,10 +385,15 @@ mod browser {
                 Ok(request) => JsFuture::from(window().fetch_with_request(&request)).await,
                 Err(e) => Err(e),
             };
-            if result.is_ok() {
+            if result
+                .ok()
+                .and_then(|value| value.dyn_into::<Response>().ok())
+                .is_some_and(|response| response.ok())
+            {
                 let _ = window().location().reload();
             } else {
                 let _ = logging_out.try_set(false);
+                let _ = logout_failed.try_set(true);
             }
         });
     }

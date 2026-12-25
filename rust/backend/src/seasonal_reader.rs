@@ -89,6 +89,8 @@ const SQL:&str="SELECT json_object('mode',p.mode,'cycleId',p.cycle_id,'aid',p.ai
  'totalKills',s.total_kills,'deaths',s.deaths,'runThrough',s.run_through,'prestige',s.prestige,
  'level',s.level,'longestWinStreak',s.longest_win_streak,'achvCount',s.achv_count,
  'perks',CASE WHEN json_valid(s.stats_json) THEN json_extract(s.stats_json,'$.selectedSeasonalPerkIds') END,
+ 'metadataEnvelope',CASE WHEN json_valid(s.stats_json) THEN CASE
+   WHEN json_type(s.stats_json,'$.__tarkovstats_storage')='object' THEN CASE WHEN length(CAST(s.stats_json AS BLOB))<=12582912 THEN s.stats_json ELSE '' END END END,
  'achievements',s.achievements,'skills',s.common_skills,'mastery',s.weapon_mastery) END
  FROM player_profiles p LEFT JOIN progression_snapshots s ON s.id=(
    SELECT p2.id FROM progression_snapshots p2 WHERE p2.mode='seasonal'
@@ -161,15 +163,29 @@ pub(crate) fn read(db: &Connection, cycle: &str, aid: i64) -> Result<Option<Valu
                 .map(|_| 0.0)
         });
         let c = &profile["counters"];
+        // An older/incomplete stored tuple cannot certify the exact ratio.
+        let pmc_kd = (profile["pvpStatsVersion"].as_f64() == Some(1.0))
+            .then(|| ratio(number(c, "pmcKilledPmc"), number(c, "pmcDeaths")))
+            .flatten();
         profile["seasonalStats"] = json!({"totalRaids":raids,"survivedRaids":survived,"totalKills":kills,"deaths":deaths,
             "runThrough":through,"survivalRate":percent(survived,raids),"kdRatio":ratio(kills,deaths),
-            "pmcKdRatio":ratio(number(c,"killedPmc"),number(c,"pmcDeaths")),"killsPerRaid":ratio(kills,raids),
+            "pmcKdRatio":pmc_kd,"killsPerRaid":ratio(kills,raids),
             "pmcSurvivalRate":percent(number(c,"pmcSurvived"),number(c,"pmcRaids")),
             "level":number(&snapshot,"level"),"prestige":prestige,"longestWinStreak":number(&snapshot,"longestWinStreak"),
             "achievementsCount":number(&snapshot,"achvCount").or_else(||achievements.as_ref().map(|rows|rows.len() as f64))});
         profile["staticSignals"] = json!({"prestige":prestige.unwrap_or(0.0),
           "longestWinStreak":number(&snapshot,"longestWinStreak").unwrap_or(0.0),"achievementIds":ids});
-        if let Some(ids) = crate::seasonal_wire::perk_ids(&snapshot["perks"]) {
+        let envelope = snapshot["metadataEnvelope"]
+            .as_str()
+            .and_then(crate::progression_timeline::stats_json::decode);
+        let perks = if snapshot["metadataEnvelope"].is_string() {
+            envelope
+                .as_ref()
+                .and_then(|stats| stats.get("selectedSeasonalPerkIds"))
+        } else {
+            snapshot.get("perks")
+        };
+        if let Some(ids) = perks.and_then(crate::seasonal_wire::perk_ids) {
             profile["selectedSeasonalPerkIds"] = json!(ids);
         }
         let version = profile["profileUpdatedAt"].as_i64().unwrap_or_default();

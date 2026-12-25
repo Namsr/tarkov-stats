@@ -79,9 +79,6 @@ fn names(
     participants: &mut [Participant],
 ) -> rusqlite::Result<()> {
     let ids = aids.values().copied().collect::<HashSet<_>>();
-    if ids.is_empty() {
-        return Ok(());
-    }
     let placeholders = vec!["?"; ids.len()].join(",");
     let sql=format!("SELECT s.aid,p.nickname FROM arena_mode_stats s
         JOIN mode_players p ON p.mode='arena' AND p.aid=s.aid

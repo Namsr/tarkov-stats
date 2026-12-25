@@ -22,6 +22,69 @@ test.after(() => {
   try { rmSync(directory, { recursive: true, force: true }); } catch { /* SQLite keeps the adapter open. */ }
 });
 
+test("concurrent publication and statistics openers share handles and close displaced paths safely", async () => {
+  const prior = process.env.AVERAGE_PUBLICATION_SQLITE_PATH;
+  const firstPath = join(directory, "concurrent-a.db");
+  const secondPath = join(directory, "concurrent-b.db");
+  publication.resetAveragePublicationForTests();
+  const nativeExec = DatabaseSync.prototype.exec;
+  const nativeClose = DatabaseSync.prototype.close;
+  const handles = new Map(), closed = new Set();
+  DatabaseSync.prototype.exec = function(sql) {
+    const file = this.prepare("PRAGMA database_list").get().file;
+    if (file === firstPath || file === secondPath) {
+      if (!handles.has(file)) handles.set(file, new Set());
+      handles.get(file).add(this);
+    }
+    return nativeExec.call(this, sql);
+  };
+  DatabaseSync.prototype.close = function(...args) {
+    closed.add(this);
+    return nativeClose.apply(this, args);
+  };
+  let writer, release, pending;
+  try {
+    process.env.AVERAGE_PUBLICATION_SQLITE_PATH = firstPath;
+    await Promise.all(Array.from({ length: 8 }, (_, i) => publication.markAveragePublicationDirty("regular", 100+i)));
+    assert.equal(handles.get(firstPath).size, 1, "cold publication requests share one handle");
+    const publicationHandle = [...handles.get(firstPath)][0];
+    await Promise.all(Array.from({ length: 8 }, (_, i) => publication.writeStatisticsResponse("value", { n: i }, i)));
+    const replies = await Promise.all(Array.from({ length: 8 }, () => publication.readStatisticsResponse("value")));
+    assert.ok(replies.every(row => row?.n === 7));
+    assert.equal(handles.get(firstPath).size, 3, "one publisher, one statistics writer and one reader");
+
+    // Hold A's publication writer so markDirty genuinely yields and retries.
+    writer = new DatabaseSync(firstPath);
+    writer.exec("BEGIN IMMEDIATE");
+    pending = publication.markAveragePublicationDirty("regular", 999);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    process.env.AVERAGE_PUBLICATION_SQLITE_PATH = secondPath;
+    await publication.beginAveragePublication("pve", 55);
+    await publication.writeStatisticsResponse("value", { n: 80 }, 80);
+    assert.deepEqual(await publication.readStatisticsResponse("value"), { n: 80 });
+    assert.equal(closed.has(publicationHandle), false, "an old in-flight retry still owns the first handle");
+    for (const handle of handles.get(firstPath)) {
+      if (handle !== publicationHandle && handle !== writer) assert.ok(closed.has(handle), "unused displaced statistics handles close");
+    }
+    writer.exec("ROLLBACK");
+    release = true;
+    assert.equal(await pending, true);
+    assert.ok(closed.has(publicationHandle), "the displaced publisher closes after its retry ends");
+    assert.equal(writer.prepare("SELECT dirty_at FROM average_publication_state WHERE scope='regular'").get().dirty_at, 999);
+    assert.ok((await publication.getAveragePublicationStates()).some(row => row.scope === "pve"));
+    assert.ok(!(await publication.getAveragePublicationStates()).some(row => row.scope === "regular"));
+  } finally {
+    if (writer && !release && writer.isTransaction) writer.exec("ROLLBACK");
+    await pending?.catch(() => undefined);
+    writer?.close();
+    publication.resetAveragePublicationForTests();
+    DatabaseSync.prototype.exec = nativeExec;
+    DatabaseSync.prototype.close = nativeClose;
+    if (prior === undefined) delete process.env.AVERAGE_PUBLICATION_SQLITE_PATH;
+    else process.env.AVERAGE_PUBLICATION_SQLITE_PATH = prior;
+  }
+});
+
 test("last successful statistics survive a process-cache reset and a failed new scan", async () => {
   responseCache.resetDynamicAverageCacheForTests();
   const identity = JSON.stringify(["cohort", "regular", 44, "all", "median"]);

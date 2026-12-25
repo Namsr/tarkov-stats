@@ -175,7 +175,7 @@ impl AverageQuery {
         json!({"kind":"persistent_average","mode":self.mode,"args":[self.dimension,self.metric,self.max_bins,self.statistic,self.period,self.min,self.max,self.max_inclusive]})
     }
     pub fn fallback_key(&self) -> String {
-        json_key(&json!([
+        let mut filters = json!([
             self.mode,
             self.dimension,
             self.metric,
@@ -185,7 +185,14 @@ impl AverageQuery {
             self.min,
             self.max,
             self.max_inclusive
-        ]))
+        ]);
+        if self.statistic == "median" && self.metric != "players" {
+            filters
+                .as_array_mut()
+                .expect("filter array")
+                .push(json!("median-v2"));
+        }
+        json_key(&filters)
     }
     pub fn cache_key(&self, generation: f64) -> String {
         json_key(&json!([self.fallback_key(), generation]))
@@ -284,7 +291,11 @@ impl MetricsQuery {
     }
     pub fn fallback_key(&self) -> String {
         json!([
-            "metric-series-v1",
+            if self.statistic == "median" {
+                "metric-series-v2"
+            } else {
+                "metric-series-v1"
+            },
             self.mode,
             "persistent",
             self.statistic,
@@ -632,14 +643,6 @@ impl PersistentService {
                     outcome: "success",
                 }
             }
-            Ok(_) => PersistentResponse::error(
-                503,
-                "Average statistics are warming",
-                true,
-                false,
-                Some(query.mode.clone()),
-                Some("dynamic"),
-            ),
             Err(error) if error.reason == "calculation_error" => {
                 eprintln!("Average stats failed: {}", error.message);
                 PersistentResponse::error(
@@ -651,7 +654,7 @@ impl PersistentService {
                     None,
                 )
             }
-            Err(_) => PersistentResponse::error(
+            Ok(_) | Err(_) => PersistentResponse::error(
                 503,
                 "Average statistics are warming",
                 true,
@@ -701,14 +704,6 @@ impl PersistentService {
                 phases: loaded.phases,
                 outcome: "success",
             },
-            Ok(_) => PersistentResponse::error(
-                503,
-                "Metric series are warming",
-                true,
-                true,
-                Some(query.mode.clone()),
-                Some("dynamic"),
-            ),
             Err(error) if error.reason == "calculation_error" => {
                 eprintln!("Metric series failed: {}", error.message);
                 PersistentResponse::error(
@@ -720,7 +715,7 @@ impl PersistentService {
                     Some("dynamic"),
                 )
             }
-            Err(_) => PersistentResponse::error(
+            Ok(_) | Err(_) => PersistentResponse::error(
                 503,
                 "Metric series are warming",
                 true,

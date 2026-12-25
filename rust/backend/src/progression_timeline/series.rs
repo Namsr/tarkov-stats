@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(result["xp"]["player"][0]["value"].as_f64(), Some(200.0));
         assert_eq!(result["xp"]["player"][1]["seriesId"].as_f64(), Some(2.0));
         assert_eq!(result["pvp_kd"]["player"][0]["value"], 0.8);
-        assert_eq!(result["pmc_kills_per_day"]["player"][0]["value"], 4.5);
+        assert_eq!(result["pmc_kills_per_day"]["player"][0]["value"], 2.0);
         assert_eq!(result["xp_per_day"]["player"][0]["confidence"], 0.5);
         assert_eq!(
             result["xp_per_day"]["player"][0]["periodStartAt"].as_f64(),

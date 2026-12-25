@@ -193,12 +193,13 @@ export async function GET(request: NextRequest) {
     return response;
   } catch (e) {
     console.error("achievement baseline failed", e);
+    const status = e instanceof AchievementBaselineUnavailableError ? 503 : 500;
     timing.finish({
-      operation: "average_achievements", outcome: "error", status: 500,
+      operation: "average_achievements", outcome: "error", status,
       storage, memo: memoStatus, storeOpenMs, baselineMs, metadataMs,
     });
     return NextResponse.json({ error: "Failed to compute achievement baseline" }, {
-      status: e instanceof AchievementBaselineUnavailableError ? 503 : 500, headers: noStore,
+      status, headers: noStore,
     });
   }
 }

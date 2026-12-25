@@ -493,11 +493,6 @@ export interface SeasonalAchievementBaseline {
   achievements: SeasonalAchievementBaselineEntry[];
 }
 
-function finiteValue(value: unknown): number | null {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
 const SEASONAL_RISK_COHORT_PERCENTAGES = [10, 15, 20, 30] as const;
 const SEASONAL_RISK_COHORT_TARGET = 30;
 type SeasonalRiskCohortPercent = (typeof SEASONAL_RISK_COHORT_PERCENTAGES)[number];
@@ -522,7 +517,7 @@ function seasonalRiskRangeFor(
 }
 
 function finiteRiskCount(value: unknown): number {
-  const count = finiteValue(value);
+  const count = finiteOrNull(value);
   return count != null && count >= 0 ? count : 0;
 }
 
@@ -596,7 +591,7 @@ export async function getSeasonalAchievementBaseline(
       const cycle = backend.db.prepare(
         "SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?",
       ).get(cycleId);
-      const seasonStartsAt = finiteValue(cycle?.starts_at);
+      const seasonStartsAt = finiteOrNull(cycle?.starts_at);
       const revision = committed ? riskPopulationRevision(backend.db, "seasonal") : null;
       const version = revision ?? Number(backend.db.prepare("PRAGMA data_version").get().data_version);
       const changes = revision === null ? Number(backend.db.prepare("SELECT total_changes() AS n").get().n) : 0;
@@ -718,17 +713,17 @@ export async function getSeasonalRiskBaseline(
       longest_win_streak: [], prestige: [],
     };
     for (const row of rows) {
-      const raids = finiteValue(row.pmc_raids);
-      const survived = finiteValue(row.pmc_survived);
-      const deaths = finiteValue(row.pmc_deaths);
-      const killedPmc = finiteValue(row.killed_pmc);
-      const kills = finiteValue(row.pmc_kills);
+      const raids = finiteOrNull(row.pmc_raids);
+      const survived = finiteOrNull(row.pmc_survived);
+      const deaths = finiteOrNull(row.pmc_deaths);
+      const killedPmc = finiteOrNull(row.killed_pmc);
+      const kills = finiteOrNull(row.pmc_kills);
       if (raids == null || survived == null || deaths == null || killedPmc == null || kills == null) continue;
       metrics.pmc_survival_rate.push(survived / raids * 100);
       metrics.pmc_kd_ratio.push(deaths > 0 ? killedPmc / deaths : killedPmc);
       metrics.pmc_kills_per_raid.push(kills / raids);
-      const streak = finiteValue(row.longest_win_streak);
-      const prestige = finiteValue(row.prestige);
+      const streak = finiteOrNull(row.longest_win_streak);
+      const prestige = finiteOrNull(row.prestige);
       if (streak != null) metrics.longest_win_streak.push(streak);
       if (prestige != null) metrics.prestige.push(prestige);
     }

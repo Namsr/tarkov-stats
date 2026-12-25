@@ -518,8 +518,7 @@ export function queryPersistentProgressionAverage(
   mode: Extract<ProgressionMode, "regular" | "pve"> = "regular",
 ): ProgressionAverageResponse {
   const cycleId = "persistent";
-  const kinds = ["cumulative", "tempo", "form"] as const satisfies readonly ProgressionKind[];
-  const series = Object.fromEntries(kinds.map((kind) => [
+  const series = Object.fromEntries(PROGRESSION_KINDS.map((kind) => [
     kind,
     buildSeasonalAverageSeries(
       db.prepare(progressionDailySql(kind)).all(mode, cycleId, mode, cycleId, -1) as DailyRow[],
@@ -540,7 +539,6 @@ export function buildProgressionSeries(
   input: ProgressionRequest,
 ): ProgressionSeriesResponse {
   const rows = sourceRows.filter((row) => Number.isFinite(row.value));
-  let latestN = 0;
   const playerRowsByCoordinate = new Map<string, DailyRow>();
   for (const row of rows.filter((candidate) => candidate.aid === input.aid)) {
     const key = `${row.series_id}:${row.pmc_raids}`;
@@ -580,7 +578,6 @@ export function buildProgressionSeries(
     const values = cohort.members.map((member) => member.value.value);
     const value = trimmedMean(values);
     if (value == null) return [];
-    latestN = cohort.members.length;
     const members = cohort.members.map((member) => member.value);
     const latest = members.reduce((current, row) => row.freshness_at > current.freshness_at ? row : current);
     const raidMin = bucket - PROGRESSION_BASE_RAID_STEP + 1;
@@ -608,13 +605,12 @@ export function buildProgressionSeries(
   const overall = overallPoints(rows.filter((row) => Number(row.confirmed_banned ?? 0) === 0),
     input.kind !== "cumulative", `${input.kind}:overall`);
   const freshnessAt = maxFreshness(rows);
-  const confidences = nearby.map((entry) => entry.confidence);
   const firstObservedAt = playerRows.length ? Math.min(...playerRows.map((row) => Number(row.freshness_at))) : null;
   const lastObservedAt = playerRows.length ? Math.max(...playerRows.map((row) => Number(row.freshness_at))) : null;
   return {
     identity: { mode: input.mode, cycleId: input.cycleId, aid: input.aid }, kind: input.kind,
-    axis: "pmc_raids", player, nearby, overall, n: latestN,
-    confidence: confidences.length ? confidences[confidences.length - 1] : 0, freshnessAt,
+    axis: "pmc_raids", player, nearby, overall, n: nearby.at(-1)?.n ?? 0,
+    confidence: nearby.at(-1)?.confidence ?? 0, freshnessAt,
     history: {
       snapshotCount: 0,
       allIntervalCount: 0,

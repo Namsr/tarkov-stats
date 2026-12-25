@@ -172,7 +172,8 @@ function updateUrl(mode: ArenaModeKey, filter: ArenaFilterState, statistic: Aren
   params.set(`arena_${mode}_metric`, filter.metric);
   for (const field of FILTER_FIELDS) {
     const value = filter[field].trim();
-    if (value) params.set(filterKey(mode, field), value);
+    // An absent minimum defaults to 10; explicitly clearing it must survive a reload.
+    if (value || field === "minMatches") params.set(filterKey(mode, field), value);
     else params.delete(filterKey(mode, field));
   }
   window.history.replaceState(null, "", `${window.location.pathname}${params.toString() ? `?${params}` : ""}`);
@@ -338,7 +339,6 @@ function ArenaHistogram({
     const high = bucket.max === null
       ? domain.max
       : Math.min(domain.max, discrete ? bucket.max - 1 : bucket.max);
-    setRange(low, Math.max(low, high));
     commitRange(low, Math.max(low, high));
   };
 

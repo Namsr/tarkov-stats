@@ -2,7 +2,7 @@ import { getAxisLeagueStore } from "@/lib/admin/axis-league-db";
 import { AxisKdaConflict } from "@/lib/axis-kda";
 import { axisOcrConfidencePercent, parseAxisOcrCounter } from "@/lib/axis-ocr";
 import { axisOcrContextForMatch, axisOcrRosterFingerprint, axisOcrStatsPlayerIds, validateAxisOcrNames, AxisOcrMatchMismatchError } from "@/lib/axis-server-match-validation";
-import { AxisOcrBusyError, captureAxisPhotoUpload, recognizeAxisPhotoUpload } from "@/lib/server-axis-ocr";
+import { captureAxisPhotoUpload, recognizeAxisPhotoUpload } from "@/lib/server-axis-ocr";
 import { AxisNotScoreboardError, AxisPhotoInputError } from "@/lib/axis-match-photo";
 import { parseAxisOcrNameRows, recheckAxisMatchReviewNames } from "@/lib/axis-match-submission";
 
@@ -194,6 +194,5 @@ export function axisSubmissionStatus(error: unknown): number {
   if (error instanceof AxisSubmissionMatchNotFoundError) return 404;
   if (error instanceof AxisOcrMatchMismatchError || isAxisSubmissionError(error, /scoreboard|names do not match/i)) return 422;
   if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return 400;
-  if (error instanceof AxisOcrBusyError) return 503;
   return 503;
 }

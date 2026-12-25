@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { materializeRegularProgression, PERSISTENT_MATERIALIZATION_VERSION } from "../lib/regular-progression.ts";
 import { refreshSqliteProgressionAggregates } from "../lib/seasonal/daily-aggregates.ts";
 import {
-  materializeSqlitePopulationSnapshot,
+  INTERVAL_METRIC_VERSION, materializeSqlitePopulationSnapshot,
 } from "../lib/seasonal/progression-db.ts";
 import { initializeSeasonalSchema, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
 import { loadSeasonalCycleConfig } from "../lib/seasonal/config.ts";
@@ -192,12 +192,14 @@ export async function materializeDuePopulations(db, scopes, {
   for (const { mode, cycleId } of scopes) {
     if (signal?.aborted) break;
     const current = db.prepare(`SELECT c.generated_at,
-      CASE WHEN json_valid(g.payload) THEN json_type(g.payload, '$.average') END AS average_type
+      CASE WHEN json_valid(g.payload) THEN json_type(g.payload, '$.average') END AS average_type,
+      CASE WHEN json_valid(g.payload) THEN json_type(g.payload, '$.intervalMetricVersion') = 'integer'
+        AND json_extract(g.payload, '$.intervalMetricVersion') = ? END AS compatible
       FROM progression_population_current c JOIN progression_population_generations g
         ON g.mode = c.mode AND g.cycle_id = c.cycle_id AND g.generation = c.generation
-      WHERE c.mode = ? AND c.cycle_id = ?`).get(mode, cycleId);
+      WHERE c.mode = ? AND c.cycle_id = ?`).get(INTERVAL_METRIC_VERSION, mode, cycleId);
     const age = now - Number(current?.generated_at);
-    if (current?.average_type === "object" && age >= 0 && age < intervalMs) continue;
+    if (current?.average_type === "object" && current.compatible === 1 && age >= 0 && age < intervalMs) continue;
     const startedAt = Date.now();
     const phase = { mode, cycleId, normalizeMs: 0, normalizedPlayers: 0, refreshMs: 0, publishMs: 0 };
     let activePhase = "refreshMs";
@@ -219,7 +221,6 @@ export async function materializeDuePopulations(db, scopes, {
           WHERE s.mode = 'regular' AND s.cycle_id = 'persistent'
             AND (n.aid IS NULL OR n.version != ? OR n.revision != COALESCE(r.revision, 0))
           ORDER BY s.aid`).all(PERSISTENT_MATERIALIZATION_VERSION);
-        phase.normalizedPlayers = 0;
         for (const { aid } of aids) {
           // A stale WAL read snapshot must be rolled back and retried. Keep
           // already committed players instead of restarting the whole scope.

@@ -48,17 +48,53 @@ struct CacheKey {
     schema: i64,
     revision: i64,
 }
+type FileIdentity = (u64, u64);
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    if path.to_str()?.starts_with("file:") {
+        return None;
+    }
+    let file = std::fs::metadata(path).ok()?;
+    Some((file.dev(), file.ino()))
+}
+#[cfg(not(unix))]
+fn file_identity(_: &Path) -> Option<FileIdentity> {
+    None
+}
+
 impl CacheKey {
-    fn read(path: &Path, cycle: &str, db: &Connection) -> Option<Self> {
+    fn read(
+        path: &Path,
+        cycle: &str,
+        db: &Connection,
+        expected: Option<FileIdentity>,
+    ) -> Option<Self> {
         #[cfg(not(unix))]
         {
-            let _ = (path, cycle, db);
+            let _ = (path, cycle, db, expected);
             return None;
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let file = std::fs::metadata(path).ok()?;
+            // Pin the identity sampled just before opening. SQLite's moved check
+            // also tests its live descriptor; if the path changed, bypass reuse.
+            // These bounded checks cover a normal atomic promotion, not arbitrary
+            // repeated ABA path changes while a request is executing.
+            let file = expected?;
+            let opened = Path::new(db.path()?);
+            if file_identity(path)? != file || file_identity(opened)? != file {
+                return None;
+            }
+            let mut moved = 1;
+            db.file_control(
+                rusqlite::DEFAULT_NAME,
+                rusqlite::FileControl::HasMoved(&mut moved),
+            )
+            .ok()?;
+            if moved != 0 || file_identity(path)? != file || file_identity(opened)? != file {
+                return None;
+            }
             let schema = db
                 .pragma_query_value(None, "schema_version", |r| r.get(0))
                 .ok()?;
@@ -70,7 +106,7 @@ impl CacheKey {
                 )
                 .ok()?;
             Some(Self {
-                identity: (file.dev(), file.ino()),
+                identity: file,
                 cycle: cycle.to_owned(),
                 schema,
                 revision,
@@ -79,8 +115,14 @@ impl CacheKey {
     }
 }
 impl OwnerCache {
-    fn get(&self, db: &Connection, path: &Path, cycle: &str) -> Result<Option<Arc<Population>>> {
-        let key = CacheKey::read(path, cycle, db);
+    fn get(
+        &self,
+        db: &Connection,
+        path: &Path,
+        cycle: &str,
+        expected: Option<FileIdentity>,
+    ) -> Result<Option<Arc<Population>>> {
+        let key = CacheKey::read(path, cycle, db, expected);
         if key.is_none() {
             return seasonal_risk_owners::load(db, cycle)
                 .map(|p| p.map(Arc::new))
@@ -118,7 +160,7 @@ fn bounds(hours: f64, raids: f64, p: f64) -> [f64; 4] {
 }
 fn sql_num(value: ValueRef<'_>) -> Option<f64> {
     Some(match value {
-        ValueRef::Null => 0.0,
+        ValueRef::Null => return None,
         ValueRef::Integer(v) => v as f64,
         ValueRef::Real(v) => v,
         ValueRef::Text(s) => crate::arena::number(std::str::from_utf8(s).ok()?)?,
@@ -267,6 +309,7 @@ pub(crate) fn evaluate(
         &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
         "/data/progression.db",
     );
+    let source_identity = file_identity(&source);
     let mut db = open(&source, false)?;
     let tx = db.transaction()?;
     let Some(profile) = seasonal_reader::read(&tx, cycle, aid)? else {
@@ -278,7 +321,7 @@ pub(crate) fn evaluate(
     let (baseline, achievements) = if h > 0.0 && r > 0.0 {
         let baseline = baseline(&tx, cycle, aid, h, r)?;
         let refs = cache
-            .get(&tx, &source, cycle)?
+            .get(&tx, &source, cycle, source_identity)?
             .map(|prepared| prepared.excluding(Some(aid)))
             .transpose()?
             .unwrap_or_default();
@@ -364,6 +407,30 @@ pub(crate) fn run() -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn static_reference_skips_missing_but_retains_zero() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,lifetime_pvp_hours REAL,confirmed_banned INTEGER);
+            CREATE TABLE progression_snapshots(id INTEGER PRIMARY KEY,mode TEXT,cycle_id TEXT,aid INTEGER,
+                profile_updated_at INTEGER,pmc_raids INTEGER,pmc_survived INTEGER,pmc_deaths INTEGER,
+                pmc_kills INTEGER,killed_pmc INTEGER,longest_win_streak INTEGER,prestige INTEGER);
+            CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+            INSERT INTO player_profiles VALUES ('seasonal','cycle',1,100,0),('seasonal','cycle',2,100,0),('seasonal','cycle',3,100,0);
+            INSERT INTO progression_snapshots VALUES
+                (1,'seasonal','cycle',1,1,100,50,50,100,20,NULL,NULL),
+                (2,'seasonal','cycle',2,1,100,50,50,100,20,0,0),
+                (3,'seasonal','cycle',3,1,100,50,50,100,20,10,2);").unwrap();
+        let result = baseline(&db, "cycle", 999, 100.0, 100.0).unwrap();
+        assert_eq!(result["n"], 3);
+        assert_eq!(result["metrics"]["pmc_survival_rate"]["n"], 3);
+        for (key, mean) in [("longest_win_streak", 5.0), ("prestige", 1.0)] {
+            assert_eq!(
+                result["metrics"][key],
+                json!({"n":2,"mean":mean,"std":mean})
+            );
+        }
+    }
+
+    #[test]
     fn prepared_owner_cache_reuses_only_the_same_committed_source_revision() {
         let path = std::env::temp_dir().join(format!(
             "tarkov-seasonal-risk-cache-{}-{}.db",
@@ -383,9 +450,15 @@ mod tests {
          INSERT INTO progression_snapshots VALUES(1,'seasonal','cycle-1',123,1,1,'[\"known\"]');
          CREATE TRIGGER source_revision AFTER UPDATE OF achievements ON progression_snapshots
            BEGIN UPDATE risk_population_revisions SET revision=revision+1 WHERE scope='seasonal'; END;").unwrap();
+        let original_identity = file_identity(&path);
         let db = open(&path, false).unwrap();
         let cache = OwnerCache::default();
-        let get = || cache.get(&db, &path, "cycle-1").unwrap().unwrap();
+        let get = || {
+            cache
+                .get(&db, &path, "cycle-1", original_identity)
+                .unwrap()
+                .unwrap()
+        };
         let initial = get();
         assert!(Arc::ptr_eq(&initial, &get()));
         assert_eq!(
@@ -405,8 +478,71 @@ mod tests {
         let after = get();
         assert!(!Arc::ptr_eq(&initial, &after));
         assert_eq!(after.excluding(None).unwrap()["achievements"], json!([]));
-        drop(db);
         drop(writer);
+        // Keep the old descriptor alive, then atomically replace its configured
+        // path with a different SQLite file carrying the same schema and revision.
+        let replacement_path = path.with_extension("replacement.db");
+        std::fs::copy(&path, &replacement_path).unwrap();
+        {
+            let replacement = Connection::open(&replacement_path).unwrap();
+            replacement
+                .execute(
+                    "UPDATE progression_snapshots SET achievements='[\"replacement\"]'",
+                    [],
+                )
+                .unwrap();
+            replacement
+                .execute(
+                    "UPDATE risk_population_revisions SET revision=2 WHERE scope='seasonal'",
+                    [],
+                )
+                .unwrap();
+        }
+        let old_path = path.with_extension("old.db");
+        std::fs::rename(&path, &old_path).unwrap();
+        std::fs::rename(&replacement_path, &path).unwrap();
+        assert!(CacheKey::read(&path, "cycle-1", &db, original_identity).is_none());
+        let old_rows = cache
+            .get(&db, &path, "cycle-1", original_identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_rows.excluding(None).unwrap()["achievements"], json!([]));
+        let replacement_identity = file_identity(&path);
+        let current = open(&path, false).unwrap();
+        let latest = cache
+            .get(&current, &path, "cycle-1", replacement_identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest.excluding(None).unwrap()["achievements"][0]["ach_id"],
+            "replacement"
+        );
+        assert!(Arc::ptr_eq(
+            &latest,
+            &cache
+                .get(&current, &path, "cycle-1", replacement_identity)
+                .unwrap()
+                .unwrap()
+        ));
+        let alias = path.with_extension("alias.db");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let alias_identity = file_identity(&alias);
+        let through_alias = open(&alias, false).unwrap();
+        assert!(Arc::ptr_eq(
+            &latest,
+            &cache
+                .get(&through_alias, &alias, "cycle-1", alias_identity)
+                .unwrap()
+                .unwrap()
+        ));
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&old_path, &alias).unwrap();
+        assert!(CacheKey::read(&alias, "cycle-1", &through_alias, alias_identity).is_none());
+        drop(through_alias);
+        std::fs::remove_file(alias).unwrap();
+        drop(current);
+        drop(db);
+        std::fs::remove_file(old_path).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

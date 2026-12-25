@@ -91,7 +91,6 @@ test("rejects non-Seasonal tasks from the longitudinal queue", async () => {
 test("allocates 2,000 panel seats across all eight lifetime bands", () => {
   const allocation = allocateSeasonalPanel(Array(8).fill(1_000));
   assert.deepEqual(allocation, Array(8).fill(250));
-  assert.equal(allocation.reduce((sum, value) => sum + value, 0), 2_000);
 });
 
 test("redistributes unavailable minimum seats without exceeding population", () => {

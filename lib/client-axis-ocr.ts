@@ -21,7 +21,6 @@ interface AxisOcrJob {
   abortListener: () => void;
   cleanup: Set<() => void>;
   progress: number;
-  progressRange: ProgressRange;
   state: "queued" | "active" | "settled";
   settled: boolean;
   failure?: unknown;
@@ -357,7 +356,6 @@ async function recognizeText(
   if (generation !== workerEpoch) throw new DOMException("OCR worker was replaced", "AbortError");
   const pixels = readRegionPixels(bitmap, region);
   const prepared = axisOcrPrepareTensor(pixels, { x: 0, y: 0, width: pixels.width, height: pixels.height }, kind);
-  job.progressRange = progress;
   try {
     const result = await worker.recognize(prepared.data, prepared.dims);
     assertJobActive(job);
@@ -491,7 +489,6 @@ export function recognizeAxisScreenshot(
     job.done = new AbortController();
     job.cleanup = new Set();
     job.progress = 0;
-    job.progressRange = { start: 0, end: 0.08 };
     job.state = "queued";
     job.settled = false;
     job.abortListener = () => cancelJob(job, options.signal.reason);

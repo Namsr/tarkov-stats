@@ -41,13 +41,9 @@ export function captureAxisPhotoUpload(value: unknown): Promise<AxisStoredPhoto>
   return task.finally(() => { pendingCaptures--; });
 }
 
-function assetPath(name: string): string {
-  const publicPath = resolve(process.cwd(), "public", "ocr", "paddle-v1", name);
-  return publicPath;
-}
 
 async function readAsset(name: string): Promise<Uint8Array> {
-  try { return await readFile(assetPath(name)); }
+  try { return await readFile(resolve(process.cwd(), "public", "ocr", "paddle-v1", name)); }
   catch (error) {
     // Tests and source checkouts may not have run the asset preparation step.
     if (name !== "model.onnx" && name !== "dictionary.json") throw error;

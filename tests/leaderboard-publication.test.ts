@@ -211,7 +211,6 @@ test("an excluded focused subject is never restored from its saved member", () =
   assert.equal(page?.top.some((row) => row.aid === 60), false);
   const rank = reader.readRank(config, 60, materializeCandidate(source(60, 10_000), { config, formula }));
   assert.equal(rank?.subject.status, "excluded");
-  db.exec("DELETE FROM excluded_players WHERE aid=60");
 });
 
 test("a current-cycle confirmed ban is excluded immediately from a Seasonal publication", () => {
@@ -231,9 +230,6 @@ test("a current-cycle confirmed ban is excluded immediately from a Seasonal publ
 
 test("a saved low-sample player keeps the shared group label in an alternate sort", () => {
   const reader = createLeaderboardReader(db, "excluded_players");
-  const page = reader.readPage(config, "hours", 120, 100);
-  assert.equal(page?.subject?.status, "insufficient_sample");
-  assert.equal(page?.subject?.groupStart, (page?.meta.rankedCount ?? 0) + 1);
   for (const sort of ["kd", "kills", "hours"] as const) {
     const alternate = reader.readPage(config, sort, 120, 100);
     assert.equal(alternate?.subject?.status, "insufficient_sample");

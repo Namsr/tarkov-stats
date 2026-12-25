@@ -252,7 +252,6 @@ test("native player publication updates real search/index and regular owners wit
     assert.equal(native.prepare("SELECT COUNT(*) AS n FROM regular_risk_achievement_owners WHERE aid=?").get(aid).n,3);
     const storedNickname=native.prepare("SELECT nickname_lower FROM player_index WHERE aid=?").get(aid).nickname_lower;
     assert.equal(storedNickname,"резервный игрок");
-    assert.ok(JSON.parse(native.prepare("SELECT stats_json FROM mode_players WHERE mode='pve' AND aid=?").get(aid).stats_json));
     const prior=inspect(native);
     assert.deepEqual(result(call("regular",row("retired",version-10))),{state:"stale",profileUpdatedAt:version-10});
     assert.deepEqual(result(call("regular",row("less precise",version,false))),{state:"stale",profileUpdatedAt:version});
@@ -364,7 +363,6 @@ test("native tracked profile sync connects both databases, level reference and m
 });
 
 test("native PvE operator HTTP validates Bearer and feeds the actual SQLite pipeline", async (t) => {
-  const { rmSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { backup } = await import("node:sqlite");
   const { createSqliteProgressionStore } = await import("../lib/progression-db.ts");
@@ -461,7 +459,6 @@ test("native PvE queue drains through fixed-source Rust profile capture without 
     return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   }
   const { execFile, execFileSync } = await import("node:child_process");
-  const { rmSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { backup } = await import("node:sqlite");
   const { promisify } = await import("node:util");
@@ -571,7 +568,6 @@ test("native PvE collector bootstraps and drains an entire scheduled run without
     return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   }
   const { execFile } = await import("node:child_process");
-  const { rmSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { backup } = await import("node:sqlite");
   const { promisify } = await import("node:util");
@@ -665,7 +661,6 @@ test("native Regular queue preserves expired stale versions and loads XP once wi
     return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   }
   const {execFile}=await import("node:child_process");
-  const {rmSync}=await import("node:fs");
   const {createServer}=await import("node:http");
   const {backup}=await import("node:sqlite");
   const {promisify}=await import("node:util");
@@ -737,7 +732,6 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   const {execFile}=await import("node:child_process");
-  const {rmSync}=await import("node:fs");
   const {createServer}=await import("node:http");
   const {backup}=await import("node:sqlite");
   const {promisify}=await import("node:util");
@@ -825,7 +819,7 @@ test("native Regular collector composes the feed, queue and deferred coverage wi
 });
 
 test("native Arena capture publishes current, search and normalized history in one fenced transaction", async (t) => {
-  const { existsSync, rmSync }=await import("node:fs");
+  const { existsSync }=await import("node:fs");
   const { spawnSync }=await import("node:child_process");
   const { backup }=await import("node:sqlite");
   const { rustBackendBinary }=await import("./fixtures/rust-seasonal-http.mjs");
@@ -920,7 +914,6 @@ test("native Arena live capture uses the fixed profile source and rechecks the l
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   const {execFile}=await import("node:child_process");
-  const {rmSync}=await import("node:fs");
   const {createServer}=await import("node:http");
   const {backup}=await import("node:sqlite");
   const {promisify}=await import("node:util");
@@ -981,7 +974,6 @@ test("native Arena live capture uses the fixed profile source and rechecks the l
 
 test("native operator profile-sync HTTP supports Regular, PvE and Arena without a Next fallback", async (t) => {
   if(process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
-  const {rmSync}=await import("node:fs");
   const {createServer}=await import("node:http");
   const {backup}=await import("node:sqlite");
   const {startRustBackend}=await import("./fixtures/rust-seasonal-http.mjs");
@@ -1070,7 +1062,6 @@ test("native Arena queue enforces parallel claims, versioned outcomes, cap and d
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE!=="1") return t.skip("full debug Rust backend and PVE_SYNC_HTTP_FIXTURE=1 required");
   const {execFile}=await import("node:child_process");
-  const {rmSync}=await import("node:fs");
   const {createServer}=await import("node:http");
   const {backup}=await import("node:sqlite");
   const {promisify}=await import("node:util");

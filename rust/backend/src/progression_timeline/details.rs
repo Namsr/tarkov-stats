@@ -113,7 +113,7 @@ fn long_term(player: &[Interval<'_>]) -> Option<Value> {
     let mut totals = Counters::default();
     let mut days = 0.0;
     for interval in player {
-        totals.add_legacy(interval.counters);
+        totals.add_interval(interval.counters);
         days += interval.days;
     }
     let metrics = if player.is_empty() {

@@ -26,10 +26,6 @@ const SUCCESSFUL_CAPTURE_STATES = new Set([
   "reset",
   "schema_anomaly",
 ]);
-const fetchSeasonalPayloadCompat = fetchSeasonalPayload as (
-  aid: number,
-  options?: { force?: boolean },
-) => Promise<unknown>;
 
 /**
  * A refresh can observe a transient upstream/schema failure after the account
@@ -153,7 +149,7 @@ export async function POST(request: Request) {
           seasonStartsAt: currentCycle.startsAt,
           seasonEndsAt: currentCycle.endsAt,
         }),
-        fetchPayload: ({ aid: profileAid }) => fetchSeasonalPayloadCompat(profileAid, { force: true }),
+        fetchPayload: ({ aid: profileAid }) => fetchSeasonalPayload(profileAid, { force: true }),
         getStore: getSeasonalStore,
         afterCapture: async ({ cycle: currentCycle, profile, capture, observedAt }) => {
           await recordSeasonalCaptureLifecycle(currentCycle, profile, capture, "task", observedAt);

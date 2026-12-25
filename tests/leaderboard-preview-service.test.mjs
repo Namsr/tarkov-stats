@@ -45,6 +45,13 @@ test("persistent preview uses the latest snapshot and the shared two-dimensional
   assert.deepEqual(state.calls.at(-1), ["regular", 100, 20, 42, "hours", "trimmed_mean", "all"]);
   state.snapshot.stats.pvpStatsVersion = 0;
   assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  Object.assign(state.snapshot.stats,{pvpStatsVersion:1,pvpStatsKnown:false,pmcKilledPmc:10});
+  assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  state.snapshot.stats.pvpStatsKnown = true;
+  for (const invalid of [-1, "10", null]) {
+    state.snapshot.stats.pmcKilledPmc = invalid;
+    assert.equal(pmcKills(await loadLeaderboardPreview(42, scope)).value, null);
+  }
   state.snapshot = state.stored = null;
   assert.equal(await loadLeaderboardPreview(42, scope), null);
 });
@@ -82,7 +89,6 @@ test("Arena preview uses the profile's best ARP and the same neutral mode TSR as
   state.cohort = { quality: "sufficient", metrics: { kd_ratio: { value: 1.2, count: 20 } } };
   const card = await loadLeaderboardPreview(42, { mode: "arena", cycleId: null, arenaMode: "blastGang" });
   assert.equal(card.bestArp, 2380);
-  assert.equal(card.metrics.length, 6);
   assert.deepEqual(card.metrics.map(metric => metric.label), ["arena.metric.kd_ratio", "arena.metric.win_rate", "arena.metric.kills_per_match", "arena.metric.damage_per_match", "arena.metric.headshot_rate", "arena.tsr.title"]);
   const rating = card.metrics.at(-1);
   assert.equal(rating.value, rateArenaMode(counters, arenaTsReference.modes.blastGang).rating);

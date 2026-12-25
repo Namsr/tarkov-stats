@@ -60,6 +60,50 @@ test("Seasonal index parser accepts only nickname strings", () => {
   );
 });
 
+test("stream parsers enforce JSON grammar across every split", () => {
+  const valid = [
+    [createTimestampObjectParser, '{"1":1.7e+9,"2":-2E-3,"3":"1700000000000"}'],
+    [createTimestampObjectParser, '{}'],
+    [createStringObjectParser, '{"1":"Al\\u0070ha", "2":"Beta"}'],
+    [createStringObjectParser, '{}'],
+  ];
+  for (const [factory, json] of valid) {
+    for (let split = 0; split <= json.length; split += 1) {
+      const actual = [];
+      const parser = factory((key, value) => actual.push([key, value]));
+      parser.append(json.slice(0, split));
+      parser.finish(json.slice(split));
+      assert.deepEqual(actual, Object.entries(JSON.parse(json)), `split ${split}: ${json}`);
+    }
+    const actual = [];
+    const parser = factory((key, value) => actual.push([key, value]));
+    for (const character of json) parser.append(character);
+    parser.finish();
+    assert.deepEqual(actual, Object.entries(JSON.parse(json)));
+  }
+});
+
+test("stream parsers reject invalid JSON across every split", () => {
+  for (const [factory, json] of [
+    [createTimestampObjectParser, '{"1":7,}'],
+    [createTimestampObjectParser, '{"1":01}'],
+    [createTimestampObjectParser, '{"1":1e}'],
+    [createTimestampObjectParser, '{"1":1.}'],
+    [createStringObjectParser, '{"1":"Alpha",}'],
+    [createStringObjectParser, '{,}'],
+    [createStringObjectParser, '{"1":"line\nfeed"}'],
+    [createStringObjectParser, '{\u00a0}'],
+  ]) {
+    for (let split = 0; split <= json.length; split += 1) {
+      assert.throws(() => {
+        const parser = factory(() => {});
+        parser.append(json.slice(0, split));
+        parser.finish(json.slice(split));
+      }, `split ${split}: ${JSON.stringify(json)}`);
+    }
+  }
+});
+
 test("Seasonal index entries without snapshots are queued exactly once", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`
@@ -734,13 +778,6 @@ test("Seasonal profile queue stops claiming an account banned mid-run", async ()
 test("native Seasonal drain settles versioned work without the internal HTTP service and fences a stolen lease", async (t)=>{
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend and controlled HTTP fixture required");
-  const {execFile}=await import("node:child_process");
-  const {promisify}=await import("node:util");
-  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
-  const {tmpdir}=await import("node:os");
-  const {join}=await import("node:path");
-  const {createServer}=await import("node:http");
-  const {DatabaseSync}=await import("node:sqlite");
   const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
   const {parseSeasonalProfile}=await import("../lib/seasonal-upstream.ts");
   const dir=await mkdtemp(join(tmpdir(),"native-seasonal-queue-")),path=join(dir,"progression.db"),publicPath=join(dir,"players.db");
@@ -824,13 +861,6 @@ test("native Seasonal drain settles versioned work without the internal HTTP ser
 test("native Seasonal feed commits accepted validators, version admissions and index fallback atomically", async (t)=>{
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend and controlled HTTP fixture required");
-  const {execFile}=await import("node:child_process");
-  const {promisify}=await import("node:util");
-  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
-  const {tmpdir}=await import("node:os");
-  const {join}=await import("node:path");
-  const {createServer}=await import("node:http");
-  const {DatabaseSync}=await import("node:sqlite");
   const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
   const {parseSeasonalProfile}=await import("../lib/seasonal-upstream.ts");
   const dir=await mkdtemp(join(tmpdir(),"native-seasonal-feed-")),path=join(dir,"progression.db");
@@ -918,13 +948,6 @@ test("native Seasonal feed commits accepted validators, version admissions and i
 test("native Seasonal combined collector shares one lease and publishes operator coverage", async (t)=>{
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary||process.env.PVE_SYNC_HTTP_FIXTURE!=="1")return t.skip("debug backend/HTTP fixture required");
-  const {execFile}=await import("node:child_process");
-  const {promisify}=await import("node:util");
-  const {mkdtemp,readFile,rm}=await import("node:fs/promises");
-  const {tmpdir}=await import("node:os");
-  const {join}=await import("node:path");
-  const {createServer}=await import("node:http");
-  const {DatabaseSync}=await import("node:sqlite");
   const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
   const dir=await mkdtemp(join(tmpdir(),"native-seasonal-collector-")),path=join(dir,"progression.db"),publicPath=join(dir,"players.db");
   const db=new DatabaseSync(path),players=new DatabaseSync(publicPath);

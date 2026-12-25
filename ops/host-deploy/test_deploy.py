@@ -53,6 +53,27 @@ class Deploy(unittest.TestCase):
                 self.assertEqual(restarts,[new,old]);self.assertEqual((root/"current").resolve(),old)
                 self.assertFalse((root/"pending.json").exists())
                 self.assertEqual(json.loads((root/"last-rollback.json").read_text())["candidate"],SHA)
+    def test_pruning_failure_does_not_misreport_verified_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);old=root/"original";old.mkdir();new=root/SHA;new.mkdir()
+            (root/"current").symlink_to(old,target_is_directory=True)
+            lock=root/"lock";lock.touch()
+            data=b"fixture"
+            (root/"incoming").write_bytes(b"[1,2,3]\n"+data)
+            original_iterdir=Path.iterdir
+            def unavailable_prune(path):
+                if path == root and (root/"current").resolve() == new:
+                    raise OSError("fixture: cannot enumerate stale releases")
+                return original_iterdir(path)
+            with patch.dict(M,BASE=root,ORIGINAL=old,QUEUE=root,LOCK=lock,
+                quiet_window=lambda:None,verify=lambda p:None,checked_restart=lambda p:None,
+                validate=lambda ids:(SHA,hashlib.sha256(data).hexdigest(),len(data)),
+                metadata=lambda path:{"object":{"sha":SHA}}),patch.object(Path,"iterdir",unavailable_prune):
+                D["apply"]()
+            self.assertEqual((root/"current").resolve(),new)
+            self.assertFalse((root/"pending.json").exists())
+            self.assertEqual(json.loads((root/"last-success.json").read_text())["candidate"],SHA)
+            self.assertEqual(json.loads((root/"processed.json").read_text())["result"],"success")
     def test_installer_preserves_real_data_mount_and_verifies_it(self):
         src=Path(__file__).with_name("install.sh").read_text()
         reset=src.index("'BindReadOnlyPaths='")

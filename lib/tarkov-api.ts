@@ -148,9 +148,8 @@ async function loadPublicProfile(aid: number, opts: PublicProfileOptions): Promi
   // force обходит in-process кэш: всё равно идём в upstream и перезаписываем кэш
   // свежим ответом (fromCache=false → вызывающий сделает upsert в БД).
   if (!opts.force) {
-    const hit = profileCache.get(cacheKey);
-    if (hit && now - hit.ts < PROFILE_TTL_MS) {
-      return { profile: hit.profile, fromCache: true };
+    if (stale && now - stale.ts < PROFILE_TTL_MS) {
+      return { profile: stale.profile, fromCache: true };
     }
   }
 
@@ -509,12 +508,8 @@ function parsePersistedAchievements(payload: unknown, mode: AchievementMode): Ac
       name: row.name,
       nameEn: row.nameEn,
       nameRu,
-      descriptionEn: row.descriptionEn === undefined || row.descriptionEn === null
-        ? null
-        : typeof row.descriptionEn === "string" ? row.descriptionEn : null,
-      descriptionRu: row.descriptionRu === undefined || row.descriptionRu === null
-        ? null
-        : typeof row.descriptionRu === "string" ? row.descriptionRu : null,
+      descriptionEn: typeof row.descriptionEn === "string" ? row.descriptionEn : null,
+      descriptionRu: typeof row.descriptionRu === "string" ? row.descriptionRu : null,
       imageUrl: safeAchievementImageUrl(row.imageUrl),
       side: row.side,
       rarity: row.rarity,
@@ -941,35 +936,28 @@ const ARENA_MAX_COUNTER_KEYS = [
   "max_kill_streak", "max_win_streak", "max_loss_streak",
 ] as const satisfies readonly (keyof ArenaCounters)[];
 
-function firstArenaCounter(group: ArenaCounterGroup | undefined, keys: string[]): number | null {
-  for (const key of keys) {
-    const value = arenaCounterValue(group, key);
-    if (value !== null) return value;
-  }
-  return null;
-}
 
 function arenaCounters(group: ArenaCounterGroup | undefined): ArenaCounters {
-  const matches = firstArenaCounter(group, ["GamesCount"]);
-  const wins = firstArenaCounter(group, ["ArenaWins"]);
-  const losses = firstArenaCounter(group, ["ArenaLoses"]);
+  const matches = arenaCounterValue(group, "GamesCount");
+  const wins = arenaCounterValue(group, "ArenaWins");
+  const losses = arenaCounterValue(group, "ArenaLoses");
   return {
     matches,
     wins,
     losses,
-    kills: firstArenaCounter(group, ["Kills"]),
-    deaths: firstArenaCounter(group, ["Deaths"]),
-    assists: firstArenaCounter(group, ["Assists"]),
-    headshots: firstArenaCounter(group, ["Headshots"]),
-    damage: firstArenaCounter(group, ["DamageDealt"]),
-    round_mvp: firstArenaCounter(group, ["RoundMvpCount"]),
-    match_mvp: firstArenaCounter(group, ["MatchMvpCount"]),
-    current_kill_streak: firstArenaCounter(group, ["KillsWithoutDeaths"]),
-    max_kill_streak: firstArenaCounter(group, ["MaxKillsWithoutDeaths"]),
-    current_win_streak: firstArenaCounter(group, ["WinStreak"]),
-    max_win_streak: firstArenaCounter(group, ["LongestWinStreak"]),
-    current_loss_streak: firstArenaCounter(group, ["LoseStreak"]),
-    max_loss_streak: firstArenaCounter(group, ["LongestLoseStreak"]),
+    kills: arenaCounterValue(group, "Kills"),
+    deaths: arenaCounterValue(group, "Deaths"),
+    assists: arenaCounterValue(group, "Assists"),
+    headshots: arenaCounterValue(group, "Headshots"),
+    damage: arenaCounterValue(group, "DamageDealt"),
+    round_mvp: arenaCounterValue(group, "RoundMvpCount"),
+    match_mvp: arenaCounterValue(group, "MatchMvpCount"),
+    current_kill_streak: arenaCounterValue(group, "KillsWithoutDeaths"),
+    max_kill_streak: arenaCounterValue(group, "MaxKillsWithoutDeaths"),
+    current_win_streak: arenaCounterValue(group, "WinStreak"),
+    max_win_streak: arenaCounterValue(group, "LongestWinStreak"),
+    current_loss_streak: arenaCounterValue(group, "LoseStreak"),
+    max_loss_streak: arenaCounterValue(group, "LongestLoseStreak"),
   };
 }
 
@@ -1036,8 +1024,7 @@ function completeModeCounters(modes: PublicArenaModeStats[]): ArenaCounters {
   return counters;
 }
 
-function completeModeOverall(modes: PublicArenaModeStats[], hours: number | null): ArenaOverallStats {
-  const counters = completeModeCounters(modes);
+function completeModeOverall(counters: ArenaCounters, hours: number | null): ArenaOverallStats {
   const complete = ARENA_ADDITIVE_COUNTER_KEYS.every((key) => counters[key] !== null);
   return {
     hours,
@@ -1054,7 +1041,7 @@ function overallWithFallback(
   hours: number | null,
 ): ArenaOverallStats {
   const summed = completeModeCounters(modes);
-  if (!direct) return completeModeOverall(modes, hours);
+  if (!direct) return completeModeOverall(summed, hours);
   const directCounters = arenaCounters(direct);
   // A sparse overall block can lag behind the mode totals. Mixing its kills
   // and match count with summed wins/headshots produces ratios from different
@@ -1132,13 +1119,12 @@ export function parseArenaProfileStats(profile: PlayerProfile): ParsedPlayerStat
       return [mode, value];
     })
   ) as Record<PublicArenaModeKey, PublicArenaModeStats>;
-  const directOverall = counters?.UnrankedOverall;
   const publicOverall = overallWithFallback(
-    directOverall,
+    overall,
     ARENA_MODE_KEYS.map((mode) => publicModes[mode]),
     arenaHours,
   );
-  publicOverall.bestArp = arenaCounterValue(directOverall, "BestArp");
+  publicOverall.bestArp = arenaCounterValue(overall, "BestArp");
   const arenaProfile: ArenaProfile = {
     aid: Number(profile.aid) || 0,
     nickname: profile.info?.nickname ?? profile.nickname ?? "Unknown",
@@ -1149,7 +1135,7 @@ export function parseArenaProfileStats(profile: PlayerProfile): ParsedPlayerStat
     modes: publicModes,
   };
   arenaProfile[ARENA_RAW_COUNTERS] = Object.fromEntries([
-    ["overall", directOverall ?? null],
+    ["overall", overall ?? null],
     ...ARENA_MODES.map(([mode, upstreamKey]) => [mode, counters?.[upstreamKey] ?? null]),
   ]);
 

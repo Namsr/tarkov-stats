@@ -259,10 +259,6 @@ export default function ProfileAchievements({
 }: {
   items: readonly unknown[] | null | undefined;
   loading?: boolean;
-  playerHours?: number;
-  ownedIds?: readonly string[];
-  mode: "regular" | "pve" | "seasonal";
-  cycleId: string;
   variant?: "profile" | "average";
 }) {
   const { t, lang } = useI18n();

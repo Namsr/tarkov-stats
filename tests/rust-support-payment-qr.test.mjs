@@ -20,7 +20,6 @@ function run(input,args=[]){
     child.stdin.end(input);
   });
 }
-const raw=(width,height)=>({raw:{width,height,channels:3}});
 test("portable native QR normalization preserves orientation, QR contrast and immutable hashes",{
   skip:process.env.RUST_NATIVE_PAYMENT_FIXTURE!=="1" && "debug-only fixture command",
 },async()=>{
@@ -44,7 +43,7 @@ test("portable native QR normalization preserves orientation, QR contrast and im
   }
   const frames=Buffer.alloc(24*48*3);
   frames.fill(255,24*24*3);
-  const animated=await sharp(frames,{raw:{...raw(24,48).raw,pageHeight:24}})
+  const animated=await sharp(frames,{raw:{width:24,height:48,channels:3,pageHeight:24}})
     .webp({delay:[120,120],loop:0}).toBuffer();
   assert.equal((await sharp(animated,{animated:true}).metadata()).pages,2);
   const large=await sharp({create:{width:7200,height:3400,channels:3,background:"white"}}).png().toBuffer();

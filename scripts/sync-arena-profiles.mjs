@@ -444,12 +444,12 @@ function classifyArenaRows(rows, parserVersion) {
 
 function storedRowMatchesSnapshot(row, snapshot) {
   if (!validStoredSnapshot(snapshot, row.arena_mode)) return false;
-  if (!sameNullable(row.hours, snapshot.hours) || !sameNullable(row.best_arp, snapshot.bestArp)) return false;
+  if (row.hours !== snapshot.hours || row.best_arp !== snapshot.bestArp) return false;
   for (const [key, column] of Object.entries(ARENA_COUNTER_COLUMNS)) {
-    if (!sameNullable(row[column], snapshot.counters?.[key])) return false;
+    if (row[column] !== snapshot.counters?.[key]) return false;
   }
   for (const [key, column] of Object.entries(ARENA_METRIC_COLUMNS)) {
-    if (!sameNullable(row[column], snapshot.metrics?.[key])) return false;
+    if (row[column] !== snapshot.metrics?.[key]) return false;
   }
   if (row.arena_mode === "overall" && !["upstream", "complete_mode_sum", "unavailable"].includes(snapshot.source)) {
     return false;
@@ -466,9 +466,6 @@ function validStoredSnapshot(snapshot, mode) {
   return mode !== "overall" || Object.hasOwn(snapshot, "source");
 }
 
-function sameNullable(left, right) {
-  return left === right;
-}
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -589,7 +586,7 @@ function trackedArenaProfiles() {
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'arena_mode_stats'"
   ).get();
   if (normalized) {
-    return new Map(db.prepare(`SELECT aid, MAX(upstream_version) AS upstream_version,
+    return new Map(db.prepare(`SELECT aid, MIN(upstream_version) AS upstream_version,
       MIN(parser_version) AS parser_version
       FROM arena_mode_stats
       GROUP BY aid
@@ -640,7 +637,6 @@ async function loadFeed(startedAt) {
         feedUpdatedAt: Math.max(1, snapshot?.updatedAt ?? 0),
         schemaVersion: config.schemaVersion,
         kind: "index",
-        snapshotUpdatedAt: snapshot?.updatedAt ?? null,
       });
       counters.indexProfiles += 1;
     }
@@ -887,7 +883,8 @@ async function processQueue(startedAt) {
 
 async function syncProfile(aid, expectedUpdatedAt, schemaVersion, startedAt) {
   let lastError;
-  for (let attempt = 1; attempt <= config.maxRetries + 1; attempt += 1) {
+  let attempt = 1;
+  for (; attempt <= config.maxRetries + 1; attempt += 1) {
     const rateReady = await rateLimit(startedAt);
     if (!rateReady) {
       stopping = true;
@@ -971,7 +968,7 @@ async function syncProfile(aid, expectedUpdatedAt, schemaVersion, startedAt) {
     }
   }
   const error = new Error(message(lastError));
-  error.attempts = config.maxRetries + 1;
+  error.attempts = attempt;
   error.status = lastError?.status ?? null;
   throw error;
 }
@@ -1075,7 +1072,6 @@ async function loadUpdatedFeedWithRetry(url, tracked, excluded, startedAt) {
             feedUpdatedAt,
             schemaVersion: config.schemaVersion,
             kind,
-            snapshotUpdatedAt: snapshot?.updatedAt ?? null,
           });
         }
       });

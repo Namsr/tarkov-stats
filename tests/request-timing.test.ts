@@ -271,3 +271,16 @@ test("average compute timing forwards averages_ms and stays absent otherwise", a
   const source = await readFile("lib/observability/request-timing.ts", "utf8");
   assert.match(source, /averagesMs: input\.averagesMs/);
 });
+
+test("implicit total duration is frozen when the timing event finishes", () => {
+  let now = 100;
+  const logs: string[] = [];
+  const timing = createRequestTiming({ sampleRate: 1, recordAnalytics: false, now: () => now, logger: line => logs.push(line) });
+  now = 132;
+  timing.finish({ operation: "baseline", outcome: "success", status: 200 });
+  assert.equal(JSON.parse(logs[0]).total_ms, 32);
+  now = 300;
+  assert.equal(timing.serverTiming(), "total;dur=32");
+  now = 450;
+  assert.equal(timing.serverTiming(), "total;dur=32");
+});

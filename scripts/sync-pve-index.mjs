@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
-import { DatabaseSync } from "node:sqlite";
-import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-const { argValue, hasArg, syncStringIndex } = await import(
+const { argValue, hasArg, openIndexDatabase, syncStringIndex } = await import(
   "./seasonal-profile-sync-core.mjs"
 );
 
@@ -41,11 +39,7 @@ async function main() {
   const dryRun = hasArg(process.argv, "--dry-run");
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   const resolved = path.resolve(dbPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const db = new DatabaseSync(resolved);
-  db.exec("PRAGMA busy_timeout = 30000");
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA synchronous = NORMAL");
+  const db = openIndexDatabase(resolved, dryRun);
 
   try {
     const outcome = await syncStringIndex(db, {

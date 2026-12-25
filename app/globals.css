@@ -586,9 +586,6 @@ select:focus-visible {
 .average-hero { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px 20px; margin-top: 10px; }
 .average-hero .page-title { margin: 0; font-size: clamp(1.35rem, 3vw, 2rem); }
 .average-hero .mode-switch { flex: 1 1 340px; max-width: 640px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.average-hero .mode-switch__item:nth-child(-n+2) { border-bottom: 0; }
-.average-hero .mode-switch__item:not(:last-child) { border-right: 1px solid var(--card-border); }
-.average-hero .mode-switch__item:last-child { border-right: 0; }
 .average-toolbar .segmented-control__options,
 .average-chart-toolbar .segmented-control__options { display: flex; }
 .average-toolbar .segmented-control__options label,
@@ -1007,7 +1004,6 @@ a.leaderboard-rank { transition: border-color 160ms ease, background-color 160ms
 .axis-form__bar-link:hover .axis-form__value, .axis-form__bar-link:focus-visible .axis-form__value { background: var(--axis-form-track); color: var(--foreground); }
 .axis-form__result { position: absolute; top: calc(100% + 6px); left: 0; right: 0; font-size: 10px; color: var(--muted); }
 .axis-history-toolbar[hidden], .axis-history-pages[hidden] { display: none; }
-.axis-match { scroll-margin-top: 90px; }
 @media (max-width: 420px) {
   .axis-form__identity { gap: 9px; }
   .axis-form__rank { padding-right: 12px; }
@@ -1555,10 +1551,6 @@ button.leaderboard-jump-toggle { flex: 0 0 auto; width: 44px; height: 44px; marg
   .chart-crosshair, [data-chart-tick] { transition: none; }
 }
 
-/* Metric radios keep one stable footprint while the active line changes. */
-
-@media (prefers-reduced-motion: reduce) {
-}
 
 .seasonal-risk { margin-top: 20px; padding: 20px; }
 .seasonal-risk__scores { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; margin-top: 16px; }

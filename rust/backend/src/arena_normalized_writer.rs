@@ -216,8 +216,6 @@ pub(crate) fn write_rows(
         result.current_rows += current.execute(params_from_iter(values.iter()))?;
         result.history_rows += history.execute(params_from_iter(values.iter()))?;
     }
-    drop(history);
-    drop(current);
     Ok(())
 }
 fn args() -> AnyResult<(OsString, i64, Option<String>)> {

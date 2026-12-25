@@ -3,6 +3,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createRequire } from "node:module";
+import { createElement, type ComponentType, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ts from "typescript";
+import * as overview from "../lib/regular-profile-overview.ts";
 import { buildWeaponMasteryRows, displayedWeaponMasteryProgress, normalizeWeaponMastery, parseWeaponMastery, sortWeaponMastery, weaponMasteryLevel } from "../lib/profile-mastery.ts";
 import { getWeaponMastery, parseProfileStats } from "../lib/tarkov-api.ts";
 
@@ -110,9 +115,8 @@ test("mastery rows use the displayed rounded value for zero partitioning", () =>
   assert.equal(displayedWeaponMasteryProgress(0.5), 1);
 });
 
-test("all profile modes wire mastery from API through their UI shells", () => {
+test("mastery API, seasonal shell and profile section order remain wired", () => {
   const route = readFileSync("app/api/player/profile/route.ts", "utf8");
-  const regular = readFileSync("components/RegularPlayer.tsx", "utf8");
   const seasonal = readFileSync("components/SeasonalPlayer.tsx", "utf8");
   const shell = readFileSync("components/ProfileShell.tsx", "utf8");
 
@@ -123,7 +127,6 @@ test("all profile modes wire mastery from API through their UI shells", () => {
   const tarkovApi = readFileSync("lib/tarkov-api.ts", "utf8");
   assert.match(tarkovApi, /signal: AbortSignal\.timeout\(MASTERY_REQUEST_TIMEOUT_MS\)/);
   assert.match(tarkovApi, /weapon-mastery\.json/);
-  assert.match(regular, /if \(mode === "regular" \|\| mode === "pve"\)[\s\S]*?mastering=\{hasVisibleMastery\(masteryItems\) \? <ProfileMastering items=\{masteryItems\} \/>/);
   assert.match(seasonal, /masteryFromViewModel[\s\S]*?mastering=\{hasVisibleMastery\(masteryItems\) \? <ProfileMastering items=\{masteryItems\} \/>/);
 
   const sectionOrder = shell.match(/const SECTION_IDS = \[([\s\S]*?)\] as const/)?.[1] ?? "";
@@ -131,4 +134,88 @@ test("all profile modes wire mastery from API through their UI shells", () => {
   const mastering = sectionOrder.indexOf("\"mastering\"");
   const skills = sectionOrder.indexOf("\"skills\"");
   assert.ok(achievements >= 0 && mastering > achievements && skills > mastering);
+});
+
+test("persistent profile shells render valid mastery rows, hide invalid rows, and keep Arena separate", () => {
+  const localRequire = createRequire(import.meta.url);
+  const empty = () => null;
+  // Execute the actual TSX modules in React SSR; isolate unrelated widgets and
+  // supply the cached response just as it would arrive from the profile API.
+  function compile(path: string, bindings: Record<string, unknown>) {
+    const source = readFileSync(path, "utf8");
+    const code = ts.transpileModule(source, { compilerOptions: {
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+    } }).outputText;
+    const compiledModule = { exports: {} as Record<string, unknown> };
+    new Function("require", "module", "exports", code)((name: string) => {
+      if (Object.hasOwn(bindings, name)) return bindings[name];
+      if (name.startsWith("@/components/")) return empty;
+      return localRequire(name);
+    }, compiledModule, compiledModule.exports);
+    return compiledModule.exports;
+  }
+  const i18n = { useI18n: () => ({ lang: "en", t: (key: string) => key }) };
+  const mastering = compile("components/ProfileMastering.tsx", {
+    "@/lib/i18n/context": i18n,
+    "@/lib/profile-mastery": { displayedWeaponMasteryProgress, sortWeaponMastery },
+    "@/components/ProfileCollapsible": {
+      __esModule: true, default: ({ children }: { children: ReactNode }) => children,
+      ProfileCollapseToggle: empty,
+    },
+  });
+  const shells: { mode: string; hasMastering: boolean }[] = [];
+  const requests: string[] = [];
+  const stats = parseProfileStats({ aid: 42, info: { nickname: "Mastery", side: "Usec", experience: 0 } });
+  let response: { identity: { aid: number; mode: string; cycleId: string }; stats: typeof stats;
+    viewModel: { mastering: { items: unknown[] } } };
+  const { default: RegularPlayer } = compile("components/RegularPlayer.tsx", {
+    "@/lib/i18n/context": i18n,
+    "@/lib/is-reload": { isReload: () => false },
+    "@/lib/recent-players": { upsertRecentPlayer: empty },
+    "@/lib/client-profile-request": {
+      getCachedPlayerProfileResponse: (url: string) => {
+        requests.push(url);
+        return { body: response };
+      },
+    },
+    "@/lib/regular-profile-overview": overview,
+    "@/components/ProfileMastering": mastering,
+    "@/components/ProfileSkills": { __esModule: true, default: empty, hasVisibleSkills: () => false },
+    "@/components/ProfileShell": {
+      __esModule: true,
+      default: ({ mode, mastering }: { mode: string; mastering?: ReactNode }) => {
+        shells.push({ mode, hasMastering: Boolean(mastering) });
+        return mastering ?? null;
+      },
+      ProfileShellLoading: empty, ProfileErrorNotice: empty,
+    },
+    "@/components/useProfileBenchmarks": { useProfileBenchmarks: () => ({ notes: () => [], setGroup: empty }) },
+    "@/components/ArenaPlayer": () => createElement("div", { "data-mode": "arena" }),
+  });
+  const Player = RegularPlayer as ComponentType<{ aid: string; mode?: "regular" | "pve" | "arena" }>;
+  const valid = { id: "ak", weapon: "Fixture weapon", progress: 10, level: 2 };
+  for (const mode of [undefined, "regular", "pve"] as const) {
+    for (const visible of [true, false]) {
+      requests.length = 0;
+      shells.length = 0;
+      response = { identity: { aid: 42, mode: mode ?? "regular", cycleId: "persistent" }, stats,
+        viewModel: { mastering: { items: visible ? [valid] : [{ ...valid, progress: -1 }] } } };
+      const html = renderToStaticMarkup(createElement(Player, { aid: "42", mode }));
+      assert.deepEqual(requests, [`/api/player/profile?aid=42&mode=${mode ?? "regular"}`]);
+      assert.deepEqual(shells, [{ mode: mode ?? "regular", hasMastering: visible }]);
+      if (visible) {
+        assert.match(html, /class="mastering-table"/);
+        assert.match(html, /Fixture weapon/);
+      } else {
+        assert.doesNotMatch(html, /mastering-table|Fixture weapon/);
+      }
+    }
+  }
+  requests.length = 0;
+  shells.length = 0;
+  const arena = renderToStaticMarkup(createElement(Player, { aid: "42", mode: "arena" }));
+  assert.match(arena, /data-mode="arena"/);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(shells, []);
 });
