@@ -75,7 +75,7 @@ test("native leaderboard delta preserves dense mixed-sort ordinals, revisions an
     const old=updateLeaderboardScope(ts,scope,1200,meta,changes,change.startedAt,change.sourceCursor,1200);
     const next=await run(change,changes);
     freeze.mock.restore();
-    assert.deepEqual({...next,ordinalMs:old.ordinalMs},old);
+    assert.deepEqual({...next,ordinalMs:old.ordinalMs},{...old,generatedAt:1400});
     assert.deepEqual(seen(rust),seen(ts));
     assert.deepEqual(rust.prepare("SELECT aid,ordinal FROM leaderboard_order WHERE scope='regular' AND sort='primary' ORDER BY ordinal").all()
       .map(row=>[row.aid,row.ordinal]),[[3,1],[4,2],[2,3]]);
@@ -91,7 +91,11 @@ test("native leaderboard delta preserves dense mixed-sort ordinals, revisions an
     assert.equal(two.filter(item=>item.status==="rejected").length,1);
     assert.equal(rust.prepare("SELECT generated_at AS n FROM leaderboard_current WHERE scope='regular'").get().n,1600);
     assert.equal(rust.prepare("SELECT generation AS n FROM leaderboard_current WHERE scope='regular'").get().n,1200);
-    assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='regular'").get().n,25);
+    const clamped=await run(header(1600,{generation:1200,generatedAt:1600},26),[]);
+    assert.equal(clamped.generation,1200);
+    assert.equal(clamped.generatedAt,1601,"return the committed watermark, not the input clock");
+    assert.equal(rust.prepare("SELECT generated_at AS n FROM leaderboard_current WHERE scope='regular'").get().n,1601);
+    assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='regular'").get().n,26);
     assert.equal(rust.prepare("SELECT change_id AS n FROM leaderboard_source_cursor WHERE mode='pve'").get().n,7);
   } finally {
     try { rust?.close(); } finally {

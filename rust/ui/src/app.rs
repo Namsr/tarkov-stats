@@ -1,3 +1,5 @@
+#[cfg(feature = "ssr")]
+use crate::i18n::DocumentMessages;
 use crate::{data::ArenaInitial, i18n::Lang, shell::SiteShell, view::ArenaDashboard};
 use leptos::prelude::*;
 
@@ -47,7 +49,12 @@ pub fn AboutApp(
 
 #[cfg(feature = "ssr")]
 pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl IntoView {
-    page_document(lang, package, true, view! { <ArenaApp initial lang/> })
+    page_document(
+        lang,
+        package,
+        DocumentMessages::Arena,
+        view! { <ArenaApp initial lang/> },
+    )
 }
 
 pub use crate::community::CommunityFeatures;
@@ -77,7 +84,7 @@ pub fn community_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         view! { <CommunityApp lang return_to features/> },
     )
 }
@@ -109,7 +116,7 @@ pub fn leaderboard_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::Leaderboard,
         view! { <LeaderboardApp lang return_to client_path/> },
     )
 }
@@ -129,7 +136,7 @@ pub fn about_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::About,
         view! { <AboutApp lang return_to contact contact_label/> },
     )
 }
@@ -169,7 +176,7 @@ pub fn compare_document(
     page_document_plus_style(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         Some(style_path),
         view! { <CompareApp lang return_to client_path seasonal_cycle/> },
     )
@@ -221,7 +228,7 @@ pub fn home_document(
     page_document_plus_style(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         Some(style),
         view! {
             <HomeApp lang return_to client_path assets/>
@@ -389,7 +396,7 @@ pub fn player_document(
     page_document_plus_style(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         Some(css),
         view! {
             <PlayerApp lang return_to client_path initial/>
@@ -436,7 +443,7 @@ pub fn population_document(
     page_document_plus_style(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         Some(css),
         view! {
             <PopulationApp lang return_to client_path initial label/>
@@ -470,7 +477,7 @@ pub fn account_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         view! {<AccountApp lang return_to client_path/>},
     )
 }
@@ -515,7 +522,7 @@ pub fn support_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         view! {<SupportApp lang return_to client_path github discord editor/>},
     )
 }
@@ -546,7 +553,7 @@ pub fn admin_document(
     page_document(
         lang,
         package,
-        false,
+        DocumentMessages::Public,
         view! {<AdminApp lang return_to client_path/>},
     )
 }
@@ -569,24 +576,29 @@ pub fn NotFoundApp(lang: Lang) -> impl IntoView {
 
 #[cfg(feature = "ssr")]
 pub fn not_found_document(lang: Lang, package: String) -> impl IntoView {
-    page_document(lang, package, false, view! {<NotFoundApp lang/>})
+    page_document(
+        lang,
+        package,
+        DocumentMessages::Public,
+        view! {<NotFoundApp lang/>},
+    )
 }
 
 #[cfg(feature = "ssr")]
 fn page_document(
     lang: Lang,
     package: String,
-    with_legacy_contact: bool,
+    messages: DocumentMessages,
     body: impl IntoView,
 ) -> impl IntoView {
-    page_document_plus_style(lang, package, with_legacy_contact, None, body)
+    page_document_plus_style(lang, package, messages, None, body)
 }
 
 #[cfg(feature = "ssr")]
 fn page_document_plus_style(
     lang: Lang,
     package: String,
-    with_legacy_contact: bool,
+    messages: DocumentMessages,
     style: Option<String>,
     body: impl IntoView,
 ) -> impl IntoView {
@@ -611,7 +623,7 @@ fn page_document_plus_style(
             </head>
             <body class="min-h-full flex flex-col bg-[var(--background)] text-[var(--foreground)]">
                 {body}
-                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang, with_legacy_contact)></script>
+                <script id="rust-ui-messages" type="application/json" inner_html=crate::i18n::document_messages(lang, messages)></script>
             </body>
         </html>
     }

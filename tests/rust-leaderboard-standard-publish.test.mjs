@@ -86,7 +86,7 @@ test("complete native Regular/PvE full publication recalibrates and matches TS s
         candidates.flatMap(item=>item.orders),state.last_started_at,current.generated_at,
         {mode,changeId:source.prepare("SELECT MAX(change_id) AS n FROM leaderboard_profile_changes").get().n},
         expected?{generation:expected.generation,generatedAt:expected.generated_at}:null);
-      assert.deepEqual(received,result);
+      assert.deepEqual(received,{...result,generatedAt:current.generated_at});
       approximate(inspect(native),inspect(legacy));
       return {formula,received};
     }
