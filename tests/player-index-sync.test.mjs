@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtempSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -116,6 +116,75 @@ test("regular index streams, keeps validators and rejects a truncated replacemen
   } finally {
     await new Promise((resolve) => server.close(resolve));
     try { await rm(directory, { recursive: true, force: true }); } catch { /* SQLite keeps the adapter open. */ }
+  }
+});
+
+test("legacy index dry-runs preserve missing paths, SQLite bytes and saved validators", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "legacy-index-dry-run-"));
+  let body = JSON.stringify({ 1: "One", 2: "Two", 3: "Three", 4: "Four", 5: "Five" });
+  const requests = [];
+  let etag = '"fixture-v1"';
+  const server = createServer((request, response) => {
+    requests.push(request.headers["if-none-match"]);
+    if (request.headers["if-none-match"] === etag) return response.writeHead(304).end();
+    response.writeHead(200, { etag, "content-type": "application/json" });
+    for (const character of body) response.write(character);
+    response.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/index.json`;
+  try {
+    for (const mode of ["player", "pve", "arena"]) {
+      await t.test(mode, async () => {
+        const run = (file, ...flags) => execFileAsync(process.execPath, [
+          "--experimental-strip-types", "--experimental-sqlite",
+          `scripts/sync-${mode}-index.mjs`, "--db", file, "--url", url, ...flags,
+        ], { cwd: process.cwd(), env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+        const missing = join(directory, mode, "missing.db");
+        await run(missing, "--dry-run");
+        await assert.rejects(stat(join(directory, mode)), { code: "ENOENT" });
+
+        const file = join(directory, mode + ".db");
+        const seed = new DatabaseSync(file);
+        try {
+          seed.exec("PRAGMA journal_mode=DELETE; CREATE TABLE sentinel(marker TEXT); INSERT INTO sentinel VALUES ('keep')");
+        } finally { seed.close(); }
+        const original = await readFile(file);
+        const originalFiles = (await readdir(directory)).sort();
+        await run(file, "--dry-run");
+        assert.deepEqual(await readFile(file), original);
+        assert.deepEqual((await readdir(directory)).sort(), originalFiles);
+
+        await run(file);
+        const snapshot = new DatabaseSync(file, { readOnly: true });
+        const table = mode === "player" ? "player_index" : mode + "_player_index";
+        let rows;
+        try {
+          rows = snapshot.prepare(`SELECT aid,nickname FROM ${table} ORDER BY aid`).all();
+        } finally { snapshot.close(); }
+        const before = await readFile(file);
+        const unchanged = await run(file, "--dry-run");
+        assert.match(unchanged.stdout, /unchanged/);
+        assert.equal(requests.at(-1), etag);
+        assert.deepEqual(await readFile(file), before);
+
+        body = '{"9":"Short"}';
+        await assert.rejects(run(file, "--dry-run", "--force"), /truncated/);
+        assert.deepEqual(await readFile(file), before);
+        body = '{"1":"One","2":"Two","3":"Three","4":"Four","5":"Five",}';
+        await assert.rejects(run(file, "--force"), /JSON string/);
+        const after = new DatabaseSync(file, { readOnly: true });
+        try {
+          assert.deepEqual(after.prepare(`SELECT aid,nickname FROM ${table} ORDER BY aid`).all(), rows);
+          assert.equal(after.prepare(`SELECT value FROM ${table}_meta WHERE key='etag'`).get().value, etag);
+        } finally { after.close(); }
+        body = JSON.stringify({ 1: "One", 2: "Two", 3: "Three", 4: "Four", 5: "Five" });
+      });
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    try { await rm(directory, { recursive: true, force: true }); } catch { /* Windows SQLite fixture cleanup policy */ }
   }
 });
 

@@ -30,7 +30,7 @@ process.env.REPORTS_SQLITE_PATH = join(mkdtempSync(join(tmpdir(), "report-undo-r
 const { getCommunityReportsStore } = await import("../lib/community-reports-db.ts");
 const store = await getCommunityReportsStore();
 assert.ok(store);
-const { DELETE, GET } = await import("../app/api/community-reports/route.ts");
+const { DELETE, GET, POST } = await import("../app/api/community-reports/route.ts");
 const { NextRequest } = await import("next/server");
 let ip = 0;
 const remove = (body, address = `198.51.100.${++ip}`) => DELETE(new NextRequest("http://local/api/community-reports", {
@@ -68,6 +68,17 @@ test("DELETE rejects invalid identities and supplied user IDs", async () => {
   const malformed = await DELETE(new NextRequest("http://local/api/community-reports", { method: "DELETE", body: "{" }));
   assert.equal(malformed.status, 400);
   assert.equal(await store.reportedBy("alice", 9), true);
+});
+
+test("POST rejects non-scalar account IDs before resolving a profile", async () => {
+  for (const aid of [[9], { toString: null }, true, null, {}, [9, 10]]) {
+    const response = await POST(new NextRequest("http://local/api/community-reports", {
+      method: "POST", headers: { "content-type": "application/json", "x-real-ip": "203.0.113.72" },
+      body: JSON.stringify({ aid, mode: "regular", cycle: "persistent" }),
+    }));
+    assert.equal(response.status, 400, JSON.stringify(aid));
+    assert.deepEqual(await response.json(), { error: "Invalid report identity" });
+  }
 });
 
 test("DELETE reports unavailable storage and failed writes without removing the mark", async () => {

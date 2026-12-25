@@ -52,19 +52,14 @@ try {
       consecutive_errors = CASE WHEN scan_tasks.state IN ('queued', 'leased') THEN scan_tasks.consecutive_errors ELSE 0 END,
       updated_at = excluded.updated_at`);
   const updateEnrichment = progression.prepare(`UPDATE player_profiles SET
-      lifetime_pvp_hours = CASE
-        WHEN linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at <= ?
-      THEN ? ELSE lifetime_pvp_hours END,
-      linked_pvp_achievements = CASE
-        WHEN linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at <= ?
-        THEN ? ELSE linked_pvp_achievements END,
-      linked_pvp_achievement_count = CASE
-        WHEN linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at <= ?
-          THEN ? ELSE linked_pvp_achievement_count END,
-      linked_pvp_profile_updated_at = CASE
-        WHEN linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at <= ?
-          THEN ? ELSE linked_pvp_profile_updated_at END
-    WHERE mode = 'seasonal' AND cycle_id = ? AND aid = ? AND confirmed_banned = 0`);
+      lifetime_pvp_hours = $hours,
+      linked_pvp_achievements = $achievements,
+      linked_pvp_achievement_count = $achievementCount,
+      linked_pvp_profile_updated_at = $version
+    WHERE mode = 'seasonal' AND cycle_id = $cycle AND aid = $aid AND confirmed_banned = 0
+      AND (linked_pvp_profile_updated_at IS NULL OR linked_pvp_profile_updated_at <= $version)
+      AND (lifetime_pvp_hours IS NOT $hours OR linked_pvp_achievements IS NOT $achievements
+        OR linked_pvp_achievement_count IS NOT $achievementCount OR linked_pvp_profile_updated_at IS NOT $version)`);
 
   let profileTasks = 0;
   let linkedTasks = 0;
@@ -91,9 +86,12 @@ try {
       } catch {
         achievementIds = [];
       }
-      updateEnrichment.run(pvpUpdatedAt, hours, pvpUpdatedAt, JSON.stringify(achievementIds),
-        pvpUpdatedAt, achievementIds.length, pvpUpdatedAt, pvpUpdatedAt, cycle.cycleId, aid);
-      enriched += 1;
+      const accepted = updateEnrichment.run({
+        $hours: hours, $achievements: JSON.stringify(achievementIds),
+        $achievementCount: achievementIds.length, $version: pvpUpdatedAt,
+        $cycle: cycle.cycleId, $aid: aid,
+      });
+      enriched += Number(accepted.changes);
     }
     progression.exec("COMMIT");
   } catch (error) {

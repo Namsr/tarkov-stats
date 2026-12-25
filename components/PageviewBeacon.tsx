@@ -67,7 +67,7 @@ export default function PageviewBeacon() {
         body: payload,
         keepalive: true,
         credentials: "same-origin",
-      });
+      }).catch(() => undefined);
     } catch {
       // Analytics must never surface errors to the user.
     }

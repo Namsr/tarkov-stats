@@ -748,8 +748,6 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
 
       let profile: PlayerProfile | null;
       profileStarted = timing.now();
-      // Reached only under `force && waitForUpstream`, so this call always
-      // bypasses the in-process cache; the stored fallbacks below are bypasses.
       fetchedUpstream = true;
       try {
         const result = await getPublicProfile(aid, { force, mode });
@@ -969,27 +967,48 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
     return await storedResponse(stored);
   }
 
+  const profileFailureResponse = () => {
+    const response = NextResponse.json(
+      { error: "Failed to fetch player profile", identity: { aid, mode, cycleId } },
+      { status: 502, headers: noStore }
+    );
+    timing.finish({
+      operation: "player_profile",
+      mode,
+      outcome: "error",
+      status: 502,
+      force,
+      source,
+      cache,
+      profileMs,
+      levelsMs,
+      parseMs,
+      baselineMs: enrichmentPhases.baselineMs,
+      metadataMs: enrichmentPhases.metadataMs,
+      masteryMs: enrichmentPhases.masteryMs,
+    });
+    return response;
+  };
+
   // Scoped to the upstream call, like the pve branch above. A throw from the
   // enrichment below has to surface as a failure, not be reported to the request
   // log as a 200 served from the store.
   let profile: PlayerProfile | null;
   try {
     profileStarted = timing.now();
-    // Reached only under `force && waitForUpstream`, so this call always bypasses
-    // the in-process cache; both stored fallbacks below are bypasses.
     fetchedUpstream = true;
     const result = await getPublicProfile(aid, { force });
     profile = result.profile;
     source = result.fromCache || result.fromEdgeCache ? "cache" : "upstream";
     cache = force ? "bypass" : result.fromCache || result.fromEdgeCache ? "hit" : "miss";
-  } catch (error) {
+  } catch {
     // getPublicProfile throws rather than returning null when upstream is
     // unreachable, and its stale fallback is skipped precisely because force is
     // set. Degrade to the stored snapshot instead of reporting a 502 for a
     // profile we already have.
     if (stored) return await storedResponse(stored);
     profileMs = timing.elapsedMs(profileStarted!);
-    throw error;
+    return profileFailureResponse();
   }
   profileMs = timing.elapsedMs(profileStarted!);
   try {
@@ -1095,25 +1114,6 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
     });
     return response;
   } catch {
-    const response = NextResponse.json(
-      { error: "Failed to fetch player profile", identity: { aid, mode, cycleId } },
-      { status: 502, headers: noStore }
-    );
-    timing.finish({
-      operation: "player_profile",
-      mode,
-      outcome: "error",
-      status: 502,
-      force,
-      source,
-      cache,
-      profileMs,
-      levelsMs,
-      parseMs,
-      baselineMs: enrichmentPhases.baselineMs,
-      metadataMs: enrichmentPhases.metadataMs,
-      masteryMs: enrichmentPhases.masteryMs,
-    });
-    return response;
+    return profileFailureResponse();
   }
 }

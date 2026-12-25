@@ -329,16 +329,18 @@ function updatedAudit(
 
 async function openLocalDatabases(): Promise<{ players: SqliteDatabase | null; progression: SqliteDatabase | null; close(): void }> {
   const fs = await import("node:fs");
-  const sqlite = await import("node:sqlite" as string) as { DatabaseSync: new (path: string) => SqliteDatabase };
+  const sqlite = await import("node:sqlite" as string) as { DatabaseSync: new (path: string, options?: { readOnly: boolean }) => SqliteDatabase };
   const playersPath = process.env.SQLITE_PATH || "/data/players.db";
   const progressionPath = process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db";
   const open = (file: string): SqliteDatabase | null => {
     if (file !== ":memory:" && !fs.existsSync(file)) return null;
+    let db: SqliteDatabase | undefined;
     try {
-      const db = new sqlite.DatabaseSync(file);
+      db = new sqlite.DatabaseSync(file, { readOnly: true });
       db.exec("PRAGMA busy_timeout = 30000");
       return db;
     } catch {
+      try { db?.close?.(); } catch { /* unavailable */ }
       return null;
     }
   };
@@ -434,7 +436,7 @@ export async function getDataAuditStore(): Promise<DataAuditStore | null> {
       const path = await import("node:path");
       const file = process.env.ADMIN_ANALYTICS_SQLITE_PATH || "/data/admin-analytics.db";
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const sqlite = await import("node:sqlite" as string) as { DatabaseSync: new (path: string) => SqliteDatabase };
+      const sqlite = await import("node:sqlite" as string) as { DatabaseSync: new (path: string, options?: { readOnly: boolean }) => SqliteDatabase };
       db = new sqlite.DatabaseSync(file);
       db.exec("PRAGMA busy_timeout = 30000");
       return createDataAuditStore(db);

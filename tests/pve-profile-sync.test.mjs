@@ -106,6 +106,8 @@ test("PvE feed imports post-cutoff updated-only AIDs and keeps terminal outcomes
     assert.equal(mode, "pve");
     calls.set(aid, (calls.get(aid) ?? 0) + 1);
     if (aid === 12) return response.writeHead(404).end();
+    if (aid === 20) return response.writeHead(400).end("permanent failure");
+    if (aid === 21) return response.writeHead(503).end("retry exhausted");
     if (aid === 14) return response.writeHead(409).end();
     if (aid === 13) {
       response.setHeader("content-type", "application/json");
@@ -184,6 +186,18 @@ test("PvE feed imports post-cutoff updated-only AIDs and keeps terminal outcomes
       locker.close();
     }
     assert.equal(calls.get(18), 1, "updated.json does not require a matching PvE index row");
+
+    feed = { 20: recent + 9_000 };
+    await runCollector(dbPath, progressionDbPath, port, 3);
+    const permanent = players.prepare("SELECT status, attempts, http_status FROM pve_profile_sync_queue WHERE aid=20").get();
+    assert.deepEqual({ ...permanent }, { status: "error", attempts: 1, http_status: 400 });
+    assert.equal(calls.get(20), 1);
+
+    feed = { 21: recent + 10_000 };
+    await runCollector(dbPath, progressionDbPath, port, 1);
+    const exhausted = players.prepare("SELECT status, attempts, http_status FROM pve_profile_sync_queue WHERE aid=21").get();
+    assert.deepEqual({ ...exhausted }, { status: "error", attempts: 2, http_status: 503 });
+    assert.equal(calls.get(21), 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     players.close();

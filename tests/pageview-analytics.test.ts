@@ -2,7 +2,7 @@
 // @ts-nocheck -- Node's direct TypeScript runner requires explicit .ts imports.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -42,8 +42,7 @@ const { NextRequest } = await import("next/server");
 const DAY = 86_400_000;
 const MINUTE = 60_000;
 const MAX_HITS = 60;
-// app/api/pageview/route.ts:30 denies at `hits.length > RATE_LIMIT_MAX_HITS`, so
-// the 61st request in a window is the first one rejected — not the 60th.
+// The 61st request in a window is the first one rejected, not the 60th.
 const OVERFLOW = MAX_HITS + 1;
 // isBotUserAgent rejects anything matching lib/admin/pageviews.ts:14, so the
 // beacon has to look like a browser or intake drops it before recording.
@@ -186,6 +185,47 @@ test("pageview intake caps beacons that share the trusted header, and leaves oth
   // A different resolved IP starts on its own budget, so the key really is the
   // resolved IP and not a process-wide counter.
   assert.equal((await postPageview(beacon({ "x-real-ip": "203.0.113.21" }))).status, 204);
+});
+
+test("the mounted pageview effect silently handles asynchronous fetch rejection", async () => {
+  const source = readFileSync(new URL("../components/PageviewBeacon.tsx", import.meta.url), "utf8");
+  const from = source.indexOf("  useEffect(() => {");
+  const to = source.indexOf("  return null;", from);
+  assert.ok(from >= 0 && to > from);
+  const endpoint = source.match(/^const ENDPOINT = .*;$/m)?.[0];
+  assert.ok(endpoint);
+  for (const beaconMode of ["accepted", "rejected", "throw"]) {
+    const calls = [];
+    const scope = {
+      useEffect: effect => effect(),
+      pathname: "/profile",
+      lastSent: { current: "" },
+      getVisitorId: () => "550e8400-e29b-41d4-a716-446655440000",
+      navigator: { sendBeacon() {
+        if (beaconMode === "throw") throw new Error("beacon rejected");
+        return beaconMode === "accepted";
+      }},
+      document: { referrer: "" },
+      window: { location: { host: "localhost" } },
+      fetch: (...args) => { calls.push(args); return Promise.reject(new Error("network unavailable")); },
+    };
+    Function(...Object.keys(scope), stripTypeScriptTypes(endpoint + "\n" + source.slice(from, to)))(...Object.values(scope));
+    await new Promise(setImmediate);
+    assert.equal(calls.length, beaconMode === "accepted" ? 0 : 1);
+    if (calls.length) assert.equal(calls[0][1].keepalive, true);
+  }
+});
+
+test("rejected beacons do not extend the accepted-hit rate window", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const request = () => postPageview(beacon({ "x-real-ip": "203.0.113.123", dnt: "1" }));
+  for (let i = 0; i < MAX_HITS; i++) assert.equal((await request()).status, 204);
+  now += MINUTE - 1;
+  for (let i = 0; i < MAX_HITS * 2; i++) assert.equal((await request()).status, 429);
+  now += 2;
+  for (let i = 0; i < MAX_HITS; i++) assert.equal((await request()).status, 204);
+  assert.equal((await request()).status, 429);
 });
 
 test("pageview intake keeps the rate-limit key on the shared fail-closed helper", () => {

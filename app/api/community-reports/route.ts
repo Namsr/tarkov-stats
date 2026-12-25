@@ -22,7 +22,8 @@ function identity(body: unknown): { aid: number; mode: GameMode; cycleId: string
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
   if (Object.keys(record).length !== 3 || !("aid" in record) || !("mode" in record) || !("cycle" in record)) return null;
-  const aid = parsePlayerId(String(record.aid ?? ""));
+  if (typeof record.aid !== "number" && typeof record.aid !== "string") return null;
+  const aid = parsePlayerId(String(record.aid));
   if (aid === null || !isGameMode(record.mode)) return null;
   const cycleId = normalizeCycleId(record.cycle, record.mode);
   return cycleId === null ? null : { aid, mode: record.mode, cycleId };

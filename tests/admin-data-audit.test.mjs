@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -38,6 +39,68 @@ function runInitializationProbe(source) {
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("local audit never recreates a disappearing source or leaks a failed read-only handle", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "audit-readonly-race-"));
+  const playersPath = join(directory, "players.db");
+  const progressionPath = join(directory, "progression.db");
+  new DatabaseSync(playersPath).close();
+  new DatabaseSync(progressionPath).close();
+  const storeDb = new DatabaseSync(":memory:");
+  const before = [process.env.SQLITE_PATH, process.env.PROGRESSION_SQLITE_PATH];
+  process.env.SQLITE_PATH = playersPath;
+  process.env.PROGRESSION_SQLITE_PATH = progressionPath;
+  const exists = fs.existsSync;
+  const exec = DatabaseSync.prototype.exec;
+  const close = DatabaseSync.prototype.close;
+  let raced = false, writeError = null;
+  const failed = new Set();
+  const closed = new Set();
+  fs.existsSync = function(file, ...rest) {
+    if (file === playersPath && !raced) {
+      assert.equal(exists.call(this, file), true);
+      rmSync(file);
+      raced = true;
+      return true;
+    }
+    return exists.call(this, file, ...rest);
+  };
+  syncBuiltinESMExports();
+  DatabaseSync.prototype.exec = function(sql) {
+    if (sql === "PRAGMA busy_timeout = 30000" &&
+      this.prepare("PRAGMA database_list").get().file === progressionPath) {
+      failed.add(this);
+      try { exec.call(this, "CREATE TABLE audit_must_not_write(n INTEGER)"); }
+      catch (error) { writeError = error; }
+      throw new Error("fixture PRAGMA failure");
+    }
+    return exec.call(this, sql);
+  };
+  DatabaseSync.prototype.close = function(...args) {
+    closed.add(this);
+    return close.apply(this, args);
+  };
+  try {
+    const result = await runDataAudit({ store: createDataAuditStore(storeDb), now: () => 2000 });
+    assert.equal(result.started, true);
+    assert.equal(raced, true);
+    assert.equal(exists(playersPath), false, "an audit must not recreate a removed source");
+    assert.equal(failed.size, 1, "the second source reaches read-only setup");
+    assert.match(String(writeError), /readonly/i, "audit source is opened read-only");
+    assert.ok([...failed].every(handle => closed.has(handle)), "a partially initialized source handle is explicitly closed");
+  } finally {
+    fs.existsSync = exists;
+    syncBuiltinESMExports();
+    DatabaseSync.prototype.exec = exec;
+    DatabaseSync.prototype.close = close;
+    storeDb.close();
+    for (const [index, key] of ["SQLITE_PATH", "PROGRESSION_SQLITE_PATH"].entries()) {
+      if (before[index] === undefined) delete process.env[key];
+      else process.env[key] = before[index];
+    }
+    try { rmSync(directory, { recursive: true, force: true }); } catch {}
+  }
+});
 
 test("manual admin data audit is guarded, explicit, durable, and does not redownload feeds", async () => {
   const [route, audit, dashboard, dictionary] = await Promise.all([

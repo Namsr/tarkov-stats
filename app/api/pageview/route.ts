@@ -19,7 +19,8 @@ const recentHits = new Map<string, number[]>();
 function rateLimited(ip: string, now: number): boolean {
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
   const hits = (recentHits.get(ip) ?? []).filter((at) => at >= cutoff);
-  hits.push(now);
+  const limited = hits.length >= RATE_LIMIT_MAX_HITS;
+  if (!limited) hits.push(now);
   recentHits.set(ip, hits);
   if (recentHits.size > 10_000) {
     for (const [key, value] of recentHits) {
@@ -27,7 +28,7 @@ function rateLimited(ip: string, now: number): boolean {
       if (recentHits.size <= 5_000) break;
     }
   }
-  return hits.length > RATE_LIMIT_MAX_HITS;
+  return limited;
 }
 
 function noContent(): NextResponse {

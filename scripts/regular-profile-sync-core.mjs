@@ -21,7 +21,7 @@ export function createTimestampObjectParser(onEntry) {
   let key = "";
 
   const skipWhitespace = () => {
-    while (/\s/.test(buffer[position] ?? "")) position += 1;
+    while (/[ \t\r\n]/.test(buffer[position] ?? "")) position += 1;
   };
 
   const readString = () => {
@@ -41,12 +41,16 @@ export function createTimestampObjectParser(onEntry) {
 
   const readValue = (final) => {
     if (buffer[position] === '"') return readString();
-    const match = buffer.slice(position).match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
-    if (!match) throw new Error("expected numeric timestamp");
-    const end = position + match[0].length;
+    // A numeric token may split inside its sign, fraction or exponent.
+    // Wait for a JSON delimiter before validating the complete token.
+    let end = position;
+    while (end < buffer.length && !/[\x20\t\r\n,}]/.test(buffer[end])) end += 1;
     if (!final && end === buffer.length) return null;
+    const token = buffer.slice(position, end);
+    if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token))
+      throw new Error("expected numeric timestamp");
     position = end;
-    return Number(match[0]);
+    return Number(token);
   };
 
   const parse = (final) => {
@@ -58,8 +62,8 @@ export function createTimestampObjectParser(onEntry) {
         if (buffer[position] !== "{") throw new Error("updated JSON must be an object");
         position += 1;
         state = "key";
-      } else if (state === "key") {
-        if (buffer[position] === "}") {
+      } else if (state === "key" || state === "keyRequired") {
+        if (state === "key" && buffer[position] === "}") {
           position += 1;
           state = "done";
         } else {
@@ -80,7 +84,7 @@ export function createTimestampObjectParser(onEntry) {
       } else if (state === "comma") {
         if (buffer[position] === ",") {
           position += 1;
-          state = "key";
+          state = "keyRequired";
         } else if (buffer[position] === "}") {
           position += 1;
           state = "done";

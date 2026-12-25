@@ -105,6 +105,8 @@ test("Arena profile sync queues index gaps and updated-feed accounts without a t
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
     calls.push(body.aid);
+    if (body.aid === 7) return response.writeHead(400).end("permanent failure");
+    if (body.aid === 8) return response.writeHead(503).end("retry exhausted");
     if (body.aid === 3) {
       response.writeHead(404, { "content-type": "application/json" });
       response.end(JSON.stringify({ state: "not_found" }));
@@ -160,6 +162,18 @@ test("Arena profile sync queues index gaps and updated-feed accounts without a t
     assert.equal(players.prepare(
       "SELECT status FROM arena_profile_sync_queue WHERE aid = 3"
     ).get().status, "not_found");
+
+    feed = { ...feed, 7: initial + 500 };
+    await launch(dbPath, baseUrl, feedUrl, null, 1, { ARENA_PROFILE_SYNC_MAX_RETRIES: "3" });
+    const permanent = players.prepare("SELECT status, attempts, http_status FROM arena_profile_sync_queue WHERE aid=7").get();
+    assert.deepEqual({ ...permanent }, { status: "error", attempts: 1, http_status: 400 });
+    assert.equal(calls.filter(aid => aid === 7).length, 1);
+
+    feed = { ...feed, 8: initial + 600 };
+    await launch(dbPath, baseUrl, feedUrl, null, 1, { ARENA_PROFILE_SYNC_MAX_RETRIES: "1" });
+    const exhausted = players.prepare("SELECT status, attempts, http_status FROM arena_profile_sync_queue WHERE aid=8").get();
+    assert.deepEqual({ ...exhausted }, { status: "error", attempts: 2, http_status: 503 });
+    assert.equal(calls.filter(aid => aid === 8).length, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     players.close();
