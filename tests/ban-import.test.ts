@@ -272,12 +272,12 @@ test("collector requests only PvP, PvE and Arena, accepts 404 but never mistakes
   };
   assert.equal((await collectBanProfiles(candidate, request)).length, 3);
   assert.deepEqual(seen, ["profile", "pve", "arena"].map(path => `https://players.tarkov.dev/${path}/42.json`));
-  const absentPve = await collectBanProfiles(candidate, (url) => url.includes("/pve/")
+  const absentPve = await collectBanProfiles(candidate, (url: string) => url.includes("/pve/")
     ? Promise.resolve(new Response(null, { status: 404 }))
     : request(url));
   assert.deepEqual(absentPve.map(row => row.mode), ["regular", "arena"]);
   const absentRegular: string[] = [];
-  assert.deepEqual(await collectBanProfiles(candidate, async url => {
+  assert.deepEqual(await collectBanProfiles(candidate, async (url: string) => {
     absentRegular.push(url);
     return new Response(null, { status: 404 });
   }), []);
