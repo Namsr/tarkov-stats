@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { removeClosedFixture } from "./remove-closed-fixture.mjs";
@@ -24,4 +24,30 @@ export function pageAssets(t, page) {
   execFileSync(process.execPath, [`scripts/build-rust-${page}-client.mjs`, assets],
     { timeout: 30000, stdio: "pipe" });
   return assets;
+}
+
+export function assertDocumentMessages(html, lang, page) {
+  const block = html.match(/<script[^>]*\bid="rust-ui-messages"[^>]*>([^<]*)<\/script>/);
+  assert.ok(block, "one script-safe locale dictionary must reach the browser");
+  const actual = JSON.parse(block[1]);
+  const catalog = JSON.parse(readFileSync(new URL("../../lib/i18n/messages.json", import.meta.url), "utf8"));
+  const expected = { ...catalog.en, ...catalog[lang] };
+  delete expected["about.contact.email"];
+  if (page === "public") {
+    assert.deepEqual(actual, expected);
+    return;
+  }
+  for (const [k,v] of Object.entries(actual)) assert.equal(v, expected[k], k);
+  const shared = ["nav.settings", "auth.logoutFailed", "common.close", "theme.toLight", "footer.navigation",
+    "faq.q9", "faq.a4.before", "faq.a9.short", "search.indexUnavailable", "fav.mode.seasonal"];
+  const needed = page === "about" ? ["about.title", "about.contact.github"] :
+    ["leaderboard.error", "leaderboard.retry", "axis.admin.unlinked", "profile.portraitUnavailable",
+     "arena.counter.wins", "arena.tsr.provisional", "arena.metric.kd_ratio", "metric.kd_ratio",
+     "seasonal.metric.pmcKillsPerRaid", "player.totalKills"];
+  for (const k of [...shared, ...needed]) {
+    assert.equal(typeof expected[k], "string", k);
+    assert.equal(actual[k], expected[k], k);
+  }
+  for (const k of ["about.contact.email", page === "about" ? "leaderboard.title" : "about.title"])
+    assert.equal(Object.hasOwn(actual, k), false, k);
 }

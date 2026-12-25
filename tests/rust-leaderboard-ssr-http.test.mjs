@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { assertIndependentClientRoot } from "./fixtures/rust-ssr-assets.mjs";
+import { assertDocumentMessages, assertIndependentClientRoot } from "./fixtures/rust-ssr-assets.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +46,10 @@ test("the selected Rust leaderboard serves its own localized document, module an
   assert.match(body, /<html[^>]+lang="ru"/);
   assert.match(body, /id="rust-leaderboard-client"/);
   assertIndependentClientRoot(body, "leaderboard");
+  assertDocumentMessages(body, "ru", "leaderboard");
+  const english = await raw(native.base,path,{headers:{cookie:"lang=en"}});
+  assert.equal(english.status,200);
+  assertDocumentMessages(english.body.toString("utf8"), "en", "leaderboard");
   assert.ok(!body.includes("/_next/"));
   assert.ok(body.includes("returnTo=%2Fleaderboard%3Fmode%3Darena%26arenaMode%3DblastGang%26arenaPeriod%3Dbefore-pve"));
   const navLinks = [...body.matchAll(/<a\b[^>]*>/g)].map(([tag]) => tag).filter(tag => /\bclass="tactical-nav-link"/.test(tag));

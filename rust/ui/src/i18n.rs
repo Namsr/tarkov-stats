@@ -20,32 +20,72 @@ pub(crate) fn install_messages(source: &str) -> bool {
     }
 }
 
+// Every unaudited document keeps its existing full public dictionary. Arena
+// retains its legacy dictionary contract; no other page receives the old email.
 #[cfg(feature = "ssr")]
-pub(crate) fn document_messages(lang: Lang, with_legacy_contact: bool) -> &'static str {
-    use std::{collections::BTreeMap, sync::LazyLock};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentMessages {
+    Public,
+    Arena,
+    About,
+    Leaderboard,
+}
 
-    fn encode(lang: Lang, with_legacy_contact: bool) -> String {
+#[cfg(feature = "ssr")]
+impl DocumentMessages {
+    fn includes(self, key: &str) -> bool {
+        if key == "about.contact.email" {
+            return self == Self::Arena;
+        }
+        if matches!(self, Self::Public | Self::Arena) {
+            return true;
+        }
+        // SiteShell includes a lazy React SearchBar and an interactive FAQ.
+        let family = key.split_once('.').map(|(name, _)| name);
+        if matches!(
+            family,
+            Some("nav" | "footer" | "common" | "auth" | "theme" | "faq" | "search")
+        ) || key.starts_with("fav.mode.")
+            || matches!(key, "home.search" | "home.allModes")
+        {
+            return true;
+        }
+        match self {
+            Self::About => family == Some("about"),
+            // Preview metric labels and rating notes are also supplied by the
+            // Rust API. Keep their families, not just literals in the TSX.
+            Self::Leaderboard => {
+                matches!(family, Some("leaderboard" | "arena" | "metric" | "player"))
+                    || key.starts_with("seasonal.metric.")
+                    || matches!(
+                        key,
+                        "axis.admin.unlinked"
+                            | "home.openProfile"
+                            | "profile.portrait"
+                            | "profile.portraitUnavailable"
+                    )
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub(crate) fn document_messages(lang: Lang, set: DocumentMessages) -> &'static str {
+    use std::{collections::BTreeMap, sync::OnceLock};
+
+    static CACHE: [[OnceLock<String>; 4]; 2] = [const { [const { OnceLock::new() }; 4] }; 2];
+    CACHE[lang as usize][set as usize].get_or_init(|| {
         let entries: BTreeMap<_, _> = MESSAGES["en"]
             .iter()
             .chain(&MESSAGES[lang.as_str()])
-            .filter(|(key, _)| with_legacy_contact || key.as_str() != "about.contact.email")
+            .filter(|(key, _)| set.includes(key))
             .collect();
         // Keep JSON text inside the script element even if a translation contains HTML.
         serde_json::to_string(&entries)
             .expect("string dictionary is serializable")
             .replace('<', "\\u003c")
-    }
-
-    static EN: LazyLock<String> = LazyLock::new(|| encode(Lang::En, true));
-    static RU: LazyLock<String> = LazyLock::new(|| encode(Lang::Ru, true));
-    static EN_PUBLIC: LazyLock<String> = LazyLock::new(|| encode(Lang::En, false));
-    static RU_PUBLIC: LazyLock<String> = LazyLock::new(|| encode(Lang::Ru, false));
-    match (lang, with_legacy_contact) {
-        (Lang::En, true) => &EN,
-        (Lang::Ru, true) => &RU,
-        (Lang::En, false) => &EN_PUBLIC,
-        (Lang::Ru, false) => &RU_PUBLIC,
-    }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
