@@ -57,6 +57,8 @@ function compare(actual, expected, path = "root") {
         `${path}: ${actual} != ${expected}`);
     }
   } else if (expected !== null && typeof expected === "object") {
+    assert.ok(actual !== null && typeof actual === "object", path);
+    assert.equal(Array.isArray(actual), Array.isArray(expected), path);
     assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), path);
     for (const key of Object.keys(expected)) compare(actual[key], expected[key], `${path}.${key}`);
   } else assert.equal(actual, expected, path);

@@ -194,11 +194,11 @@ test("a failed system metrics open is retried after the cooldown instead of stay
       return exec.call(this, sql);
     };
     assert.equal(await getSystemMetricsStore(), null);
-    DatabaseSync.prototype.exec = exec;
     assert.match(errors[0], /system metrics unavailable/);
     assert.equal(await getSystemMetricsStore(), null, "requests during the cooldown must not retry");
     assert.equal(attempts, 1, "the cooldown must not reopen the database");
     assert.equal(errors.length, 1, "the failure is reported once per process");
+    DatabaseSync.prototype.exec = exec;
     now += 30_000;
     const [first, second] = await Promise.all([getSystemMetricsStore(), getSystemMetricsStore()]);
     assert.ok(first, "system metrics must recover without restarting the process");

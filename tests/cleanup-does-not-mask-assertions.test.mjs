@@ -372,13 +372,13 @@ function guardedBy(containing) {
   return false;
 }
 
-// The lines each unguarded forced delete is written on, empty when the suite has
-// none. A domain option such as getPublicProfile({ force: true }) never reaches
+// All detected forced delete sites, with their line and guard status. A domain
+// option such as getPublicProfile({ force: true }) never reaches
 // this: it is not inside the window of an rm call. One pass records the block
 // every brace opens and the blocks every forced delete sits in, so the question
 // a delete asks - which block owns it - is answered from the structure, and gets
 // the same answer however far away that block starts.
-function unguardedDeleteLines(source) {
+function forcedDeleteSites(source) {
   const code = maskLiterals(source);
   const open = [];
   const forced = [];
@@ -395,9 +395,14 @@ function unguardedDeleteLines(source) {
       forced.push({ at, containing: open.slice() });
     }
   }
-  return forced
-    .filter(({ containing }) => !guardedBy(containing))
-    .map(({ at }) => source.slice(0, at).split(/\r?\n/).length);
+  return forced.map(({ at, containing }) => ({
+    line: source.slice(0, at).split(/\r?\n/).length,
+    guarded: guardedBy(containing),
+  }));
+}
+
+function unguardedDeleteLines(source) {
+  return forcedDeleteSites(source).filter(({ guarded }) => !guarded).map(({ line }) => line);
 }
 
 // The detector above is a lexer, and a lexer that misreads a line hides a delete
@@ -680,6 +685,43 @@ test("a body the scan cannot see into is still guarded when it guards itself", (
 // sqlite-handle-recovery says its own openers do, and which is why they are held
 // to the same rule rather than counted as safe.
 const suitesWhoseDeleteNeedsAGuard = [
+  // The earlier catalog missed these already-guarded suites. Conservatively
+  // preserve their existing guards, rather than asserting every handle is
+  // closed at every delete site (including failure paths).
+  "tests/achievement-tempo.test.mjs",
+  "tests/axis-discord-bot.test.mjs",
+  "tests/axis-discord-runtime.test.mjs",
+  "tests/community-reports.test.ts",
+  "tests/health-diagnostics.test.mjs",
+  "tests/leaderboard-fresh-rust.test.mjs",
+  "tests/leaderboard-native-arena.test.mjs",
+  "tests/leaderboard-native.test.mjs",
+  "tests/leaderboard-seasonal-native.test.mjs",
+  "tests/pageview-analytics.test.ts",
+  "tests/rust-account-client.test.mjs",
+  "tests/rust-admin-client.test.mjs",
+  "tests/rust-arena-batch-http.test.mjs",
+  "tests/rust-arena-cohort-http.test.mjs",
+  "tests/rust-arena-ui-http.test.mjs",
+  "tests/rust-caddy-topology.test.mjs",
+  "tests/rust-compare-client.test.mjs",
+  "tests/rust-home-client.test.mjs",
+  "tests/rust-leaderboard-arena-preview-http.test.mjs",
+  "tests/rust-leaderboard-client.test.mjs",
+  "tests/rust-leaderboard-http.test.mjs",
+  "tests/rust-leaderboard-rank-http.test.mjs",
+  "tests/rust-persistent-cohort-http.test.mjs",
+  "tests/rust-player-client.test.mjs",
+  "tests/rust-player-risk-http.test.mjs",
+  "tests/rust-player-search-http.test.mjs",
+  "tests/rust-population-client.test.mjs",
+  "tests/rust-progression-timeline-http.test.mjs",
+  "tests/rust-pve-profile-http.test.mjs",
+  "tests/rust-pve-risk-publication.test.mjs",
+  "tests/rust-regular-profile-http.test.mjs",
+  "tests/rust-support-client.test.mjs",
+  "tests/rust-worker-contract.test.mjs",
+  "tests/support-content-api.test.mjs",
   "tests/admin-report.test.mjs",
   "tests/arena-index-sync.test.mjs",
   "tests/average-publication.test.ts",
@@ -769,14 +811,8 @@ const suitesThatReproduceTheMasking = [
   "tests/cleanup-does-not-mask-assertions.test.mjs",
 ];
 
-// Between them the two classification lists hold every forced delete the scan finds
-// outside this suite: 18 sites across the 13 suites that need a guard, 56 across the
-// 20 that close the handle or the process first, 74 in all, counted for this change.
-// This suite's own five are the third list, and adding them is what makes the
-// arithmetic close: 79 sites over 34 files, 13 + 20 + 1. The number is a record of
-// the sweep rather than the check. The classification test below is what keeps the
-// lists complete, and it never counts sites, so a site added later shows up there
-// rather than as a wrong number here.
+// Classification examines every detected forced-delete site, even when it
+// already has a guard. The separate guard check enforces the declared policy.
 const classified = new Set([
   ...suitesWhoseDeleteNeedsAGuard,
   ...suitesThatCloseTheHandleOrTheProcessFirst,
@@ -810,6 +846,12 @@ test("every cleanup delete that can meet a live SQLite handle is guarded", () =>
 const suiteDirectories = ["tests", "lib/seasonal"];
 const fixtureDirectory = "tests/fixtures";
 
+test("the classifier sees a guarded forced delete even with no violations", () => {
+  const source = "try { rmSync(directory, { recursive: true, force: true }); } catch { }";
+  assert.deepEqual(forcedDeleteSites(source), [{ line: 1, guarded: true }]);
+  assert.deepEqual(unguardedDeleteLines(source), []);
+});
+
 test("every suite that force-deletes a temp directory is classified", () => {
   const unclassified = [];
   for (const directory of suiteDirectories) {
@@ -817,7 +859,7 @@ test("every suite that force-deletes a temp directory is classified", () => {
       if (!/\.test\.(?:mjs|ts)$/.test(name)) continue;
       const suite = `${directory}/${name}`;
       if (classified.has(suite)) continue;
-      if (unguardedDeleteLines(readFileSync(suite, "utf8")).length === 0) continue;
+      if (forcedDeleteSites(readFileSync(suite, "utf8")).length === 0) continue;
       unclassified.push(suite);
     }
   }

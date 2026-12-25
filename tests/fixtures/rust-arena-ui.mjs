@@ -63,16 +63,27 @@ export async function startUiFixture(options) {
   try { const backend = await fixture.start(); return { ...fixture, backend }; }
   catch (error) { await fixture.closeAll(); throw error; }
 }
-export async function startRejectedUi(env) {
-  const child = spawn(rustBackendBinary(), [], { env: { ...process.env, RUST_API_BIND: "127.0.0.1:0", ARENA_UI_UPSTREAM: "web:3001", ...env },
+export async function startRejectedUi(env, { binary = rustBackendBinary(), args = [], timeoutMs = 10000 } = {}) {
+  const child = spawn(binary, args, { env: { ...process.env, RUST_API_BIND: "127.0.0.1:0", ARENA_UI_UPSTREAM: "web:3001", ...env },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let logs = ""; const lines = createInterface({ input: child.stdout });
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-65536); });
   let ready = false; lines.on("line", (line) => { try { if (JSON.parse(line).event === "rust_api_ready") ready = true; } catch { /* Plain diagnostic. */ } });
   let exited = false;
   const closed = new Promise((done) => { child.once("error", (error) => { exited = true; done({ error }); }); child.once("close", (code, signal) => { exited = true; done({ code, signal }); }); });
-  const timer = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, 10000);
-  try { const result = await closed; assert.equal(result.error, undefined); assert.notEqual(result.code, 0, logs); assert.equal(ready, false); return logs; }
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    if (!exited) { timedOut = true; child.kill("SIGKILL"); }
+  }, timeoutMs);
+  try {
+    const result = await closed;
+    assert.equal(result.error, undefined);
+    assert.equal(timedOut, false, `backend timed out instead of rejecting startup: ${logs}`);
+    assert.equal(result.signal, null, `backend was killed instead of rejecting startup: ${logs}`);
+    assert.ok(Number.isInteger(result.code) && result.code !== 0, logs);
+    assert.equal(ready, false);
+    return logs;
+  }
   finally { clearTimeout(timer); lines.close(); if (!exited) child.kill("SIGKILL"); await closed; child.stdout.destroy(); child.stderr.destroy(); }
 }
 export async function freePort() {

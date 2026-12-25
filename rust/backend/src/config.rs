@@ -251,7 +251,24 @@ mod tests {
         .collect();
         assert!(Config::from_map(&values).ready("s1", 1));
         values.insert("SEASONAL_COLLECTION_SOURCE".into(), "json_feed".into());
-        assert!(!Config::from_map(&values).ready("s1", 1));
+        let starts = timestamp("2026-07-01").unwrap();
+        assert!(!Config::from_map(&values).ready("s1", starts));
+        values.insert("SEASONAL_UPSTREAM_FIXTURE_CONFIRMED".into(), "true".into());
+        values.insert(
+            "SEASONAL_PROFILE_UPDATED_URL".into(),
+            "https://players.tarkov.dev/pvp-season/updated.json".into(),
+        );
+        values.insert(
+            "SEASONAL_PROFILE_INDEX_URL".into(),
+            "https://players.tarkov.dev/pvp-season/index.json".into(),
+        );
+        values.insert("SEASONAL_ENDS_AT".into(), "2026-07-02".into());
+        let ends = timestamp("2026-07-02").unwrap();
+        let config = Config::from_map(&values);
+        assert!(config.ready("s1", starts));
+        assert!(config.ready("s1", ends));
+        assert!(!config.ready("s1", starts - 1));
+        assert!(!config.ready("s1", ends + 1));
     }
     #[test]
     fn trusted_header_empty_configuration_keeps_default_per_client_keys() {

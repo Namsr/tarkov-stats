@@ -246,7 +246,7 @@ test("search selection action is localized separately from profile navigation", 
   assert.match(dictionary, /"search\.select": "Выбрать"/);
 });
 
-test("saving profiles makes every persistent mode searchable without a completed index sync", async () => {
+async function seedPersistentSearchProfiles() {
   const { getStore, getPlayerIndexStore } = await import("../lib/db.ts");
   const { parseProfileStats } = await import("../lib/tarkov-api.ts");
   for (const [index, mode] of ["regular", "pve", "arena"].entries()) {
@@ -264,7 +264,9 @@ test("saving profiles makes every persistent mode searchable without a completed
     assert.deepEqual((await playerIndex.search(`Saved_${mode}`, 12)).map((row) => row.aid), [aid]);
     assert.deepEqual(await playerIndex.search(`Old_${mode}`, 12), []);
   }
-});
+}
+
+test("saving profiles makes every persistent mode searchable without a completed index sync", seedPersistentSearchProfiles);
 
 test("all-mode search includes a newer profile whose nickname differs from the query", async () => {
   const { getStore } = await import("../lib/db.ts");
@@ -290,6 +292,7 @@ test("all-mode search includes a newer profile whose nickname differs from the q
 });
 
 test("persistent searches fall back to the previous directory without reviving excluded players", async () => {
+  await seedPersistentSearchProfiles();
   const { getPlayerIndexStore } = await import("../lib/db.ts");
   const db = new DatabaseSync(process.env.SQLITE_PATH);
   try {
@@ -367,6 +370,7 @@ test("Seasonal profiles enter the directory and fallback stays within the reques
 });
 
 test("saving a direct-link profile restores the empty persistent directory before adding or renaming accounts", async () => {
+  await seedPersistentSearchProfiles();
   const { getStore, getPlayerIndexStore } = await import("../lib/db.ts");
   const { parseProfileStats } = await import("../lib/tarkov-api.ts");
   const db = new DatabaseSync(process.env.SQLITE_PATH);

@@ -81,9 +81,14 @@ test("coverage sums every mode and Seasonal cycle, with repeats counted per mode
 });
 
 test("coverage never publishes a partial total when a present source is broken", async () => {
+  writeMeta([["row_count", 10], ["synced_at", 1000]]);
+  writeMeta([["row_count", 20], ["synced_at", 2000]], "pve_player_index_meta");
+  writeMeta([["row_count", 30], ["synced_at", 3000]], "seasonal_player_index_meta", progressionPath, "broken-source");
+  assert.ok((await getPublicIndexCoverage()).total > 0, "valid independent baseline");
   writeMeta([["row_count", "bad"]], "pve_player_index_meta");
   assert.equal((await getPublicIndexCoverage()).total, null);
   writeMeta([["row_count", 20]], "pve_player_index_meta");
+  assert.ok((await getPublicIndexCoverage()).total > 0, "restored baseline before testing corruption");
   rmSync(progressionPath);
   writeFileSync(progressionPath, "broken database");
   assert.equal((await getPublicIndexCoverage()).total, null);

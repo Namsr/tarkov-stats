@@ -17,6 +17,7 @@ function assertSameOwners(db: DatabaseSync, ids: string[], aid: number) {
   const reference = readRegularRiskAchievementBaseline({ prepare: db.prepare.bind(db) }, ids, aid);
   const actual = readRegularRiskAchievementBaseline(db, ids, aid);
   assert.equal(actual.total, reference.total);
+  assert.equal(actual.achievements.length, reference.achievements.length);
   actual.achievements.forEach((value, index) => {
     const expected = reference.achievements[index];
     const { meanHours, stdHours, ...exact } = value;
@@ -255,7 +256,11 @@ test("legacy publications use early hours as the display fallback", () => {
     .run(JSON.stringify(legacy));
 
   const parsed = readPublishedAchievementBaseline(db, "regular");
-  assert.equal(parsed?.achievements[0]?.unlockHours, parsed?.achievements[0]?.earlyHours);
+  assert.ok(parsed);
+  assert.ok(legacy.length > 0);
+  assert.deepEqual(parsed.achievements, legacy.map(achievement => ({
+    ...achievement, unlockHours: achievement.earlyHours,
+  })));
   db.close();
 });
 
