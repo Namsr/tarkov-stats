@@ -209,6 +209,35 @@ fn execute(state: &Audit, id: &str) -> Result<(StatusCode, Value), RunFailure> {
     Ok((StatusCode::OK, view))
 }
 
+fn storage_unavailable() -> Response {
+    private(
+        json!({"error":"storage_unavailable","available":false,"running":false,"snapshot":null}),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+}
+fn run_failed() -> Response {
+    private(
+        json!({"error":"audit_failed","available":true,"running":false,"snapshot":null}),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+}
+async fn await_run(
+    job: tokio::task::JoinHandle<Result<(StatusCode, Value), RunFailure>>,
+    timeout: Duration,
+) -> Response {
+    match tokio::time::timeout(timeout, job).await {
+        Ok(Ok(Ok((status, report)))) => private(report, status),
+        Ok(Ok(Err(RunFailure::Storage))) => storage_unavailable(),
+        Ok(_) => run_failed(),
+        // Dropping the join handle does not stop spawn_blocking. A later GET
+        // is authoritative; do not report the still-pending run as finished.
+        Err(_) => private(
+            json!({"error":"audit_timeout","available":null,"running":null,"snapshot":null}),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    }
+}
+
 async fn run(State(state): State<Arc<Audit>>, request: Request) -> Response {
     let headers = request.headers();
     if let Err(status) = state.auth.require(headers, crate::now_ms()) {
@@ -235,22 +264,6 @@ async fn run(State(state): State<Arc<Audit>>, request: Request) -> Response {
     }
     // There are no client inputs to this operation. Neither path, cycle, nor counts
     // can be overridden by the request body.
-    let storage_unavailable = || {
-        private(
-            json!({
-                "error":"storage_unavailable","available":false,"running":false,"snapshot":null
-            }),
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-    };
-    let run_failed = || {
-        private(
-            json!({
-                "error":"audit_failed","available":true,"running":false,"snapshot":null
-            }),
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-    };
     let Ok(permit) = state.pending.clone().try_acquire_owned() else {
         return storage_unavailable();
     };
@@ -261,15 +274,7 @@ async fn run(State(state): State<Arc<Audit>>, request: Request) -> Response {
         let _permit = permit;
         execute(&state, &id)
     });
-    match tokio::time::timeout(Duration::from_secs(10), job)
-        .await
-        .ok()
-        .and_then(Result::ok)
-    {
-        Some(Ok((status, report))) => private(report, status),
-        Some(Err(RunFailure::Storage)) => storage_unavailable(),
-        _ => run_failed(),
-    }
+    await_run(job, Duration::from_secs(10)).await
 }
 async fn options() -> Response {
     let mut response = http::options().await;
@@ -315,4 +320,32 @@ fn path_from(keys: &[&str], default: &str) -> PathBuf {
         .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(default))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn waiter_timeout_does_not_claim_blocking_audit_has_finished() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let job = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            done_tx.send(()).unwrap();
+            Ok((StatusCode::OK, idle()))
+        });
+        started_rx.await.unwrap();
+        let response = await_run(job, Duration::from_millis(1)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let wire = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(body["error"], "audit_timeout");
+        assert_eq!(body["running"], Value::Null);
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+    }
 }

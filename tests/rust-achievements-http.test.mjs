@@ -80,7 +80,19 @@ test("native achievements HTTP matches genuine TS publication/reference/cache be
     assert.equal((await compare(a, b, "mode=pve")).status, 200);
   });
   await scenario("unavailable primary gives503 and read-only native never bootstraps data", async () => {
-    const [a, b] = await pair({ SQLITE_PATH: fixture.directory }); assert.equal((await compare(a, b, "mode=pve")).status, 503);
+    const { waitForCondition: waitForAchievementEvent } = await import("./fixtures/rust-seasonal-http.mjs");
+    const [a, b] = await pair({ SQLITE_PATH: fixture.directory, OBSERVABILITY_SAMPLE_RATE: "1" });
+    assert.equal((await compare(a, b, "mode=pve")).status, 503);
+    for (const instance of [a, b]) {
+      const events = () => instance.logs().split("\n").flatMap(line => {
+        try {
+          const event = JSON.parse(line);
+          return event.event === "request_timing_v1" && event.operation === "average_achievements" ? [event] : [];
+        } catch { return []; }
+      });
+      await waitForAchievementEvent(() => events().length > 0, "achievement failure timing is emitted");
+      assert.deepEqual(events().map(event => event.status), [503]);
+    }
   });
   await scenario("cold acknowledgement persists baseline and metadata across immediate restart", async () => {
     const path = join(fixture.directory, `cache-${serial++}.db`), extra = { NODE_ENV: "production", AVERAGE_PUBLICATIONS_ENABLED: "false", AVERAGE_PUBLICATION_SQLITE_PATH: path };

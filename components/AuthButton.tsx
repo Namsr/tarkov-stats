@@ -15,6 +15,7 @@ export default function AuthButton() {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
 
   useEffect(() => {
     fetch("/api/auth/me")
@@ -26,11 +27,14 @@ export default function AuthButton() {
 
   async function logout() {
     setLoggingOut(true);
+    setLogoutFailed(false);
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      const response = await fetch("/api/auth/logout", { method: "POST" });
+      if (!response.ok) throw new Error(String(response.status));
       window.location.reload();
     } catch {
       setLoggingOut(false);
+      setLogoutFailed(true);
     }
   }
 
@@ -71,6 +75,7 @@ export default function AuthButton() {
             {loggingOut ? "..." : t("auth.logout")}
           </button>
         )}
+        {logoutFailed && <p role="alert">{t("auth.logoutFailed")}</p>}
       </div>
     </>
   );

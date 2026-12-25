@@ -66,23 +66,27 @@ export default function CommunityHelper({
     }
   }
 
+  const tasks = status?.tasks;
   const verifyAll = useCallback(async () => {
     if (pollingRef.current) return;
     pollingRef.current = true;
     setChecking(true);
+    setError("");
     try {
-      const current = status?.tasks ?? [];
+      const current = tasks ?? [];
       await Promise.all(current.map((task) => fetch("/api/seasonal/helper/verify", {
         method: "POST",
         headers: JSON_HEADERS,
         body: JSON.stringify({ taskId: task.id }),
       }).catch(() => null)));
-      await loadStatus();
+      if (!await loadStatus()) throw new Error("Status unavailable");
+    } catch {
+      if (mounted.current) setError(t("helper.startFailed"));
     } finally {
       pollingRef.current = false;
       if (mounted.current) setChecking(false);
     }
-  }, [loadStatus, status?.tasks]);
+  }, [loadStatus, tasks, t]);
 
   useEffect(() => {
     if (!status?.polling || status.tasks.length === 0) return;
@@ -100,15 +104,17 @@ export default function CommunityHelper({
 
   async function skip(taskId: number) {
     setError("");
-    const response = await fetch("/api/seasonal/helper/skip", {
-      method: "POST",
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ taskId }),
-    });
-    if (!response.ok) {
+    try {
+      const response = await fetch("/api/seasonal/helper/skip", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ taskId }),
+      });
+      if (!response.ok && mounted.current) setError(t("helper.skipFailed"));
+      if (!await loadStatus()) throw new Error("Status unavailable");
+    } catch {
       if (mounted.current) setError(t("helper.skipFailed"));
     }
-    await loadStatus();
   }
 
   return (
