@@ -83,6 +83,17 @@ function replace(path) {
   }
 }
 
+async function observeExecHandles(work) {
+  const handles = new Set();
+  const nativeExec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function(sql) {
+    handles.add(this);
+    return nativeExec.call(this, sql);
+  };
+  try { return { result: await work(), handles }; }
+  finally { DatabaseSync.prototype.exec = nativeExec; }
+}
+
 function useEnvironment(overrides) {
   const previous = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
   Object.assign(process.env, overrides);
@@ -99,6 +110,22 @@ test("the player database opener retries initialization instead of serving a poi
   assert.equal(await getArenaBackend(), null, "a failed schema init reports unavailable");
 
   replace(playersPath);
+  // An actual pre-PMC schema: the current cohort indexes mention columns
+  // which do not exist yet. The opener must migrate before creating them.
+  const legacy = new DatabaseSync(playersPath);
+  const columns = `nickname TEXT, side TEXT, prestige INTEGER DEFAULT 0, level INTEGER DEFAULT 0,
+    experience INTEGER DEFAULT 0, hours REAL DEFAULT 0, bracket_key TEXT,
+    total_raids INTEGER DEFAULT 0, pmc_raids INTEGER DEFAULT 0, scav_raids INTEGER DEFAULT 0,
+    survived INTEGER DEFAULT 0, deaths INTEGER DEFAULT 0, pmc_deaths INTEGER DEFAULT 0,
+    total_kills INTEGER DEFAULT 0, killed_pmc INTEGER DEFAULT 0, run_through INTEGER DEFAULT 0,
+    longest_win_streak INTEGER DEFAULT 0, kd_ratio REAL DEFAULT 0, pmc_kd_ratio REAL DEFAULT 0,
+    survival_rate REAL DEFAULT 0, kills_per_raid REAL DEFAULT 0,
+    achv_count INTEGER DEFAULT 0, achievements TEXT, fetched_at INTEGER NOT NULL`;
+  legacy.exec(`CREATE TABLE players(aid INTEGER PRIMARY KEY, ${columns});
+    CREATE TABLE mode_players(mode TEXT NOT NULL, aid INTEGER NOT NULL, ${columns}, stats_json TEXT NOT NULL, PRIMARY KEY(mode,aid));
+    INSERT INTO players(aid,nickname,killed_pmc,fetched_at) VALUES(17,'Legacy',5,1);
+    INSERT INTO mode_players(mode,aid,nickname,killed_pmc,fetched_at,stats_json) VALUES('pve',18,'Legacy PvE',5,1,'{}');`);
+  legacy.close();
   const backend = await getArenaBackend();
   assert.ok(backend, "the next call reopens and initializes the database");
   const tables = backend.db
@@ -107,6 +134,33 @@ test("the player database opener retries initialization instead of serving a poi
     .map((row) => row.name);
   assert.ok(tables.includes("arena_mode_stats"), "the arena schema was applied on the retry");
   assert.ok(tables.includes("players"), "the player schema was applied on the retry");
+  assert.equal(backend.db.prepare("SELECT nickname FROM players WHERE aid=17").get().nickname, "Legacy");
+  assert.equal(backend.db.prepare("SELECT nickname FROM mode_players WHERE mode='pve' AND aid=18").get().nickname, "Legacy PvE");
+  for (const index of ["idx_players_cohort", "idx_mode_players_cohort", "idx_players_cohort_regular"]) {
+    assert.ok(backend.db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(index), index);
+    assert.ok(backend.db.prepare(`PRAGMA index_info(${index})`).all().some(column => column.name === "pvp_stats_known"));
+  }
+});
+
+test("rejecting an older exact-counter version preserves profile and search nickname", async () => {
+  const backend = await getArenaBackend();
+  assert.ok(backend);
+  for (const [mode, aid] of [["regular", 91], ["pve", 92]]) {
+    const store = await getStore(mode);
+    const stats = parseProfileStats({ aid, updated: 1_800_000_000_000,
+      info: { nickname: "Accepted" }, achievements: {},
+      pmcStats: { eft: { totalInGameTime: 360000, overAllCounters: { Items: [] } } } });
+    const sql = mode === "regular" ? "players" : "mode_players";
+    const index = mode === "regular" ? "player_index" : "pve_player_index";
+    // Create the index if the normal initialization did not already provide it.
+    assert.ok(backend.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(index));
+    await store.upsert(aid, { ...stats, nickname: "Accepted", pvpStatsVersion: 1 }, []);
+    await store.upsert(aid, { ...stats, nickname: "Rejected", pvpStatsVersion: 0 }, []);
+    assert.equal(backend.db.prepare(`SELECT nickname FROM ${sql} WHERE aid=?`).get(aid).nickname, "Accepted");
+    assert.equal(backend.db.prepare(`SELECT nickname FROM ${index} WHERE aid=?`).get(aid).nickname, "Accepted");
+    await store.upsert(aid, { ...stats, nickname: "EqualVersion", pvpStatsVersion: 1 }, []);
+    assert.equal(backend.db.prepare(`SELECT nickname FROM ${index} WHERE aid=?`).get(aid).nickname, "EqualVersion");
+  }
 });
 
 test("a profile write yields during a real competing SQLite writer and then saves atomically", async () => {
@@ -138,9 +192,21 @@ test("the seasonal store opener retries initialization instead of serving a pois
   assert.equal(await getSeasonalStore(), null, "a failed schema init reports unavailable");
 
   replace(progressionPath);
-  const store = await getSeasonalStore();
-  assert.ok(store, "the next call reopens and initializes the database");
-  assert.deepEqual(await store.getCycle("cycle-missing"), null, "the seasonal schema is queryable");
+  const { result: stores, handles } = await observeExecHandles(() =>
+    Promise.all(Array.from({ length: 6 }, () => getSeasonalStore())));
+  assert.equal(handles.size, 1, "concurrent cold callers must initialize only one seasonal handle");
+  for (const store of stores) {
+    assert.ok(store, "the next call reopens and initializes the database");
+    assert.deepEqual(await store.getCycle("cycle-missing"), null, "the seasonal schema is queryable");
+  }
+});
+
+test("concurrent Seasonal index openers share one SQLite handle", async () => {
+  const { getSeasonalPlayerIndexStore } = await import("../lib/seasonal/search-index.ts");
+  const { result: stores, handles } = await observeExecHandles(() =>
+    Promise.all(Array.from({ length: 6 }, () => getSeasonalPlayerIndexStore("cycle-fixture"))));
+  assert.equal(handles.size, 1);
+  assert.ok(stores.every(Boolean));
 });
 
 test("the leaderboard publication opener retries initialization instead of serving a poisoned handle", async () => {
@@ -197,8 +263,11 @@ test("the moderation store opener retries initialization instead of serving a po
     await assert.rejects(() => getModerationStore(), "a failed schema init is reported");
 
     replace(adminPath);
-    const store = await getModerationStore();
-    assert.ok(store, "the next call reopens and initializes the database");
+    const { result: stores, handles } = await observeExecHandles(() =>
+      Promise.all(Array.from({ length: 6 }, () => getModerationStore())));
+    assert.equal(handles.size, 1, "concurrent cold moderation requests share one initialized handle");
+    const store = stores[0];
+    assert.ok(stores.every(candidate => candidate === store));
     store.saveRisk({
       aid: 12345, mode: "regular", cycleId: "", score: 40, tier: "medium",
       factors: [], scoreVersion: 1, profileUpdatedAt: 1, evaluatedAt: 1,
@@ -316,9 +385,17 @@ test("the leaderboard runtime source opener closes a handle whose player attach 
 
     replace(runtimePlayersPath);
     new DatabaseSync(runtimePlayersPath).close();
-    assert.deepEqual(await prepareLeaderboardCandidate(reader, config, 1),
-      { generation: 1, generatedAt: 2, candidate: null },
-      "the next call reopens and attaches the player database");
+    const nativePrepare = DatabaseSync.prototype.prepare;
+    const attached = new Set();
+    DatabaseSync.prototype.prepare = function(sql) {
+      if (/^ATTACH DATABASE/.test(sql)) attached.add(this);
+      return nativePrepare.call(this, sql);
+    };
+    try {
+      const results = await Promise.all(Array.from({ length: 6 }, () => prepareLeaderboardCandidate(reader, config, 1)));
+      assert.equal(attached.size, 1, "cold callers share the same attached source");
+      for (const result of results) assert.deepEqual(result, { generation: 1, generatedAt: 2, candidate: null });
+    } finally { DatabaseSync.prototype.prepare = nativePrepare; }
   } finally {
     DatabaseSync.prototype.close = nativeClose;
     resetLeaderboardRuntimeForTests();

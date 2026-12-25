@@ -542,7 +542,8 @@ async function processQueue(startedAt) {
 
 async function syncProfile(aid, expectedUpdatedAt, startedAt) {
   let lastError;
-  for (let attempt = 1; attempt <= config.maxRetries + 1; attempt += 1) {
+  let attempt = 1;
+  for (; attempt <= config.maxRetries + 1; attempt += 1) {
     const rateReady = await rateLimit(startedAt);
     if (!rateReady) return stopForRunBudget(startedAt, { phase: "rate_limit", aid, attempt });
     // Never let one in-flight profile outlive the run budget: both the request
@@ -615,7 +616,7 @@ async function syncProfile(aid, expectedUpdatedAt, startedAt) {
     }
   }
   const error = new Error(message(lastError));
-  error.attempts = config.maxRetries + 1;
+  error.attempts = attempt;
   error.status = lastError?.status ?? null;
   throw error;
 }

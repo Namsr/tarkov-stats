@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   argValue,
   createTimestampObjectParser,
@@ -18,7 +21,6 @@ export function createStringObjectParser(onEntry) {
   let position = 0;
   let state = "start";
   let key = "";
-  let done = false;
 
   function readString() {
     if (buffer[position] !== '"') throw new Error("expected JSON string");
@@ -37,9 +39,9 @@ export function createStringObjectParser(onEntry) {
 
   function parse(final) {
     for (;;) {
-      while (/\s/.test(buffer[position] ?? "")) position += 1;
+      while (/[ \t\r\n]/.test(buffer[position] ?? "")) position += 1;
       if (position >= buffer.length) break;
-      if (done) throw new Error("unexpected data after JSON object");
+      if (state === "done") throw new Error("unexpected data after JSON object");
       if (state === "start") {
         if (buffer[position] === "<") throw new Error("index response returned HTML");
         if (buffer[position] !== "{") throw new Error("index JSON must be an object");
@@ -47,10 +49,9 @@ export function createStringObjectParser(onEntry) {
         state = "key";
         continue;
       }
-      if (state === "key") {
-        if (buffer[position] === "}") {
+      if (state === "key" || state === "keyRequired") {
+        if (state === "key" && buffer[position] === "}") {
           position += 1;
-          done = true;
           state = "done";
           continue;
         }
@@ -76,10 +77,9 @@ export function createStringObjectParser(onEntry) {
       if (state === "comma") {
         if (buffer[position] === ",") {
           position += 1;
-          state = "key";
+          state = "keyRequired";
         } else if (buffer[position] === "}") {
           position += 1;
-          done = true;
           state = "done";
         } else {
           throw new Error("expected ',' or '}' after nickname");
@@ -93,8 +93,8 @@ export function createStringObjectParser(onEntry) {
       position = 0;
     }
     if (final) {
-      while (/\s/.test(buffer[position] ?? "")) position += 1;
-      if (!done || position !== buffer.length) throw new Error("truncated or invalid index JSON");
+      while (/[ \t\r\n]/.test(buffer[position] ?? "")) position += 1;
+      if (state !== "done" || position !== buffer.length) throw new Error("truncated or invalid index JSON");
     }
   }
 
@@ -144,6 +144,37 @@ export function isClearlyTruncatedIndex(previousRows, nextRows) {
   return previousRows > 0 && nextRows * 2 < previousRows;
 }
 
+// Dry validation must not initialize a missing target or alter an existing database's journal mode.
+// A read-only connection to existing WAL data may still use SQLite's own -wal/-shm housekeeping.
+export function openIndexDatabase(file, dryRun) {
+  if (dryRun) {
+    try {
+      statSync(file);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return new DatabaseSync(":memory:");
+    }
+  } else {
+    mkdirSync(dirname(file), { recursive: true });
+  }
+  const db = new DatabaseSync(file, { readOnly: dryRun });
+  try {
+    db.exec("PRAGMA busy_timeout = 30000");
+    if (!dryRun) {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = NORMAL");
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function indexTableExists(db, table) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table));
+}
+
 function initStringIndexSchema(db, mode) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ${mode}_player_index (
@@ -172,6 +203,7 @@ function initStringIndexSchema(db, mode) {
 }
 
 function getStringIndexMeta(db, mode, key) {
+  if (!indexTableExists(db, `${mode}_player_index_meta`)) return null;
   const row = db.prepare(`SELECT value FROM ${mode}_player_index_meta WHERE key = ?`).get(key);
   return typeof row?.value === "string" ? row.value : null;
 }
@@ -188,6 +220,7 @@ function deleteStringIndexMeta(db, mode, key) {
 }
 
 function currentStringIndexRowCount(db, mode) {
+  if (!indexTableExists(db, `${mode}_player_index`)) return 0;
   return Number(db.prepare(`SELECT COUNT(*) AS n FROM ${mode}_player_index WHERE mode = '${mode}'`).get()?.n) || 0;
 }
 
@@ -312,7 +345,7 @@ export async function syncStringIndex(db, options) {
   const signal = options.signal ?? AbortSignal.timeout(30_000);
   const startedAt = Date.now();
   const { fetchTarkovJson } = await import("../lib/tarkov-api.ts");
-  initStringIndexSchema(db, mode);
+  if (!dryRun) initStringIndexSchema(db, mode);
 
   const headers = {};
   if (!force) {

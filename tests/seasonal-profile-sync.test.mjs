@@ -60,6 +60,50 @@ test("Seasonal index parser accepts only nickname strings", () => {
   );
 });
 
+test("stream parsers enforce JSON grammar across every split", () => {
+  const valid = [
+    [createTimestampObjectParser, '{"1":1.7e+9,"2":-2E-3,"3":"1700000000000"}'],
+    [createTimestampObjectParser, '{}'],
+    [createStringObjectParser, '{"1":"Al\\u0070ha", "2":"Beta"}'],
+    [createStringObjectParser, '{}'],
+  ];
+  for (const [factory, json] of valid) {
+    for (let split = 0; split <= json.length; split += 1) {
+      const actual = [];
+      const parser = factory((key, value) => actual.push([key, value]));
+      parser.append(json.slice(0, split));
+      parser.finish(json.slice(split));
+      assert.deepEqual(actual, Object.entries(JSON.parse(json)), `split ${split}: ${json}`);
+    }
+    const actual = [];
+    const parser = factory((key, value) => actual.push([key, value]));
+    for (const character of json) parser.append(character);
+    parser.finish();
+    assert.deepEqual(actual, Object.entries(JSON.parse(json)));
+  }
+});
+
+test("stream parsers reject invalid JSON across every split", () => {
+  for (const [factory, json] of [
+    [createTimestampObjectParser, '{"1":7,}'],
+    [createTimestampObjectParser, '{"1":01}'],
+    [createTimestampObjectParser, '{"1":1e}'],
+    [createTimestampObjectParser, '{"1":1.}'],
+    [createStringObjectParser, '{"1":"Alpha",}'],
+    [createStringObjectParser, '{,}'],
+    [createStringObjectParser, '{"1":"line\nfeed"}'],
+    [createStringObjectParser, '{\u00a0}'],
+  ]) {
+    for (let split = 0; split <= json.length; split += 1) {
+      assert.throws(() => {
+        const parser = factory(() => {});
+        parser.append(json.slice(0, split));
+        parser.finish(json.slice(split));
+      }, `split ${split}: ${JSON.stringify(json)}`);
+    }
+  }
+});
+
 test("Seasonal index entries without snapshots are queued exactly once", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`

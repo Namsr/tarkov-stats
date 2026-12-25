@@ -480,25 +480,29 @@ export function createSqliteModerationStore(db: SqliteDatabase, options: { attac
     forAids(aids) {
       const valid = [...new Set(aids.filter((aid) => Number.isSafeInteger(aid) && aid > 0))];
       if (valid.length === 0) return [];
-      const placeholders = valid.map(() => "?").join(",");
-      const latestRisks = db.prepare(`SELECT * FROM (
+      function readBatches<T>(sql: (placeholders: string) => string): T[] {
+        const rows: T[] = [];
+        for (let offset = 0; offset < valid.length; offset += 900) {
+          const batch = valid.slice(offset, offset + 900);
+          rows.push(...(db.prepare(sql(batch.map(() => "?").join(","))).all(...batch) as T[]));
+        }
+        return rows;
+      }
+      const latestRisks = readBatches<Record<string, unknown>>((placeholders) => `SELECT * FROM (
           SELECT r.*, ROW_NUMBER() OVER (
             PARTITION BY aid ORDER BY score DESC, evaluated_at DESC, mode, cycle_id
           ) rank FROM risk_evaluations r WHERE aid IN (${placeholders}) AND mode <> 'arena'
-        ) WHERE rank = 1`)
-        .all(...valid) as Record<string, unknown>[];
+        ) WHERE rank = 1`);
       const riskByAid = new Map(latestRisks.map((row) => [Number(row.aid), riskFromRow(row)]));
-      const reviews = db.prepare(`SELECT * FROM admin_reviews WHERE aid IN (${placeholders})`)
-        .all(...valid) as Record<string, unknown>[];
+      const reviews = readBatches<Record<string, unknown>>((placeholders) => `SELECT * FROM admin_reviews WHERE aid IN (${placeholders})`);
       const reviewByAid = new Map(reviews.map((row) => [Number(row.aid), row]));
       const reports = tableExists(db, "reports_db", "suspect_reports")
-        ? db.prepare(`SELECT aid, COUNT(*) n FROM reports_db.suspect_reports
-            WHERE aid IN (${placeholders}) GROUP BY aid`).all(...valid) as { aid: number; n: number }[]
+        ? readBatches<{ aid: number; n: number }>((placeholders) => `SELECT aid, COUNT(*) n FROM reports_db.suspect_reports
+            WHERE aid IN (${placeholders}) GROUP BY aid`)
         : [];
       const reportsByAid = new Map(reports.map((row) => [Number(row.aid), Number(row.n)]));
       const bans = tableExists(db, "bans_db", "banned_accounts")
-        ? db.prepare(`SELECT aid, source FROM bans_db.banned_accounts WHERE aid IN (${placeholders})`)
-          .all(...valid) as { aid: number; source: string | null }[]
+        ? readBatches<{ aid: number; source: string | null }>((placeholders) => `SELECT aid, source FROM bans_db.banned_accounts WHERE aid IN (${placeholders})`)
         : [];
       const bansByAid = new Map(bans.map((row) => [Number(row.aid), row]));
 
@@ -629,6 +633,7 @@ export function createSqliteModerationStore(db: SqliteDatabase, options: { attac
 }
 
 let sqliteStoreInstance: ModerationStore | null = null;
+let moderationOpening: Promise<ModerationStore> | null = null;
 let sqliteRiskReadDb: SqliteDatabase | null = null;
 let sqliteRiskReadFile: string | null = null;
 let sqliteRiskReadIdentity: string | null = null;
@@ -664,17 +669,19 @@ async function openModerationDb(): Promise<SqliteDatabase> {
 
 export async function getModerationStore(): Promise<ModerationStore> {
   if (sqliteStoreInstance) return sqliteStoreInstance;
-  const opened = await openModerationDb();
-  // Cache only once createSqliteModerationStore has put the schema in place: a
-  // failed init must not leave a half-initialized handle behind, or every later
-  // call would skip the schema and fail on a missing table.
-  try {
-    sqliteStoreInstance = createSqliteModerationStore(opened);
-  } catch (error) {
-    try { opened.close(); } catch { /* already closed */ }
-    throw error;
+  if (!moderationOpening) {
+    moderationOpening = (async () => {
+      const opened = await openModerationDb();
+      try {
+        sqliteStoreInstance = createSqliteModerationStore(opened);
+        return sqliteStoreInstance;
+      } catch (error) {
+        try { opened.close(); } catch { /* already closed */ }
+        throw error;
+      }
+    })().finally(() => { moderationOpening = null; });
   }
-  return sqliteStoreInstance;
+  return moderationOpening;
 }
 
 export async function getModerationForAids(aids: readonly number[]): Promise<AccountModeration[]> {

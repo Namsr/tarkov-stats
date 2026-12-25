@@ -14,9 +14,11 @@ async function openSourceDatabase(config: LeaderboardScopeConfig): Promise<any> 
   const path = config.mode === "pvp-season"
     ? process.env.PROGRESSION_SQLITE_PATH || process.env.PROGRESSION_DB_PATH || "/data/progression.db"
     : process.env.SQLITE_PATH || "/data/players.db";
+  const cached = sourceDatabases.get(path);
+  if (cached) return cached;
+  const sqlite = await import("node:sqlite" as string);
   const existing = sourceDatabases.get(path);
   if (existing) return existing;
-  const sqlite = await import("node:sqlite" as string);
   // Attach before caching, so a failed ATTACH closes the handle it opened instead
   // of leaking one per call: the cache stays empty, so every later call reopens.
   const opened = new sqlite.DatabaseSync(path, { readOnly: true });

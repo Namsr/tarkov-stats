@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 
-import { DatabaseSync } from "node:sqlite";
-import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import process from "node:process";
 
-const { argValue, hasArg, syncStringIndex } = await import(
+const { argValue, hasArg, openIndexDatabase, syncStringIndex } = await import(
   "./seasonal-profile-sync-core.mjs"
 );
 
@@ -43,16 +41,13 @@ async function main() {
   if (hasArg(process.argv, "--help") || hasArg(process.argv, "-h")) return usage();
   const dbPath = argValue(process.argv, "--db", process.env.SQLITE_PATH || DEFAULT_DB);
   const resolved = path.resolve(dbPath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  const db = new DatabaseSync(resolved);
-  db.exec("PRAGMA busy_timeout = 30000");
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA synchronous = NORMAL");
+  const dryRun = hasArg(process.argv, "--dry-run");
+  const db = openIndexDatabase(resolved, dryRun);
   try {
     const result = await syncArenaIndex(db, {
       url: argValue(process.argv, "--url", process.env.ARENA_PLAYER_INDEX_URL || DEFAULT_URL),
       force: hasArg(process.argv, "--force"),
-      dryRun: hasArg(process.argv, "--dry-run"),
+      dryRun,
     });
     if (result.unchanged) console.log("Arena player index is unchanged");
     else console.log(JSON.stringify(result));

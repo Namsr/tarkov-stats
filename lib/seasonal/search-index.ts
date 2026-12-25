@@ -109,6 +109,8 @@ export async function getSeasonalPlayerIndexStore(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         DatabaseSync: new (path: string) => any;
       };
+      // Another cold caller may have initialized the handle during the import.
+      if (sqliteDb) return sqliteStore(sqliteDb, cycleId, sqliteProfileMetadataAvailable(sqliteDb));
       // Apply the PRAGMA before caching, so a failed setup cannot leave a
       // half-initialized handle cached for the rest of the process.
       const opened = new sqlite.DatabaseSync(

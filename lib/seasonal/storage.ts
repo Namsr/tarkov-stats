@@ -1499,6 +1499,11 @@ export async function getSeasonalStore(): Promise<SeasonalStore | null> {
   }
   try {
     const sqlite = (await import("node:sqlite" as string)) as { DatabaseSync: new (path: string) => SqliteDatabase };
+    // A cold concurrent caller may have completed initialization during the import.
+    if (database) {
+      if (configuredCycle) upsertSqliteSeasonCycle(database, configuredCycle);
+      return createSqliteSeasonalStore(database);
+    }
     // Initialize before caching: a failed schema init must not leave a
     // half-initialized handle behind, or every later call would skip it and
     // fail on a missing table.

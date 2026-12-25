@@ -263,6 +263,7 @@ test("collector bootstraps, admits new AIDs, deduplicates, retries, and resumes 
       response.writeHead(404).end();
       return;
     }
+    if (aid === 25) return response.writeHead(400).end("permanent failure");
     if (failAlways.has(aid) || failOnce.delete(aid)) {
       response.writeHead(503).end("try later");
       return;
@@ -367,10 +368,10 @@ test("collector bootstraps, admits new AIDs, deduplicates, retries, and resumes 
 
     failAlways.add(5);
     feed = { ...feed, 5: initial + 4_000 };
-    await run();
-    assert.equal(apiDb.prepare(
-      "SELECT status FROM regular_profile_sync_queue WHERE aid = 5"
-    ).get().status, "error");
+    await run(1);
+    const exhausted = apiDb.prepare("SELECT status,attempts,http_status FROM regular_profile_sync_queue WHERE aid=5").get();
+    assert.deepEqual({ ...exhausted }, { status: "error", attempts: 2, http_status: 503 });
+    assert.equal(calls.get(5), 2);
     assert.equal(apiDb.prepare(
       "SELECT value FROM regular_profile_sync_meta WHERE key = 'last_errors'"
     ).get().value, "1");
@@ -425,6 +426,13 @@ test("collector bootstraps, admits new AIDs, deduplicates, retries, and resumes 
     const recovered = apiDb.prepare("SELECT status,stale_version FROM regular_profile_sync_queue WHERE aid=11").get();
     assert.equal(recovered.status, "completed");
     assert.equal(recovered.stale_version, null, "a previously deferred target recovers without a new feed version");
+
+    unchangedFeed = false;
+    feed = { ...feed, 25: initial + 9_000 };
+    await run(3);
+    const permanent = apiDb.prepare("SELECT status, attempts, http_status FROM regular_profile_sync_queue WHERE aid=25").get();
+    assert.deepEqual({ ...permanent }, { status: "error", attempts: 1, http_status: 400 });
+    assert.equal(calls.get(25), 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     apiDb.close();

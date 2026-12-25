@@ -12,7 +12,8 @@ import {
   selectComparisonPercent,
 } from "../lib/profile-cohort.ts";
 import { getSeasonalAchievementBaseline, getSeasonalRiskBaseline } from "../lib/seasonal/average-db.ts";
-import { saveRiskEvaluation } from "../lib/admin/moderation-db.ts";
+import { parseSeasonalAchievementUnlocks } from "../lib/seasonal/storage.ts";
+import { getModerationStore, saveRiskEvaluation } from "../lib/admin/moderation-db.ts";
 const { decodeStorageJson } = await import("../lib/storage-json.ts");
 
 const playersPath = process.env.SQLITE_PATH || "/data/players.db";
@@ -262,6 +263,7 @@ async function scoreSeasonalRow(row, cycleId) {
   const killedPmc = Number(row.killed_pmc);
   const stats = {
     ...baseStats,
+    hoursPlayed: row.lifetime_pvp_hours == null ? Number.NaN : Number(row.lifetime_pvp_hours),
     pmcRaids,
     pmcSurvived,
     pmcDeaths,
@@ -278,7 +280,7 @@ async function scoreSeasonalRow(row, cycleId) {
     }, Number(row.aid)),
     getSeasonalAchievementBaseline(cycleId, Number(row.aid)),
   ]);
-  const ownedIds = parsedJson(row.achievements, []).filter((id) => typeof id === "string");
+  const ownedIds = parseSeasonalAchievementUnlocks(parsedJson(row.achievements, null))?.map((achievement) => achievement.id) ?? [];
   const result = scoreSeasonalCheater(stats, baseline, achievementBaseline ? {
     ownedIds,
     seasonal: true,
@@ -324,7 +326,12 @@ try {
           FROM progression_snapshots latest WHERE latest.mode = s.mode
             AND latest.cycle_id = s.cycle_id AND latest.aid = s.aid)
         AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid = s.aid)`;
-    for (const row of db.prepare(sql).iterate()) {
+    // A seasonal-only run has not opened moderation yet. Initialize its attached
+    // stores before holding the read cursor, which otherwise blocks schema repair
+    // on a rollback-journal progression database.
+    const rows = db.prepare(sql);
+    if (scored === 0 && rows.get()) await getModerationStore();
+    for (const row of rows.iterate()) {
       await scoreSeasonalRow(row, String(row.cycle_id));
       scored += 1;
     }

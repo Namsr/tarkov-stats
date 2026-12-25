@@ -887,7 +887,8 @@ async function processQueue(startedAt) {
 
 async function syncProfile(aid, expectedUpdatedAt, schemaVersion, startedAt) {
   let lastError;
-  for (let attempt = 1; attempt <= config.maxRetries + 1; attempt += 1) {
+  let attempt = 1;
+  for (; attempt <= config.maxRetries + 1; attempt += 1) {
     const rateReady = await rateLimit(startedAt);
     if (!rateReady) {
       stopping = true;
@@ -971,7 +972,7 @@ async function syncProfile(aid, expectedUpdatedAt, schemaVersion, startedAt) {
     }
   }
   const error = new Error(message(lastError));
-  error.attempts = config.maxRetries + 1;
+  error.attempts = attempt;
   error.status = lastError?.status ?? null;
   throw error;
 }

@@ -71,16 +71,16 @@ test("a forced regular refresh degrades to the stored snapshot instead of 404 or
   // failure anywhere else in the request still reaches the 502 instead of being
   // logged as a 200 served from the store.
   const upstreamCall = regular.indexOf("const result = await getPublicProfile(aid, { force });");
-  const upstreamCatch = regular.indexOf("} catch (error) {", upstreamCall);
+  const upstreamCatch = regular.indexOf("} catch {", upstreamCall);
   assert.ok(upstreamCall > 0 && upstreamCatch > upstreamCall, "getPublicProfile needs its own try");
   const scoped = regular.slice(upstreamCall, upstreamCatch);
   assert.ok(scoped.includes("await getPublicProfile(aid, { force })"));
   assert.match(
     regular.slice(upstreamCatch, upstreamCatch + 600),
     new RegExp(`${fallback.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*profileMs = timing\\.elapsedMs`),
-    "the upstream catch falls back to the store and only then rethrows",
+    "the upstream catch falls back to the store before reporting an upstream failure",
   );
-  assert.match(regular.slice(upstreamCatch, upstreamCatch + 600), /throw error;/);
+  assert.match(regular.slice(upstreamCatch, upstreamCatch + 600), /return profileFailureResponse\(\);/);
 
   // A null profile is a separate path from a throw, and also degrades.
   const notFound = regular.indexOf('"Profile not found. It may be private');
@@ -89,10 +89,13 @@ test("a forced regular refresh degrades to the stored snapshot instead of 404 or
 
   // The outer catch no longer degrades: it is reached only when there is no
   // stored snapshot to degrade to.
-  const failed = regular.indexOf('"Failed to fetch player profile"');
-  const outerCatch = regular.lastIndexOf("} catch {", failed);
-  assert.ok(outerCatch > 0, "the 502 catch must still exist");
-  assert.doesNotMatch(regular.slice(outerCatch, outerCatch + 200), new RegExp(fallback.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  const failureHandler = regular.indexOf("const profileFailureResponse = () => {");
+  assert.ok(failureHandler >= 0);
+  assert.match(regular.slice(failureHandler, upstreamCall), /status: 502, headers: noStore/);
+  const outerCatch = regular.lastIndexOf("} catch {");
+  assert.ok(outerCatch > notFound, "the later enrichment catch must still exist");
+  assert.match(regular.slice(outerCatch), /return profileFailureResponse\(\);/);
+  assert.doesNotMatch(regular.slice(outerCatch), /storedResponse\(stored\)/);
 
   // Only the two genuine failure paths report absence.
   assert.equal(regular.split(fallback).length - 1, 2);
@@ -226,6 +229,24 @@ test("stored PvP GET and SSR recover corrupt history and read large snapshots wi
   // missing indexes and worker failures must not be misclassified as cold.
   const { readNativeStoredPvpSnapshot } = await import("../lib/stored-pvp-worker.ts");
   assert.equal(await readNativeStoredPvpSnapshot(98765), null);
+  assert.ok(fetch.mock.calls.every(call => !String(call.arguments[0]).includes("/profile/")));
+  fetch.mock.resetCalls();
+  const events = [];
+  const timingLog = t.mock.method(console, "log", message => {
+    try { events.push(JSON.parse(message)); } catch {}
+  });
+  try {
+    const cold = await GET(new NextRequest("http://local/api/player/profile?mode=regular&aid=98765"));
+    assert.equal(cold.status, 502);
+    assert.equal(cold.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await cold.json(), {
+      error: "Failed to fetch player profile", identity: { aid: 98765, mode: "regular", cycleId: "persistent" },
+    });
+    assert.ok(fetch.mock.calls.some(call => String(call.arguments[0]).includes("/profile/98765.json")));
+    assert.ok(events.some(event => event.event === "request_timing_v1" && event.aid === 98765 &&
+      event.status === 502 && event.outcome === "error" && typeof event.profile_ms === "number"));
+  } finally { timingLog.mock.restore(); }
+  fetch.mock.resetCalls();
   async function unavailable(aid) {
     const response = await GET(new NextRequest("http://local/api/player/profile?mode=regular&aid=" + aid));
     assert.equal(response.status, 503);

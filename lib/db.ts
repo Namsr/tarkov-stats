@@ -82,8 +82,6 @@ CREATE TABLE IF NOT EXISTS players (
 CREATE INDEX IF NOT EXISTS idx_players_bracket ON players(bracket_key);
 CREATE INDEX IF NOT EXISTS idx_players_hours ON players(hours);
 CREATE INDEX IF NOT EXISTS idx_players_pmc_raids ON players(pmc_raids);
-CREATE INDEX IF NOT EXISTS idx_players_cohort ON players(${COHORT_INDEX_COLS}, ${COHORT_INDEX_METRICS.join(", ")});
-CREATE INDEX IF NOT EXISTS idx_players_cohort_regular ON players(pvp_stats_known, profile_updated_at, hours, pmc_raids);
 CREATE INDEX IF NOT EXISTS idx_players_nickname_nocase ON players(nickname COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS mode_players (
@@ -105,7 +103,6 @@ CREATE TABLE IF NOT EXISTS mode_players (
 CREATE INDEX IF NOT EXISTS idx_mode_players_bracket ON mode_players(mode, bracket_key);
 CREATE INDEX IF NOT EXISTS idx_mode_players_hours ON mode_players(mode, hours);
 CREATE INDEX IF NOT EXISTS idx_mode_players_pmc_raids ON mode_players(mode, pmc_raids);
-CREATE INDEX IF NOT EXISTS idx_mode_players_cohort ON mode_players(mode, ${COHORT_INDEX_COLS}, ${COHORT_INDEX_METRICS.join(", ")});
 
 CREATE VIEW IF NOT EXISTS pve_players AS SELECT * FROM mode_players WHERE mode = 'pve';
 CREATE VIEW IF NOT EXISTS arena_players AS SELECT * FROM mode_players WHERE mode = 'arena';
@@ -1354,8 +1351,8 @@ function initializeSqliteSchema(opened: any): void {
     opened.exec(SCHEMA);
     initializeFavoritesSchema(opened);
     // Lightweight migration for DBs created before the PMC score columns existed.
-    // CREATE TABLE IF NOT EXISTS won't add columns to an existing table, so add
-    // them here; a duplicate-column error on already-migrated DBs is expected.
+    // CREATE TABLE IF NOT EXISTS won't add columns to existing tables.
+    // Inspect the schema before adding missing columns, then build dependent indexes.
     for (const table of ["players", "mode_players"]) {
       for (const col of ["risk_raids", "risk_deaths", "risk_survived", "risk_kills", "risk_killed_pmc", "risk_streak", "risk_prestige", "risk_parser_version"]) {
         const columns = opened.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -1370,17 +1367,16 @@ function initializeSqliteSchema(opened: any): void {
       ["players", "pvp_stats_version", "INTEGER DEFAULT 0"],
       ["players", "pmc_killed_pmc", "INTEGER"],
       ["players", "last_played_at", "INTEGER"],
+      ["mode_players", "pmc_survival_rate", "REAL DEFAULT 0"],
+      ["mode_players", "pmc_kills_per_raid", "REAL DEFAULT 0"],
       ["mode_players", "profile_updated_at", "INTEGER DEFAULT 0"],
       ["mode_players", "pvp_stats_known", "INTEGER DEFAULT 0"],
       ["mode_players", "pvp_stats_version", "INTEGER DEFAULT 0"],
       ["mode_players", "pmc_killed_pmc", "INTEGER"],
       ["mode_players", "last_played_at", "INTEGER"],
     ]) {
-      try {
-        opened.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
-      } catch {
-        /* column already exists */
-      }
+      const columns = opened.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      if (!columns.some((entry) => entry.name === col)) opened.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
     }
     opened.exec(
       "CREATE INDEX IF NOT EXISTS idx_players_profile_updated_at ON players(profile_updated_at)"
@@ -1479,8 +1475,8 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
                     const insertOwner = rawDb.prepare("INSERT INTO regular_risk_achievement_owners(aid, ach_id, hours) VALUES (?, ?, ?)");
                     for (const id of wanted) insertOwner.run(aid, id, stats.hoursPlayed);
                   }
+                  updateSearchIndex(aid, stats, now);
                 }
-                updateSearchIndex(aid, stats, now);
                 rawDb.exec("COMMIT");
               } catch (error) {
                 rawDb.exec("ROLLBACK");
@@ -1502,10 +1498,10 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
                       throw new Error("Arena profile sync lease was lost");
                     }
                   }
-                  rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
+                  const saved = rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
                     .run(mode, ...argsFor(aid, stats, ids, now), encodedStats, aid);
                   upsertArenaSqlite(rawDb, stats.arenaProfile, now);
-                  updateSearchIndex(aid, stats, now);
+                  if (Number(saved.changes) > 0) updateSearchIndex(aid, stats, now);
                   rawDb.exec("COMMIT");
                 } catch (error) {
                   rawDb.exec("ROLLBACK");
@@ -1514,9 +1510,9 @@ async function sqliteStore(mode: CrossSectionMode): Promise<PlayerStore | null> 
               } else {
                 rawDb.exec("BEGIN IMMEDIATE");
                 try {
-                  rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
+                  const saved = rawDb.prepare(SQLITE_MODE_UPSERT_SQL)
                     .run(mode, ...argsFor(aid, stats, ids, now), encodedStats, aid);
-                  updateSearchIndex(aid, stats, now);
+                  if (Number(saved.changes) > 0) updateSearchIndex(aid, stats, now);
                   rawDb.exec("COMMIT");
                 } catch (error) {
                   rawDb.exec("ROLLBACK");
