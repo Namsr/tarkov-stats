@@ -56,9 +56,10 @@ class Receipts(unittest.TestCase):
                         db.execute("UPDATE leaderboard_generations SET generated_at=50 WHERE scope='pve'")
                     return 40, {"ok": True, "scopes": rows}
 
-                with patch.object(night, "execute", side_effect=publish), patch.object(night, "event"), \
+                with patch.object(night, "execute", side_effect=publish), patch.object(night, "event") as event, \
                      patch.object(night, "query", side_effect=lambda path, sql: db.execute(sql).fetchall()):
                     night.ranks(args)
+                    self.assertEqual(event.call_args.kwargs["published"], {s: pair for s in [*night.MODES[:2], *scopes]})
 
             run()  # valid incremental: only the timestamp changed
             for kwargs in ({"break_history": True}, {"replay": True}):
@@ -88,11 +89,12 @@ class Receipts(unittest.TestCase):
 
         def run():
             with patch.object(night, "execute", return_value=(40, {"ok": True, "phases": phases})), \
-                 patch.object(night, "pointers", side_effect=[before, after]), patch.object(night, "event"), \
+                 patch.object(night, "pointers", side_effect=[before, after]), patch.object(night, "event") as event, \
                  patch.object(night, "query", return_value=[(52, 4)]):
                 night.publications(())
+                return {call.args[0]: call.kwargs["published"] for call in event.call_args_list}
 
-        run()  # legitimate not-due skips leave the old serving pointers alone
+        self.assertEqual(run(), {"average": {}, "baseline": {}, "progress": {}})  # legitimate not-due skips leave the old serving pointers alone
         for key, row, name in (("average", average[2], "arena"), ("baseline", baseline[1], "pve"),
                                ("progress", progress[0], "regular:persistent")):
             after[key][name] = (10, 52)
@@ -108,7 +110,9 @@ class Receipts(unittest.TestCase):
                     run()
         owner = {"mode": "regular", "generatedAt": 52, "total": 4, "owners": 1}
         baseline[0].update(status="owners_rebuilt", publication=owner)
-        run()
+        self.assertEqual(run(), {key: {scope: {"generation": 10, "generatedAt": 52}}
+                                 for key, scope in (("average", "arena"), ("baseline", "pve"),
+                                                    ("progress", "regular:persistent"))})
         for row, field, wrong in ((owner, "generatedAt", 51), (progress[1], "cycleId", "retired"),
                                   (average[0], "publication", {}), (phases[1], "status", "deferred")):
             with patch.dict(row, {field: wrong}), self.assertRaises(RuntimeError):

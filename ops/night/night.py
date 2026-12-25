@@ -224,7 +224,8 @@ def ranks(args):
     receipts.update({r["scope"]: r for r in arena})
     for key, receipt in receipts.items():
         verify_publication(receipt, after.get(key), before.get(key), started)
-    event("ranks", state="complete", generations={k: v["generation"] for k, v in receipts.items()})
+    event("ranks", state="complete", generations={k: v["generation"] for k, v in receipts.items()},
+          published={k: {"generation": after[k][0], "generatedAt": after[k][1]} for k in receipts})
 
 
 def publications(args):
@@ -240,6 +241,7 @@ def publications(args):
         rows = phase["report"]["modes" if key == "baseline" else "scopes"]
         by_mode = {r["scope" if key == "average" else "mode"]: r for r in rows}
         require(set(by_mode) == set(names) and len(rows) == len(names), "wrong publication scopes")
+        published = {}
         for mode, row in by_mode.items():
             name = mode + ":persistent" if key == "progress" else mode
             require(key != "progress" or row.get("cycleId") == "persistent", "wrong progression cycle")
@@ -250,6 +252,7 @@ def publications(args):
                 receipt = row.get("publication")
                 verify_publication(receipt, saved, previous, started)
                 require(key != "baseline" or receipt.get("mode") == mode, "wrong baseline mode")
+                published[name] = {"generation": saved[0], "generatedAt": saved[1]}
             else:
                 require(saved is not None and saved == previous and all(type(n) is int and n > 0 for n in saved),
                         "missing or changed previous publication")
@@ -262,7 +265,7 @@ def publications(args):
                             == [(stamp, total)], "owner receipt mismatch")
                 else:
                     require(status == "skipped" and "publication" not in row, "invalid publication status")
-        event(key, statuses={mode: row["status"] for mode, row in by_mode.items()})
+        event(key, statuses={mode: row["status"] for mode, row in by_mode.items()}, published=published)
 
 
 def main():
