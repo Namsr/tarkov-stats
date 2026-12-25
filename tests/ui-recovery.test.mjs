@@ -7,13 +7,16 @@ import ts from "typescript";
 // production state is involved. Each render commits its changed effects.
 function harness(file, imports = {}) {
   const values = [], callbacks = [], effects = [];
-  let cursor = 0, queued = [];
+  let cursor = 0, queued = [], stateWrites = 0;
   const same = (left, right) => left && right && left.length === right.length && left.every((v, i) => Object.is(v, right[i]));
   const react = {
     useState(initial) {
       const i = cursor++;
       if (!(i in values)) values[i] = typeof initial === "function" ? initial() : initial;
-      return [values[i], next => { values[i] = typeof next === "function" ? next(values[i]) : next; }];
+      return [values[i], next => {
+        stateWrites += 1;
+        values[i] = typeof next === "function" ? next(values[i]) : next;
+      }];
     },
     useRef(initial) {
       const i = cursor++;
@@ -28,7 +31,7 @@ function harness(file, imports = {}) {
       const i = cursor++;
       if (!same(effects[i]?.deps, deps)) queued.push(() => {
         effects[i]?.cleanup?.();
-        effects[i] = { deps, cleanup: fn() };
+        effects[i] = { deps, setup: fn, cleanup: fn() };
       });
     },
   };
@@ -57,6 +60,12 @@ function harness(file, imports = {}) {
       const work = queued; queued = [];
       work.forEach(run => run());
       return tree;
+    },
+    get stateWrites() { return stateWrites; },
+    replayEffects() {
+      // StrictMode's setup -> cleanup -> setup reuses the same ref/state cells.
+      effects.forEach(effect => effect?.cleanup?.());
+      effects.forEach(effect => { effect.cleanup = effect.setup(); });
     },
     close() { effects.forEach(effect => effect?.cleanup?.()); },
   };
@@ -188,6 +197,80 @@ test("community helper handles status and skip network rejection and can retry",
   button(view(), p => p.children === "helper.skip")(); await flush();
   assert.ok(!elements(view()).some(n => n.props.role === "alert"));
 });
+
+for (const [phase, outcome] of [
+  ["claim", "success"], ["claim", "reject"],
+  ["poll", "success"], ["poll", "reject"], ["poll", "http-error"],
+  ["skip", "success"], ["skip", "reject"], ["skip", "http-error"],
+  ["skip-status", "success"], ["skip-status", "reject"],
+]) {
+  test(`community helper ignores ${phase} ${outcome} after unmount`, async t => {
+    const intervals = new Map(), timeouts = new Map();
+    let timerId = 0;
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+      setInterval(fn) { intervals.set(++timerId, fn); return timerId; },
+      clearInterval(id) { intervals.delete(id); },
+      setTimeout(fn) { timeouts.set(++timerId, fn); return timerId; },
+      clearTimeout(id) { timeouts.delete(id); },
+    };
+    const status = () => Response.json({
+      polling: true, pollingUntil: Date.now() + 10000,
+      tasks: [{ id: 1, aid: 73, kind: "profile" }],
+    });
+    const requests = [], pending = [];
+    const deferredEndpoint = phase === "poll" || phase === "skip-status" ? "status" : phase;
+    t.mock.method(globalThis, "fetch", url => {
+      const endpoint = new URL(url, "http://local").pathname.split("/").at(-1);
+      requests.push(endpoint);
+      if (endpoint === deferredEndpoint) return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      if (endpoint === "claim" || endpoint === "status") return Promise.resolve(status());
+      assert.ok(["session", "verify", "skip"].includes(endpoint), url);
+      return Promise.resolve(Response.json({}));
+    });
+    const h = harness("components/CommunityHelper.tsx", {
+      "@/types/seasonal": { tarkovDevMode: () => "pvp-season" },
+      "@/components/CommunityBanReview": { default: () => null },
+    });
+    t.after(() => { h.close(); globalThis.window = previousWindow; });
+    const view = () => h.render({ seasonalEnabled: true, reviewEnabled: false, defaultExpanded: true });
+    view();
+    h.replayEffects();
+    button(view(), p => p.children === "helper.start")();
+    await flush();
+    if (phase !== "claim") {
+      const active = view();
+      // The StrictMode replay must have rearmed the ref: a completed claim
+      // after replay should render a task and install its polling timers.
+      const skip = button(active, p => p.children === "helper.skip");
+      assert.equal(intervals.size, 1);
+      assert.equal(timeouts.size, 1);
+      if (phase === "poll") [...intervals.values()][0]();
+      else skip();
+      await flush();
+    }
+    assert.equal(pending.length, 1, "the tested request must have reached its deferred await");
+    assert.deepEqual(requests, {
+      claim: ["session", "claim"],
+      poll: ["session", "claim", "verify", "status"],
+      skip: ["session", "claim", "skip"],
+      "skip-status": ["session", "claim", "skip", "status"],
+    }[phase]);
+    h.close();
+    assert.equal(intervals.size, 0);
+    assert.equal(timeouts.size, 0);
+    const before = h.stateWrites;
+    if (outcome === "reject") pending[0].reject(new Error("offline"));
+    else pending[0].resolve(outcome === "http-error" ? new Response("unavailable", { status: 503 }) : status());
+    await flush();
+    // Even a setter called with an unchanged value counts as a write. The
+    // component must not schedule any post-await state update after cleanup.
+    assert.equal(h.stateWrites, before);
+    if (phase === "skip" && outcome !== "reject") {
+      assert.equal(requests.at(-1), "status", "a settled skip response still attempts its status refresh");
+    }
+  });
+}
 
 test("auth logout keeps the current session UI and permits retry after non-2xx", async t => {
   let fail = true, reloads = 0;
