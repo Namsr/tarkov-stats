@@ -1,0 +1,96 @@
+name: Ephemeral native image A-B
+on:
+  push:
+    branches: ['bench/theo-ci-ab-48a58278-v1']
+permissions:
+  contents: read
+jobs:
+  refs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.pin.outputs.rust }}
+      alpine: ${{ steps.pin.outputs.alpine }}
+      node: ${{ steps.pin.outputs.node }}
+    steps:
+      - id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in rust:1.98.1-alpine alpine:3.23 node:22-alpine; do
+            digest=$(docker buildx imagetools inspect "$spec" | awk '/^Digest:/{print $2}')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "${spec%%:*}=$spec@$digest" >> "$GITHUB_OUTPUT"
+            echo "$spec@$digest"
+          done
+  measure:
+    needs: refs
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [base, candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ matrix.version == 'base' && '48a58278f01c906f6ff18cb95656889aaa27cceb' || 'aea61befd650c0e8a543bca903d41bf54bf483a6' }}
+          persist-credentials: false
+      - name: Time unchanged and isolated changed-source rebuilds on this runner only
+        shell: bash
+        env:
+          RUST_BASE: ${{ needs.refs.outputs.rust }}
+          NODE_BASE: ${{ needs.refs.outputs.node }}
+          ALPINE_BASE: ${{ needs.refs.outputs.alpine }}
+          VARIANT: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD; docker buildx version; nproc; df -h /
+          sed -e "s|FROM rust:1.98.1-alpine |FROM $RUST_BASE |" -e "s|FROM node:22-alpine |FROM $NODE_BASE |" -e "s|FROM alpine:3.23 |FROM $ALPINE_BASE |" Dockerfile > "$RUNNER_TEMP/bench.Dockerfile"
+          test "$(grep -c '@sha256:' "$RUNNER_TEMP/bench.Dockerfile")" -eq 5
+          start_all=$(date +%s)
+          run_phase() {
+            local phase=$1 ts log
+            ts=$(date +%s)
+            log="$RUNNER_TEMP/$phase.log"
+            docker buildx build --progress=plain --load --platform linux/amd64 --build-arg SOURCE_REVISION=fixture -f "$RUNNER_TEMP/bench.Dockerfile" -t fixture/web:local . 2>&1 | tee "$log"
+            echo "$VARIANT $phase full image build/load $(( $(date +%s)-ts )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 - "$log" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import re,sys
+          names={}
+          for line in open(sys.argv[1]):
+              m=re.match(r'(#\d+) \[([^\]]+)\] RUN (.+)',line)
+              if m and any(x in m[3] for x in ('cargo build','npm run build','build-rust-ui.mjs','npm ci')): names[m[1]]=m[2]+' '+m[3].rstrip()[:130]
+              m=re.match(r'(#\d+) (CACHED|DONE [\d.]+s)',line)
+              if m and m[1] in names:
+                  result=f'- {names[m[1]]}: {m[2]}'
+                  print(result)
+                  with open(sys.argv[2],'a') as out: print(result,file=out)
+          PY
+            docker run --rm --network none --read-only --entrypoint /bin/sh fixture/web:local -ec '
+              test "$(id -u)" = 1001; test -s server.js; test -s public/_rust/arena/manifest.json
+              test -s rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
+              test -x rust/cohort-worker/target/release/tarkov-cohort-worker
+              test -x rust/cohort-worker/target/release/tarkov-leaderboard
+              test -x rust/backend/target/release/tarkov-backend
+              rust/cohort-worker/target/release/tarkov-cohort-worker </dev/null
+            '
+          }
+          run_phase cold
+          run_phase warm
+          printf '\n:root { --fixture-invalidation: 1; }\n' >> app/globals.css
+          run_phase css
+          git restore -- app/globals.css
+          sed -i 's/Unknown tarkov-backend command; start HTTP with no arguments/fixture backend invalidation/' rust/backend/src/main.rs
+          git diff --exit-code --quiet -- rust/backend/src/main.rs && exit 1
+          run_phase backend
+          docker run --rm --network none --read-only --entrypoint /bin/sh fixture/web:local -ec '
+            got=$(rust/backend/target/release/tarkov-backend invalid 2>&1) && exit 1
+            test "$got" = "fixture backend invalidation"
+          '
+          git restore -- rust/backend/src/main.rs
+          printf '\n// local fixture changing this shared compiler input\n' >> rust/shared/native_worker_contract.rs
+          run_phase shared
+          git restore -- rust/shared/native_worker_contract.rs
+          git diff --exit-code
+          echo "$VARIANT measured sections including smoke: $(( $(date +%s)-start_all )) s" >> "$GITHUB_STEP_SUMMARY"
