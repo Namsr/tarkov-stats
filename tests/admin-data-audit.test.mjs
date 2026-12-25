@@ -40,7 +40,7 @@ function runInitializationProbe(source) {
   }
 }
 
-test("local audit never recreates a disappearing source or leaks a failed read-only handle", async t => {
+test("local audit never recreates a disappearing source or leaks a failed read-only handle", async () => {
   const directory = mkdtempSync(join(tmpdir(), "audit-readonly-race-"));
   const playersPath = join(directory, "players.db");
   const progressionPath = join(directory, "progression.db");
@@ -53,7 +53,8 @@ test("local audit never recreates a disappearing source or leaks a failed read-o
   const exists = fs.existsSync;
   const exec = DatabaseSync.prototype.exec;
   const close = DatabaseSync.prototype.close;
-  let raced = false, failed = null, writeError = null;
+  let raced = false, writeError = null;
+  const failed = new Set();
   const closed = new Set();
   fs.existsSync = function(file, ...rest) {
     if (file === playersPath && !raced) {
@@ -68,7 +69,7 @@ test("local audit never recreates a disappearing source or leaks a failed read-o
   DatabaseSync.prototype.exec = function(sql) {
     if (sql === "PRAGMA busy_timeout = 30000" &&
       this.prepare("PRAGMA database_list").get().file === progressionPath) {
-      failed = this;
+      failed.add(this);
       try { exec.call(this, "CREATE TABLE audit_must_not_write(n INTEGER)"); }
       catch (error) { writeError = error; }
       throw new Error("fixture PRAGMA failure");
@@ -84,9 +85,9 @@ test("local audit never recreates a disappearing source or leaks a failed read-o
     assert.equal(result.started, true);
     assert.equal(raced, true);
     assert.equal(exists(playersPath), false, "an audit must not recreate a removed source");
-    assert.ok(failed, "the second source reaches read-only setup");
+    assert.equal(failed.size, 1, "the second source reaches read-only setup");
     assert.match(String(writeError), /readonly/i, "audit source is opened read-only");
-    assert.ok(closed.has(failed), "a partially initialized source handle is explicitly closed");
+    assert.ok([...failed].every(handle => closed.has(handle)), "a partially initialized source handle is explicitly closed");
   } finally {
     fs.existsSync = exists;
     syncBuiltinESMExports();
