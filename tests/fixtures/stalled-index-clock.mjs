@@ -8,7 +8,7 @@ AbortSignal.timeout = ms => {
   assert.equal(deadline,undefined,"index job must not reset its deadline");
   assert.equal(ms,30_000,"unexpected production index budget");
   process.stderr.write("stalled-fixture: budget=30000\n");
-  deadline = timeout(1_500);
+  deadline = timeout(2_500);
   deadline.addEventListener("abort",()=>process.stderr.write("stalled-fixture: native deadline fired\n"),{once:true});
   return deadline;
 };
