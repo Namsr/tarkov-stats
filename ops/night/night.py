@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""One serialized off-season cycle using only the pinned host executables."""
+"""Serialized host jobs using only the pinned host executables."""
 import contextlib
 import hashlib
 import json
@@ -22,6 +22,9 @@ PROGRESS = DATA / "progression.db"
 RANKS = DATA / "leaderboards.db"
 AVERAGES = DATA / "average-publications.db"
 MODES = ("regular", "pve", "arena")
+UNTAR = "untar-control-s2"
+START = 1798232400000  # 26 December 2026, 00:00 Moscow
+SAMPLE = "TARKOVSTATS_NATIVE_SEASONAL_RANK_MIN_SAMPLE"
 POLICY = {
     "TARKOVSTATS_NATIVE_" + k for k in (
         "ARENA_ARP_CONFIRMED", "ARENA_ARP_SEASON", "ARENA_LAST_HERO_SAMPLE",
@@ -60,12 +63,13 @@ def pointers():
                 ("baseline", PLAYERS, "achievement_baseline_publications", "mode"))}
 
 
-def seasonal():
-    keep = {key: {k: v for k, v in rows.items() if k.startswith("seasonal:")}
+def seasonal(writable=None):
+    keep = {key: {k: v for k, v in rows.items() if k.startswith("seasonal:") and k != f"seasonal:{writable}"}
             for key, rows in pointers().items()}
     keep["cycles"] = query(PROGRESS, "SELECT * FROM season_cycles WHERE mode='seasonal' ORDER BY cycle_id")
     for table in ("seasonal_player_index_meta", "seasonal_profile_sync_meta"):
-        keep[table] = query(PROGRESS, f"SELECT cycle_id,key,value FROM {table} WHERE key IN ('synced_at','last_poll_at') ORDER BY 1,2")
+        keep[table] = [row for row in query(PROGRESS, f"SELECT cycle_id,key,value FROM {table} WHERE key IN ('synced_at','last_poll_at') ORDER BY 1,2")
+                       if row[0] != writable]
     return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()
 
 
@@ -81,27 +85,36 @@ def sources():
     return ids
 
 
-def env_for_jobs():
+def env_for_jobs(untar=False):
     env = dict(PATH="/usr/bin:/bin", HOME="/nonexistent", LANG="C.UTF-8",
                TMPDIR=str(SCRATCH), SQLITE_TMPDIR=str(SCRATCH), SQLITE_PATH=str(PLAYERS),
                PROGRESSION_SQLITE_PATH=str(PROGRESS), TARKOVSTATS_NIGHT_SCOPE="offseason",
                SEASONAL_ENABLED="false", TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY="disabled")
+    policy = POLICY | {SAMPLE} if untar else POLICY
     for line in (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "rank.env").read_text().splitlines():
         k, sep, v = line.partition("=")
-        if sep and k in POLICY:
+        if sep and k in policy:
             require(k not in env and v, "invalid rank input")
             env[k] = v
-    require(POLICY <= env.keys(), "missing rank policy")
+    require(policy <= env.keys(), "missing rank policy")
+    if untar:
+        require(env[SAMPLE].isascii() and env[SAMPLE].isdigit() and int(env[SAMPLE]) > 0, "invalid sample")
+        del env["TARKOVSTATS_NIGHT_SCOPE"], env["TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY"]
+        base = "https://players.tarkov.dev/pvp-season/"
+        env.update(SEASONAL_ENABLED="true", SEASONAL_CYCLE_ID=UNTAR, SEASONAL_STARTS_AT=str(START),
+                   SEASONAL_UPSTREAM_CONTRACT="direct_profile", SEASONAL_COLLECTION_SOURCE="json_feed",
+                   SEASONAL_PROFILE_URL_TEMPLATE=base + "{aid}.json", SEASONAL_PROFILE_INDEX_URL=base + "index.json",
+                   SEASONAL_PROFILE_UPDATED_URL=base + "updated.json", SEASONAL_UPSTREAM_FIXTURE_CONFIRMED="true")
     return env
 
 
-def guard(ids, frozen):
+def guard(ids, frozen, writable=None):
     units = ("docker.service", "docker.socket", "containerd.service")
     states = subprocess.check_output(["/usr/bin/systemctl", "show", "-p", "ActiveState",
                                       "--value", *units], text=True, timeout=5).split()
     require(states == ["inactive"] * 3 and "/docker.sock" not in Path("/proc/net/unix").read_text(),
             "container runtime is not quiescent")
-    require(sources() == ids and seasonal() == frozen, "database identity or Seasonal scope changed")
+    require(sources() == ids and seasonal(writable) == frozen, "database identity or Seasonal scope changed")
     require(shutil.disk_usage(DATA).free > 1536 * 1024**2, "insufficient disk headroom")
     with urllib.request.urlopen("http://127.0.0.1:3001/healthz", timeout=5) as response:
         require(response.status == 200, "web unavailable")
@@ -116,8 +129,8 @@ def progress(name):
         event(name, generations=pointers())
 
 
-def execute(name, args, env, ids, frozen):
-    guard(ids, frozen)
+def execute(name, args, env, ids, frozen, writable=None):
+    guard(ids, frozen, writable)
     started = now()
     event(name, state="start")
     with subprocess.Popen([APP / "tarkov-backend", *args], env=env, stdin=subprocess.DEVNULL,
@@ -153,7 +166,7 @@ def execute(name, args, env, ids, frozen):
                         and modes[mode]["stalledSingleRounds"] >= 3]
         event(name, state="failure", exit=p.returncode, tags=tags, **diagnostics)
         raise RuntimeError("native phase failed: " + name)
-    guard(ids, frozen)
+    guard(ids, frozen, writable)
     return started, result
 
 
@@ -298,6 +311,58 @@ def publications(args):
         event(key, statuses={mode: row["status"] for mode, row in by_mode.items()}, published=published)
 
 
+def register_untar(probe, *, commit):
+    start, end, catalog = probe["start"], probe["end"], probe["catalog"]
+    require(probe["cycle"] == UNTAR and type(start) is int and type(end) is int
+            and START <= start < START + 86400000 and start <= now() < end
+            and isinstance(catalog, str) and len(catalog) == 24
+            and all(c in "0123456789abcdef" for c in catalog), "unexpected season")
+    with contextlib.closing(sqlite3.connect(PROGRESS.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        require(not db.execute("SELECT 1 FROM season_cycles WHERE mode='seasonal' AND cycle_id<>? AND starts_at>=?",
+                               (UNTAR, START)).fetchone(), "conflicting season")
+        require(not db.execute("""SELECT 1 FROM seasonal_modifier_catalogs
+            WHERE (cycle_id<>? AND source_id=?) OR (cycle_id=? AND (source_id,starts_at,ends_at)<>(?,?,?))""",
+                               (UNTAR, catalog, UNTAR, catalog, start, end)).fetchone(), "catalog conflict")
+        row = db.execute("""SELECT starts_at,ends_at,enabled,upstream_contract FROM season_cycles
+                            WHERE mode='seasonal' AND cycle_id=?""", (UNTAR,)).fetchone()
+        expected = (START, end, 1, "direct_profile")
+        require(row is None or row == expected, "existing cycle differs")
+        if commit and row is None:
+            db.execute("""INSERT INTO season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract)
+                          VALUES('seasonal',?,?,?,?,?)""", (UNTAR, *expected))
+
+
+def collect_untar(env, ids, frozen):
+    _, probe = execute("probe", ["probe-seasonal-start"], env, ids, frozen)
+    if probe.get("ready") is not True:
+        event("waiting", cycle=UNTAR)
+        return
+    register_untar(probe, commit=False)
+    args = env, ids, seasonal(UNTAR), UNTAR
+    started, index_result = execute("index-seasonal", ["sync-nickname-index", "seasonal"], *args)
+    require(index_result.get("cycleId") == UNTAR and index_result.get("mode") == "seasonal"
+            and index_result.get("dryRun") is False and index_result["lastPollAt"] >= started
+            and query(PROGRESS, f"SELECT 1 FROM seasonal_player_index WHERE cycle_id='{UNTAR}' LIMIT 1"),
+            "seasonal index unavailable")
+    register_untar(probe, commit=True)
+    env = dict(env, SEASONAL_CATALOG_ID=probe["catalog"], SEASONAL_ENDS_AT=str(probe["end"]))
+    args = env, ids, seasonal(UNTAR), UNTAR
+    started, report = execute("profiles-seasonal", ["sync-seasonal-profiles", PROGRESS, PLAYERS], *args)
+    require(report.get("cycleId") == UNTAR and report["at"] >= started, "invalid seasonal report")
+    if report["stopped"] or report["backlog"] or report["errors"] or not report["current"]:
+        event("pending", cycle=UNTAR, backlog=report["backlog"], current=report["current"])
+        return
+    require(query(PROGRESS, f"SELECT source_id,starts_at,ends_at FROM seasonal_modifier_catalogs WHERE cycle_id='{UNTAR}'")
+            == [(probe["catalog"], probe["start"], probe["end"])], "missing matching modifiers")
+    execute("seasonal-journal", ["install-leaderboard-seasonal-journal", PROGRESS], *args)
+    started, rank = execute("seasonal-ranking", ["refresh-leaderboard-seasonal", UNTAR, PROGRESS, PLAYERS,
+                             RANKS, env["TARKOVSTATS_NATIVE_RANK_ACTIVITY_CUTOFF_MS"], env[SAMPLE]], *args)
+    require(rank["generatedAt"] >= started and pointers()["rank"]["seasonal:" + UNTAR]
+            == (rank["generation"], rank["generatedAt"]), "seasonal publication not committed")
+    event("complete", scope=UNTAR, current=report["current"], generation=rank["generation"])
+
+
 def main():
     import fcntl
     require(len(RUN) == 32 and os.getuid() == 1001, "requires systemd service")
@@ -309,13 +374,22 @@ def main():
                       ("sync", "/run/tarkovstats-data-sync.lock")):
         fd = fds[key]
         require(os.path.samestat(os.fstat(fd), os.stat(lock)), "lock changed")
-        fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if key == "deploy" else fcntl.LOCK_EX))
-    env = env_for_jobs()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if key == "deploy" else fcntl.LOCK_EX))
+        except BlockingIOError:
+            if sys.argv[1:] != ["--untar"]:
+                raise
+            event("deferred", lock=key)
+            return
+    untar = sys.argv[1:] == ["--untar"]
+    env = env_for_jobs(untar)
     ids, frozen = sources(), seasonal()
     guard(ids, frozen)
     event("preflight", revision=(APP / "REVISION").read_text().strip(), seasonal=frozen)
     if sys.argv[1:] == ["--check"]:
         return
+    if untar:
+        return collect_untar(env, ids, frozen)
     require(sys.argv[1:] == ["--offseason"], "explicit scope required")
     with tempfile.TemporaryDirectory(prefix="feeds-", dir=SCRATCH) as staging:
         args = dict(env, TARKOVSTATS_NIGHT_RANGES=staging), ids, frozen

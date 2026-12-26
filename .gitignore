@@ -79,6 +79,8 @@ GEMINI.md
 /ops/night/*
 !/ops/night/night.py
 !/ops/night/test_night.py
+!/ops/night/tarkovstats-host-untar.service
+!/ops/night/tarkovstats-host-untar.timer
 !/ops/night/README.md
 !/ops/Caddyfile
 !/ops/deploy.sh

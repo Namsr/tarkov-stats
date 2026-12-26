@@ -238,6 +238,32 @@ fn rate(num: Option<i64>, divisor: i64, scale: f64) -> Option<f64> {
 fn ratio(num: Option<i64>, divisor: Option<i64>) -> Option<f64> {
     num.zip(divisor).map(|(n, d)| n as f64 / d.max(1) as f64)
 }
+fn in_cycle(opt: &Options, last_access: i64, updated: i64) -> bool {
+    // Direct profiles carry no cycle ID. Protect manual refreshes on a web
+    // service which still has an open-ended Kord Breach configuration.
+    let latest = last_access.max(updated);
+    last_access.min(updated) >= opt.season_starts_at
+        && opt.season_ends_at.is_none_or(|end| latest <= end)
+        && (opt.cycle_id != "kord-breach-s1" || latest < crate::seasonal_probe::UNTAR_START)
+}
+
+#[test]
+fn seasonal_open_ended_kord_rejects_untar() {
+    let start = crate::seasonal_probe::UNTAR_START;
+    let old = Options::collector("kord-breach-s1".into(), 1, None, Contract::DirectProfile);
+    assert!(in_cycle(&old, start - 1, start - 1));
+    assert!(!in_cycle(&old, start, start - 1));
+    assert!(!in_cycle(&old, start - 1, start));
+    let new = Options::collector(
+        "untar-control-s2".into(),
+        start,
+        None,
+        Contract::DirectProfile,
+    );
+    assert!(in_cycle(&new, start, start));
+    assert!(!in_cycle(&new, start - 1, start));
+}
+
 pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
     if !opt.enabled {
         return Err((
@@ -348,12 +374,7 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
         .access
         .max(ach.iter().flatten().map(|(_, at)| *at).max())
         .unwrap_or(updated);
-    if last_access < opt.season_starts_at
-        || updated < opt.season_starts_at
-        || opt
-            .season_ends_at
-            .is_some_and(|end| last_access > end || updated > end)
-    {
+    if !in_cycle(opt, last_access, updated) {
         return Err((
             "outside_season",
             "Latest Seasonal activity is outside the configured cycle".to_owned(),
