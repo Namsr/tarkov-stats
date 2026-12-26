@@ -10,6 +10,37 @@ use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
 
 pub(crate) const UNTAR_START: i64 = 1_798_232_400_000;
+pub(crate) const UNTAR_CATALOG: &str = "6ae4930d8814ccf1cd045e5b";
+
+fn untar_catalog(id: &str, start: i64, end: i64, now: i64) -> bool {
+    id == UNTAR_CATALOG && (1..=UNTAR_START).contains(&start) && (UNTAR_START..end).contains(&now)
+}
+
+#[test]
+fn untar_matches_the_catalog_without_backdating_profile_collection() {
+    let start = 1_791_204_695_000;
+    let end = 1_814_346_000_000;
+    assert!(untar_catalog(
+        "6ae4930d8814ccf1cd045e5b",
+        start,
+        end,
+        UNTAR_START
+    ));
+    assert!(!untar_catalog(
+        "69e232a764dfe95549003f0f",
+        start,
+        end,
+        UNTAR_START
+    ));
+    assert!(!untar_catalog(UNTAR_CATALOG, start, end, UNTAR_START - 1));
+    assert!(!untar_catalog(UNTAR_CATALOG, start, end, end));
+    assert!(!untar_catalog(
+        UNTAR_CATALOG,
+        UNTAR_START + 1,
+        end,
+        UNTAR_START
+    ));
+}
 
 // Only the HTTP entrypoint consumes the host's promotion. All readers and
 // capture paths must see identical bounds, including those reading env directly.
@@ -112,27 +143,31 @@ fn newest(input: &mut dyn Read, start: i64, now: i64) -> Option<(i64, i64)> {
     latest
 }
 
-async fn probe() -> Option<Value> {
+async fn probe(reason: &mut &'static str) -> Option<Value> {
     let now = now_ms();
     let cycle = Cycle::settings(now)?;
+    if cycle.id() != "untar-control-s2" || cycle.starts_at() != UNTAR_START {
+        return None;
+    }
     let source = Source::connect()?;
+    *reason = "catalog_unavailable";
     let meta = seasonal_perks::document(&source, "").await?;
     let data = &meta["data"];
     let id = data["id"].as_str()?;
     let start = data["start"].as_i64()?;
     let end = data["end"].as_i64()?;
-    if !seasonal_wire::valid_perk_id(id)
-        || start < cycle.starts_at()
-        || start >= cycle.starts_at() + 86_400_000
-        || !(start..end).contains(&now)
-    {
+    *reason = "catalog_mismatch";
+    if !untar_catalog(id, start, end, now) {
         return None;
     }
+    *reason = "feed_unavailable";
     let url = source.seasonal_profile_url(cycle.feed_url().clone());
     let mut feed = pve_feed::download(&source.client, &url, &pve_feed::Validators::default(), now)
         .await
         .ok()?;
-    let (version, aid) = newest(feed.read()?, start.max(now - 86_400_000), now)?;
+    *reason = "no_recent_version";
+    let (version, aid) = newest(feed.read()?, UNTAR_START.max(now - 86_400_000), now)?;
+    *reason = "profile_unavailable";
     let url = source.seasonal_profile_url(cycle.url(aid)?);
     let Profile::Found(raw) = tracked_profile_sync::fetch(&source.client, &url)
         .await
@@ -140,12 +175,13 @@ async fn probe() -> Option<Value> {
     else {
         return None;
     };
+    *reason = "profile_mismatch";
     let parsed =
         seasonal_wire::parse(&serde_json::from_str(raw.get()).ok()?, &cycle.options()).ok()?;
     let profile = &parsed["profile"];
     if profile["aid"] != aid
         || !(version..=now_ms().min(end)).contains(&profile["profileUpdatedAt"].as_i64()?)
-        || profile["lastAccessAt"].as_i64()? < start
+        || profile["lastAccessAt"].as_i64()? < UNTAR_START
     {
         return None;
     }
@@ -157,13 +193,14 @@ pub(crate) fn run() {
         .enable_all()
         .build()
         .expect("probe runtime");
+    let mut reason = "configuration";
     let report = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(60), probe())
+        tokio::time::timeout(Duration::from_secs(180), probe(&mut reason))
             .await
             .ok()
             .flatten()
     });
-    crate::log_json(&report.unwrap_or_else(|| json!({"ready":false})));
+    crate::log_json(&report.unwrap_or_else(|| json!({"ready":false,"reason":reason})));
 }
 
 #[test]

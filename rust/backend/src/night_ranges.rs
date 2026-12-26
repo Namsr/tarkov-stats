@@ -13,6 +13,13 @@ pub(crate) fn enabled() -> bool {
         && std::env::var("TARKOVSTATS_NIGHT_SCOPE").as_deref() == Ok("offseason")
 }
 
+// Separate from off-season staging. UNTAR reads its own live cycle only.
+pub(crate) fn untar(url: &str) -> bool {
+    url.starts_with("https://players.tarkov.dev/pvp-season/")
+        && std::env::var("TARKOVSTATS_UNTAR_RANGES").as_deref() == Ok("true")
+        && std::env::var("SEASONAL_CYCLE_ID").as_deref() == Ok("untar-control-s2")
+}
+
 fn validate(
     range: &str,
     offset: usize,

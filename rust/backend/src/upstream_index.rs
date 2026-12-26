@@ -726,7 +726,11 @@ pub async fn run(args: &[String]) -> Result<Value> {
         .build()?;
     let idx = Index::new(mode, cycle);
     let mut request_url = url.clone();
-    let ranged = mode != "seasonal" && crate::night_ranges::enabled();
+    let ranged = if mode == "seasonal" {
+        crate::night_ranges::untar(url.as_str())
+    } else {
+        crate::night_ranges::enabled()
+    };
     if idx.cycle.is_some() || ranged {
         let pairs = url
             .query_pairs()

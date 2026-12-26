@@ -222,8 +222,8 @@ class Untar(unittest.TestCase):
             CREATE TABLE seasonal_profile_sync_meta(cycle_id,key,value);
             CREATE TABLE seasonal_player_index_meta(cycle_id,key,value);
         """)
-        self.probe = dict(ready=True, cycle=night.UNTAR, catalog="b"*24,
-                          start=night.START + 1, end=night.START + 1000)
+        self.probe = dict(ready=True, cycle=night.UNTAR, catalog="6ae4930d8814ccf1cd045e5b",
+                          start=1791204695000, end=1814346000000)
         self.env = {night.SAMPLE: "30", "TARKOVSTATS_NATIVE_RANK_ACTIVITY_CUTOFF_MS": "1"}
         self.pointers = self.enterContext(patch.object(night, "pointers", return_value={
             "rank": {"seasonal:kord-breach-s1": (12, 45)}}))
@@ -236,11 +236,13 @@ class Untar(unittest.TestCase):
 
     def test_rejects_repeated_catalog_dates_and_conflicting_rows(self):
         for conflict in [dict(catalog="a"*24), dict(cycle="kord-breach-s1"),
-                         dict(start=night.START-1), dict(end=night.START+500)]:
+                         dict(start=night.START+1), dict(start=0), dict(end=night.START+500)]:
             with self.assertRaises(RuntimeError):
                 night.register_untar(self.probe | conflict, commit=True)
         night.register_untar(self.probe, commit=True)
         night.register_untar(self.probe, commit=True)
+        self.assertEqual(self.db.execute("SELECT starts_at FROM season_cycles WHERE cycle_id=?",
+                                         (night.UNTAR,)).fetchone(), (1798232400000,))
         self.db.execute("UPDATE season_cycles SET enabled=0 WHERE cycle_id=?", (night.UNTAR,))
         self.db.commit()
         with self.assertRaises(RuntimeError):
@@ -301,7 +303,7 @@ class Promotion(unittest.TestCase):
         self.profiles.executescript("""
             CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract);
             INSERT INTO season_cycles VALUES('seasonal','kord-breach-s1',1,NULL,1,'direct_profile');
-            CREATE TABLE seasonal_modifier_catalogs(cycle_id,starts_at,ends_at);
+            CREATE TABLE seasonal_modifier_catalogs(cycle_id,starts_at,ends_at,source_id);
             CREATE TABLE seasonal_profile_sync_meta(cycle_id,key,value);
             CREATE TABLE player_profiles(mode,cycle_id,aid,profile_updated_at,confirmed_banned);
             CREATE TABLE progression_snapshots(mode,cycle_id,aid,profile_updated_at);
@@ -322,7 +324,8 @@ class Promotion(unittest.TestCase):
         with self.profiles as db:
             db.execute("INSERT INTO season_cycles VALUES('seasonal',?,?,?,1,'direct_profile')",
                        (cycle, start, self.end))
-            db.execute("INSERT INTO seasonal_modifier_catalogs VALUES(?,?,?)", (cycle, start, self.end))
+            db.execute("INSERT INTO seasonal_modifier_catalogs VALUES(?,?,?,?)",
+                       (cycle, 1791204695000, self.end, night.UNTAR_CATALOG))
             db.execute("INSERT INTO seasonal_profile_sync_meta VALUES(?,'last_summary',?)",
                        (cycle, switch.json.dumps(summary)))
             db.execute("INSERT INTO player_profiles VALUES('seasonal',?,1,?,0)", (cycle, start))
@@ -336,6 +339,18 @@ class Promotion(unittest.TestCase):
         self.assertIsNone(candidate())
         with self.profiles as db:
             db.execute("INSERT INTO progression_snapshots VALUES('seasonal',?,1,?)", (cycle,start))
+        self.assertEqual(candidate(), [self.end, 2])
+        with self.profiles as db:
+            db.execute("UPDATE seasonal_modifier_catalogs SET source_id='69e232a764dfe95549003f0f'")
+        self.assertIsNone(candidate())
+        with self.profiles as db:
+            db.execute("UPDATE seasonal_modifier_catalogs SET source_id=?", (night.UNTAR_CATALOG,))
+            db.execute("UPDATE player_profiles SET profile_updated_at=?", (start-1,))
+            db.execute("UPDATE progression_snapshots SET profile_updated_at=?", (start-1,))
+        self.assertIsNone(candidate())
+        with self.profiles as db:
+            db.execute("UPDATE player_profiles SET profile_updated_at=?", (start,))
+            db.execute("UPDATE progression_snapshots SET profile_updated_at=?", (start,))
         self.assertEqual(candidate(), [self.end, 2])
         for sql in ["UPDATE leaderboard_generations SET ranked_count=0",
                     "UPDATE leaderboard_current SET generation=3",
