@@ -1,0 +1,43 @@
+[Unit]
+Description=Check and collect UNTAR Control
+After=network-online.target tarkovstats-host-web.service
+Wants=network-online.target
+ConditionPathExists=/etc/tarkovstats-host/active
+ConditionPathExists=!/etc/tarkovstats-host/pending
+ConditionPathExists=!/run/tarkovstats-native-writes/ready
+
+[Service]
+Type=exec
+User=tarkov-web
+Group=tarkov-web
+Slice=tarkovstats-background.slice
+WorkingDirectory=/opt/tarkovstats-night
+LoadCredential=rank.env:/var/lib/tarkovstats-private-stage/native-runtime-v1/jobs.env
+OpenFile=/run/lock/tarkovstats-deploy.lock:deploy:read-only
+OpenFile=/run/tarkovstats-background-job.lock:background:read-only
+OpenFile=/run/tarkovstats-data-sync.lock:sync:read-only
+BindPaths=/var/lib/tarkovstats/players:/data
+InaccessiblePaths=-/data/leaderboard-rollout
+CacheDirectory=tarkovstats-host-night
+CacheDirectoryMode=0700
+ExecStartPre=/usr/bin/sha256sum --quiet -c SHA256SUMS
+ExecStart=/usr/bin/python3 -I -B /opt/tarkovstats-night/night.py --untar
+RuntimeMaxSec=25min
+TimeoutStopSec=90s
+KillMode=control-group
+Restart=no
+Nice=19
+TasksMax=128
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+UMask=0027

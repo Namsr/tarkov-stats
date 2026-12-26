@@ -4,6 +4,32 @@ The installed Night and the native website have separate release lifecycles. Sou
 off-season Linux operator and its Rust CLI is maintained here on `main`. The app's normal
 CI and site delivery do not install Night, change systemd units, or run the collector.
 
+## UNTAR Control
+
+The optional `tarkovstats-host-untar.timer` runs `night.py --untar` every 15 minutes
+outside 00:00–00:59 UTC. The existing `--offseason` invocation stays independent.
+Both use the same three locks. A busy host defers the UNTAR job to the next tick.
+The standalone archive includes the two unit files. Installing the tested Night
+release and enabling the separate timer are explicit host operations.
+
+The probe requires a new catalog starting on December 26 (Moscow), a complete
+updated feed with a version in the past day and a matching decodable profile.
+The index must have a Last-Modified date in the new season. A missing date,
+conflicting cycle, reused catalog ID or changed boundaries require investigation.
+The operator reads the existing seasonal minimum sample from the rank credential.
+It preserves previous cycles, adds translated perk definitions by ID, and
+publishes a season ranking only after the queue drains with a current profile
+and a matching modifier catalog. A waiting, deferred or pending event does
+not certify publication. Achievement IDs are stored with profiles. The web
+service refreshes achievement names separately from the tasks dictionaries.
+
+Web promotion remains separate. After a complete receipt, the web configuration
+must match the registered cycle `untar-control-s2`, start `1798232400000` and
+the exact `ends_at` from the saved cycle. The HTTP service loads cycles at startup.
+The timer does not switch the public default or generate population publications.
+
+## Off-season verification
+
 Run `python3 -B -m unittest discover -s ops/night -p 'test_night.py'` and the backend's
 locked release unit tests before promotion. The **Native night Linux** PR check runs both
 without production databases or credentials. A manual dispatch on `main` can also create
