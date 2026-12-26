@@ -11,6 +11,75 @@ use std::{io::Read, time::Duration};
 
 pub(crate) const UNTAR_START: i64 = 1_798_232_400_000;
 
+// Only the HTTP entrypoint consumes the host's promotion. All readers and
+// capture paths must see identical bounds, including those reading env directly.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_web_promotion() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    if std::env::var("SEASONAL_CYCLE_ID").as_deref() != Ok("kord-breach-s1")
+        || std::env::var("SEASONAL_ENABLED").as_deref() != Ok("true")
+    {
+        return;
+    }
+    let path = "/var/lib/tarkovstats-untar-switch/active";
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.len() > 32 {
+        return;
+    }
+    let Some(end) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&v| v > UNTAR_START && v <= 9_007_199_254_740_991)
+    else {
+        return;
+    };
+    // Re-exec before starting Tokio. No unsafe process-wide env mutation.
+    let error = promoted_web(end).exec();
+    eprintln!("Could not activate UNTAR Control: {error}");
+}
+
+#[cfg(target_os = "linux")]
+fn promoted_web(end: i64) -> std::process::Command {
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .env("SEASONAL_CYCLE_ID", "untar-control-s2")
+        .env("SEASONAL_STARTS_AT", UNTAR_START.to_string())
+        .env("SEASONAL_ENDS_AT", end.to_string());
+    command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn promoted_web_restarts_with_exact_bounds() {
+    let end = UNTAR_START + 86_400_000;
+    if std::env::var_os("TEST_UNTAR_CHILD").is_some() {
+        assert_eq!(
+            std::env::var("SEASONAL_CYCLE_ID").unwrap(),
+            "untar-control-s2"
+        );
+        assert_eq!(
+            std::env::var("SEASONAL_STARTS_AT").unwrap(),
+            UNTAR_START.to_string()
+        );
+        assert_eq!(std::env::var("SEASONAL_ENDS_AT").unwrap(), end.to_string());
+        assert_eq!(std::env::var("SEASONAL_ENABLED").unwrap(), "true");
+        return;
+    }
+    let result = promoted_web(end)
+        .env("TEST_UNTAR_CHILD", "1")
+        .env("SEASONAL_ENABLED", "true")
+        .args([
+            "--exact",
+            "seasonal_probe::promoted_web_restarts_with_exact_bounds",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+}
+
 pub(crate) fn current_index(modified: Option<&str>, now: i64) -> bool {
     modified
         .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())

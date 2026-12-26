@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import night
+import promote_untar as switch
 
 
 class Receipts(unittest.TestCase):
@@ -282,6 +283,102 @@ class Untar(unittest.TestCase):
             self.pointers.return_value["rank"]["seasonal:kord-breach-s1"] = (13, 61)
             self.assertNotEqual(before, night.seasonal(night.UNTAR))
         self.assertEqual(self.db.execute("SELECT starts_at,ends_at,enabled FROM season_cycles WHERE cycle_id='kord-breach-s1'").fetchone(), (10,None,1))
+
+
+class Promotion(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.enterContext(patch.object(switch, "STATE", self.root))
+        self.now = switch.START + 500
+        self.end = self.now + 1000
+        self.enterContext(patch.object(switch.time, "time_ns", return_value=self.now * 1000000))
+        self.profiles = sqlite3.connect(self.root / "progression.db")
+        self.ranks = sqlite3.connect(self.root / "leaderboards.db")
+        self.addCleanup(self.profiles.close)
+        self.addCleanup(self.ranks.close)
+        self.profiles.executescript("""
+            CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract);
+            INSERT INTO season_cycles VALUES('seasonal','kord-breach-s1',1,NULL,1,'direct_profile');
+            CREATE TABLE seasonal_modifier_catalogs(cycle_id,starts_at,ends_at);
+            CREATE TABLE seasonal_profile_sync_meta(cycle_id,key,value);
+            CREATE TABLE player_profiles(mode,cycle_id,aid,profile_updated_at,confirmed_banned);
+            CREATE TABLE progression_snapshots(mode,cycle_id,aid,profile_updated_at);
+        """)
+        self.ranks.executescript("""
+            CREATE TABLE leaderboard_current(scope,generation,generated_at);
+            CREATE TABLE leaderboard_generations(scope,generation,generated_at,ranked_count);
+            CREATE TABLE leaderboard_members(scope,generation,aid,status);
+            CREATE TABLE leaderboard_order(scope,generation,aid,sort,ordinal);
+        """)
+
+    def test_requires_matching_profile_snapshot_and_nonempty_committed_ranking(self):
+        def candidate():
+            return switch.candidate(self.root, self.now)
+        self.assertIsNone(candidate())
+        cycle, start = switch.NEW, switch.START
+        summary = dict(cycleId=cycle, at=self.now-1, stopped=False, errors=0, backlog=0, current=1)
+        with self.profiles as db:
+            db.execute("INSERT INTO season_cycles VALUES('seasonal',?,?,?,1,'direct_profile')",
+                       (cycle, start, self.end))
+            db.execute("INSERT INTO seasonal_modifier_catalogs VALUES(?,?,?)", (cycle, start, self.end))
+            db.execute("INSERT INTO seasonal_profile_sync_meta VALUES(?,'last_summary',?)",
+                       (cycle, switch.json.dumps(summary)))
+            db.execute("INSERT INTO player_profiles VALUES('seasonal',?,1,?,0)", (cycle, start))
+        self.assertIsNone(candidate())
+        scope = "seasonal:" + cycle
+        with self.ranks as db:
+            db.execute("INSERT INTO leaderboard_current VALUES(?,2,?)", (scope,self.now))
+            db.execute("INSERT INTO leaderboard_generations VALUES(?,2,?,1)", (scope,self.now))
+            db.execute("INSERT INTO leaderboard_members VALUES(?,2,1,'ranked')", (scope,))
+            db.execute("INSERT INTO leaderboard_order VALUES(?,2,1,'primary',1)", (scope,))
+        self.assertIsNone(candidate())
+        with self.profiles as db:
+            db.execute("INSERT INTO progression_snapshots VALUES('seasonal',?,1,?)", (cycle,start))
+        self.assertEqual(candidate(), [self.end, 2])
+        for sql in ["UPDATE leaderboard_generations SET ranked_count=0",
+                    "UPDATE leaderboard_current SET generation=3",
+                    "UPDATE leaderboard_order SET ordinal=2"]:
+            with self.ranks as db:
+                db.execute(sql)
+            self.assertIsNone(candidate())
+            with self.ranks as db:
+                db.execute("UPDATE leaderboard_generations SET ranked_count=1")
+                db.execute("UPDATE leaderboard_current SET generation=2")
+                db.execute("UPDATE leaderboard_order SET ordinal=1")
+        for change in (dict(stopped=True), dict(errors=1), dict(backlog=1), dict(at=self.now+1)):
+            with self.profiles as db:
+                db.execute("UPDATE seasonal_profile_sync_meta SET value=?", (switch.json.dumps(summary | change),))
+            self.assertIsNone(candidate())
+
+    def test_verified_switch_happens_once(self):
+        with patch.object(switch.subprocess, "run") as reader, patch.object(switch, "visible", return_value=True), \
+                patch.object(switch, "restart") as restart:
+            reader.return_value.stdout = switch.json.dumps([self.end, 2])
+            switch.promote()
+            switch.promote()
+            restart.assert_called_once_with(switch.NEW, 2)
+            self.assertEqual((self.root / "active").read_text(), str(self.end))
+            self.assertEqual((self.root / "confirmed").read_text(), "2")
+
+    def test_failed_switch_restores_previous_default(self):
+        with patch.object(switch.subprocess, "run") as reader, patch.object(switch, "visible", return_value=True), \
+                patch.object(switch, "restart", side_effect=[RuntimeError("missing archive"), None]) as restart:
+            reader.return_value.stdout = switch.json.dumps([self.end, 2])
+            with self.assertRaisesRegex(RuntimeError, "missing archive"):
+                switch.promote()
+            self.assertEqual(restart.call_args.args, (switch.OLD,))
+            self.assertFalse((self.root / "active").exists())
+            self.assertFalse((self.root / "confirmed").exists())
+
+    def test_archive_and_generation_must_both_be_visible(self):
+        cycles = [{"cycleId":switch.NEW},{"cycleId":switch.OLD}]
+        new = {"meta":{"cycleId":switch.NEW,"generation":2},"top":[{}]}
+        old = {"meta":{"cycleId":switch.OLD},"top":[{}]}
+        for generation, archive, expected in [(2,old,True),(1,old,False),(2,new,False)]:
+            with patch.object(switch, "api", side_effect=[cycles,new,archive]):
+                self.assertEqual(switch.visible(switch.NEW,generation),expected)
 
 
 if __name__ == "__main__":
