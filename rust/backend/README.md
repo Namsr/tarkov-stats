@@ -1033,6 +1033,20 @@ reading the same-origin Rust `/api/leaderboard`. Only the checked immutable
 client hash is served. Keep the document, its assets and the API on the same
 verified native route when staging; this branch installs no Caddy rules.
 
+The same browser bundle also calls `GET /api/leaderboard/preview` when an
+ordinary player card opens. The Rust web role must explicitly select
+`RUST_PERSISTENT_LEADERBOARD_PREVIEW_API_ENABLED=true` for PvP and PvE,
+`RUST_ARENA_LEADERBOARD_PREVIEW_API_ENABLED=true` for Arena, and
+`RUST_SEASONAL_LEADERBOARD_PREVIEW_API_ENABLED=true` for Seasonal. Scope those
+settings to the web role, not admission or a night writer. Route the exact
+preview URL to that same backend; the table can otherwise work while cards
+do not. The native archive's fixture opts in, but the archive does not set
+the operator's role configuration. Before any switch, verify both the table
+and cards with known saved profiles on the exact candidate release. A JSON
+404 `preview_unavailable` for a missing profile is not the same as a plain
+404 from an unmounted route, a 503 from a disabled mode or an unavailable
+dependency, or a stale publication.
+
 Test the currently served leaderboard generation on a restored database
 before selecting this route. If the native API requires a scorer-version
 rebuild, prepare and verify that publication before shifting traffic; do
