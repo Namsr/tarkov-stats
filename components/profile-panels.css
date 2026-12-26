@@ -151,7 +151,8 @@
   .perk-total{display:grid;text-align:left;color:var(--tint);font-size:12px;line-height:1.35}
   .perk-total strong{font-size:26px;font-weight:600;line-height:1.1}
   .perk-side:nth-child(2) .perk-total{text-align:right}
-  .perk-icons{display:flex;flex:1;align-items:center;justify-content:space-between;gap:4px;min-width:0}
+  .perk-icons{display:flex;flex:1;align-items:center;justify-content:flex-end;gap:clamp(4px,1vw,12px);min-width:0}
+  .perk-side:nth-child(2) .perk-icons{justify-content:flex-start}
   .perk-icons>span{position:relative;width:min(54px,100%);min-width:0}
   .panel-perks i{display:block;width:40px;height:40px;flex:none;background:center/contain no-repeat var(--soft);border-radius:7px}
   .perk-icons i{width:100%;height:auto;aspect-ratio:1;background-color:color-mix(in srgb,var(--tint) 13%,var(--card-bg));border:1px solid color-mix(in srgb,var(--tint) 26%,transparent)}
@@ -225,7 +226,6 @@
   .perk-columns h4{font-weight:550;font-size:15px}
   .perk-columns small{margin-left:8px;color:var(--dim);font-weight:400}
   .perk-columns p{white-space:pre-line;margin-bottom:0}
-  @media(max-width:440px){.perk-icons{grid-template-columns:repeat(3,minmax(0,1fr))}}
   @media(min-width:1051px){
     .profile-comparison{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:8px}
     .profile-comparison>*{grid-column:1/-1}
@@ -243,7 +243,8 @@
     .perk-total strong{font-size:20px}
     .perk-side:nth-child(2) .perk-total{flex-direction:row-reverse}
     .perk-chevron{margin-top:4px}
-    .perk-icons{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+    .perk-icons{flex-wrap:wrap;gap:4px}
+    .perk-icons>span{width:min(54px,25% - 3px)}
     .perk-columns{grid-template-columns:1fr}
     .perk-columns section+section{border-left:0;border-top:1px solid var(--line)}
     .profile-analysis .profile-segments button{padding-inline:4px;font-size:12px;min-height:38px}
