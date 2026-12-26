@@ -1477,7 +1477,8 @@ test("progression uses revision-aware five-hour bundle and timeline caches", asy
   assert.doesNotMatch(cache, /kind: ProgressionKind/);
   assert.match(cache, /throw new UncacheableProgressionResult\("unavailable"\)/);
   assert.match(cache, /throw new UncacheableProgressionResult\("not-found"\)/);
-  assert.match(cache, /public, max-age=60, s-maxage=60, stale-while-revalidate=30/);
+  const { statisticsCacheHeaders } = await import("../lib/average-dynamic-cache.ts");
+  assert.equal(statisticsCacheHeaders({ stale: false, generatedAt: 1 })["Cache-Control"], "no-store");
   assert.match(cache, /getLatestProgressionRevision\(\{ mode, cycleId, aid \}\)/);
   assert.match(cache, /`\$\{progressionFlightKey\(mode, cycleId, aid\)\}\\0\$\{revision \?\? "none"\}`/);
   assert.match(cache, /loadProgressionBundle\(mode, cycleId, aid, revision\)/);

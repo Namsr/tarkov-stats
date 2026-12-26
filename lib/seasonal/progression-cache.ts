@@ -14,8 +14,6 @@ import {
 import type { ProgressionMode, ProgressionTimelineResponse } from "@/types/seasonal";
 
 export const PROGRESSION_CACHE_TTL_SECONDS = 18_000;
-export const PROGRESSION_CACHE_CONTROL =
-  "public, max-age=60, s-maxage=60, stale-while-revalidate=30";
 
 export type CachedProgressionBundle =
   | { status: "ready"; bundle: ProgressionBundle; stale?: boolean; generatedAt?: number }
