@@ -1523,7 +1523,7 @@ export function identityObject(profile: SeasonalProfile): ProfileIdentity {
 let database: SqliteDatabase | null = null;
 
 export async function getSeasonalStore(): Promise<SeasonalStore | null> {
-  const { loadSeasonalCycleConfig } = await import("./config");
+  const { loadSeasonalCycleConfig } = await import("./config.ts");
   const configuredCycle = loadSeasonalCycleConfig();
   if (database) {
     if (configuredCycle) upsertSqliteSeasonCycle(database, configuredCycle);
