@@ -1,22 +1,28 @@
 
 # Native pilot is a separate process; the runtime contains no Rust toolchain.
-FROM rust:1.98.1-alpine AS rust-builder
+FROM rust:1.98.1-alpine AS rust-toolchain
 RUN apk add --no-cache musl-dev
+
+FROM rust-toolchain AS rust-worker-builder
 WORKDIR /build
 COPY rust/cohort-worker/ ./
 COPY rust/shared/ /shared/
 RUN cargo build --release --locked
 
-FROM rust-builder AS rust-ui-builder
-ARG TARGETARCH
+FROM rust-toolchain AS rust-wasm-toolchain
 RUN rustup target add wasm32-unknown-unknown
 WORKDIR /native
-COPY rust/ui/ ./rust/ui/
+
+FROM rust-wasm-toolchain AS leaderboard-wasm-builder
 COPY rust/leaderboard-wasm/ ./rust/leaderboard-wasm/
-COPY rust/shared/ ./rust/shared/
+COPY rust/shared/leaderboard_score.rs ./rust/shared/
+RUN cargo build --release --locked --target wasm32-unknown-unknown --manifest-path rust/leaderboard-wasm/Cargo.toml
+
+FROM rust-wasm-toolchain AS rust-ui-builder
+ARG TARGETARCH
+COPY rust/ui/ ./rust/ui/
 COPY lib/i18n/messages.json ./lib/i18n/messages.json
 COPY lib/project-links.json ./lib/project-links.json
-RUN cargo build --release --locked --target wasm32-unknown-unknown --manifest-path rust/leaderboard-wasm/Cargo.toml
 RUN cargo build --release --locked --manifest-path rust/ui/Cargo.toml --target wasm32-unknown-unknown --features hydrate
 # Official static musl CLI; version matches the locked wasm-bindgen dependency.
 RUN set -eu; case "$TARGETARCH" in \
@@ -30,7 +36,7 @@ RUN set -eu; case "$TARGETARCH" in \
     "/tmp/$name/wasm-bindgen" rust/ui/target/wasm32-unknown-unknown/release/tarkov_ui.wasm \
       --target web --no-typescript --out-name tarkov_ui --out-dir /native/wasm
 
-FROM rust-builder AS rust-api-builder
+FROM rust-toolchain AS rust-api-builder
 WORKDIR /native
 COPY rust/backend/ ./rust/backend/
 COPY rust/axis-probability/ ./rust/axis-probability/
@@ -56,7 +62,7 @@ LABEL org.opencontainers.image.revision=$SOURCE_REVISION
 # The Unix worker launcher needs nice even when no Node supervisor is present.
 RUN apk add --no-cache ca-certificates coreutils && mkdir /data && chown 1001:1001 /data
 COPY --from=rust-api-builder /native/rust/backend/target/release/tarkov-backend /app/tarkov-backend
-COPY --from=rust-builder /build/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
+COPY --from=rust-worker-builder /build/target/release/tarkov-cohort-worker /app/tarkov-cohort-worker
 WORKDIR /app
 ENV RUST_API_BIND=0.0.0.0:3001 RUST_COHORT_BIN=/app/tarkov-cohort-worker \
     SQLITE_PATH=/data/players.db BANS_SQLITE_PATH=/data/bans.db \
@@ -117,9 +123,9 @@ RUN addgroup --system --gid 1001 nodejs \
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-cohort-worker ./rust/cohort-worker/target/release/tarkov-cohort-worker
-COPY --from=rust-builder --chown=nextjs:nodejs /build/target/release/tarkov-leaderboard ./rust/cohort-worker/target/release/tarkov-leaderboard
-COPY --from=rust-ui-builder --chown=nextjs:nodejs /native/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm ./rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
+COPY --from=rust-worker-builder --chown=nextjs:nodejs /build/target/release/tarkov-cohort-worker ./rust/cohort-worker/target/release/tarkov-cohort-worker
+COPY --from=rust-worker-builder --chown=nextjs:nodejs /build/target/release/tarkov-leaderboard ./rust/cohort-worker/target/release/tarkov-leaderboard
+COPY --from=leaderboard-wasm-builder --chown=nextjs:nodejs /native/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm ./rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
 COPY --from=rust-api-builder --chown=nextjs:nodejs /native/rust/backend/target/release/tarkov-backend ./rust/backend/target/release/tarkov-backend
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-player-index.mjs ./scripts/sync-player-index.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/sync-pve-index.mjs ./scripts/sync-pve-index.mjs
