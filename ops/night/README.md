@@ -80,14 +80,18 @@ and public readers served the result.
    period alone. An incremental refresh can reuse a generation ID while advancing
    its time. Check three average, two baseline and two persistent progression outcomes.
    A due publication must match the new stored pair. A not-due `skipped` retains
-   the old pair; regular baseline `owners_rebuilt` verifies the separate owner's
-   timestamp/count, not a new baseline. Seasonal is outside this host run.
+   the old pair; regular baseline `owners_rebuilt` verifies the separate owner state’s
+   saved `generated_at` and `total`, not a new baseline. Seasonal is outside this host run.
 5. **Check public delivery independently.** On both tarkovstats.ru and
    tarkovstats.online, use ordinary `GET /api/leaderboard?mode=regular` and
    `?mode=pve`; for Arena provide `mode=arena&arenaMode=<mode>&arenaPeriod=<period>`
    with `before-pve` and `after-pve`. Check the expected scope, `meta.publicationStatus`
    equal to `ready`, and the exact `meta.generation` and `meta.generatedAt` from the
-   selected writer. Live exclusions can change displayed counts. For other public
+   selected writer. Blast Gang metadata does **not** expose the ARP season ID. Use
+   authorized read-only evidence to match the web reader’s effective
+   `LEADERBOARD_ARP_SEASON_ID` to the writer’s ARP season. Without that evidence the
+   public Blast Gang scope remains unproven, even if its period and revision match.
+   Live exclusions can change displayed counts. For other public
    surfaces compare the revision fields actually exposed; if there is no revision, or
    ordinary access is blocked, record that public delivery was not independently
    verified. An HTTP 200, health check, or earlier last-good response cannot fill a gap.
