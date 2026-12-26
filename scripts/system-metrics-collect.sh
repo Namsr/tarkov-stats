@@ -70,9 +70,9 @@ payload=$(printf '{"uptimeSeconds":%s,"load1":%s,"load5":%s,"load15":%s,"cpuUser
   "$disk_total_bytes" "$disk_used_bytes" "$disk_available_bytes" "$disk_read_sectors" "$disk_write_sectors" \
   "$network_rx_bytes" "$network_tx_bytes")
 
-curl --fail --silent --show-error --max-time 20 \
+printf 'Authorization: Bearer %s\n' "$SYSTEM_METRICS_INGEST_TOKEN" | curl -q --fail --silent --show-error --max-time 20 \
   --request POST \
-  --header "Authorization: Bearer ${SYSTEM_METRICS_INGEST_TOKEN}" \
+  --header @- \
   --header "Content-Type: application/json" \
   --data-binary "$payload" \
   "$SYSTEM_METRICS_ENDPOINT"

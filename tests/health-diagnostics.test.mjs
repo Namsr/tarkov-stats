@@ -494,6 +494,27 @@ test("Axum browser samples refuse WAL after the existing handle has accepted DEL
   assert.ok(readFileSync(file + "-wal").equals(before), "refused batch must not append to WAL");
 });
 
+test("Axum browser samples persist and expire on an explicitly enabled live WAL database", async t => {
+  const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
+  const directory = mkdtempSync(join(tmpdir(), "rust-browser-live-wal-"));
+  const file = join(directory, "analytics.db");
+  const owner = new DatabaseSync(file);
+  let rust;
+  t.after(async () => {
+    try { await rust?.stop(); }
+    finally { owner.close(); removeClosedFixture(t, directory); }
+  });
+  owner.exec("PRAGMA journal_mode=WAL; CREATE TABLE sentinel(value INTEGER); INSERT INTO sentinel VALUES(42);"
+    + "CREATE TABLE browser_performance(id INTEGER PRIMARY KEY,occurred_at INTEGER,host TEXT,path TEXT,endpoint TEXT,metric TEXT,value REAL);"
+    + "INSERT INTO browser_performance(occurred_at,path) VALUES(1,'/old')");
+  rust = await startRustBackend({ PATH: "", ADMIN_ANALYTICS_SQLITE_PATH: file, BROWSER_PERFORMANCE_ALLOW_WAL: "1" });
+  await postNativeBrowserSample(rust);
+  await postNativeBrowserSample(rust, "/compare");
+  assert.deepEqual(owner.prepare("SELECT path FROM browser_performance ORDER BY id").all().map(r => r.path), ["/", "/compare"]);
+  assert.equal(owner.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+  assert.equal(owner.prepare("SELECT value FROM sentinel").get().value, 42);
+});
+
 test("Axum browser samples do not checkpoint a detached WAL analytics copy", async t => {
   const { startRustBackend } = await import("./fixtures/rust-seasonal-http.mjs");
   const directory = mkdtempSync(join(tmpdir(), "rust-browser-wal-guard-"));
