@@ -41,9 +41,11 @@ function healthPanelRenderer() {
     return compiled.exports;
   };
   const statCard = compile("components/StatCard.tsx", {});
+  const dataFreshness = compile("components/AdminDataFreshness.tsx", { "@/lib/i18n/context": {} });
   return compile("components/AdminDashboard.tsx", {
     "next/link": {}, "next/navigation": {},
     "@/components/StatCard": statCard,
+    "@/components/AdminDataFreshness": dataFreshness,
     "@/components/AdminArchive": {}, "@/lib/admin/types": {},
     "@/components/AdminAudienceCharts": {}, "@/components/AdminTrafficAudience": {}, "@/lib/i18n/context": {},
     "@/lib/admin/report-client": {}, "@/types/seasonal": { GAME_MODES: [] },
