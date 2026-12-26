@@ -143,6 +143,10 @@ impl Config {
             None
         }
     }
+    pub(crate) fn active_leaderboard_cycle(&self, now: i64) -> Option<&str> {
+        self.leaderboard_cycle()
+            .filter(|_| self.starts <= now && self.ends.is_none_or(|end| now <= end))
+    }
     pub fn leaderboard_starts(&self) -> i64 {
         self.starts
     }

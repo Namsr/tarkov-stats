@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { verifyStalledIndex } from "./fixtures/stalled-index.mjs";
 import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -34,60 +35,8 @@ function launch(dbPath, url, ...args) {
   });
 }
 
-// The deadline is only a backstop: the script is expected to give up on its own
-// well before it, so a hang is reported as a failed assertion instead of a
-// killed process with an empty stderr.
-function launchStalled(dbPath, url, deadlineMs = 60_000) {
-  return execFileAsync(process.execPath, [
-    "--experimental-strip-types", "--experimental-sqlite",
-    "scripts/sync-seasonal-index.mjs", "--db", dbPath, "--url", url,
-  ], {
-    cwd: process.cwd(),
-    env: { ...process.env, ...seasonalEnv },
-    timeout: deadlineMs,
-  });
-}
-
-test("a stalled Seasonal index download aborts instead of holding the data-sync lock", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "seasonal-index-timeout-"));
-  // ops/systemd runs the sync under /run/tarkovstats-data-sync.lock and
-  // ops/deploy.sh probes that same lock with -n, so an unbounded download
-  // defers every deploy. The upstream stalls in two distinguishable ways and
-  // one signal bounds both, because a signal handed to fetch is attached to
-  // the response body stream too: a read loop with no check of its own still
-  // rejects with TimeoutError. The per-chunk `signal?.aborted` throw is
-  // defence-in-depth, matching the arena and PvE siblings.
-  const server = createServer((request, response) => {
-    if (request.url?.startsWith("/trickle")) {
-      response.writeHead(200, { "content-type": "application/json" });
-      const trickle = setInterval(() => response.write(" "), 200);
-      response.on("close", () => clearInterval(trickle));
-      return;
-    }
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const abortedItself = (error) => {
-    assert.equal(error.killed, false, "the sync must abort on its own, not be killed by the harness");
-    assert.equal(error.code, 1, "the sync must exit non-zero");
-    // Wording-tolerant: a Node/undici message change should not break this,
-    // the claim is that the script aborted on the timeout, not the phrasing.
-    assert.match(error.stderr, /aborted|TimeoutError|timed out/i);
-    return true;
-  };
-
-  try {
-    // `killed: false` above already fails first if either child had to be torn
-    // down at the harness deadline, so no separate wall-clock assert is needed.
-    await Promise.all([
-      assert.rejects(launchStalled(join(directory, "silent.db"), `http://127.0.0.1:${port}/silent`), abortedItself),
-      assert.rejects(launchStalled(join(directory, "trickle.db"), `http://127.0.0.1:${port}/trickle`), abortedItself),
-    ]);
-  } finally {
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-    try { await rm(directory, { recursive: true, force: true }); } catch { /* the aborted sync can still hold the database open. */ }
-  }
+test("a stalled Seasonal index download aborts instead of holding the data-sync lock", async t => {
+  await verifyStalledIndex(t, "scripts/sync-seasonal-index.mjs", seasonalEnv);
 });
 
 test("Seasonal index streams atomically, persists validators and preserves a non-truncated table", async () => {
@@ -208,7 +157,9 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
       await assert.rejects(run(absentDb, ["--dry-run"], overrides), /not collector-ready/);
     }
     assert.equal(queries.length, 0);
-    assert.equal((await run(absentDb, ["--dry-run"])).sourceRows, 5);
+    const dry = await run(absentDb, ["--dry-run"]);
+    assert.equal(dry.sourceRows, 5);
+    assert.deepEqual([dry.mode,dry.cycleId,dry.lastPollAt,dry.publishedAt], ["seasonal",cycleId,null,null]);
     await assert.rejects(stat(absentDb), { code: "ENOENT" });
     const create = new DatabaseSync(rustDb);
     create.exec("CREATE TABLE player_profiles (mode TEXT, cycle_id TEXT, aid INTEGER)");
@@ -218,6 +169,11 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
     const first = await run(rustDb);
     assert.equal(first.inserted, 4);
     assert.equal(first.skipped, 1);
+    const metadata = key => Number(snapshot(rustDb, true)[3].find(row => row.cycle_id === cycleId && row.key === key)?.value);
+    assert.equal(first.mode, "seasonal");
+    assert.equal(first.cycleId, cycleId);
+    assert.equal(first.publishedAt, metadata("synced_at"));
+    assert.equal(first.lastPollAt, metadata("last_poll_at"));
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));
     assert.ok(queries.every(({ url: target }) =>
       target.searchParams.get("fixture") === "1" && /^[0-9]+$/.test(target.searchParams.get("v"))));
@@ -240,7 +196,15 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
       db.close();
     }
 
-    assert.equal((await run(rustDb)).unchanged, true);
+    const dryPoll = await run(rustDb, ["--dry-run"]);
+    assert.deepEqual([dryPoll.unchanged,dryPoll.lastPollAt,dryPoll.publishedAt], [true,null,null]);
+    assert.equal(metadata("last_poll_at"), first.lastPollAt);
+    const poll = await run(rustDb);
+    assert.equal(poll.unchanged, true);
+    assert.equal(poll.cycleId, cycleId);
+    assert.equal(poll.lastPollAt, metadata("last_poll_at"));
+    assert.equal(poll.publishedAt, null);
+    assert.equal(first.publishedAt, metadata("synced_at"));
     assert.equal(queries.at(-1).etag, etag);
     await launch(oldDb, url);
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));

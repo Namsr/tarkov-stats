@@ -13,6 +13,7 @@ import type { AdminDomain, AdminPeriod } from "@/lib/admin/types";
 import { hasEventDetails } from "@/lib/admin/types";
 import type { MonthlyArchive } from "@/lib/admin/analytics-db";
 import AdminArchive from "@/components/AdminArchive";
+import AdminDataFreshness from "@/components/AdminDataFreshness";
 import type { AccountModeration } from "@/lib/admin/moderation-db";
 import { loadAdminReport } from "@/lib/admin/report-client";
 import type { AdminReport } from "@/lib/admin/report-worker";
@@ -309,6 +310,7 @@ export default function AdminDashboard() {
       {!error && !loading && tab === "archive" && <AdminArchive months={months} lang={lang} t={t} />}
       {!error && !loading && tab === "traffic" && <TrafficPanel key={`${period}:${domain}`} traffic={traffic} lang={lang} t={t} />}
       {!error && !loading && (tab === "accounts" || tab === "suspicious") && <AccountsPanel data={accounts} suspicious={tab === "suspicious"} lang={lang} t={t} reload={load} onResult={setResultMessage} />}
+      {tab === "health" && <AdminDataFreshness key={refreshKey} />}
       {!error && !loading && tab === "health" && <HealthPanel summary={healthSummary} lang={lang} t={t} audit={audit} auditBusy={auditBusy} auditError={auditError} onRunAudit={runAudit} />}
       {!error && !loading && tab === "monitoring" && <SystemMonitoringPanel data={systemMetrics} lang={lang} t={t} />}
     </main>

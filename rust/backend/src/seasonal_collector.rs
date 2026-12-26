@@ -102,9 +102,8 @@ fn finish(lease: &mut Lease, report: &mut Value, started: Instant) -> Result<()>
         };
         seasonal_feed::set(&tx, &cycle, key, &text)?;
     }
-    let mut summary = report.clone();
-    summary["at"] = json!(now_ms());
-    seasonal_feed::set(&tx, &cycle, "last_summary", &summary.to_string())?;
+    report["at"] = json!(now_ms());
+    seasonal_feed::set(&tx, &cycle, "last_summary", &report.to_string())?;
     tx.commit()?;
     Ok(())
 }
