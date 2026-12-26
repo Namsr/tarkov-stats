@@ -221,7 +221,8 @@ test("Linux collector reads aggregate counters and posts only with its bearer to
   assert.match(collector, /< \/proc\/stat/);
   assert.match(collector, /\/proc\/meminfo/);
   assert.match(collector, /\/proc\/net\/dev/);
-  assert.match(collector, /Authorization: Bearer \$\{SYSTEM_METRICS_INGEST_TOKEN\}/);
+  assert.match(collector, /printf 'Authorization: Bearer %s\\n' "\$SYSTEM_METRICS_INGEST_TOKEN" \| curl/);
+  assert.match(collector, /--header @-/);
   assert.match(collector, /SYSTEM_METRICS_ENDPOINT/);
   assert.doesNotMatch(collector, /docker\.sock|ps aux|journalctl/);
 });
