@@ -74,6 +74,7 @@ impl Beacon {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/admin-analytics.db"));
+        let allow_wal = env::var("BROWSER_PERFORMANCE_ALLOW_WAL").as_deref() == Ok("1");
         let (queue, rx) = mpsc::sync_channel::<Job>(64);
         thread::Builder::new()
             .name("browser-performance".into())
@@ -86,12 +87,12 @@ impl Beacon {
                             next_prune = 0;
                         }
                         if db.is_none() {
-                            db = open(&path).ok();
+                            db = open(&path, allow_wal).ok();
                         }
                         if let Some(conn) = db.as_mut() {
-                            if record(conn, &batch).is_ok() {
+                            if record(conn, &batch, allow_wal).is_ok() {
                                 if batch.at >= next_prune {
-                                    let trim = prune(conn, batch.at);
+                                    let trim = prune(conn, batch.at, allow_wal);
                                     next_prune = batch.at
                                         + match trim {
                                             Ok(n) if n < 5000 => HOUR,
@@ -132,30 +133,32 @@ fn connection_moved(_: &Connection) -> bool {
     true
 }
 
-fn require_delete_journal(db: &Connection) -> rusqlite::Result<()> {
-    // Shared with request events and atomic attached-database moderation.
+fn require_journal(db: &Connection, allow_wal: bool) -> rusqlite::Result<()> {
+    // This writer touches one live database. Keep detached copies protected
+    // by default and leave the attached moderation transaction unchanged.
     let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-    if !journal.eq_ignore_ascii_case("delete") {
+    if !(journal.eq_ignore_ascii_case("delete") || allow_wal && journal.eq_ignore_ascii_case("wal"))
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(())
 }
 
-fn delete_journal_transaction(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+fn write_transaction(db: &mut Connection, allow_wal: bool) -> rusqlite::Result<Transaction<'_>> {
     // Acquiring the writer lock refreshes the pager before checking, and keeps
     // another connection from switching modes between the check and the write.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_delete_journal(&tx)?;
+    require_journal(&tx, allow_wal)?;
     Ok(tx)
 }
 
-fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
+fn open(path: &PathBuf, allow_wal: bool) -> rusqlite::Result<Connection> {
     let mut db = Connection::open(path)?;
     // Even rejecting WAL can otherwise checkpoint and unlink it on last close.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.busy_timeout(Duration::from_millis(100))?;
-    require_delete_journal(&db)?;
-    let tx = delete_journal_transaction(&mut db)?;
+    require_journal(&db, allow_wal)?;
+    let tx = write_transaction(&mut db, allow_wal)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS browser_performance (
        id INTEGER PRIMARY KEY, occurred_at INTEGER NOT NULL, host TEXT NOT NULL, path TEXT NOT NULL,
        endpoint TEXT, metric TEXT NOT NULL, value REAL NOT NULL
@@ -164,8 +167,8 @@ fn open(path: &PathBuf) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn prune(db: &mut Connection, now: i64) -> rusqlite::Result<usize> {
-    let tx = delete_journal_transaction(db)?;
+fn prune(db: &mut Connection, now: i64, allow_wal: bool) -> rusqlite::Result<usize> {
+    let tx = write_transaction(db, allow_wal)?;
     let deleted = tx.execute(
         "DELETE FROM browser_performance WHERE id IN (SELECT id FROM browser_performance WHERE occurred_at<? ORDER BY occurred_at LIMIT 5000)",
         [now - 7 * 24 * HOUR],
@@ -174,8 +177,8 @@ fn prune(db: &mut Connection, now: i64) -> rusqlite::Result<usize> {
     Ok(deleted)
 }
 
-fn record(db: &mut Connection, batch: &Batch) -> rusqlite::Result<()> {
-    let tx = delete_journal_transaction(db)?;
+fn record(db: &mut Connection, batch: &Batch, allow_wal: bool) -> rusqlite::Result<()> {
+    let tx = write_transaction(db, allow_wal)?;
     {
         let mut insert=tx.prepare_cached("INSERT INTO browser_performance(occurred_at,host,path,endpoint,metric,value) VALUES(?,?,?,?,?,?)")?;
         for s in &batch.samples {
