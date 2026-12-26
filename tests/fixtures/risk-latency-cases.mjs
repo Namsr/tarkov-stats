@@ -1,9 +1,25 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { registerHooks, createRequire } from "node:module";
-import { resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+
+const selected = process.argv[2];
+const cases = new Map(Object.entries({endpoint, worker, scheduler, scoring, background}));
+assert.ok(cases.has(selected), "unknown risk fixture");
+const directory = process.argv[3];
+assert.ok(directory && dirname(resolve(directory)) === resolve(tmpdir())
+  && new RegExp(`^risk-${selected}-[a-zA-Z0-9]{6}$`).test(basename(directory)),
+"expected a private risk fixture directory");
+assert.ok(lstatSync(directory).isDirectory()
+  && realpathSync(directory) === join(realpathSync(tmpdir()),basename(directory))
+  && readdirSync(directory).length === 0, "expected an empty, non-linked risk fixture directory");
+// Never inherit application database paths, including on an accidental direct invocation.
+const databases = {SQLITE_PATH:"players", BANS_SQLITE_PATH:"bans", ADMIN_ANALYTICS_SQLITE_PATH:"admin",
+  PROGRESSION_SQLITE_PATH:"progression", REPORTS_SQLITE_PATH:"reports"};
+for (const [key,file] of Object.entries(databases)) process.env[key] = join(directory,file+".db");
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "next/server") return nextResolve("next/server.js", context);
@@ -182,8 +198,5 @@ async function background() {
   assert.deepEqual(calls, ["saved", "risk"]);
 }
 
-const selected = process.argv[2];
-const cases = new Map(Object.entries({endpoint, worker, scheduler, scoring, background}));
-assert.ok(cases.has(selected), "unknown risk fixture");
 await cases.get(selected)();
 process.stdout.write(`RISK_FIXTURE_OK:${selected}\n`);

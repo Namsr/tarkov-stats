@@ -10,9 +10,6 @@ import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
 const exec = promisify(execFile);
 const fixture = fileURLToPath(new URL("./fixtures/risk-latency-cases.mjs",import.meta.url));
-const databases = {SQLITE_PATH:"players", BANS_SQLITE_PATH:"bans", ADMIN_ANALYTICS_SQLITE_PATH:"admin",
-  PROGRESSION_SQLITE_PATH:"progression", REPORTS_SQLITE_PATH:"reports"};
-
 function scenario(name, title) {
   test(title, async t => {
     // These stores cache handles on first import. A fresh process, not just new env
@@ -20,9 +17,8 @@ function scenario(name, title) {
     const directory = mkdtempSync(join(tmpdir(),`risk-${name}-`));
     const env = {...process.env};
     delete env.NODE_TEST_CONTEXT;
-    for (const [key, file] of Object.entries(databases)) env[key] = join(directory,file+".db");
     try {
-      const {stdout} = await exec(process.execPath, ["--experimental-strip-types","--experimental-sqlite",fixture,name],
+      const {stdout} = await exec(process.execPath, ["--experimental-strip-types","--experimental-sqlite",fixture,name,directory],
         {env,timeout:30_000});
       assert.ok(stdout.trimEnd().endsWith("RISK_FIXTURE_OK:"+name),"fixture did not finish its assertions");
     } finally { removeClosedFixture(t,directory); }
