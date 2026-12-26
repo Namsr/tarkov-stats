@@ -756,6 +756,8 @@ fn main() {
         eprintln!("Unknown tarkov-backend command; start HTTP with no arguments");
         std::process::exit(2);
     }
+    #[cfg(target_os = "linux")]
+    seasonal_probe::apply_web_promotion();
     if let Err(error) = serve() {
         eprintln!("Rust API failed: {error}");
         std::process::exit(1)

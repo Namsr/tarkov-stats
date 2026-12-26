@@ -9,7 +9,7 @@ CI and site delivery do not install Night, change systemd units, or run the coll
 The optional `tarkovstats-host-untar.timer` runs `night.py --untar` every 15 minutes
 outside 00:00–00:59 UTC. The existing `--offseason` invocation stays independent.
 Both use the same three locks. A busy host defers the UNTAR job to the next tick.
-The standalone archive includes the two unit files. Installing the tested Night
+The standalone archive includes the collection, timer and promotion units. Installing the tested Night
 release and enabling the separate timer are explicit host operations.
 
 The probe requires a new catalog starting on December 26 (Moscow), a complete
@@ -23,10 +23,20 @@ and a matching modifier catalog. A waiting, deferred or pending event does
 not certify publication. Achievement IDs are stored with profiles. The web
 service refreshes achievement names separately from the tasks dictionaries.
 
-Web promotion remains separate. After a complete receipt, the web configuration
-must match the registered cycle `untar-control-s2`, start `1798232400000` and
-the exact `ends_at` from the saved cycle. The HTTP service loads cycles at startup.
-The timer does not switch the public default or generate population publications.
+After a successful collector exit, the promotion service checks committed state
+under the deployment lock. The unprivileged reader requires a completed queue,
+matching season and catalog bounds, and a publication at least as recent as the
+collector summary. First place must link to a saved profile and snapshot.
+The deployment includes `promote_untar.py` under `/usr/local/lib/tarkovstats-untar-switch`.
+The root-owned state directory `/var/lib/tarkovstats-untar-switch` contains only
+the end timestamp and confirmation receipts. The Linux HTTP entrypoint uses
+the active marker only when configured for Kord Breach. It keeps all other
+settings and leaves credentials and background jobs unchanged.
+
+One web restart activates UNTAR. Confirmation requires both the new default
+ranking with the expected generation and the archived Kord Breach ranking.
+Failure restores the previous default. Future successful runs skip a confirmed
+switch. Population publications remain separate.
 
 ## Off-season verification
 

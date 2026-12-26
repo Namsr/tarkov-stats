@@ -1,0 +1,26 @@
+[Unit]
+Description=Verify UNTAR publication and switch the native site once
+ConditionPathExists=/etc/tarkovstats-host/active
+ConditionPathExists=!/etc/tarkovstats-host/pending
+ConditionPathExists=!/var/lib/tarkovstats-untar-switch/confirmed
+After=tarkovstats-host-untar.service
+
+[Service]
+Type=oneshot
+StateDirectory=tarkovstats-untar-switch
+StateDirectoryMode=0755
+BindReadOnlyPaths=/var/lib/tarkovstats/players:/data
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkovstats-untar-switch/promote_untar.py
+TimeoutStartSec=5min
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_INET
+LimitCORE=0
+UMask=0027
