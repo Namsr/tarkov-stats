@@ -68,6 +68,7 @@ mod profile_nightly;
 mod profile_parser_candidates;
 mod progression;
 mod progression_aggregates;
+mod progression_interval_schema;
 mod progression_pending;
 mod progression_publication_cycle;
 mod progression_timeline;
@@ -667,6 +668,11 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("reconcile-pve-profile-feed"))
     {
         std::process::exit(pve_feed::run());
+    }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("init-progression-interval-schema"))
+    {
+        std::process::exit(progression_interval_schema::run());
     }
     if env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("refresh-progression-aggregates"))
