@@ -374,7 +374,29 @@ fn bucket(value: f64, hours: bool) -> (f64, Option<f64>) {
 }
 
 fn population(db: &Connection) -> Result<Value, String> {
-    let mut statement=db.prepare_cached("SELECT arena_mode,COUNT(DISTINCT CASE WHEN arena_mode='overall' THEN aid END),COUNT(DISTINCT CASE WHEN arena_mode<>'overall' AND typeof(games_count)='integer' AND games_count>=1 THEN aid END) FROM arena_mode_stats WHERE parser_version=? AND NOT EXISTS(SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid=arena_mode_stats.aid) GROUP BY arena_mode").map_err(|e|e.to_string())?;
+    // The production primary key guarantees one row per account in each
+    // group. Keep DISTINCT for older imports without that guarantee.
+    let unique = db
+        .query_row(
+            "SELECT count(*)=2 AND count(*) FILTER (WHERE name IN ('aid','arena_mode'))=2
+         FROM pragma_table_info('arena_mode_stats') WHERE pk>0",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let counter = if unique {
+        "COUNT(aid)"
+    } else {
+        "COUNT(DISTINCT aid)"
+    };
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT arena_mode,
+            {counter} FILTER (WHERE arena_mode='overall'),
+            {counter} FILTER (WHERE arena_mode<>'overall' AND typeof(games_count)='integer' AND games_count>=1)
+         FROM arena_mode_stats WHERE parser_version=? AND NOT EXISTS
+            (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid=arena_mode_stats.aid)
+         GROUP BY arena_mode"
+    )).map_err(|e|e.to_string())?;
     let mut rows = statement
         .query([PARSER_VERSION])
         .map_err(|e| e.to_string())?;
@@ -520,6 +542,27 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kd_ratio REAL,win_rate REAL,headshot_rate REAL,kills_per_match REAL,damage_per_match REAL,parser_version INTEGER,PRIMARY KEY(aid,arena_mode));CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);").unwrap();
         db
+    }
+
+    #[test]
+    fn coverage_counts_unique_and_legacy_rows_identically() {
+        let db = database();
+        db.execute_batch(
+            "INSERT INTO arena_mode_stats(aid,arena_mode,games_count,parser_version) VALUES
+             (1,'overall',0,5),(2,'overall',10,5),(NULL,'overall',10,5),
+             (1,'lastHero',1,5),(2,'lastHero',3,5),(3,'lastHero',1.5,5),
+             (4,'lastHero',0,5),(5,'lastHero',1,4);
+             INSERT INTO excluded_players VALUES (2);",
+        )
+        .unwrap();
+        let counts = population(&db).unwrap();
+        assert_eq!(counts["scannedAccounts"], 1);
+        assert_eq!(counts["playedAccounts"]["lastHero"], 1);
+        db.execute_batch(
+            "ALTER TABLE arena_mode_stats RENAME TO original;
+             CREATE TABLE arena_mode_stats AS SELECT * FROM original UNION ALL SELECT * FROM original;"
+        ).unwrap();
+        assert_eq!(population(&db).unwrap(), counts);
     }
 
     #[test]

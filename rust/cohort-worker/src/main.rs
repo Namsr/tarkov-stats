@@ -31,7 +31,9 @@ const METRICS: [&str; 7] = [
     "longest_win_streak",
     "level",
 ];
-const REGULAR_ELIGIBLE: &str = "hours > 0 AND pmc_raids > 0 AND aid != ?1 AND pvp_stats_known = 1 AND profile_updated_at >= ?2 AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = players.aid)";
+// SQLite can probe the exclusion table's rowid directly. IS NOT TRUE also
+// keeps non-matches when an imported exclusion list contains a NULL.
+const REGULAR_ELIGIBLE: &str = "hours > 0 AND pmc_raids > 0 AND aid != ?1 AND pvp_stats_known = 1 AND profile_updated_at >= ?2 AND (players.aid IN (SELECT aid FROM excluded_players)) IS NOT TRUE";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,7 +265,7 @@ fn eligibility(input: &Input, cutoff: i64) -> (String, Vec<rusqlite::types::Valu
     };
     (
         format!(
-            "mode = 'pve' AND hours > 0 AND pmc_raids > 0 AND aid != ?1{recent} AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = mode_players.aid)"
+            "mode = 'pve' AND hours > 0 AND pmc_raids > 0 AND aid != ?1{recent} AND (mode_players.aid IN (SELECT aid FROM excluded_players)) IS NOT TRUE"
         ),
         parameters,
     )
@@ -1026,6 +1028,27 @@ mod tests {
         let population = read_population(&db, &input(), 50, Some(10)).unwrap();
         assert_eq!(population.n, 21);
         assert_eq!(selected_percent(&db, &input(), 200).unwrap(), None);
+    }
+
+    #[test]
+    fn null_and_duplicate_exclusions_do_not_hide_unrelated_peers() {
+        let db = database();
+        db.execute_batch(
+            "DROP TABLE excluded_players;
+             CREATE TABLE excluded_players(aid INTEGER);
+             INSERT INTO excluded_players VALUES(NULL),(2),(2);
+             INSERT INTO players(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+               VALUES (1,100,100,1,100),(2,100,100,1,100),(3,100,100,1,100);
+             INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT 'pve',aid,hours,pmc_raids,pvp_stats_known,profile_updated_at FROM players;",
+        )
+        .unwrap();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            for window in [None, Some(10)] {
+                assert_eq!(read_population(&db, &input, 50, window).unwrap().n, 1);
+            }
+        }
     }
 
     #[test]
