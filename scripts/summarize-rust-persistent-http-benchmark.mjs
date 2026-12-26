@@ -1,4 +1,4 @@
-import { validateNativeEvidence } from "./ci/native-evidence.mjs";
+import { trackRuntime, validateNativeEvidence } from "./ci/native-evidence.mjs";
 // Gates correctness/isolation of four fresh image runs; never gates statistical speed.
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -96,8 +96,9 @@ export function summarizeDirectory(directory) {
   const expected = [1, 2].flatMap(round => BACKENDS.map(backend => `persistent-round${round}-${backend}.json`));
   assert.deepEqual(readdirSync(directory).filter(v => /^persistent-round.*\.json$/.test(v) && !v.endsWith(".inspect.json")).sort(), expected.sort());
   for (const file of ["summary.json", "summary.md"]) assert.ok(!existsSync(join(directory, file)), "refusing summary overwrite");
+  const track = trackRuntime();
   const containerIds = [];
-  const runs = [1, 2].flatMap(repetition => BACKENDS.map(backend => { const stem = join(directory, `persistent-round${repetition}-${backend}`); const inspect = JSON.parse(readFileSync(`${stem}.inspect.json`, "utf8")); containerIds.push(inspect.id); return validateRun(JSON.parse(readFileSync(`${stem}.json`, "utf8")), inspect, backend, repetition); }));
+  const runs = [1, 2].flatMap(repetition => BACKENDS.map(backend => { const stem = join(directory, `persistent-round${repetition}-${backend}`); const inspect = JSON.parse(readFileSync(`${stem}.inspect.json`, "utf8")); track(inspect); containerIds.push(inspect.id); return validateRun(JSON.parse(readFileSync(`${stem}.json`, "utf8")), inspect, backend, repetition); }));
   assert.equal(new Set(containerIds).size, 4, "four distinct fresh runs required");
   assert.equal(new Set(runs.map(v => v.environment.imageId)).size, 1); assert.equal(new Set(runs.map(v => v.environment.sourceRevision)).size, 1); assert.equal(new Set(runs.map(v => v.fixture.normalizedSha256)).size, 1); assert.equal(new Set(runs.map(v => v.fixture.planSha256)).size, 1);
   const comparisons = [1, 2].flatMap(repetition => comparePair(runs.find(v => v.repetition === repetition && v.backend === "typescript"), runs.find(v => v.repetition === repetition && v.backend === "rust")));

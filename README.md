@@ -6,9 +6,9 @@ historical statistics.
 
 ## Development
 
-Requires Node.js 22.18 or newer. CI and the production image use Node.js 22.
+Requires Node.js 22.18 or newer. Compatibility tests use Node.js 22. The native release build uses Node.js 24 for asset tooling.
 The native cohort pilot and full test suite also need Rust 1.89+ and a C compiler
-for bundled SQLite (CI uses Rust 1.98.1). The web app defaults to TypeScript.
+for bundled SQLite (CI uses Rust 1.98.1). Local Next.js development defaults to TypeScript.
 
 ```bash
 npm install
@@ -90,18 +90,24 @@ See [Regular measurement notes](docs/rust-cohort-performance.md) and
 experiments and their limits. `npm test` builds Rust and runs native/TypeScript
 compatibility and regression tests.
 
-For a Linux comparison using the built production image without production data:
+## Native Linux checks
 
-```bash
-bash scripts/benchmark-rust-container.sh tarkovstats-web:REVISION /tmp/new-benchmark-results
-```
+The [checks workflow](.github/workflows/vps-image.yml) keeps its historical
+filename because the Web updater queries it by path and checks the job named
+"Quality checks (Node 22)". CI no longer builds or publishes container images.
+The [site archive](.github/workflows/rust-site-archive.yml) is the Web release.
+Night has its own build and installation process.
 
-This requires a local Linux Docker default context and an output directory that
-does not exist. It never pulls images or uses production volumes/credentials.
-CI runs the same command, preserves JSON/logs as a 14-day artifact, and writes a
-step summary. See [Linux benchmark methodology](docs/rust-linux-cohort-performance.md).
-`--backend typescript|rust|both` selects one implementation in the underlying
-Node benchmark; the default remains `both`.
+Pull requests with runtime changes exercise the same packaging script as Web
+and run OCR on a synthetic scoreboard. The native backup test uses temporary
+SQLite databases. It cannot verify external VPS backups.
+
+The Next.js comparison runtime is temporary. Each selected benchmark verifies
+its archive checksum and revision. Cohort and HTTP measurements use fresh
+systemd services with private networking, memory and CPU limits, and writable
+scratch space. Arena uses Chrome and Caddy on a separate runner. These synthetic
+measurements describe CI only. Historical image scripts and Compose instructions
+apply only to older builds.
 
 ## Rust HTTP migration
 
@@ -115,7 +121,7 @@ format, security headers and analytics. The request path does not call a
 TypeScript handler or forward business logic to Next. Its compute child is also
 Rust, preserving killable deadlines without duplicating the calculation.
 
-The image includes both servers. `SEASONAL_API_UPSTREAM=web:3000` keeps the current
+The legacy image includes both servers. `SEASONAL_API_UPSTREAM=web:3000` keeps the current
 Next route (the default). `web:3001` starts the Rust HTTP server and lets Caddy
 route exactly that endpoint directly to it. The existing web memory budget is
 retained; port 3001 is internal. Changing this selector requires coordinated
@@ -155,7 +161,7 @@ the existing player DB schema is ready and both candidate and rollback images
 carry `org.tarkovstats.rust-baseline-api=v1`. The native endpoint does not
 initialize the player schema or retry via Node. With no cached answer, missing
 storage or worker returns 503; existing stale public data is marked and retried.
-The current web container still uses the shared process supervisor.
+The legacy web container uses the shared process supervisor.
 
 `PLAYER_RISK_API_UPSTREAM=web:3001` sends all `/api/player/risk` polls to
 Axum, without a Next fallback. This only reads existing risk results; keep

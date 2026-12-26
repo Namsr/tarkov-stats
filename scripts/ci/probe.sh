@@ -22,7 +22,10 @@ with sqlite3.connect("/data/players.db") as db:
     """)
 PY
     export ARENA_BATCH_API_UPSTREAM=web:3001 BASELINE_API_UPSTREAM=web:3001 PLAYER_RISK_API_UPSTREAM=web:3001
-    PATH="" "$RUST_API_BIN" &
+    # The Rust worker launcher needs nice. Keep Node out of the API search path.
+    tools=$(mktemp -d)
+    ln -s /usr/bin/nice "$tools/nice"
+    PATH="$tools" "$RUST_API_BIN" &
     pid=$!
     trap 'kill "$pid"' EXIT
     base=http://127.0.0.1:3001
@@ -34,6 +37,20 @@ PY
 import json, sys
 data = json.load(sys.stdin)
 assert data["n"] == 1 and data["metrics"]["pmc_kd_ratio"]["mean"] == 2, data'
+    ;;
+  web)
+    node scripts/start-web.mjs &
+    pid=$!
+    trap 'kill "$pid"' EXIT
+    curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/healthz >/dev/null
+    group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+    test -n "$group"
+    while read -r child; do
+      if grep -aEq 'scripts/(materialize-|sync-axis-league)' "/proc/$child/cmdline"; then
+        echo "HTTP-only service launched a background worker" >&2
+        exit 1
+      fi
+    done < "/sys/fs/cgroup$group/cgroup.procs"
     ;;
   workers)
     export AVERAGE_MATERIALIZE_ONCE=true PROGRESSION_MATERIALIZE_ONCE=true

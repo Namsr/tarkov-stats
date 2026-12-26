@@ -8,5 +8,6 @@ if [[ ${1:-} == http ]]; then
   run smoke arena
 else
   run smoke api
+  run smoke web
   run workers workers
 fi

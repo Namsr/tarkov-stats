@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { trackRuntime, validateNativeEvidence } from "../scripts/ci/native-evidence.mjs";
 import { selectCiScope } from "../scripts/ci-scope.mjs";
 
 test("CI selects the union of affected groups and keeps unknown changes on the full gate", () => {
@@ -225,13 +226,16 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ]);
   }
   const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
-  for (const [suites, benchmark, image, ok] of [
+  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request"] of [
+    ["[]", "skipped", "success", false, "failure"],
+    ["[]", "skipped", "success", false, "skipped"],
+    ["[]", "skipped", "success", true, "skipped", "push"],
     ["[]", "skipped", "success", true], ['["arena"]', "success", "success", true],
     ['["http"]', "failure", "success", false], ['["http"]', "skipped", "success", false],
     ["[]", "skipped", "failure", false], ["", "success", "success", false],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", RELEASE: "success", CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }
@@ -454,4 +458,31 @@ test("daily refresh remains sequential and tries progression and achievement tem
       }
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("native CI rejects weakened isolation, mixed builds and replayed measurements", async () => {
+  const record = {
+    kind: "systemd", suite: "cohort", id: "1".repeat(32), digest: "sha256:" + "2".repeat(64),
+    sourceRevision: "3".repeat(40), uid: 65534, gid: 65534, capabilities: "0".repeat(16),
+    noNewPrivileges: "1", interfaces: ["lo"], privateIPC: true, privateNetwork: true,
+    pidsMax: 128, memory: 384 * 1024 ** 2, swap: 0, cpus: 0.5, appOptions: ["ro"],
+    scratch: { "/tmp": { type: "tmpfs", bytes: 128 * 1024 ** 2, options: ["rw", "nodev", "nosuid", "noexec"] } },
+  };
+  validateNativeEvidence(record, "cohort");
+  for (const change of [{ uid: 0 }, { appOptions: ["rw"] }, { privateNetwork: false }, { interfaces: ["lo", "eth0"] },
+    { swap: 1 }, { cpus: 1 }, { scratch: {} }, { memory: 0 }, { privateIPC: false }]) {
+    assert.throws(() => validateNativeEvidence({ ...record, ...change }, "cohort"));
+  }
+  const track = trackRuntime({ RUNTIME_DIGEST: record.digest, GITHUB_SHA: record.sourceRevision });
+  track(record);
+  assert.throws(() => track(record));
+  const next = { ...record, id: "a".repeat(32) };
+  for (const change of [{ kind: undefined }, { digest: "sha256:" + "0".repeat(64) }, { sourceRevision: "0".repeat(40) }]) {
+    assert.throws(() => track({ ...next, ...change }));
+  }
+  track(next);
+  for (const name of ["axis-discord-staging", "native-ocr-staging", "rust-site-archive", "vps-image"]) {
+    const workflow = await readFile(".github/workflows/" + name + ".yml", "utf8");
+    assert.doesNotMatch(workflow, /docker|buildx|^ +(?:container|services):/im);
+  }
 });

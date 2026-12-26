@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   discord-smoke:
-    name: AXIS Discord isolated container smoke
+    name: AXIS Discord isolated native smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

@@ -34,3 +34,20 @@ export function validateNativeEvidence(record, suite, environment) {
     if (path !== "/tmp") assert.equal(disk.uid, record.uid);
   }
 }
+
+// CI passes the digest verified at download. Offline legacy reports have no such input.
+export function trackRuntime(env = process.env) {
+  const ids = new Set();
+  let kind, digest, revision;
+  return record => {
+    kind ??= env.RUNTIME_DIGEST ? "systemd" : record.kind ?? "legacy";
+    assert.equal(record.kind ?? "legacy", kind);
+    if (kind !== "systemd") return;
+    digest ??= env.RUNTIME_DIGEST || record.digest;
+    revision ??= env.RUNTIME_DIGEST ? env.GITHUB_SHA : record.sourceRevision;
+    assert.equal(record.digest, digest);
+    assert.equal(record.sourceRevision, revision);
+    assert.ok(!ids.has(record.id), "reused service invocation");
+    ids.add(record.id);
+  };
+}

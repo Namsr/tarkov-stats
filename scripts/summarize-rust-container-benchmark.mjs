@@ -1,4 +1,4 @@
-import { validateNativeEvidence } from "./ci/native-evidence.mjs";
+import { trackRuntime, validateNativeEvidence } from "./ci/native-evidence.mjs";
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -8,6 +8,7 @@ const paths = readdirSync(directory).filter((file) => /^(regular|pve|arena|seaso
 const rounds = Number(process.argv[3] || 2);
 assert.ok(Number.isSafeInteger(rounds) && rounds >= 1 && rounds <= 3);
 assert.equal(paths.length, 8 * rounds, "every requested repetition must have all eight mode/backend reports");
+const track = trackRuntime();
 const summaries = [];
 const lines = ["# Isolated Linux cohort benchmark", "", "Synthetic API handler, fresh isolated process group per mode/backend/repetition. Limits: 0.5 CPU, 384 MiB, no additional swap. These are CI runner results, not production VPS or browser latency.", "",
   "| Mode / repetition | Backend | Group / statistic | Concurrent | Cache | HTTP p50 ms | HTTP p95 ms |", "| --- | --- | --- | ---: | --- | ---: | ---: |"];
@@ -15,6 +16,7 @@ for (const file of paths) {
   const [, mode, round, backend] = file.match(/^(regular|pve|arena|seasonal)-round([1-3])-(typescript|rust)\.json$/);
   const report = JSON.parse(readFileSync(join(directory, file), "utf8"));
   const inspect = JSON.parse(readFileSync(join(directory, file.replace(/\.json$/, ".inspect.json")), "utf8"));
+  track(inspect);
   if (inspect.kind === "systemd") {
     validateNativeEvidence(inspect, "cohort");
   } else {

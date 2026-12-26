@@ -1,4 +1,4 @@
-import { validateNativeEvidence } from "./ci/native-evidence.mjs";
+import { trackRuntime, validateNativeEvidence } from "./ci/native-evidence.mjs";
 // Validate six fresh production-image runs, preserving each repetition's p95.
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -122,11 +122,13 @@ export function summarizeDirectory(directory) {
   const expected = [1, 2].flatMap((round) => BACKENDS.map((backend) => `http-round${round}-${backend}.json`));
   assert.deepEqual(filenames.sort(), expected.sort(), "exactly six completed backend/repetition reports are required");
   assert.ok(!existsSync(join(directory, "summary.md")) && !existsSync(join(directory, "summary.json")), "refusing to overwrite an existing summary");
+  const track = trackRuntime();
   const runs = [];
   for (const repetition of [1, 2]) for (const backend of BACKENDS) {
     const stem = join(directory, `http-round${repetition}-${backend}`);
     const report = JSON.parse(readFileSync(`${stem}.json`, "utf8"));
     const inspect = JSON.parse(readFileSync(`${stem}.inspect.json`, "utf8"));
+    track(inspect);
     runs.push(validateRun(report, inspect, backend, repetition));
   }
   assert.equal(new Set(runs.map(({ fixture }) => fixture.ownerPlanSha256)).size, 1, "all containers must use the same owner allocation");

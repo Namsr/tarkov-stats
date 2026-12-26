@@ -179,6 +179,9 @@ jobs:
           name: ${{ needs.native.outputs.artifact }}
       - if: needs.scope.outputs.full == 'true'
         run: tar -xf native.tar
+      - name: Verify native backup with disposable SQLite databases
+        if: needs.scope.outputs.full == 'true'
+        run: python3 tests/native-backup-job.test.py rust/backend/target/release/tarkov-backend
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.scope.outputs.full == 'true'
         with:
@@ -279,7 +282,7 @@ jobs:
         if: needs.scope.outputs.full == 'true'
         run: python3 tests/analytics-restore-preflight.test.py
       - if: needs.scope.outputs.full == 'true'
-        run: systemd-analyze verify ops/systemd/tarkovstats-publications.service ops/systemd/tarkovstats-background.slice ops/systemd/tarkovstats-backup.service ops/systemd/tarkovstats-backup.timer ops/systemd/tarkovstats-profile-queue.service ops/systemd/tarkovstats-profile-catchup.service ops/systemd/tarkovstats-profile-catchup.timer
+        run: bash scripts/ci/verify-units.sh
 
   checks:
     name: Quality checks (Node 22)

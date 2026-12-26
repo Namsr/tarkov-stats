@@ -265,7 +265,7 @@ test("Arena UI-only and combined selectors start one real ready UI process and s
   }
 });
 
-test("Arena UI image CI verifies WASM and retains opt-in defaults", async () => {
+test("Arena UI native CI verifies WASM and retains opt-in defaults", async () => {
   const workflow = await readFile(".github/workflows/vps-image.yml", "utf8");
   const compose = await readFile("ops/docker-compose.vps.yml", "utf8");
   assert.match(workflow, /rustup target add wasm32-unknown-unknown --toolchain 1\.98\.1/);
