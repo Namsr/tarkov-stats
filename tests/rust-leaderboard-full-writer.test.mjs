@@ -67,7 +67,7 @@ test("native full leaderboard generations match TS ranks and preserve the last v
       const h=headers("seasonal:fixture",at,token,{mode:"seasonal:fixture",changeId:cursor});
       const old=publishLeaderboardScope(ts,h.scope,h.metadata,writes,extra,h.startedAt,h.generatedAt,h.sourceCursor,h.expectedCurrent);
       const fresh=await call(h,[...writes,...extra.map(value=>({order:value}))]);
-      assert.deepEqual(fresh,old);
+      assert.deepEqual(fresh,{...old,generatedAt:at});
       assert.deepEqual(snapshot(rust),snapshot(ts));
       prev=h;
       token={generation:fresh.generation,generatedAt:at};

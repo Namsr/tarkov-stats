@@ -157,7 +157,9 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
       await assert.rejects(run(absentDb, ["--dry-run"], overrides), /not collector-ready/);
     }
     assert.equal(queries.length, 0);
-    assert.equal((await run(absentDb, ["--dry-run"])).sourceRows, 5);
+    const dry = await run(absentDb, ["--dry-run"]);
+    assert.equal(dry.sourceRows, 5);
+    assert.deepEqual([dry.mode,dry.cycleId,dry.lastPollAt,dry.publishedAt], ["seasonal",cycleId,null,null]);
     await assert.rejects(stat(absentDb), { code: "ENOENT" });
     const create = new DatabaseSync(rustDb);
     create.exec("CREATE TABLE player_profiles (mode TEXT, cycle_id TEXT, aid INTEGER)");
@@ -167,6 +169,11 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
     const first = await run(rustDb);
     assert.equal(first.inserted, 4);
     assert.equal(first.skipped, 1);
+    const metadata = key => Number(snapshot(rustDb, true)[3].find(row => row.cycle_id === cycleId && row.key === key)?.value);
+    assert.equal(first.mode, "seasonal");
+    assert.equal(first.cycleId, cycleId);
+    assert.equal(first.publishedAt, metadata("synced_at"));
+    assert.equal(first.lastPollAt, metadata("last_poll_at"));
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));
     assert.ok(queries.every(({ url: target }) =>
       target.searchParams.get("fixture") === "1" && /^[0-9]+$/.test(target.searchParams.get("v"))));
@@ -189,7 +196,15 @@ test("Rust Seasonal CLI matches the index writer and isolates cycles, errors and
       db.close();
     }
 
-    assert.equal((await run(rustDb)).unchanged, true);
+    const dryPoll = await run(rustDb, ["--dry-run"]);
+    assert.deepEqual([dryPoll.unchanged,dryPoll.lastPollAt,dryPoll.publishedAt], [true,null,null]);
+    assert.equal(metadata("last_poll_at"), first.lastPollAt);
+    const poll = await run(rustDb);
+    assert.equal(poll.unchanged, true);
+    assert.equal(poll.cycleId, cycleId);
+    assert.equal(poll.lastPollAt, metadata("last_poll_at"));
+    assert.equal(poll.publishedAt, null);
+    assert.equal(first.publishedAt, metadata("synced_at"));
     assert.equal(queries.at(-1).etag, etag);
     await launch(oldDb, url);
     assert.deepEqual(snapshot(rustDb), snapshot(oldDb));

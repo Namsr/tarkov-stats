@@ -258,23 +258,30 @@ pub(crate) async fn stage() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn feed(endpoint: &str, etag: Option<&str>) -> Result<Response> {
+pub(crate) fn feed(endpoint: &str, etag: Option<&str>) -> Result<Option<(std::fs::File, String)>> {
     let mode = endpoint
         .strip_prefix(ORIGIN)
         .and_then(|s| s.strip_suffix("/updated.json"))
         .ok_or("invalid feed URL")?;
     let path = feed_path(mode)?;
     let tag = fs::read_to_string(path.with_extension("etag")).map_err(|_| "missing staged tag")?;
-    if etag.is_some_and(|x| x.strip_prefix("W/").unwrap_or(x) == tag) {
-        return response(StatusCode::NOT_MODIFIED, &HeaderMap::new(), vec![]);
+    // stage() produced a strong HTTP validator. Reject damaged sidecars even on a conditional read.
+    if tag.len() < 3
+        || !tag.starts_with('"')
+        || !tag.ends_with('"')
+        || tag.parse::<HeaderValue>().is_err()
+    {
+        return Err("invalid staged tag");
     }
-    let mut headers = HeaderMap::new();
-    headers.insert(ETAG, tag.parse().map_err(|_| "invalid staged tag")?);
-    response(
-        StatusCode::OK,
-        &headers,
-        fs::read(path).map_err(|_| "missing staged feed")?,
-    )
+    if etag.is_some_and(|x| x.strip_prefix("W/").unwrap_or(x) == tag) {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path).map_err(|_| "missing staged feed")?;
+    let meta = file.metadata().map_err(|_| "invalid staged feed")?;
+    if !meta.is_file() || meta.len() > MAX as u64 {
+        return Err("invalid staged feed size");
+    }
+    Ok(Some((file, tag)))
 }
 
 #[cfg(test)]
