@@ -159,7 +159,7 @@ def execute(name, args, env, ids, frozen):
 
 def metadata(table):
     return dict(query(PLAYERS, f"SELECT key,value FROM {table} WHERE key IN "
-                      "('last_status','last_poll_at','synced_at','last_backlog','last_errors','last_feed_http_status')"))
+                      "('last_status','last_poll_at','synced_at','last_backlog','last_errors','last_feed_http_status','last_summary')"))
 
 
 def index(mode, args):
@@ -167,14 +167,18 @@ def index(mode, args):
     base = ("" if mode == "regular" else mode + "_") + "player_index"
     m = metadata(base + "_meta")
     unchanged = report.get("unchanged")
-    require(report.get("dryRun") is False and isinstance(unchanged, bool)
-            and int(m["last_poll_at"]) >= started
+    poll, published = report.get("lastPollAt"), report.get("publishedAt")
+    require(report.get("mode") == mode and "cycleId" in report and report["cycleId"] is None
+            and report.get("dryRun") is False and type(unchanged) is bool
+            and type(poll) is int and poll == int(m["last_poll_at"]) and poll >= started
             and m["last_status"] == ("unchanged" if unchanged else "updated")
-            and (unchanged or (report["inserted"] > 0 and int(m["synced_at"]) >= started)),
+            and "publishedAt" in report and (published is None if unchanged else (
+                type(published) is int and published == int(m["synced_at"]) and published >= started
+                and type(report.get("inserted")) is int and report["inserted"] > 0)),
             "index result not committed")
     require(query(PLAYERS, f"SELECT 1 FROM {base} LIMIT 1"), "empty index")
     event("index-" + mode, state=m["last_status"], inserted=report.get("inserted"),
-          last_poll=int(m["last_poll_at"]), synced=int(m["synced_at"]))
+          last_poll=poll, published_at=published, synced=int(m["synced_at"]))
 
 
 def profiles(args):
@@ -183,16 +187,42 @@ def profiles(args):
     started, report = execute("profiles", ["run-native-profile-night", PLAYERS, PROGRESS,
                              DATA / "native-parser-refresh.json", DATA / "native-parser-refresh.lock"],
                              env, ids, frozen)
-    modes = report["collectors"]["modes"]
-    require(report["ok"] and set(modes) == set(MODES), "wrong profile scopes")
+    collectors = report["collectors"]
+    modes = collectors["modes"]
+    require(report["ok"] is True and collectors.get("collectorsComplete") is True
+            and collectors.get("reason") == "collectors_complete" and set(modes) == set(MODES),
+            "incomplete collectors or wrong profile scopes")
+    receipts = {}
     for mode in MODES:
+        row = modes[mode]
         m = metadata(mode + "_profile_sync_meta")
-        require(modes[mode]["complete"] and int(m["last_poll_at"]) >= started
-                and int(m["last_backlog"]) == 0 and int(m["last_errors"]) == 0
-                and int(m["last_feed_http_status"]) in (200, 304), "profile receipt mismatch")
+        saved = json.loads(m["last_summary"])
+        receipt = {}
+        for field, key in (("summaryAt", "at"), ("lastAttempted", "attempted"), ("lastCompleted", "completed")):
+            value = row.get(field)
+            require(type(value) is int and value >= 0 and type(saved.get(key)) is int
+                    and value == saved[key], "profile summary mismatch")
+            receipt[field] = value
+        status = row.get("feedHttpStatus")
+        require(type(status) is int and status in (200, 304) and type(saved.get("feedHttpStatus")) is int
+                and status == saved["feedHttpStatus"] == int(m["last_feed_http_status"]),
+                "profile feed HTTP status mismatch")
+        poll = saved.get("polledAt")
+        require(type(poll) is int and poll == int(m["last_poll_at"]) and poll >= started
+                and receipt["summaryAt"] >= started, "profile poll or summary predates this run or does not match")
+        for field in ("backlog", "errors"):
+            require(type(row.get(field)) is int and type(saved.get(field)) is int
+                    and row[field] == saved[field] == int(m["last_" + field]) == 0,
+                    "profile queue not clean")
+        require(row.get("complete") is True and type(row.get("code")) is int and row["code"] == 0
+                and row.get("interrupted") is False and "cycleId" in row and row["cycleId"] is None
+                and saved.get("cycleId") is None, "profile receipt mismatch")
+        receipt.update(feedHttpStatus=status, lastPollAt=poll)
+        receipts[mode] = receipt
     warm = report["legacyParserRefresh"]
     require(isinstance(warm, dict) and not warm["stopped"], "parser refresh incomplete")
-    event("profiles", state="complete", rounds=report["collectors"]["rounds"], refreshed=warm["processed"])
+    event("profiles", state="complete", rounds=report["collectors"]["rounds"],
+          refreshed=warm["processed"], modes=receipts)
 
 
 def rank_pointers():
