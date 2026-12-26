@@ -2,7 +2,10 @@ use super::{MAX_VECTOR_BYTES, METRICS, Population, VectorBudget, bounds, select_
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
-const NORMALIZED: &str = "WITH normalized AS (
+fn normalized(range: &str) -> String {
+    // Put the bound before the positive-hours filter so SQLite seeks from
+    // the requested lower bound even on the partial seasonal index.
+    format!("WITH normalized AS (
  SELECT aid,profile_updated_at,lifetime_pvp_hours AS hours,pmc_raids,
  CASE WHEN deaths IS NULL OR total_kills IS NULL THEN NULL WHEN deaths>0 THEN 1.0*total_kills/deaths ELSE total_kills END AS kd_ratio,
  CASE WHEN pmc_deaths>0 THEN 1.0*killed_pmc/pmc_deaths ELSE killed_pmc END AS pmc_kd_ratio,
@@ -10,9 +13,10 @@ const NORMALIZED: &str = "WITH normalized AS (
  CASE WHEN pvp_stats_version=1 AND pmc_raids>0 THEN 1.0*pmc_killed_pmc/pmc_raids END AS killed_pmc_per_raid,
  CASE WHEN pmc_raids>0 THEN 100.0*pmc_survived/pmc_raids END AS pmc_survival_rate,
  longest_win_streak,level
- FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND confirmed_banned=0
+ FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND confirmed_banned=0{range}
  AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=player_profiles.aid)
- AND lifetime_pvp_hours>0 AND pmc_raids>0 )";
+ AND lifetime_pvp_hours>0 AND pmc_raids>0 )")
+}
 
 pub(super) struct Input {
     aid: i64,
@@ -82,7 +86,8 @@ pub(super) fn parse(args: &[Value]) -> Result<Input, String> {
 
 pub(super) fn ready(db: &Connection) -> bool {
     db.prepare(&format!(
-        "{NORMALIZED} SELECT hours,pmc_raids,{} FROM normalized LIMIT 0",
+        "{} SELECT hours,pmc_raids,{} FROM normalized LIMIT 0",
+        normalized(""),
         METRICS.join(",")
     ))
     .is_ok()
@@ -189,8 +194,11 @@ pub(super) fn compute(db: &mut Connection, input: &Input) -> Result<Value, Strin
         );
     }
     let (eligible, params) = parameters(input);
-    let range = super::range_clause(params.len() + 1);
-    let query = format!("{NORMALIZED} SELECT 1 FROM normalized WHERE {eligible}{range}");
+    let range = super::range_for_hours(params.len() + 1, "lifetime_pvp_hours");
+    let query = format!(
+        "{} SELECT 1 FROM normalized WHERE {eligible}",
+        normalized(&range)
+    );
     let selected = select_window(&tx, &query, params, |params, percent| {
         append_range(params, center, percent)
     })?
@@ -198,7 +206,7 @@ pub(super) fn compute(db: &mut Connection, input: &Input) -> Result<Value, Strin
     let percent = selected.unwrap_or(30);
     let (eligible, mut params) = parameters(input);
     let range = if selected.is_some() {
-        let range = super::range_clause(params.len() + 1);
+        let range = super::range_for_hours(params.len() + 1, "lifetime_pvp_hours");
         append_range(&mut params, center, percent);
         range
     } else {
@@ -206,7 +214,8 @@ pub(super) fn compute(db: &mut Connection, input: &Input) -> Result<Value, Strin
     };
     let mut statement = tx
         .prepare_cached(&format!(
-            "{NORMALIZED} SELECT hours,pmc_raids,{} FROM normalized WHERE {eligible}{range}",
+            "{} SELECT hours,pmc_raids,{} FROM normalized WHERE {eligible}",
+            normalized(&range),
             METRICS.join(",")
         ))
         .map_err(|e| e.to_string())?;
@@ -272,6 +281,30 @@ mod tests {
         assert_eq!(answer["identity"]["cycleId"], "s1");
     }
     const SCHEMA: &str = "CREATE TABLE player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,lifetime_pvp_hours REAL,pmc_raids INTEGER,profile_updated_at INTEGER,confirmed_banned INTEGER DEFAULT 0,deaths INTEGER,total_kills INTEGER,pmc_deaths INTEGER,killed_pmc INTEGER,total_raids INTEGER,pmc_killed_pmc INTEGER,pvp_stats_version INTEGER DEFAULT 0,pmc_survived INTEGER DEFAULT 0,longest_win_streak INTEGER,level INTEGER,PRIMARY KEY(mode,cycle_id,aid));CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);";
+
+    #[test]
+    fn seasonal_range_seeks_past_unrelated_hours() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "CREATE INDEX seasonal_metrics ON player_profiles(mode,cycle_id,confirmed_banned,lifetime_pvp_hours,pmc_raids,aid)
+             WHERE mode='seasonal' AND confirmed_banned=0 AND lifetime_pvp_hours>0 AND pmc_raids>0;
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<2069)
+             INSERT INTO player_profiles(mode,cycle_id,aid,lifetime_pvp_hours,pmc_raids,profile_updated_at)
+             SELECT 'seasonal','s1',i,CASE WHEN i<=2048 THEN 1 ELSE 100 END,100,100 FROM ids;"
+        ).unwrap();
+        db.progress_handler(10_000, Some(|| true)).unwrap();
+        for period in ["all", "90d"] {
+            let input = parse(&[
+                json!({"aid":2069,"cycleId":"s1","period":period}),
+                json!(100),
+            ])
+            .unwrap();
+            let answer = compute(&mut db, &input).unwrap();
+            assert_eq!(answer["result"]["n"], 20);
+            assert_eq!(answer["result"]["percent"], 10);
+        }
+    }
 
     #[test]
     fn readiness_can_recover_after_external_schema_initialization() {
