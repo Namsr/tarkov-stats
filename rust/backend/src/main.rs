@@ -96,6 +96,7 @@ mod seasonal_operator;
 mod seasonal_perks;
 mod seasonal_population;
 mod seasonal_portrait;
+mod seasonal_probe;
 mod seasonal_profile_http;
 mod seasonal_queue;
 mod seasonal_reader;
@@ -589,6 +590,9 @@ fn main() {
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("prepare-seasonal-scanner")) {
         std::process::exit(seasonal_scanner_prep::run());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("probe-seasonal-start")) {
+        return seasonal_probe::run();
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-seasonal-profiles")) {
         std::process::exit(seasonal_collector::run());

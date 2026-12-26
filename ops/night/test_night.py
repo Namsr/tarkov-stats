@@ -1,4 +1,7 @@
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import night
 
@@ -196,6 +199,89 @@ class Receipts(unittest.TestCase):
              patch.object(night.Path, "read_text", return_value=""):
             with self.assertRaisesRegex(RuntimeError, "Seasonal"):
                 night.guard({1}, "before")
+
+
+class Untar(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name).resolve() / "progression.db"
+        self.enterContext(patch.object(night, "PROGRESS", path))
+        self.enterContext(patch.object(night, "now", return_value=night.START + 500))
+        self.enterContext(patch.object(night, "event"))
+        self.db = sqlite3.connect(path)
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract,
+                                       PRIMARY KEY(mode,cycle_id));
+            INSERT INTO season_cycles VALUES('seasonal','kord-breach-s1',10,NULL,1,'direct_profile');
+            CREATE TABLE seasonal_modifier_catalogs(cycle_id PRIMARY KEY,source_id,starts_at,ends_at);
+            INSERT INTO seasonal_modifier_catalogs VALUES('kord-breach-s1','aaaaaaaaaaaaaaaaaaaaaaaa',10,20);
+            CREATE TABLE seasonal_player_index(cycle_id);
+            CREATE TABLE seasonal_profile_sync_meta(cycle_id,key,value);
+            CREATE TABLE seasonal_player_index_meta(cycle_id,key,value);
+        """)
+        self.probe = dict(ready=True, cycle=night.UNTAR, catalog="b"*24,
+                          start=night.START + 1, end=night.START + 1000)
+        self.env = {night.SAMPLE: "30", "TARKOVSTATS_NATIVE_RANK_ACTIVITY_CUTOFF_MS": "1"}
+        self.pointers = self.enterContext(patch.object(night, "pointers", return_value={
+            "rank": {"seasonal:kord-breach-s1": (12, 45)}}))
+
+    def test_waiting_touches_no_cycle_and_runs_no_writer(self):
+        with patch.object(night, "execute", return_value=(1, {"ready": False})) as run:
+            night.collect_untar(self.env, {}, night.seasonal())
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM season_cycles").fetchone(), (1,))
+
+    def test_rejects_repeated_catalog_dates_and_conflicting_rows(self):
+        for conflict in [dict(catalog="a"*24), dict(cycle="kord-breach-s1"),
+                         dict(start=night.START-1), dict(end=night.START+500)]:
+            with self.assertRaises(RuntimeError):
+                night.register_untar(self.probe | conflict, commit=True)
+        night.register_untar(self.probe, commit=True)
+        night.register_untar(self.probe, commit=True)
+        self.db.execute("UPDATE season_cycles SET enabled=0 WHERE cycle_id=?", (night.UNTAR,))
+        self.db.commit()
+        with self.assertRaises(RuntimeError):
+            night.register_untar(self.probe, commit=True)
+        self.assertEqual(self.db.execute("SELECT enabled FROM season_cycles WHERE cycle_id=?",
+                                         (night.UNTAR,)).fetchone(), (0,))
+
+    def test_publication_requires_completed_queue_and_matching_catalog(self):
+        calls = []
+        report = dict(cycleId=night.UNTAR, at=10, stopped=False, errors=0, backlog=1, current=7)
+        def execute(name, command, env, *_):
+            calls.append(name)
+            if name == "probe":
+                return 1, self.probe
+            if name == "index-seasonal":
+                self.db.execute("INSERT INTO seasonal_player_index VALUES(?)", (night.UNTAR,))
+                self.db.commit()
+                return 1, dict(mode="seasonal", cycleId=night.UNTAR, dryRun=False, lastPollAt=3)
+            if name == "profiles-seasonal":
+                self.assertEqual(env["SEASONAL_CATALOG_ID"], self.probe["catalog"])
+                return 4, report
+            if name == "seasonal-journal":
+                return 11, {"journalRevision": 1}
+            self.assertEqual(command[1], night.UNTAR)
+            self.pointers.return_value["rank"]["seasonal:"+night.UNTAR] = (1, 13)
+            return 12, dict(generation=1, generatedAt=13)
+
+        with patch.object(night, "execute", side_effect=execute):
+            night.collect_untar(self.env, {}, night.seasonal())
+            self.assertEqual(calls[-1], "profiles-seasonal")
+            report["backlog"] = 0
+            with self.assertRaisesRegex(RuntimeError, "modifiers"):
+                night.collect_untar(self.env, {}, night.seasonal())
+            self.db.execute("INSERT INTO seasonal_modifier_catalogs VALUES(:cycle,:catalog,:start,:end)", self.probe)
+            self.db.commit()
+            before = night.seasonal(night.UNTAR)
+            night.collect_untar(self.env, {}, night.seasonal())
+            self.assertEqual(calls[-1], "seasonal-ranking")
+            self.assertEqual(before, night.seasonal(night.UNTAR))
+            self.pointers.return_value["rank"]["seasonal:kord-breach-s1"] = (13, 61)
+            self.assertNotEqual(before, night.seasonal(night.UNTAR))
+        self.assertEqual(self.db.execute("SELECT starts_at,ends_at,enabled FROM season_cycles WHERE cycle_id='kord-breach-s1'").fetchone(), (10,None,1))
 
 
 if __name__ == "__main__":

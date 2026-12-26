@@ -273,17 +273,35 @@ fn apply(
         AND NOT EXISTS(SELECT 1 FROM progression_snapshots p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",
         params![cycle_id,first,now],
     )?;
-    tx.execute(
-        "DELETE FROM seasonal_profile_sync_queue WHERE EXISTS(
-         SELECT 1 FROM excluded_players e WHERE e.aid=seasonal_profile_sync_queue.aid)",
-        [],
-    )?;
+    remove_excluded(&tx, &cycle_id)?;
     if Instant::now() >= until {
         return Ok(None);
     }
     tx.commit()?;
     Ok(Some(counters))
 }
+fn remove_excluded(db: &Connection, cycle: &str) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM seasonal_profile_sync_queue WHERE cycle_id=?1 AND EXISTS(
+         SELECT 1 FROM excluded_players e WHERE e.aid=seasonal_profile_sync_queue.aid)",
+        [cycle],
+    )
+}
+
+#[test]
+fn seasonal_exclusions_preserve_archived_jobs() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE excluded_players(aid);
+        INSERT INTO excluded_players VALUES (1);
+        CREATE TABLE seasonal_profile_sync_queue(cycle_id,aid);
+        INSERT INTO seasonal_profile_sync_queue VALUES ('old',1),('new',1),('new',2);",
+    )
+    .unwrap();
+    assert_eq!(remove_excluded(&db, "new").unwrap(), 1);
+    assert_eq!(remove_excluded(&db, "old").unwrap(), 1);
+}
+
 pub(crate) async fn poll(
     settings: &Settings,
     cycle: &Cycle,

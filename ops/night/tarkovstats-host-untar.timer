@@ -1,0 +1,10 @@
+[Unit]
+Description=Check UNTAR Control outside the nightly startup window
+
+[Timer]
+OnCalendar=*-*-* 01..23:00,15,30,45:00 UTC
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -811,6 +811,16 @@ pub async fn run(args: &[String]) -> Result<Value> {
         return Err(format!("index download failed: HTTP {}", response.status().as_u16()).into());
     }
     let headers = response.headers().clone();
+    if idx.cycle.as_deref() == Some("untar-control-s2")
+        && !crate::seasonal_probe::current_index(
+            headers
+                .get(header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok()),
+            crate::now_ms(),
+        )
+    {
+        return Err("unconfirmed UNTAR index publication date".into());
+    }
     let wire_encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())

@@ -100,7 +100,15 @@ fn translations(payload: &Value) -> Option<&serde_json::Map<String, Value>> {
     }
     Some(values)
 }
-pub fn parse(tasks: &Value, english: &Value, russian: &Value) -> Option<Value> {
+// A newly released Seasonal achievement can precede its completion statistics.
+fn completion(value: Option<&Value>, mode: Mode) -> Option<Value> {
+    if matches!(mode, Mode::Seasonal) && value.is_none_or(Value::is_null) {
+        return Some(Value::Null);
+    }
+    percentage(value).map(Value::from)
+}
+
+fn parse(mode: Mode, tasks: &Value, english: &Value, russian: &Value) -> Option<Value> {
     let rows = tasks
         .get("data")?
         .get("achievements")?
@@ -131,7 +139,7 @@ pub fn parse(tasks: &Value, english: &Value, russian: &Value) -> Option<Value> {
                     .map(String::from)
             })
             .unwrap_or_else(|| id.clone());
-        let value = json!({"id":id,"name":name,"nameEn":name,"nameRu":translated(russian,"name"),"descriptionEn":translated(english,"description"),"descriptionRu":translated(russian,"description"),"imageUrl":image(row.get("imageLink")),"side":row.get("side").and_then(Value::as_str).unwrap_or(""),"rarity":rarity(row.get("normalizedRarity"))?,"playersCompletedPercent":percentage(row.get("playersCompletedPercent"))?,"adjustedPlayersCompletedPercent":percentage(row.get("adjustedPlayersCompletedPercent"))?});
+        let value = json!({"id":id,"name":name,"nameEn":name,"nameRu":translated(russian,"name"),"descriptionEn":translated(english,"description"),"descriptionRu":translated(russian,"description"),"imageUrl":image(row.get("imageLink")),"side":row.get("side").and_then(Value::as_str).unwrap_or(""),"rarity":rarity(row.get("normalizedRarity"))?,"playersCompletedPercent":completion(row.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(row.get("adjustedPlayersCompletedPercent"),mode)?});
         let pair = json!([id, value]);
         bytes = bytes.saturating_add(serde_json::to_vec(&pair).ok()?.len() + 1);
         if bytes > FILE_LIMIT {
@@ -141,7 +149,7 @@ pub fn parse(tasks: &Value, english: &Value, russian: &Value) -> Option<Value> {
     }
     Some(Value::Array(result))
 }
-fn persisted_entry(row: &Value) -> Option<Value> {
+fn persisted_entry(mode: Mode, row: &Value) -> Option<Value> {
     let value = row.as_object()?;
     let id = value.get("id")?.as_str()?;
     let name = value.get("name")?.as_str()?;
@@ -151,7 +159,7 @@ fn persisted_entry(row: &Value) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"id":id,"name":name,"nameEn":name_en,"nameRu":name_ru,"descriptionEn":text(value.get("descriptionEn")),"descriptionRu":text(value.get("descriptionRu")),"imageUrl":image(value.get("imageUrl")),"side":value.get("side")?.as_str()?,"rarity":rarity(value.get("rarity"))?,"playersCompletedPercent":percentage(value.get("playersCompletedPercent"))?,"adjustedPlayersCompletedPercent":percentage(value.get("adjustedPlayersCompletedPercent"))?}),
+        json!({"id":id,"name":name,"nameEn":name_en,"nameRu":name_ru,"descriptionEn":text(value.get("descriptionEn")),"descriptionRu":text(value.get("descriptionRu")),"imageUrl":image(value.get("imageUrl")),"side":value.get("side")?.as_str()?,"rarity":rarity(value.get("rarity"))?,"playersCompletedPercent":completion(value.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(value.get("adjustedPlayersCompletedPercent"),mode)?}),
     )
 }
 pub fn parse_persisted(root: &Value, mode: Mode) -> Option<(Value, f64)> {
@@ -174,7 +182,7 @@ pub fn parse_persisted(root: &Value, mode: Mode) -> Option<(Value, f64)> {
         legacy |= ["descriptionEn", "descriptionRu", "imageUrl"]
             .iter()
             .any(|field| raw.get(*field).is_none());
-        let value = persisted_entry(raw)?;
+        let value = persisted_entry(mode, raw)?;
         let id = value.get("id")?.as_str()?;
         if let Some(existing) = result
             .iter_mut()
@@ -195,8 +203,8 @@ pub fn parse_persisted(root: &Value, mode: Mode) -> Option<(Value, f64)> {
     }
     Some((Value::Array(result), if legacy { 0.0 } else { at }))
 }
-fn valid_entry(value: &Value) -> bool {
-    persisted_entry(value).is_some()
+fn valid_entry(mode: Mode, value: &Value) -> bool {
+    persisted_entry(mode, value).is_some()
         && ["descriptionEn", "descriptionRu", "imageUrl"]
             .iter()
             .all(|field| {
@@ -218,7 +226,14 @@ pub fn valid_metadata(value: &Value, job: &Value) -> bool {
                     pair.len() == 2
                         && pair[0].is_string()
                         && pair[1].get("id") == Some(&pair[0])
-                        && valid_entry(&pair[1])
+                        && valid_entry(
+                            if job["mode"] == "seasonal" {
+                                Mode::Seasonal
+                            } else {
+                                Mode::Regular
+                            },
+                            &pair[1],
+                        )
                 })
             })
         })
@@ -284,7 +299,7 @@ impl Reference {
             self.fetch_json(format!("{root}tasks_en"), TRANSLATION_LIMIT),
             self.fetch_json(format!("{root}tasks_ru"), TRANSLATION_LIMIT)
         );
-        parse(&tasks?, &english?, &russian?).ok_or(())
+        parse(mode, &tasks?, &english?, &russian?).ok_or(())
     }
     pub async fn get(&self, mode: Mode) -> Value {
         self.get_shared(mode).await.as_ref().clone()
@@ -382,9 +397,34 @@ mod tests {
         )
     }
     #[test]
+    fn seasonal_new_achievement_without_percentages_survives_cache_roundtrip() {
+        let (mut t, e, r) = payloads();
+        t["data"]["achievements"]["new"] =
+            json!({"id":"new","normalizedRarity":"seasonal","name":"title"});
+        let entries = parse(Mode::Seasonal, &t, &e, &r).unwrap();
+        let rows: Vec<_> = entries.as_array().unwrap().iter().map(|p| &p[1]).collect();
+        let saved = json!({"version":2,"mode":"seasonal","savedAt":100,"entries":rows});
+        let (restored, _) = parse_persisted(&saved, Mode::Seasonal).unwrap();
+        assert_eq!(restored, entries);
+        let new = restored
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p[0] == "new")
+            .unwrap();
+        assert_eq!(
+            new[1]["nameRu"],
+            r["data"]["title"].as_str().unwrap().trim()
+        );
+        assert!(new[1]["playersCompletedPercent"].is_null());
+        assert!(parse(Mode::Regular, &t, &e, &r).is_none());
+        t["data"]["achievements"]["new"]["playersCompletedPercent"] = json!(101);
+        assert!(parse(Mode::Seasonal, &t, &e, &r).is_none());
+    }
+    #[test]
     fn parser_preserves_translations_percentages_and_official_image_host() {
         let (t, e, r) = payloads();
-        let value = parse(&t, &e, &r).unwrap();
+        let value = parse(Mode::Regular, &t, &e, &r).unwrap();
         assert_eq!(value[0][1]["name"], "English");
         assert_eq!(value[0][1]["nameRu"], "Русское");
         assert_eq!(value[0][1]["descriptionRu"], "Описание");
@@ -399,16 +439,16 @@ mod tests {
     #[test]
     fn parser_rejects_partial_or_invalid_reference_instead_of_caching_empty_success() {
         let (mut t, e, r) = payloads();
-        assert!(parse(&t, &json!({"data":{}}), &r).is_none());
+        assert!(parse(Mode::Regular, &t, &json!({"data":{}}), &r).is_none());
         t["data"]["achievements"]["id"]["playersCompletedPercent"] = json!(101);
-        assert!(parse(&t, &e, &r).is_none());
+        assert!(parse(Mode::Regular, &t, &e, &r).is_none());
         t["data"]["achievements"]["id"]["playersCompletedPercent"] = json!("1");
-        assert!(parse(&t, &e, &r).is_none());
+        assert!(parse(Mode::Regular, &t, &e, &r).is_none());
     }
     #[test]
     fn old_persisted_versions_refresh_but_keep_valid_fallback() {
         let (t, e, r) = payloads();
-        let entries = parse(&t, &e, &r).unwrap();
+        let entries = parse(Mode::Regular, &t, &e, &r).unwrap();
         let mut root =
             json!({"version":2,"mode":"regular","savedAt":100,"entries":[entries[0][1]]});
         assert_eq!(parse_persisted(&root, Mode::Regular).unwrap().1, 100.0);
@@ -425,7 +465,7 @@ mod tests {
     #[tokio::test]
     async fn stale_reference_returns_fallback_before_failed_refresh_and_keeps_original_age() {
         let (t, e, r) = payloads();
-        let entries = parse(&t, &e, &r).unwrap();
+        let entries = parse(Mode::Regular, &t, &e, &r).unwrap();
         let mut reference = Reference::new(Storage::start()).unwrap();
         reference.skip_files = true;
         {
@@ -460,7 +500,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let (t, e, r) = payloads();
-        let entries = parse(&t, &e, &r).unwrap();
+        let entries = parse(Mode::Regular, &t, &e, &r).unwrap();
         let mut reference = Reference::new(Storage::start()).unwrap();
         reference.skip_files = true;
         reference.loader = Some(Arc::new(move |_| {
