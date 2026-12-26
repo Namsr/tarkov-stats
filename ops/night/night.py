@@ -200,10 +200,14 @@ def profiles(args):
             require(type(value) is int and value >= 0 and type(saved.get(key)) is int
                     and value == saved[key], "profile summary mismatch")
             receipt[field] = value
+        status = row.get("feedHttpStatus")
+        require(type(status) is int and status in (200, 304) and type(saved.get("feedHttpStatus")) is int
+                and status == saved["feedHttpStatus"] == int(m["last_feed_http_status"]),
+                "profile feed HTTP status mismatch")
         require(row["complete"] is True and "cycleId" in row and row["cycleId"] is None
                 and saved.get("cycleId") is None and receipt["summaryAt"] >= started
                 and int(m["last_poll_at"]) >= started and int(m["last_backlog"]) == 0
-                and int(m["last_errors"]) == 0 and int(m["last_feed_http_status"]) in (200, 304),
+                and int(m["last_errors"]) == 0,
                 "profile receipt mismatch")
         receipts[mode] = receipt
     warm = report["legacyParserRefresh"]

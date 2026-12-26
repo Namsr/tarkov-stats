@@ -33,11 +33,11 @@ class Receipts(unittest.TestCase):
 
     def test_profile_receipts_bind_last_attempt_to_saved_summary_not_total_writes(self):
         import json
-        modes = {mode: {"complete": True, "cycleId": None, "summaryAt": 12 + i,
+        modes = {mode: {"complete": True, "cycleId": None, "feedHttpStatus": 304, "summaryAt": 12 + i,
                         "lastAttempted": i, "lastCompleted": i} for i, mode in enumerate(night.MODES)}
         meta = {mode + "_profile_sync_meta": {
             "last_backlog": "0", "last_errors": "0", "last_feed_http_status": "304", "last_poll_at": "10",
-            "last_summary": json.dumps({"at": row["summaryAt"], "attempted": row["lastAttempted"],
+            "last_summary": json.dumps({"feedHttpStatus": 304, "at": row["summaryAt"], "attempted": row["lastAttempted"],
                                         "completed": row["lastCompleted"]})} for mode, row in modes.items()}
         report = {"ok": True, "collectors": {"modes": modes, "rounds": 2},
                   "legacyParserRefresh": {"stopped": False, "processed": 0}}
@@ -47,6 +47,20 @@ class Receipts(unittest.TestCase):
             night.profiles(args)
             self.assertEqual(event.call_args.kwargs["modes"]["regular"],
                              {"summaryAt": 12, "lastAttempted": 0, "lastCompleted": 0})
+            regular = modes["regular"]
+            metadata = meta["regular_profile_sync_meta"]
+            for observed in (200, 304):
+                for summarized in (200, 304):
+                    for stored in (200, 304):
+                        summary = {**json.loads(metadata["last_summary"]), "feedHttpStatus": summarized}
+                        with self.subTest(observed=observed, summarized=summarized, stored=stored), \
+                             patch.dict(regular, feedHttpStatus=observed), \
+                             patch.dict(metadata, last_summary=json.dumps(summary), last_feed_http_status=str(stored)):
+                            if observed == summarized == stored:
+                                night.profiles(args)
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, "feed HTTP status mismatch"):
+                                    night.profiles(args)
             for field, bad in (("summaryAt", 11), ("lastAttempted", 1), ("lastCompleted", False),
                                ("cycleId", "archived")):
                 with self.subTest(field=field), patch.dict(modes["regular"], {field: bad}):
