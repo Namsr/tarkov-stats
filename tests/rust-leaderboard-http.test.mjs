@@ -73,6 +73,8 @@ test(name, { timeout: 90_000 }, async (t) => {
   const progression = new DatabaseSync(env.PROGRESSION_SQLITE_PATH);
   handles.push(progression);
   progression.exec("CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY); CREATE TABLE player_profiles(mode TEXT,cycle_id TEXT,aid INTEGER,confirmed_banned INTEGER)");
+  progression.exec(`CREATE TABLE season_cycles(mode TEXT,cycle_id TEXT,starts_at INTEGER,ends_at INTEGER,enabled INTEGER);
+    INSERT INTO season_cycles VALUES('seasonal','other-cycle',50,99,1),('seasonal','hidden',25,NULL,0),('seasonal','future',150,NULL,1)`);
   const publication = new DatabaseSync(env.LEADERBOARD_SQLITE_PATH);
   handles.push(publication);
   initializeLeaderboardSchema(publication);
@@ -83,7 +85,8 @@ test(name, { timeout: 90_000 }, async (t) => {
   const configs = leaderboardScopeConfigs();
   const arenaTabs = configs.filter((config) => config.arenaPeriod === "after-pve")
     .map((config) => ({ mode: config.arenaMode, knownMatchProfiles: 12 }));
-  for (const config of configs) {
+  const archive = { ...configs.find(c => c.mode === "pvp-season"), scope: "seasonal:other-cycle", cycleId: "other-cycle", activityCutoffMs: 100 };
+  for (const config of [...configs, archive]) {
     const candidates = Array.from({ length: 12 }, (_, i) => materializeCandidate({
       aid: i + 1, nickname: "Player " + (i + 1), sourceUpdatedAt: 1, parserVersion: 0,
       activityAt: 101, activitySource: "skill", matches: i === 11 ? 2 : 20,
@@ -164,7 +167,14 @@ test(name, { timeout: 90_000 }, async (t) => {
   assert.equal((await compare("mode=regular")).top[0].nickname,"changed without republish");
   publication.prepare("UPDATE leaderboard_members SET nickname=? WHERE scope='regular' AND aid=?").run(first.nickname, first.aid);
   assert.equal((await compare("mode=regular")).top[0].nickname,first.nickname);
+  const archived = await compare("mode=pvp-season&cycle=other-cycle&sort=hours");
+  assert.equal(archived.meta.cycleId, "other-cycle");
+  assert.ok(archived.top.some(row => row.aid === 4));
+  assert.ok(archived.top.every(row => ![2, 3, 5].includes(row.aid)));
+  await compare("mode=pvp-season&cycle=hidden", 400);
+  await compare("mode=pvp-season&cycle=future", 400);
   const seasonal = await compare("mode=pvp-season");
+  assert.equal(seasonal.meta.cycleId, "cycle-1");
   assert.ok(seasonal.top.some((row) => row.aid === 5));
   assert.ok(seasonal.top.every((row) => ![2, 3, 4].includes(row.aid)));
 

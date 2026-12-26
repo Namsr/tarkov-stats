@@ -235,7 +235,7 @@ test("compare resolves one server-pinned scope and keeps both selections across 
   assert.match(adapter, /comparisonScopeFromSearchParams/);
   assert.match(adapter, /comparisonProfileRequestUrl/);
   assert.match(adapter, /comparisonCohortRequestUrl/);
-  assert.match(source, /comparisonScopeFromSearchParams\(searchParams, seasonalCycleId \?\? null\)/);
+  assert.match(source, /comparisonScopeFromSearchParams\(searchParams, selectedCycle \?\? null\)/);
   assert.match(source, /const scopeKey = scope \? `\$\{scope\.mode\}:\$\{scope\.cycleId\}:\$\{scope\.arenaMode\}` : ""/);
   assert.match(source, /<SegmentedRadio[\s\S]*name="compare-mode"/);
   assert.match(source, /params\.set\("mode", mode\)/);

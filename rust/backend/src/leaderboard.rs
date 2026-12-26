@@ -172,28 +172,24 @@ fn parse_subject(
     } else {
         None
     };
+    let requested = q.get("cycle").map(String::as_str);
+    if requested.is_some_and(|id| crate::config::canonical_cycle(id).is_none()) {
+        return Err("invalid cycle".into());
+    }
     let cycle = if mode == "pvp-season" {
-        seasonal.leaderboard_cycle()
+        let active = seasonal
+            .leaderboard_cycle()
+            .ok_or("unsupported leaderboard scope")?;
+        let id = requested.unwrap_or(active);
+        if id != active && seasonal.archive_end(id, crate::now_ms()).is_none() {
+            return Err("cycle does not match the active leaderboard".into());
+        }
+        Some(id.to_owned())
+    } else if requested.is_some() {
+        return Err("cycle does not match the active leaderboard".into());
     } else {
         None
     };
-    if mode == "pvp-season" && cycle.is_none() {
-        return Err("unsupported leaderboard scope".into());
-    }
-    let cycle = cycle.map(str::to_owned);
-    let requested_cycle = q.get("cycle");
-    if let Some(c) = requested_cycle
-        && crate::config::cycle(c).as_deref() != Some(c.as_str())
-    {
-        return Err("invalid cycle".into());
-    }
-    if if mode == "pvp-season" {
-        requested_cycle.is_some() && requested_cycle != cycle.as_ref()
-    } else {
-        requested_cycle.is_some()
-    } {
-        return Err("cycle does not match the active leaderboard".into());
-    }
     let sort = q.get("sort").map(String::as_str).unwrap_or("primary");
     if !["primary", "score", "kd", "killsPerMatch", "kills", "hours"].contains(&sort) {
         return Err("invalid sort".into());
@@ -257,7 +253,7 @@ fn parse_subject(
             format!("seasonal:{}", cycle.as_deref().unwrap()),
             "performance",
             seasonal_min.expect("enabled seasonal scope"),
-            cutoff.max(seasonal.leaderboard_starts()),
+            cutoff.max(seasonal.cycle_starts_at(cycle.as_deref().unwrap()).unwrap()),
             false,
         ),
     };
@@ -824,6 +820,35 @@ pub(crate) mod standard_source;
 mod public_page_read_movement_tests {
     use super::{PageRead, read_after_movement};
     use serde_json::json;
+
+    #[test]
+    fn archived_leaderboard_selects_its_own_scope_and_cutoff() {
+        let mut cfg = crate::config::Config::from_map(
+            &[
+                ("SEASONAL_ENABLED", "true"),
+                ("SEASONAL_CYCLE_ID", "s2"),
+                ("SEASONAL_STARTS_AT", "2026-07-01"),
+                ("SEASONAL_UPSTREAM_CONTRACT", "game_mode"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled);
+            INSERT INTO season_cycles VALUES('seasonal','s1',1769904000000,NULL,1),('seasonal','draft',10,NULL,0);").unwrap();
+        cfg.load_test_archives(&db);
+        let (archive, _, _, _) = super::parse("mode=pvp-season&cycle=s1", &cfg).unwrap();
+        assert_eq!(archive.scope, "seasonal:s1");
+        assert_eq!(archive.cycle.as_deref(), Some("s1"));
+        assert_eq!(archive.cutoff, 1769904000000);
+        assert_eq!(
+            super::parse("mode=pvp-season", &cfg).unwrap().0.scope,
+            "seasonal:s2"
+        );
+        assert!(super::parse("mode=pvp-season&cycle=draft", &cfg).is_err());
+        assert!(super::parse("mode=regular&cycle=s1", &cfg).is_err());
+    }
 
     #[test]
     fn keyed_exclusions_match_the_deduplicated_union() {

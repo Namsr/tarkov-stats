@@ -144,7 +144,7 @@ test("Arena defaults, sort preservation, and focused jump targets are explicit",
   assert.match(page, /\["regular", "pve", "arena", "pvp-season"\]/);
   assert.match(page, /"pvp-season": t\("fav\.mode\.seasonal"\)/);
   assert.match(page, /mode === "pvp-season" && cycle/);
-  assert.match(page, /visible\?\.meta\.cycleId \?\? cycle/);
+  assert.match(page, /cycle \?\? visible\?\.meta\.cycleId/);
 });
 
 test("leaderboard sort pills replace the select and support direction toggle", async () => {
@@ -188,7 +188,7 @@ test("leaderboard switches sorts smoothly without a skeleton flash", async () =>
   assert.match(await read("app/leaderboard/next-client.tsx"), /history\.pushState/);
   assert.match(await read("browser-client/leaderboard.tsx"), /useBrowserQuery\("push"\)/);
   assert.match(await read("browser-client/location-query.ts"), /history\.pushState/);
-  assert.match(page, /loading && periodMatches \? previous : null/);
+  assert.match(page, /loading && periodMatches && cycleMatches \? previous : null/);
   assert.match(page, /leaderboard-switching/);
   // No remount key on the lists: rows keep DOM nodes, updates swap instantly.
   assert.doesNotMatch(page, /visible\.meta\.sort-\$\{direction\}/);

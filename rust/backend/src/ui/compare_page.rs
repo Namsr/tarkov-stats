@@ -70,7 +70,7 @@ pub(crate) async fn page(State(ui): State<Ui>, request: Request<Body>) -> Respon
         .config
         .available_cycle
         .as_ref()
-        .filter(|cycle| compare.config.ready(cycle, crate::now_ms()))
+        .filter(|cycle| compare.config.readable(cycle, crate::now_ms()))
         .cloned();
     let mut response = if request.method() == Method::HEAD {
         (

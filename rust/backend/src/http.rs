@@ -19,6 +19,13 @@ pub struct App {
     pub storage: Storage,
     pub(crate) profile_reads: Arc<crate::tracked_profile_sync::PublicReads>,
 }
+pub(crate) async fn seasons(State(app): State<Arc<App>>) -> impl IntoResponse {
+    (
+        [("cache-control", "no-store")],
+        Json(app.config.public_seasons(crate::now_ms())),
+    )
+}
+
 pub(crate) struct Timing {
     mode: &'static str,
     host: Option<String>,
@@ -228,7 +235,7 @@ pub async fn cohort(
         );
     }
     let now = crate::now_ms();
-    if !app.config.ready(&cycle, now) {
+    if !app.config.readable(&cycle, now) {
         return timing.finish(&app,Report{status:404,outcome:"unavailable",..Report::default()},json!({"identity":identity,"code":"cycle_unavailable","error":"Seasonal cycle is unavailable"}),true,None);
     }
     let revision = get("revision")
@@ -240,14 +247,15 @@ pub async fn cohort(
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
         })
         .unwrap_or("");
-    let bucket = if period == "90d" { now / 300000 } else { 0 };
+    let as_of = app.config.archive_end(&cycle, now).unwrap_or(now);
+    let bucket = if period == "90d" { as_of / 300000 } else { 0 };
     let key = format!("{cycle}:{aid}:{dimension}:{statistic}:{period}:{bucket}:{revision}");
     let fallback = format!("seasonal-cohort:{cycle}:{aid}:{dimension}:{statistic}:{period}:0:");
     let mut input = json!({"aid":aid,"cycleId":cycle,"dimension":dimension,"statistic":statistic,"period":period});
     if !revision.is_empty() {
         input["revision"] = json!(revision)
     }
-    let args = json!({"kind":"seasonal","args":[input,now]});
+    let args = json!({"kind":"seasonal","args":[input,as_of]});
     let started = Instant::now();
     match app.cache.load(key, fallback, args, now).await {
         Ok(loaded) => {

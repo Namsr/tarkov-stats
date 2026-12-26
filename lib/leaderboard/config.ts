@@ -37,8 +37,12 @@ function integerEnv(name: string, fallback: number): number {
   return value;
 }
 
+export function leaderboardActivityCutoff() {
+  return integerEnv("LEADERBOARD_ACTIVITY_CUTOFF_MS", LEADERBOARD_ACTIVITY_CUTOFF_MS);
+}
+
 export function leaderboardScopeConfigs(): LeaderboardScopeConfig[] {
-  const cutoff = integerEnv("LEADERBOARD_ACTIVITY_CUTOFF_MS", LEADERBOARD_ACTIVITY_CUTOFF_MS);
+  const cutoff = leaderboardActivityCutoff();
   const arenaCutoff = integerEnv("LEADERBOARD_ARENA_ACTIVITY_CUTOFF_MS", LEADERBOARD_ACTIVITY_CUTOFF_MS);
   // Product candidates for the first data run. Each mode remains independently configurable.
   const regularMinimum = integerEnv("LEADERBOARD_REGULAR_MINIMUM_RAIDS", 6);

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { LeaderboardErrorResponse } from "@/types/leaderboard";
-import { leaderboardRuntime, parseLeaderboardRequest, prepareLeaderboardCandidate } from "@/lib/leaderboard/runtime";
+import { archivedLeaderboardScope, leaderboardRuntime, parseLeaderboardRequest, prepareLeaderboardCandidate } from "@/lib/leaderboard/runtime";
 
 export const runtime = "nodejs";
 
@@ -9,7 +9,8 @@ const noStore = { "Cache-Control": "private, no-store" };
 export async function GET(request: NextRequest) {
   let parsed: ReturnType<typeof parseLeaderboardRequest>;
   try {
-    parsed = parseLeaderboardRequest(request.nextUrl.searchParams);
+    const params = request.nextUrl.searchParams;
+    parsed = parseLeaderboardRequest(params, await archivedLeaderboardScope(params));
   } catch (error) {
     return NextResponse.json<LeaderboardErrorResponse>({ code: "invalid_leaderboard_request",
       error: error instanceof Error ? error.message : "Invalid leaderboard request" }, { status: 400, headers: noStore });

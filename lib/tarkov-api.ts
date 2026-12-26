@@ -732,7 +732,7 @@ async function refreshAchievements(
 }
 
 /** Achievement id -> metadata, cached in-isolate. Rarely changes (per wipe). */
-export async function getAchievements(mode: AchievementMode = "regular"): Promise<Map<string, AchievementMeta>> {
+export async function getAchievements(mode: AchievementMode = "regular", options: { staleOnly?: boolean } = {}): Promise<Map<string, AchievementMeta>> {
   const cached = getCachedAchievements(mode);
   if (cached) {
     console.info("tarkov reference", { reference: "achievements", mode, source: "memory-cache" });
@@ -742,13 +742,13 @@ export async function getAchievements(mode: AchievementMode = "regular"): Promis
   const persisted = memory ?? await readPersistedAchievements(mode);
   if (persisted) {
     achievementsCache.set(mode, persisted);
-    if (Date.now() - persisted.ts >= ACHIEVEMENTS_TTL_MS) {
+    if (!options.staleOnly && Date.now() - persisted.ts >= ACHIEVEMENTS_TTL_MS) {
       void refreshAchievements(mode, persisted);
     }
     console.info("tarkov reference", { reference: "achievements", mode, source: "persistent-cache" });
     return persisted.data;
   }
-  return refreshAchievements(mode, null);
+  return options.staleOnly ? new Map() : refreshAchievements(mode, null);
 }
 
 async function refreshWeaponMastery(fallback: MasteryCache | null): Promise<WeaponMasteryReference[]> {

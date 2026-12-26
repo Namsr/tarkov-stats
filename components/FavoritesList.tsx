@@ -10,6 +10,7 @@ import { favoriteHref, favoriteKey } from "@/lib/favorites/identity";
 import type { ArenaCardStats } from "@/components/arena-ui";
 import { arenaMetricValue, formatArenaMetric, parsedStats, toArenaProfile } from "@/components/arena-ui";
 
+import { seasonName } from "@/lib/seasonal/presentation";
 import type { SeasonalFavorite } from "@/lib/favorites/seasonal";
 import { profileNumber } from "@/lib/regular-profile-overview";
 
@@ -123,7 +124,7 @@ function FavoriteRow({
         <div className="text-xs text-[var(--muted)] mt-1">
           #{fav.aid} · {t("fav.identity", {
             mode: modeLabel,
-            cycle: fav.cycleId,
+            cycle: seasonName(fav.cycleId),
           })} · {quick}
         </div>
       </div>

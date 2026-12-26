@@ -5,7 +5,7 @@ import RegularPlayer from "@/components/RegularPlayer";
 import ModeUnavailable from "@/components/ModeUnavailable";
 import { ProfileShellLoading } from "@/components/ProfileShell";
 import SeasonalPlayer from "@/components/SeasonalPlayer";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { configuredPublicCycles, resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
 import { parsePlayerId } from "@/lib/player-id";
@@ -56,12 +56,14 @@ export default async function CanonicalPlayerPage({ params, searchParams }: Prop
     );
   }
   const requestedCycle = Array.isArray(query.cycle) ? null : query.cycle;
-  const cycle = loadSeasonalCycleConfig();
-  if (!isSeasonalRolloutReady() || !cycle || (requestedCycle && requestedCycle !== cycle.cycleId)) {
-    return <ModeUnavailable seasonal />;
-  }
+  const config = configuredPublicCycles();
+  if (!config) return <ModeUnavailable seasonal />;
+  // An unpinned URL always opens the configured latest season. An absent
+  // snapshot must remain visible as the normal refreshable empty state.
+  const cycle = (await resolvePublicSeason(requestedCycle || config.current.cycleId, config))?.cycle;
+  if (!cycle) return <ModeUnavailable seasonal />;
   return (
-    <Suspense fallback={<ProfileShellLoading mode="seasonal" aid={parsedAid} />}>
+    <Suspense fallback={<ProfileShellLoading mode="seasonal" aid={parsedAid} seasonalCycle={cycle.cycleId} />}>
       <SeasonalPlayerRoute key={`seasonal:${parsedAid}:${cycle.cycleId}`} aid={parsedAid} cycleId={cycle.cycleId} />
     </Suspense>
   );

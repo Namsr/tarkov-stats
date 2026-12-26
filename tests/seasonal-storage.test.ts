@@ -8,6 +8,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 import { createSqliteSeasonalStore, initializeSeasonalSchema, moscowDate, SEASONAL_SCHEMA, upsertSqliteSeasonCycle } from "../lib/seasonal/storage.ts";
+import { seasonLabel } from "../lib/seasonal/presentation.ts";
 import { reissueEditedTriggers, sqliteTrigger } from "../lib/sqlite-trigger-ddl.ts";
 import {
   FAVORITE_INSERT_SQL,
@@ -26,6 +27,40 @@ function profile(cycleId: string, updated: number, experience: number): Seasonal
     staticSignals: { prestige: 2, longestWinStreak: 17, achievementIds: ["ach-b", "ach-a"] },
   };
 }
+
+test("the player archive lists earlier published seasons with player data in newest-first order", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const store = createSqliteSeasonalStore(db);
+    for (const [cycleId, startsAt, enabled, aid] of [
+      ["old", 100, true, 42], ["recent", 200, true, 42], ["other-player", 300, true, 43],
+      ["unpublished", 400, false, 42], ["current", 500, true, 42], ["future", 600, true, 42],
+    ]) {
+      upsertSqliteSeasonCycle(db, { mode: "seasonal", cycleId, startsAt, endsAt: null, enabled, upstreamContract: null });
+      await store.upsertProfile({ ...profile(cycleId, startsAt + 1, 200), aid });
+    }
+    assert.deepEqual(await store.listPlayerCycles(42, 500), [
+      { cycleId: "recent", startsAt: 200, endsAt: null }, { cycleId: "old", startsAt: 100, endsAt: null },
+    ]);
+    assert.deepEqual(await store.listPlayerCycles(99, 500), []);
+    assert.deepEqual((await store.listPlayerCycles(null, 500)).map(s => s.cycleId), ["other-player", "recent", "old"]);
+    assert.equal((await store.getCycle("recent"))?.nextStartsAt, 300);
+    assert.equal((await store.getCycle("other-player"))?.nextStartsAt, 500);
+  } finally {
+    db.close();
+  }
+});
+
+test("the season picker uses the confirmed display calendar without changing stored cycle dates", () => {
+  const first = { cycleId: "kord-breach-s1", startsAt: 1000, endsAt: null };
+  const second = { cycleId: "untar-control-s2", startsAt: 2000, endsAt: null };
+  const kord = seasonLabel(first, "en");
+  assert.match(kord, /Kord Breach.*Aug 3.*Dec 7.*2026/);
+  assert.equal(first.endsAt, null);
+  assert.match(seasonLabel(second, "en"), /Untar Control.*since Dec 26, 2026/);
+  assert.equal(second.startsAt, 2000);
+  assert.match(seasonLabel({ ...second, cycleId: "another-season" }, "en"), /another-season.*since Jan 1, 1970/);
+});
 
 function addFavorite(
   db: DatabaseSync,

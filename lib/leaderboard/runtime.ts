@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- node:sqlite is loaded dynamically because the project's Node types predate it. */
+import { loadSeasonalCycleConfig } from "../seasonal/config.ts";
 import type { LeaderboardSort } from "@/types/leaderboard";
-import { ARENA_LEADERBOARD_MODES, LEADERBOARD_NATIVE_SCORE_VERSION, leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
+import { ARENA_LEADERBOARD_MODES, LEADERBOARD_NATIVE_SCORE_VERSION, leaderboardActivityCutoff, leaderboardScope, type LeaderboardScopeConfig } from "./config.ts";
 import { materializeCandidate, type MaterializedCandidate } from "./materialize.ts";
 import { nativeLeaderboardScore } from "./native-score.ts";
 import { leaderboardPublicationsEnabled, openLeaderboardDatabase } from "./publication.ts";
@@ -31,6 +32,29 @@ async function openSourceDatabase(config: LeaderboardScopeConfig): Promise<any> 
   }
   sourceDatabases.set(path, opened);
   return opened;
+}
+
+// Resolve archived reads separately so materialization still only sees the active scope.
+export async function archivedLeaderboardScope(params: URLSearchParams): Promise<LeaderboardScopeConfig | null> {
+  const id = params.get("cycle");
+  if (params.get("mode") !== "pvp-season" || !id || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(id)) return null;
+  const active = leaderboardScope("pvp-season", null);
+  if (!active || active.cycleId === id) return null;
+  const current = loadSeasonalCycleConfig();
+  if (!current?.enabled || current.startsAt > Date.now() || id === "persistent") return null;
+  try {
+    const db = await openSourceDatabase(active);
+    const row = db.prepare(`SELECT starts_at FROM season_cycles WHERE mode='seasonal' AND cycle_id=?
+      AND enabled=1 AND starts_at < ? AND (ends_at IS NULL OR ends_at > starts_at)`).get(id, current.startsAt);
+    if (!row) return null;
+    return {
+      ...active, scope: "seasonal:" + id, cycleId: id,
+      activityCutoffMs: Math.max(leaderboardActivityCutoff(), row.starts_at),
+    };
+  } catch {
+    // Older stores may lack the catalog. Keep the requested cycle unrecognized.
+    return null;
+  }
 }
 
 async function attachExclusions(db: any, includeSeasonal: boolean): Promise<void> {
@@ -84,7 +108,7 @@ export async function prepareLeaderboardCandidate(
   return { ...publication, candidate: materializeCandidate(row, { config, formula }) };
 }
 
-export function parseLeaderboardRequest(searchParams: URLSearchParams): {
+export function parseLeaderboardRequest(searchParams: URLSearchParams, archive?: LeaderboardScopeConfig | null): {
   config: LeaderboardScopeConfig;
   sort: LeaderboardSort;
   direction: "asc" | "desc";
@@ -100,7 +124,7 @@ export function parseLeaderboardRequest(searchParams: URLSearchParams): {
   if (arenaPeriod != null && (mode !== "arena" || (arenaPeriod !== "before-pve" && arenaPeriod !== "after-pve"))) {
     throw new Error("invalid arena period");
   }
-  const config = leaderboardScope(mode, arenaMode, arenaPeriod ?? undefined);
+  const config = (mode === "pvp-season" && archive) || leaderboardScope(mode, arenaMode, arenaPeriod ?? undefined);
   if (!config) throw new Error("unsupported leaderboard scope");
   const cycle = searchParams.get("cycle");
   if (cycle != null && !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(cycle)) throw new Error("invalid cycle");

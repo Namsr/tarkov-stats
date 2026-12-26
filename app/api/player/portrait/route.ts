@@ -7,8 +7,10 @@ import { cachedPortraitImage, PortraitCooldownError } from "@/lib/portrait-image
 import { getClientIp } from "@/lib/client-ip";
 import { getRateLimitHeaders } from "@/lib/rate-limiter";
 import { isGameMode } from "@/types/seasonal";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { configuredPublicCycles } from "@/lib/seasonal/public-cycles";
 import { seasonalProfileUrl } from "@/lib/seasonal/fetch";
+
+export const runtime = "nodejs";
 
 const loadPortrait = unstable_cache(async (url: string, aid: number) => {
   const response = await fetchTarkovJson(url, { cache: "no-store", signal: AbortSignal.timeout(8_000) });
@@ -56,11 +58,11 @@ export async function GET(request: NextRequest) {
 
   let upstream: string | null;
   if (mode === "seasonal") {
-    const cycle = loadSeasonalCycleConfig();
+    const configuration = configuredPublicCycles();
     // Not `notAvailable()`: a rollout miss is not a stable answer. It flips when
     // the cycle window opens or `SEASONAL_ENABLED` changes, and a cached 404 would
     // keep hiding the portrait for up to max-age after that.
-    if (!isSeasonalRolloutReady() || !cycle || params.get("cycle") !== cycle.cycleId) return unavailable(404);
+    if (!configuration?.live || params.get("cycle") !== configuration.current.cycleId) return unavailable(404);
     upstream = seasonalProfileUrl(aid);
   } else {
     const path = mode === "regular" ? "profile" : mode;

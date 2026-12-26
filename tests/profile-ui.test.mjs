@@ -838,9 +838,9 @@ test("profile mode switching is available during loading and capture is post-res
   assert.match(radar, /comparisonCohortMetricValue\(cohort\.strategy, average \?\? \{ value: null, count: 0 \}\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\(mode, cycleId\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\("seasonal", cycleId\)/);
-  assert.match(route, /if \(result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
-  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (result.ok && !seasonalRiskIsFresh)"));
-  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal"\)\.catch/);
+  assert.match(route, /if \(!archived && result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
+  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (!archived && result.ok && !seasonalRiskIsFresh)"));
+  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal", \{ staleOnly: archived \}\)\.catch/);
   assert.doesNotMatch(route, /getCachedAchievements\("seasonal"\)/);
   assert.match(route, /metadata\.get\(achievement\.id\)/);
   assert.match(route, /buildWeaponMasteryRows\(viewModel\.mastering\.items, masteryReferences\)/);
@@ -1440,13 +1440,13 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(score, /statsKnown === false/);
 });
 
-test("progression APIs keep Seasonal queries on the configured active cycle", async () => {
+test("progression APIs require a public active or archived season", async () => {
   const legacy = await readFile("app/api/seasonal/progression/route.ts", "utf8");
-  assert.match(legacy, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
+  assert.match(legacy, /!await resolvePublicSeason\(input\.cycleId\)/);
   // `/api/progression` used to be the third gate; `/api/progression/timeline` is the
   // route the profile UI actually calls, so it has to hold the same line.
   const timeline = await readFile("app/api/progression/timeline/route.ts", "utf8");
-  assert.match(timeline, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
+  assert.match(timeline, /!await resolvePublicSeason\(input\.cycleId\)/);
 });
 
 test("profile charts reserve space and keep point inspection accessible", async () => {
@@ -1934,6 +1934,7 @@ test("the runtime Arena rollout changes only population ingress to document navi
     "next/navigation": { usePathname: () => pathname, useRouter: () => router,
       useSearchParams: () => new URLSearchParams(query) },
     "@/lib/i18n/context": { useI18n: () => ({ t: (key) => key }) },
+    "@/components/SeasonPicker": { useSeasons: () => [], SeasonPicker: () => null },
     "@/lib/native-routes-context": bridge,
     "@/lib/active-link": active,
     "@/lib/client-profile-request": { warmPlayerProfileResponse: (url) => warms.push(url) },
@@ -2043,4 +2044,97 @@ test("player mode tabs share the compact loading, populated and empty masthead",
   assert.match(modes, /mode === current \? currentHash : ""/);
   assert.match(css, /\.profile-summary \.profile-header__top \{ min-height:/);
   assert.match(css, /\.profile-summary \.mode-switch__item,\s*\.profile-summary \.mode-switch__item\[aria-current="page"\] \{ font-weight: 600/);
+});
+
+test("compact season picker keeps dates in the list, marks the active archive and uses a static chip for one season", async () => {
+  const require = createRequire(import.meta.url);
+  const ts = require("typescript");
+  const { createElement } = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const compile = async (path, bindings = {}) => {
+    const source = await readFile(path, "utf8");
+    const { outputText } = ts.transpileModule(source, { compilerOptions: {
+      module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    } });
+    const compiled = { exports: {} };
+    new Function("require", "module", "exports", outputText)(
+      name => bindings[name] ?? require(name), compiled, compiled.exports,
+    );
+    return compiled.exports;
+  };
+  const presentation = await compile("lib/seasonal/presentation.ts");
+  const { SeasonPicker } = await compile("components/SeasonPicker.tsx", {
+    "@/lib/seasonal/presentation": presentation,
+    "@/lib/i18n/context": { useI18n: () => ({ lang: "en" }) },
+  });
+  const now = Date.now();
+  const current = { cycleId: "untar-control-s2", startsAt: now - 100, endsAt: null };
+  const archive = { cycleId: "kord-breach-s1", startsAt: now - 200, endsAt: now - 100 };
+  const render = (seasons, cycleId) => renderToStaticMarkup(createElement(SeasonPicker, { seasons, cycleId }));
+
+  const html = render([current, archive], archive.cycleId);
+  assert.match(html, /<details[^>]*data-theme="ember"/);
+  assert.match(html, /<summary[^>]*><strong>Kord Breach<\/strong><svg/);
+  assert.match(html, /<button[^>]*aria-current="true"[^>]*>[\s\S]*?<strong>Kord Breach<\/strong>[\s\S]*?Archive[\s\S]*?2026/);
+  assert.match(html, /data-theme="frost"[\s\S]*?Untar Control[\s\S]*?Current/);
+  assert.doesNotMatch(html, /<select|<option/);
+  assert.match(render([current, archive]), /<summary[^>]*><strong>Untar Control<\/strong>/);
+  const missing = render([current, archive], "not-in-list");
+  assert.doesNotMatch(missing, /aria-current="true"/);
+  assert.match(missing, /<summary[^>]*><strong>PvP season<\/strong>/);
+
+  const single = render([archive], archive.cycleId);
+  assert.match(single, /class="season-picker season-picker--single" data-theme="ember"/);
+  assert.match(single, /<strong>Kord Breach<\/strong>/);
+  assert.doesNotMatch(single, /<details|<summary|<button|<select/);
+  assert.equal(render([]), "");
+});
+test("unpinned seasonal player route opens the latest configured season even without a snapshot", async () => {
+  const require = createRequire(import.meta.url);
+  const ts = require("typescript");
+  const source = await readFile("app/player/[[...segments]]/page.tsx", "utf8");
+  const { outputText } = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+    jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+  } });
+  const calls = [];
+  const empty = () => null;
+  const config = { current: { cycleId: "untar-control-s2", startsAt: Date.parse("2026-12-26T00:00:00+03:00") } };
+  const bindings = {
+    "next/server": { connection: async () => {} },
+    "next/navigation": { notFound: () => { throw Error("not found"); } },
+    "@/components/RegularPlayer": empty,
+    "@/components/ModeUnavailable": empty,
+    "@/components/ProfileShell": { ProfileShellLoading: empty },
+    "@/components/SeasonalPlayer": empty,
+    "@/lib/seasonal/public-cycles": {
+      configuredPublicCycles: () => config,
+      resolvePublicSeason: async (id, context) => {
+        assert.equal(context, config);
+        calls.push(id);
+        return ["untar-control-s2", "kord-breach-s1"].includes(id) ? { cycle: { cycleId: id } } : null;
+      },
+    },
+    "@/lib/seasonal/ui": { cumulativeLevelBands: () => [] },
+    "@/lib/tarkov-api": { PLAYER_LEVELS_V2026_07_22: [] },
+    "@/lib/player-id": { parsePlayerId: () => 42 },
+    "@/types/seasonal": { gameModeFromAppRoute: () => "seasonal" },
+    "@/lib/progression-db": { readSeasonalOverview: async () => null },
+    "@/lib/regular-profile-overview": { regularProfileOverview: () => null },
+  };
+  const compiled = { exports: {} };
+  new Function("require", "module", "exports", outputText)(
+    name => bindings[name] ?? require(name), compiled, compiled.exports,
+  );
+  for (const [query, expected] of [
+    [{}, "untar-control-s2"], [{ cycle: "" }, "untar-control-s2"],
+    [{ cycle: "kord-breach-s1" }, "kord-breach-s1"],
+  ]) {
+    const element = await compiled.exports.default({ params: Promise.resolve({ segments: ["pvp-season", "42"] }), searchParams: Promise.resolve(query) });
+    assert.equal(element.props.children.props.cycleId, expected);
+    assert.equal(element.props.fallback.props.seasonalCycle, expected);
+    assert.equal(calls.at(-1), expected);
+  }
+  assert.equal(calls.length, 3);
 });

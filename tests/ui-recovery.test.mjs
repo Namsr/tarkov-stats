@@ -92,7 +92,10 @@ test("home leaderboard retains stale rows on HTTP failure, stops busy and recove
   }));
   const previous = globalThis.IntersectionObserver;
   globalThis.IntersectionObserver = class { constructor(cb) { this.cb=cb; } observe() { this.cb([{ isIntersecting:true }]); } disconnect() {} };
-  const h = harness("components/home/HomeLeaderboard.tsx");
+  const h = harness("components/home/HomeLeaderboard.tsx", {
+    "@/lib/seasonal/presentation": { isArchivedSeason: () => false },
+    "@/components/SeasonPicker": { SeasonPicker: () => null, useSeasons: () => [] },
+  });
   t.after(() => { h.close(); globalThis.IntersectionObserver=previous; });
   h.render(); h.render();
   const response = nickname => Response.json({

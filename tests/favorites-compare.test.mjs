@@ -6,10 +6,10 @@ test("favorites comparison keeps regular, PvE and seasonal tables mode-local", a
   const source = await readFile("components/FavoritesCompare.tsx", "utf8");
 
   assert.match(source, /const COMPARE_MODES = \["regular", "pve", "seasonal"\]/);
-  assert.match(source, /const groups = COMPARE_MODES\.map\(\(mode\) =>/);
-  assert.match(source, /\.filter\(\(favorite\) => favorite\.mode === mode\)/);
+  assert.match(source, /const groups = COMPARE_MODES\.flatMap\(mode =>/);
+  assert.match(source, /\.filter\(\(favorite\) => favorite\.mode === mode && favorite\.cycleId === cycleId\)/);
   assert.match(source, /const comparableGroups = visibleGroups\.filter/);
-  assert.match(source, /<ComparisonTable key=\{group\.mode\} mode=\{group\.mode\} cols=\{group\.cols\} \/>/);
+  assert.match(source, /<ComparisonTable key=\{group\.mode \+ ":" \+ group\.cycleId\} mode=\{group\.mode\} cols=\{group\.cols\} \/>/);
 
   // A favorite's selected identity remains the source for both lookup and link.
   assert.match(source, /statsByFavorite\.get\(favoriteKey\(favorite\)\)/);

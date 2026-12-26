@@ -74,6 +74,14 @@ pub fn timestamp(value: &str) -> Option<i64> {
     parsed.filter(|value| *value > 0)
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Season {
+    pub cycle_id: String,
+    pub starts_at: i64,
+    pub ends_at: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub cycle: Option<String>,
@@ -83,6 +91,7 @@ pub struct Config {
     ends: Option<i64>,
     json_feed: bool,
     leaderboard_enabled: bool,
+    archives: Vec<Season>,
 }
 impl Config {
     pub fn from_env() -> Self {
@@ -130,11 +139,19 @@ impl Config {
             starts: starts.unwrap_or(0),
             ends,
             json_feed,
+            archives: Vec::new(),
             leaderboard_enabled: configured && get("SEASONAL_ENABLED") == Some("true"),
         }
     }
     pub fn cycle_starts_at(&self, cycle: &str) -> Option<i64> {
-        (self.available_cycle.as_deref() == Some(cycle)).then_some(self.starts)
+        (self.available_cycle.as_deref() == Some(cycle))
+            .then_some(self.starts)
+            .or_else(|| {
+                self.archives
+                    .iter()
+                    .find(|s| s.cycle_id == cycle)
+                    .map(|s| s.starts_at)
+            })
     }
     pub fn leaderboard_cycle(&self) -> Option<&str> {
         if self.leaderboard_enabled {
@@ -142,6 +159,76 @@ impl Config {
         } else {
             None
         }
+    }
+    // Only the HTTP service reads historical scopes. Workers and write paths
+    // continue to use ready() and leaderboard_cycle() for the configured cycle.
+    pub fn with_archives(mut self) -> Self {
+        if self.leaderboard_cycle().is_some() && self.starts <= crate::now_ms() {
+            let path = crate::tracked_pve_http::configured_path(
+                &["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"],
+                "/data/progression.db",
+            );
+            if let Ok(db) = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) {
+                self.archives = self.read_archives(&db).unwrap_or_default();
+            }
+        }
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn load_test_archives(&mut self, db: &rusqlite::Connection) {
+        self.archives = self.read_archives(db).unwrap();
+    }
+    fn read_archives(&self, db: &rusqlite::Connection) -> rusqlite::Result<Vec<Season>> {
+        let mut stmt = db.prepare(
+            "SELECT cycle_id, starts_at, ends_at FROM season_cycles
+            WHERE mode='seasonal' AND enabled=1 AND starts_at < ?1 AND cycle_id <> ?2
+            ORDER BY starts_at DESC, cycle_id",
+        )?;
+        let mut next = self.starts;
+        let mut result = Vec::new();
+        for row in stmt.query_map(rusqlite::params![self.starts, self.available_cycle], |r| {
+            Ok(Season {
+                cycle_id: r.get(0)?,
+                starts_at: r.get(1)?,
+                ends_at: r.get(2)?,
+            })
+        })? {
+            let mut s = row?;
+            let end = s.ends_at.unwrap_or(next).min(next);
+            if s.cycle_id != "persistent"
+                && canonical_cycle(&s.cycle_id).is_some()
+                && s.starts_at < end
+            {
+                s.ends_at = Some(end);
+                next = s.starts_at;
+                result.push(s);
+            }
+        }
+        Ok(result)
+    }
+    pub fn archive_end(&self, id: &str, now: i64) -> Option<i64> {
+        if self.leaderboard_cycle() == Some(id) {
+            return self.ends.filter(|end| *end < now);
+        }
+        self.archives.iter().find(|s| s.cycle_id == id)?.ends_at
+    }
+    pub fn readable(&self, id: &str, now: i64) -> bool {
+        self.ready(id, now) || self.archive_end(id, now).is_some()
+    }
+    pub fn public_seasons(&self, now: i64) -> Vec<Season> {
+        let mut result = Vec::new();
+        if let Some(id) = self.leaderboard_cycle().filter(|_| self.starts <= now) {
+            result.push(Season {
+                cycle_id: id.to_string(),
+                starts_at: self.starts,
+                ends_at: self.ends,
+            });
+        }
+        result.extend(self.archives.iter().cloned());
+        result
     }
     pub(crate) fn active_leaderboard_cycle(&self, now: i64) -> Option<&str> {
         self.leaderboard_cycle()
@@ -274,6 +361,44 @@ mod tests {
         assert!(!config.ready("s1", starts - 1));
         assert!(!config.ready("s1", ends + 1));
     }
+    #[test]
+    fn archived_cycles_are_read_only_and_bounded_by_the_next_start() {
+        let mut cfg = Config::from_map(
+            &[
+                ("SEASONAL_ENABLED", "true"),
+                ("SEASONAL_CYCLE_ID", "s3"),
+                ("SEASONAL_STARTS_AT", "2026-07-01"),
+                ("SEASONAL_UPSTREAM_CONTRACT", "game_mode"),
+                (
+                    "SEASONAL_PROFILE_URL_TEMPLATE",
+                    "https://players.tarkov.dev/{mode}/{aid}.json",
+                ),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE season_cycles(mode, cycle_id, starts_at, ends_at, enabled);
+            INSERT INTO season_cycles VALUES ('seasonal','s1',1,NULL,1),('seasonal','s2',10,20,1),
+            ('seasonal','hidden',25,NULL,0),('seasonal','future',9999999999999,NULL,1),
+            ('seasonal','persistent',30,NULL,1),('regular','other',40,NULL,1);",
+        )
+        .unwrap();
+        cfg.archives = cfg.read_archives(&db).unwrap();
+        let now = cfg.starts + 1;
+        assert_eq!(cfg.public_seasons(now).len(), 3);
+        assert_eq!(cfg.archive_end("s1", now), Some(10));
+        assert_eq!(cfg.archive_end("s2", now), Some(20));
+        assert!(cfg.readable("s1", now));
+        assert!(!cfg.ready("s1", now));
+        assert_eq!(cfg.leaderboard_cycle(), Some("s3"));
+        for id in ["hidden", "future", "persistent", "other", "unknown"] {
+            assert!(!cfg.readable(id, now));
+        }
+    }
+
     #[test]
     fn trusted_header_empty_configuration_keeps_default_per_client_keys() {
         assert_eq!(trusted_ip_header(None), "x-real-ip");

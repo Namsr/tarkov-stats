@@ -560,7 +560,7 @@ impl PersistentService {
         let seasonal = crate::seasonal_population::SeasonalService::new(
             cache.clone(),
             storage.clone(),
-            crate::config::Config::from_env(),
+            crate::config::Config::from_env().with_archives(),
         );
         Self {
             cache,

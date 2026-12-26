@@ -135,6 +135,15 @@ impl Query {
             max,
         })
     }
+    fn scoped_job(&self, metrics: bool, archive_end: Option<i64>) -> Value {
+        let mut job = self.job(metrics);
+        if self.period == "90d"
+            && let Some(end) = archive_end
+        {
+            job["args"][0]["now"] = json!(end);
+        }
+        job
+    }
     pub fn job(&self, metrics: bool) -> Value {
         let input = if metrics {
             json!({"cycleId":self.cycle,"period":self.period,"statistic":self.statistic})
@@ -325,7 +334,7 @@ impl SeasonalService {
         self.config
             .cycle
             .as_deref()
-            .is_some_and(|cycle| self.config.ready(cycle, now))
+            .is_some_and(|cycle| self.config.readable(cycle, now))
     }
     pub fn allow(&self, headers: &HeaderMap, now: i64) -> bool {
         let ip = headers
@@ -381,7 +390,12 @@ impl SeasonalService {
                 metrics.then_some("dynamic"),
             );
         }
-        match Query::parse(raw, self.config.cycle.as_deref().unwrap(), metrics) {
+        let values = params(raw);
+        let cycle = first(&values, "cycle")
+            .map(config::trim)
+            .filter(|id| self.config.readable(id, now))
+            .unwrap_or_default();
+        match Query::parse(raw, cycle, metrics) {
             Ok(query) => self.load(&query, now, metrics).await,
             Err(message) => Self::error(400, message, false, metrics, metrics.then_some("dynamic")),
         }
@@ -438,7 +452,7 @@ impl SeasonalService {
                     publication.map_or(0.0, |p| p.generation)
                 ])),
                 fallback,
-                query.job(metrics),
+                query.scoped_job(metrics, self.config.archive_end(&query.cycle, now)),
                 now,
             )
             .await;
@@ -560,6 +574,14 @@ mod tests {
             "mode=regular&cycle=s1",
         ] {
             assert!(Query::parse(raw, "s1", true).is_err(), "{raw}");
+        }
+    }
+    #[test]
+    fn archive_windows_stop_at_the_season_end() {
+        let recent = Query::parse("cycle=s1&period=90d", "s1", false).unwrap();
+        for metrics in [true, false] {
+            assert_eq!(recent.scoped_job(metrics, Some(100))["args"][0]["now"], 100);
+            assert_eq!(recent.scoped_job(metrics, None), recent.job(metrics));
         }
     }
     #[test]

@@ -825,17 +825,21 @@ pub async fn get(
     }
     let mut names = Vec::new();
     let mut modes = Vec::new();
+    let mut cycles = Vec::new();
     for (key, value) in url::form_urlencoded::parse(raw.as_deref().unwrap_or("").as_bytes()) {
         if key == "name" {
             names.push(value.into_owned());
         } else if key == "mode" {
             modes.push(value.into_owned());
+        } else if key == "cycle" {
+            cycles.push(value.into_owned());
         }
     }
     let name = names.first().map(|s| crate::config::trim(s)).unwrap_or("");
     let mode = modes.first().map(String::as_str).unwrap_or("all");
     if names.len() != 1
         || modes.len() > 1
+        || (mode == "seasonal" && cycles.len() > 1)
         || name.is_empty()
         || name.len() > 15
         || !name
@@ -845,8 +849,12 @@ pub async fn get(
     {
         return state.finish(&headers,start,400,"invalid",None,json!({"error":"Invalid nickname. Use alphanumeric characters, dashes, or underscores (1-15 chars)."}));
     }
-    let cycle = state.config.cycle.clone().unwrap_or_default();
-    let seasonal_ready = state.config.ready(&cycle, crate::now_ms());
+    let cycle = cycles
+        .pop()
+        .filter(|_| mode == "seasonal")
+        .or_else(|| state.config.cycle.clone())
+        .unwrap_or_default();
+    let seasonal_ready = state.config.readable(&cycle, crate::now_ms());
     let requested = match mode {
         "regular" => vec![Mode::Regular],
         "pve" => vec![Mode::Pve],

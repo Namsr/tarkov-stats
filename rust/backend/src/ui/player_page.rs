@@ -85,14 +85,8 @@ fn cycle(config: &Config, query: Option<&str>) -> Option<String> {
         .then_some(first)
         .flatten()
         .filter(|value| !value.is_empty());
-    config
-        .available_cycle
-        .as_ref()
-        .filter(|cycle| {
-            config.ready(cycle, crate::now_ms())
-                && requested.is_none_or(|value| value == cycle.as_str())
-        })
-        .cloned()
+    let id = requested.as_deref().or(config.available_cycle.as_deref())?;
+    config.readable(id, crate::now_ms()).then(|| id.to_owned())
 }
 
 pub(crate) async fn page(

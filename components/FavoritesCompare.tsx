@@ -14,6 +14,7 @@ import {
 } from "@/components/arena-ui";
 import type { ArenaModeStats, ArenaProfile } from "@/types/arena";
 
+import { seasonName } from "@/lib/seasonal/presentation";
 import type { SeasonalFavorite } from "@/lib/favorites/seasonal";
 
 interface Props {
@@ -73,7 +74,7 @@ function ComparisonTable({ mode, cols }: { mode: CompareMode; cols: CompareColum
   return (
     <section className="space-y-3">
       <h3 className="text-sm font-semibold uppercase tracking-wider text-[var(--muted-strong)]">
-        {t(MODE_LABEL_KEYS[mode])}
+        {t(MODE_LABEL_KEYS[mode])}{mode === "seasonal" && " · " + seasonName(cols[0].fav.cycleId)}
       </h3>
       <div className="overflow-x-auto border border-[var(--card-border)] rounded-xl">
         <table className="w-full border-collapse min-w-[28rem]">
@@ -173,13 +174,14 @@ function ArenaComparisonTable({ mode, cols }: { mode: ArenaModeStats["mode"]; co
 
 export default function FavoritesCompare({ favorites, statsByFavorite, seasonalByFavorite }: Props) {
   const { t } = useI18n();
-  const groups = COMPARE_MODES.map((mode) => ({
-    mode,
+  const cycles = [...new Set(favorites.filter(fav => fav.mode === "seasonal").map(fav => fav.cycleId))];
+  const groups = COMPARE_MODES.flatMap(mode => (mode === "seasonal" ? cycles : ["persistent"]).map(cycleId => ({
+    mode, cycleId,
     cols: favorites
-      .filter((favorite) => favorite.mode === mode)
+      .filter((favorite) => favorite.mode === mode && favorite.cycleId === cycleId)
       .map((favorite) => ({ fav: favorite, stats: (mode === "seasonal" ? seasonalByFavorite : statsByFavorite).get(favoriteKey(favorite)) ?? null }))
       .filter((c): c is CompareColumn => c.stats !== null),
-  }));
+  })));
   const arenaGroups = ARENA_MODE_KEYS.map((mode) => ({
     mode,
     cols: favorites
@@ -204,7 +206,7 @@ export default function FavoritesCompare({ favorites, statsByFavorite, seasonalB
   return (
     <div className="space-y-6">
       {comparableGroups.map((group) => (
-        <ComparisonTable key={group.mode} mode={group.mode} cols={group.cols} />
+        <ComparisonTable key={group.mode + ":" + group.cycleId} mode={group.mode} cols={group.cols} />
       ))}
       {comparableArenaGroups.map((group) => (
         <ArenaComparisonTable key={group.mode} mode={group.mode} cols={group.cols} />
@@ -212,8 +214,8 @@ export default function FavoritesCompare({ favorites, statsByFavorite, seasonalB
       {visibleGroups
         .filter((group) => group.cols.length < 2)
         .map((group) => (
-          <p key={group.mode} className="text-sm text-[var(--muted)]">
-            {t("profile.compareNeedTwo")} ({t(MODE_LABEL_KEYS[group.mode])})
+          <p key={group.mode + ":" + group.cycleId} className="text-sm text-[var(--muted)]">
+            {t("profile.compareNeedTwo")} ({t(MODE_LABEL_KEYS[group.mode])}{group.mode === "seasonal" && " · " + seasonName(group.cycleId)})
           </p>
         ))}
       {visibleArenaGroups

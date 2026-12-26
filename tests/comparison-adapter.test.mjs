@@ -415,19 +415,19 @@ test("restoring comparison only updates local history and explicit or stale Seas
   const end = source.indexOf("\n  }, [primaryAid", start);
   assert.ok(start > 0 && end > start);
   const body = source.slice(start + "  useEffect(() => {".length, end);
-  const run = new Function("searchParams", "seasonalCycleId", "scope", "primaryAid", "secondaryAid",
+  const run = new Function("searchParams", "seasonalCycleId", "seasons", "scope", "primaryAid", "secondaryAid",
     "readComparisonSelection", "comparisonSelectionParams", "comparisonScopeFromSearchParams", "saveComparisonSelection", "replace", body);
   assert.match(await readFile("app/compare/next-client.tsx", "utf8"), /if \(restore\) window\.history\.replaceState/);
   assert.match(await readFile("browser-client/compare.tsx", "utf8"), /useBrowserQuery\("replace"\)/);
   const regular = { mode: "regular", cycleId: "persistent", arenaMode: null };
   const saved = { scope: regular, primary: 42, secondary: 43 };
-  const restore = (query, stored, cycle = null) => {
+  const restore = (query, stored, cycle = null, seasons = []) => {
     const params = new URLSearchParams(query);
     const scope = parseComparisonScope(params, cycle).scope;
     const history = [];
     const writes = [];
     let reads = 0;
-    run(params, cycle, scope, params.has("aid") ? Number(params.get("aid")) : null,
+    run(params, cycle, seasons, scope, params.has("aid") ? Number(params.get("aid")) : null,
       params.has("vs") ? Number(params.get("vs")) : null,
       () => { reads++; return stored; }, selectionStore.comparisonSelectionParams,
       comparisonScopeFromSearchParams, selection => writes.push(selection),
@@ -438,6 +438,9 @@ test("restoring comparison only updates local history and explicit or stale Seas
   assert.deepEqual(restore("", null), { history: [], writes: [], reads: 1 });
   assert.deepEqual(restore("mode=pve&aid=99", saved), { history: [], writes: [{ scope: { mode: "pve", cycleId: "persistent", arenaMode: null }, primary: 99, secondary: null }], reads: 0 });
   const stale = { ...saved, scope: { mode: "seasonal", cycleId: "old-season", arenaMode: null } };
+  assert.deepEqual(restore("", stale, "current-season", [{ cycleId: "old-season" }]), {
+    history: [["/compare?mode=seasonal&cycle=old-season&aid=42&vs=43", true]], writes: [], reads: 1,
+  });
   assert.deepEqual(restore("", stale, "current-season"), { history: [], writes: [], reads: 1 });
   assert.deepEqual(restore("mode=seasonal&cycle=old-season&aid=99", saved, "current-season"), { history: [], writes: [], reads: 0 });
 });

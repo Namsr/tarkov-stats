@@ -18,10 +18,11 @@ interface Props {
   noRaids?: boolean;
   error: string;
   retryAt: number;
+  archived?: boolean;
   onCheck: () => Promise<RefreshCheckResult>;
 }
 
-export default function ProfileEmpty({ aid, mode, cycleId, nickname, missing, noRaids, error, retryAt, onCheck }: Props) {
+export default function ProfileEmpty({ archived, aid, mode, cycleId, nickname, missing, noRaids, error, retryAt, onCheck }: Props) {
   const { t } = useI18n();
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
@@ -64,10 +65,10 @@ export default function ProfileEmpty({ aid, mode, cycleId, nickname, missing, no
         </span>
         <div role={unavailable ? "status" : "alert"}>
           <h2 id="profile-empty-title">{title}</h2>
-          <p>{unavailable ? t(noRaids ? "player.noRaidsHint" : "player.cacheInstructions")
+          <p>{archived ? t("seasonal.profileUnavailable") : unavailable ? t(noRaids ? "player.noRaidsHint" : "player.cacheInstructions")
             : error === t("player.rateLimited") ? error : t("player.retryHint")}</p>
         </div>
-        {!(unavailable && noRaids) && (
+        {!archived && !(unavailable && noRaids) && (
           seconds > 0 ? <div className="profile-action">
             <button type="button" className="ghost-button profile-refresh-button profile-action__button" disabled>
               {t("player.retryCountdown", { n: seconds })}
@@ -75,7 +76,7 @@ export default function ProfileEmpty({ aid, mode, cycleId, nickname, missing, no
           </div> : <RefreshButton key={unavailable ? "cache" : "retry"} aid={aid} mode={mode}
             direct={!unavailable} retry={!unavailable} missing={unavailable} onCheck={onCheck} />
         )}
-        {unavailable && !noRaids && <small>{t("player.cacheReturn")}</small>}
+        {!archived && unavailable && !noRaids && <small>{t("player.cacheReturn")}</small>}
       </section>
     </main>
   );

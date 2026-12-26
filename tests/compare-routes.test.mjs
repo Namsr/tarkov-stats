@@ -20,7 +20,7 @@ test("population routes delegate to the retained average implementation", async 
   assert.match(averageModePage, /if \(!mode\) notFound\(\)/);
   assert.match(averageModePage, /if \(mode === "regular" \|\| mode === "pve"\)/);
   assert.match(averageModePage, /if \(mode === "arena"\)/);
-  assert.match(averageModePage, /if \(!isSeasonalRolloutReady\(\)/);
+  assert.match(averageModePage, /await resolvePublicSeason\(requestedCycle/);
   assert.match(averageModePage, /Array\.isArray\(requestedCycle\)/);
   assert.match(averageModePage, /<ModeUnavailable seasonal \/>/);
 });

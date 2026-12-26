@@ -130,6 +130,7 @@ export default function SearchBar({ autoFocus = false, landing = false, onSelect
     setSearchedNickname(clean);
     try {
       const params = new URLSearchParams({ name: clean, mode });
+      if (mode === "seasonal" && fixedMode === "seasonal" && cycleId) params.set("cycle", cycleId);
       const response = await fetch(`/api/player/search?${params}`, { signal: controller.signal });
       if (response.status === 429) throw new Error(t("search.tooManyRequests"));
       if (response.status === 503) throw new Error(t("search.indexUnavailable"));

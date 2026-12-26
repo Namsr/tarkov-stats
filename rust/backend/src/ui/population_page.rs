@@ -41,14 +41,11 @@ fn selected_cycle(config: &Config, query: Option<&str>) -> Option<String> {
     if scoped.next().is_some() {
         return None;
     }
-    config
-        .available_cycle
-        .as_ref()
-        .filter(|cycle| {
-            config.ready(cycle, crate::now_ms())
-                && first.is_none_or(|value| value.is_empty() || value == cycle.as_str())
-        })
-        .cloned()
+    let id = first
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(config.available_cycle.as_deref())?;
+    config.readable(id, crate::now_ms()).then(|| id.to_owned())
 }
 
 pub(crate) async fn default_page(State(ui): State<Ui>, request: Request<Body>) -> Response {

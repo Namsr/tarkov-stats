@@ -92,12 +92,27 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
   const [ended] = await page(native,"/player/pvp-season/2100");
   assert.deepEqual(ended,{mode:"seasonal",aid:"2100",cycleId:null});
   await page(native,"/player/pvp-season/2100","en");
+  const catalogPath = fixture.env.PROGRESSION_SQLITE_PATH + ".archive";
+  const catalog = new DatabaseSync(catalogPath);
+  try {
+    catalog.exec(`CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled);
+      CREATE TABLE player_profiles(mode,cycle_id,aid);
+      INSERT INTO season_cycles VALUES('seasonal','older',1,5,1),('seasonal','latest-saved',5,NULL,1),('seasonal','hidden',9,NULL,0);
+      INSERT INTO player_profiles VALUES('seasonal','older',42),('seasonal','latest-saved',42),
+        ('seasonal','hidden',42),('seasonal','pvp-fixture',43),('seasonal','older',43);`);
+  } finally { catalog.close(); }
   const ready = await start({
+    PROGRESSION_SQLITE_PATH:catalogPath,
     SEASONAL_ENABLED:"true",SEASONAL_CYCLE_ID:"pvp-fixture",SEASONAL_STARTS_AT:"2020-01-01",
     SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
     SEASONAL_COLLECTION_SOURCE:"operator",
     SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json",
   });
+  for (const [path, expected] of [["42","pvp-fixture"],["43","pvp-fixture"],["42?cycle=latest-saved","latest-saved"],["42?cycle=older","older"],
+    ["42?cycle=hidden",null],["42?cycle=pvp-fixture","pvp-fixture"]]) {
+    const [initial] = await page(ready,"/player/pvp-season/"+path);
+    assert.equal(initial.cycleId,expected,path);
+  }
   for (const [query, cycle] of [["","pvp-fixture"],["?cycle=pvp-fixture","pvp-fixture"],["?cycle=other",null],
     ["?cycle=other&cycle=second","pvp-fixture"],["?cycle=","pvp-fixture"]]) {
     const [s] = await page(ready,"/player/pvp-season/2100"+query);

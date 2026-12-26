@@ -11,7 +11,8 @@ const stubs = {
     const state = globalThis.leaderboardPreviewRouteTest; state.loads.push({ aid, ...scope });
     if (state.failure) throw new Error('storage unavailable'); return { aid, ...scope };
   }`,
-  "@/lib/leaderboard/runtime": `export async function leaderboardRuntime() {
+  "@/lib/leaderboard/runtime": `export async function archivedLeaderboardScope() { return null; }
+  export async function leaderboardRuntime() {
     return { reader: { excluded: () => globalThis.leaderboardPreviewRouteTest.excluded } };
   }`,
 };

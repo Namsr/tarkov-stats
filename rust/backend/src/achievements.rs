@@ -216,7 +216,7 @@ impl AchievementsService {
             cache,
             storage,
             reference,
-            config: crate::config::Config::from_env(),
+            config: crate::config::Config::from_env().with_archives(),
         }
     }
     async fn load_cycle(&self, mode: &str, cycle: Option<&str>, now: i64) -> AchievementResponse {
@@ -432,12 +432,12 @@ pub async fn get(
             .filter(|(key, _)| key == "cycle")
             .map(|(_, value)| value.into_owned())
             .collect::<Vec<_>>();
-        if !service.config.ready(configured, now) {
+        if !service.config.readable(configured, now) {
             AchievementResponse::error(404, "Seasonal average unavailable", Some(mode))
-        } else if cycles.len() != 1 || cycles[0] != configured {
+        } else if cycles.len() != 1 || !service.config.readable(&cycles[0], now) {
             AchievementResponse::error(400, "Invalid Seasonal cycle", Some(mode))
         } else {
-            service.load_cycle("seasonal", Some(configured), now).await
+            service.load_cycle("seasonal", Some(&cycles[0]), now).await
         }
     } else {
         service.load_cycle(&mode, None, crate::now_ms()).await

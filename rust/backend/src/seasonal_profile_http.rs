@@ -167,26 +167,25 @@ impl Service {
         })
     }
 
-    async fn stored(&self, cycle: &str, aid: i64) -> Option<Value> {
+    async fn stored(&self, cycle: &str, aid: i64) -> Result<Option<Value>, ()> {
         let Ok(Ok(permit)) = tokio::time::timeout(
             Duration::from_millis(250),
             self.reads.clone().acquire_owned(),
         )
         .await
         else {
-            return None;
+            return Err(());
         };
         let path = self.history.clone();
         let cycle = cycle.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             seasonal_reader::job(&path, &cycle, aid)
-                .ok()
-                .filter(|v| !v.is_null())
+                .map(|v| (!v.is_null()).then_some(v))
+                .map_err(|_| ())
         })
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| ())?
     }
 
     async fn load(&self, aid: i64, force: bool) -> Upstream {
@@ -501,6 +500,40 @@ impl Service {
         allow_stale: bool,
         phases: &mut Phases,
     ) -> Reply {
+        if self.app.config.archive_end(cycle, now_ms()).is_some() {
+            let Ok(saved) = self.stored(cycle, aid).await else {
+                return error(
+                    cycle,
+                    aid,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Seasonal profile storage unavailable",
+                );
+            };
+            let Some(profile) = saved else {
+                let mut reply = error(
+                    cycle,
+                    aid,
+                    StatusCode::NOT_FOUND,
+                    "Seasonal profile not found",
+                );
+                reply.data["archived"] = json!(true);
+                return reply;
+            };
+            let capture = json!({"inserted":false,"status":"stored"});
+            return self
+                .render(
+                    cycle,
+                    aid,
+                    Complete {
+                        profile,
+                        capture,
+                        source: "stored",
+                    },
+                    false,
+                    true,
+                )
+                .await;
+        }
         if scope_config(cycle).is_none() {
             return error(
                 cycle,
@@ -510,7 +543,7 @@ impl Service {
             );
         }
         let started = Instant::now();
-        let saved = self.stored(cycle, aid).await;
+        let saved = self.stored(cycle, aid).await.ok().flatten();
         phases.store = Some(started.elapsed().as_millis() as u64);
         if let Some(saved) = saved
             .as_ref()
@@ -616,7 +649,7 @@ impl Service {
             }
             _ => (Value::Null, false),
         };
-        if !fresh {
+        if !fresh && self.app.config.archive_end(cycle, now_ms()).is_none() {
             self.schedule_risk(cycle, aid);
         }
         let mut view = seasonal_portrait::project(&profile);
@@ -629,7 +662,7 @@ impl Service {
         )
         .await;
         Reply::success(
-            json!({"profile":profile,"capture":capture,"identity":identity(cycle,aid),
+            json!({"profile":profile,"capture":capture,"identity":identity(cycle,aid),"archived":self.app.config.archive_end(cycle,now_ms()).is_some(),
             "risk":risk,"comparisonStats":view["comparisonStats"],"viewModel":view["viewModel"]}),
             !force,
             source,
