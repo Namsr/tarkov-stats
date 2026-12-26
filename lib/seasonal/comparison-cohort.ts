@@ -150,7 +150,7 @@ export interface SeasonalComparisonCohortLookup {
 
 function cacheKey(input: SeasonalComparisonCohortInput, now: number): string {
   return [input.cycleId, input.aid, input.dimension ?? "hours", input.statistic ?? "trimmed_mean",
-    input.period ?? "all", input.period === "90d" ? Math.floor(now / COHORT_CACHE_TTL_MS) : 0,
+    input.period ?? "all", input.period === "90d" ? input.now ?? Math.floor(now / COHORT_CACHE_TTL_MS) : 0,
     input.revision ?? ""].join(":");
 }
 
@@ -246,11 +246,12 @@ export async function computeSeasonalComparisonCohort(
 export async function querySeasonalComparisonCohort(
   input: SeasonalComparisonCohortInput,
 ): Promise<SeasonalComparisonCohortLookup> {
-  const now = input.now ?? Date.now();
-  const key = cacheKey(input, now);
+  const now = Date.now();
+  const asOf = input.now ?? now;
+  const key = cacheKey(input, asOf);
   const loaded = await loadDynamicAverage<SeasonalComparisonCohortValue>(key,
-    () => computeCohortInBackground({ kind: "seasonal", args: [input, now] }), now, {
-      fallbackKey: `seasonal-cohort:${cacheKey({ ...input, revision: undefined }, 0)}`,
+    () => computeCohortInBackground({ kind: "seasonal", args: [input, asOf] }), now, {
+      fallbackKey: `seasonal-cohort:${cacheKey({ ...input, revision: undefined }, input.now ?? 0)}`,
       ttlMs: COHORT_CACHE_TTL_MS,
       accept: (value) => value.available && value.result !== null,
     });

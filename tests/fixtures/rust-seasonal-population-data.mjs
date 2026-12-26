@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { removeClosedFixture } from "./remove-closed-fixture.mjs";
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname } from "node:path";
@@ -21,10 +22,11 @@ export async function createSeasonalPopulationFixture(prefix = "rust-seasonal-po
     clear() { base.seasonalDb.exec("DELETE FROM progression_snapshots; DELETE FROM player_profiles; DELETE FROM excluded_players; DELETE FROM season_cycles"); },
     snapshots,
     seed(rows, now = Date.now()) { const values = Array.from(rows); base.seedSeasonal(values, now); snapshots(values.map(row => ({ ...row, ...row.snapshot })), now); },
-    async cleanup() {
+    async cleanup(t) {
       base.close(); const { getArenaBackend } = await import("../../lib/db.ts"); (await getArenaBackend())?.db.close();
       const path = realpathSync(base.directory); assert.equal(dirname(path).toLowerCase(), realpathSync(tmpdir()).toLowerCase()); assert.ok(basename(path).startsWith(prefix));
-      if (existsSync(path)) rmSync(path, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
+      if (t?.diagnostic) removeClosedFixture(t, path);
+      else if (existsSync(path)) rmSync(path, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
     },
   };
 }

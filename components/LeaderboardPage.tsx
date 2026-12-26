@@ -1,4 +1,6 @@
 "use client";
+import { isArchivedSeason } from "@/lib/seasonal/presentation";
+import { SeasonPicker, useSeasons } from "@/components/SeasonPicker";
 
 import Link from "next/link";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -72,6 +74,7 @@ export default function LeaderboardPage({ searchParams, push }: {
     : requestedSort === "primary" && isLastHero ? "killsPerMatch"
     : requestedSort;
   const direction = queryDir(searchParams.get("dir"));
+  const seasons = useSeasons(mode === "pvp-season");
   const cycle = queryCycle(searchParams.get("cycle"));
   const aid = positiveAid(searchParams.get("aid"));
   const [result, setResult] = useState<{
@@ -102,7 +105,8 @@ export default function LeaderboardPage({ searchParams, push }: {
   const loading = result?.key !== requestUrl;
   const previous = result?.data;
   const periodMatches = mode !== "arena" || previous?.meta.arenaPeriod === arenaPeriod;
-  const visible = data ?? (loading && periodMatches ? previous : null);
+  const cycleMatches = mode !== "pvp-season" || (previous?.meta.mode === mode && (!cycle || previous.meta.cycleId === cycle));
+  const visible = data ?? (loading && periodMatches && cycleMatches ? previous : null);
   const switching = loading && visible != null;
   const failed = failedUrl === requestUrl;
 
@@ -162,7 +166,7 @@ export default function LeaderboardPage({ searchParams, push }: {
       params.set("arenaMode", next.arenaMode ?? arenaMode);
       params.set("arenaPeriod", next.arenaPeriod ?? arenaPeriod);
     }
-    const nextCycle = next.cycle === undefined ? visible?.meta.cycleId ?? cycle : next.cycle;
+    const nextCycle = next.cycle === undefined ? cycle ?? visible?.meta.cycleId : next.cycle;
     if (nextMode === "pvp-season" && nextCycle) params.set("cycle", nextCycle);
     if (nextSort !== "primary") params.set("sort", nextSort);
     const nextDir = next.dir ?? direction;
@@ -303,7 +307,9 @@ export default function LeaderboardPage({ searchParams, push }: {
     reference_unavailable: t("leaderboard.subject.reference_unavailable"),
     excluded: t("leaderboard.subject.excluded"),
   };
+  const archived = mode === "pvp-season" && isArchivedSeason(seasons, visible?.meta.cycleId);
   const publicationKey = visible && visible.meta.publicationStatus !== "ready"
+    && !(archived && visible.meta.publicationStatus === "stale")
     ? `leaderboard.publication.${visible.meta.publicationStatus}`
     : null;
   const arenaTabs = visible?.meta.arenaTabs ?? (["blastGang", ...ARENA_MODE_KEYS.filter((key) => key !== "blastGang")] as const)
@@ -342,6 +348,8 @@ export default function LeaderboardPage({ searchParams, push }: {
           ))}
         </div>
 
+        {mode === "pvp-season" && <SeasonPicker seasons={seasons} cycleId={cycle ?? visible?.meta.cycleId}
+          onChange={cycle => { setMobileList("top"); updateQuery({ cycle }); }} />}
         {mode === "arena" && (
           <div className="leaderboard-arena-tabs" role="group" aria-label={t("leaderboard.arenaModes") }>
             {arenaTabs.map((tab) => (

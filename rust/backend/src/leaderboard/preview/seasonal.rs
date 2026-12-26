@@ -34,7 +34,7 @@ pub(super) async fn metrics(app: &App, cycle: &str, aid: i64) -> Result<Value, (
     let now = crate::now_ms();
     let key = format!("{cycle}:{aid}:hours:trimmed_mean:all:0:");
     let fallback = format!("seasonal-cohort:{key}");
-    let job = json!({"kind":"seasonal","args":[{"aid":aid,"cycleId":cycle,"dimension":"hours","statistic":"trimmed_mean","period":"all"},now]});
+    let job = json!({"kind":"seasonal","args":[{"aid":aid,"cycleId":cycle,"dimension":"hours","statistic":"trimmed_mean","period":"all"},app.config.archive_end(cycle,now).unwrap_or(now)]});
     let loaded = app
         .cache
         .load(key, fallback, job, now)

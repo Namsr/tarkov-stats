@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { removeClosedFixture } from "./fixtures/remove-closed-fixture.mjs";
 
-import { resolveSeasonalProfile } from "../lib/seasonal/profile-service.ts";
+import { readArchivedSeasonalProfile, resolveSeasonalProfile } from "../lib/seasonal/profile-service.ts";
 import { buildSeasonalComparisonStats } from "../lib/profile-comparison.ts";
 import { createSqliteSeasonalStore } from "../lib/seasonal/storage.ts";
 import { LEGACY_IDENTITY, normalizeCycleId } from "../types/seasonal.ts";
@@ -19,6 +19,17 @@ const env = {
   SEASONAL_ENDS_AT: "2026-08-01T00:00:00Z",
   SEASONAL_UPSTREAM_CONTRACT: "game_mode",
 };
+
+test("archived reads use only the selected saved player and never capture", async () => {
+  const identity = { aid: 42, mode: "seasonal", cycleId: "s1" };
+  const profile = { ...identity, nickname: "archived" };
+  const result = await readArchivedSeasonalProfile(identity, async () => ({
+    getProfile: async input => { assert.deepEqual(input, identity); return profile; },
+  }));
+  assert.deepEqual(result, { ok: true, profile, capture: { inserted: false, status: "stored" } });
+  assert.equal((await readArchivedSeasonalProfile(identity, async () => ({ getProfile: async () => null }))).status, 404);
+  assert.equal((await readArchivedSeasonalProfile(identity, async () => null)).status, 503);
+});
 
 async function fixture(): Promise<unknown> {
   return JSON.parse(await readFile(new URL("./fixtures/seasonal-game-mode.json", import.meta.url), "utf8"));
@@ -326,7 +337,7 @@ test("native Seasonal profile capture matches real SQLite writes and rolls back 
   if(!binary) return t.skip("RUST_BACKEND_TEST_BINARY not provided");
   const {DatabaseSync}=await import("node:sqlite");
   const {execFileSync}=await import("node:child_process");
-  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {mkdtemp}=await import("node:fs/promises");
   const {tmpdir}=await import("node:os");
   const {join}=await import("node:path");
   const {createSqliteSeasonalStore,upsertSqliteSeasonCycle}=await import("../lib/seasonal/storage.ts");
@@ -459,7 +470,7 @@ test("native stored Seasonal reader matches legacy and current portrait projecti
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary)return t.skip("full Rust executable required");
   const {execFileSync}=await import("node:child_process");
-  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {mkdtemp}=await import("node:fs/promises");
   const {existsSync}=await import("node:fs");
   const {tmpdir}=await import("node:os");
   const {join}=await import("node:path");
@@ -526,7 +537,7 @@ test("Rust renders the stored Seasonal portrait and comparison metrics exactly l
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary)return t.skip("full Rust executable required");
   const {execFileSync}=await import("node:child_process");
-  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {mkdtemp}=await import("node:fs/promises");
   const {tmpdir}=await import("node:os");
   const {join,resolve}=await import("node:path");
   const {pathToFileURL}=await import("node:url");
@@ -578,7 +589,7 @@ test("native enriched Seasonal portrait uses only validated local references and
   const binary=process.env.RUST_BACKEND_TEST_BINARY;
   if(!binary)return t.skip("full Rust executable required");
   const {execFileSync}=await import("node:child_process");
-  const {mkdtemp,rm,writeFile}=await import("node:fs/promises");
+  const {mkdtemp,writeFile}=await import("node:fs/promises");
   const {tmpdir}=await import("node:os");
   const {join}=await import("node:path");
   const {DatabaseSync}=await import("node:sqlite");

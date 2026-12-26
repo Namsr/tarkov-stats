@@ -1,4 +1,6 @@
 "use client";
+import { isArchivedSeason } from "@/lib/seasonal/presentation";
+import { SeasonPicker, useSeasons } from "@/components/SeasonPicker";
 
 import Link from "next/link";
 import { comparisonSelectionParams, readComparisonSelection, saveComparisonSelection } from "@/lib/comparison-selection";
@@ -392,9 +394,11 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
     observer.observe(toolbar);
     return () => observer.disconnect();
   }, []);
+  const seasons = useSeasons(Boolean(seasonalCycleId));
+  const selectedCycle = seasons.find(season => season.cycleId === searchParams.get("cycle"))?.cycleId ?? seasonalCycleId;
   const resolution = useMemo(
-    () => comparisonScopeFromSearchParams(searchParams, seasonalCycleId ?? null),
-    [searchParams, seasonalCycleId],
+    () => comparisonScopeFromSearchParams(searchParams, selectedCycle ?? null),
+    [searchParams, selectedCycle],
   );
   const scope = resolution.status === "available" ? resolution.scope : null;
   const scopeKey = scope ? `${scope.mode}:${scope.cycleId}:${scope.arenaMode}` : "";
@@ -428,14 +432,14 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
       const saved = readComparisonSelection();
       if (saved) {
         const params = comparisonSelectionParams(saved);
-        if (comparisonScopeFromSearchParams(params, seasonalCycleId ?? null).status === "available") {
+        if (comparisonScopeFromSearchParams(params, seasons.find(season => season.cycleId === params.get("cycle"))?.cycleId ?? seasonalCycleId ?? null).status === "available") {
           replace(`/compare?${params}`, true);
         }
       }
       return;
     }
     if (scope) saveComparisonSelection({ scope, primary: primaryAid, secondary: secondaryAid });
-  }, [primaryAid, secondaryAid, scope, searchParams, seasonalCycleId, replace]);
+  }, [primaryAid, secondaryAid, scope, searchParams, seasonalCycleId, seasons, replace]);
   const cohortController = useComparisonCohort(scope, scopeKey, primaryAid, t);
   const primary = useComparisonProfile(profileScope, profileScopeKey, primaryAid, activeModeLabel, t, cohortController.reload);
   const secondaryCohortController = useComparisonCohort(scope, scopeKey, secondaryAid, t);
@@ -553,7 +557,7 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
         </div>
         {aid !== null && (
           <div className="comparison-identity__actions">
-            <RefreshButton
+            {!(scope.mode === "seasonal" && isArchivedSeason(seasons, scope.cycleId)) && <RefreshButton
               key={`${slot}:${profileScopeKey}:${aid}`}
               aid={aid}
               mode={scope.mode}
@@ -561,7 +565,7 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
               missing={current?.missing}
               direct
               onCheck={refresh}
-            />
+            />}
             <Link prefetch={false} href={profileHref(scope, aid)} className="ghost-button">
               {t("compare.fullProfile")}
             </Link>
@@ -592,6 +596,12 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
           options={modeOptions}
           onChange={changeMode}
         />
+        {visibleMode === "seasonal" && <SeasonPicker seasons={seasons} cycleId={searchParams.get("cycle") ?? selectedCycle}
+          onChange={cycle => {
+            const params = new URLSearchParams(searchParams);
+            params.set("cycle", cycle);
+            replace(`/compare?${params}`);
+          }} />}
         {scope?.mode === "arena" && <SegmentedRadio
           className="comparison-arena-scopes"
           optionsClassName="leaderboard-sort-pills"

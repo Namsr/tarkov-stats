@@ -4,7 +4,7 @@ import { getClientIp } from "@/lib/client-ip";
 import { checkRateLimit } from "@/lib/rate-limiter";
 import { leaderboardScope } from "@/lib/leaderboard/config";
 import { loadLeaderboardPreview } from "@/lib/leaderboard/preview";
-import { leaderboardRuntime } from "@/lib/leaderboard/runtime";
+import { archivedLeaderboardScope, leaderboardRuntime } from "@/lib/leaderboard/runtime";
 import { ARENA_MODE_KEYS, type ArenaModeKey } from "@/types/arena";
 import type { LeaderboardMode } from "@/types/leaderboard";
 
@@ -19,12 +19,12 @@ export async function GET(request: NextRequest) {
   if (aid === null || !["regular", "pve", "arena", "pvp-season"].includes(mode ?? "") ||
     (mode === "arena" && !ARENA_MODE_KEYS.includes(arenaMode as ArenaModeKey)) ||
     (mode !== "arena" && params.has("arenaMode")) || (mode !== "pvp-season" && params.has("cycle"))) return invalid();
-  const scope = leaderboardScope(mode as LeaderboardMode, mode === "arena" ? arenaMode as ArenaModeKey : null);
-  if (!scope || (mode === "pvp-season" && params.get("cycle") !== scope.cycleId)) return invalid();
   if (!checkRateLimit(getClientIp(request), { bucket: "leaderboard-preview", max: 30 }).allowed) {
     return NextResponse.json({ error: "preview_rate_limited" }, { status: 429, headers: { "Cache-Control": "no-store" } });
   }
   try {
+    const scope = await archivedLeaderboardScope(params) ?? leaderboardScope(mode as LeaderboardMode, mode === "arena" ? arenaMode as ArenaModeKey : null);
+    if (!scope || (mode === "pvp-season" && params.get("cycle") !== scope.cycleId)) return invalid();
     const leaderboard = await leaderboardRuntime(scope);
     if (!leaderboard || leaderboard.reader.excluded(scope, aid)) {
       return NextResponse.json({ error: "preview_unavailable" }, { status: 404, headers: { "Cache-Control": "no-store" } });

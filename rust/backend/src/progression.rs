@@ -195,11 +195,11 @@ impl ProgressionService {
         let mode = first("mode").unwrap_or("regular");
         let cycle = if mode == "seasonal" {
             let configured = self.config.cycle.as_deref().unwrap_or("");
-            if !self.config.ready(configured, now) {
+            if !self.config.readable(configured, now) {
                 return error(404, "Seasonal progression unavailable", false);
             }
             let cycle = first("cycle").unwrap_or("");
-            if cycle != configured || params.get("cycle").map(Vec::len) != Some(1) {
+            if !self.config.readable(cycle, now) || params.get("cycle").map(Vec::len) != Some(1) {
                 return error(400, "Invalid Seasonal cycle", false);
             }
             cycle

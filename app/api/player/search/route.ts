@@ -9,6 +9,7 @@ import { readNativeIndexBatch, readNativeNicknameIndex, readNativeSeasonalIndex 
 import { getClientIp } from "@/lib/client-ip";
 import { createRequestTiming } from "@/lib/observability/request-timing";
 import { groupPlayerSearchResults, type PlayerSearchIndexMatch } from "@/lib/player-search";
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
 import { getSeasonalPlayerIndexStore } from "@/lib/seasonal/search-index";
 import type { GameMode } from "@/types/seasonal";
@@ -53,11 +54,12 @@ async function searchPersistentMode(
 
 async function searchSeasonalMode(
   nickname: string,
+  selectedCycle: string | null,
   aids?: readonly number[],
   fromBatch?: PlayerIndexResult[] | null,
 ): Promise<{ available: boolean; matches: PlayerSearchIndexMatch[] }> {
-  const cycle = loadSeasonalCycleConfig();
-  if (!cycle || !isSeasonalRolloutReady()) return { available: false, matches: [] };
+  const cycle = selectedCycle ? (await resolvePublicSeason(selectedCycle))?.cycle : loadSeasonalCycleConfig();
+  if (!cycle || (!selectedCycle && !isSeasonalRolloutReady())) return { available: false, matches: [] };
   if (aids?.length === 0) return { available: true, matches: [] };
   let rows = fromBatch === undefined ? await readNativeSeasonalIndex(cycle.cycleId, aids ?? nickname) : fromBatch;
   if (rows === null) {
@@ -111,6 +113,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    const selectedCycle = mode === "seasonal" ? request.nextUrl.searchParams.get("cycle") : null;
     const requestedModes = mode === "all"
       ? SEARCH_MODES.filter((requestedMode) => requestedMode !== "seasonal" || isSeasonalRolloutReady())
       : [mode];
@@ -119,7 +122,7 @@ export async function GET(request: NextRequest) {
     const settled = await Promise.allSettled(requestedModes.map((requestedMode) => {
       const rows = batch ? batch[requestedMode] ?? null : undefined;
       return requestedMode === "seasonal"
-        ? searchSeasonalMode(name, undefined, rows)
+        ? searchSeasonalMode(name, selectedCycle, undefined, rows)
         : searchPersistentMode(requestedMode, name, undefined, rows);
     }));
     const available = settled.flatMap((result) =>
@@ -144,7 +147,7 @@ export async function GET(request: NextRequest) {
     const profiles = await Promise.all(requestedModes.map((requestedMode) => {
       const rows = hydration ? hydration[requestedMode] ?? null : undefined;
       return requestedMode === "seasonal"
-        ? searchSeasonalMode(name, aids, rows)
+        ? searchSeasonalMode(name, selectedCycle, aids, rows)
         : searchPersistentMode(requestedMode, name, aids, rows);
     }));
     if (profiles.some(profile => !profile.available)) {

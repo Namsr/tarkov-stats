@@ -1,3 +1,4 @@
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { NextRequest, NextResponse } from "next/server";
 import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
 import { resolveY } from "@/lib/metrics";
@@ -45,6 +46,7 @@ const loadCachedSeasonalAverage = (
     metric: string,
     min: number | null,
     max: number | null,
+    archiveAt?: number | null,
   ) => {
     // PORTRAIT_CTE is synchronous `node:sqlite` work. On the HTTP process it held
     // the event loop for the whole scan, so the 25 s loadDynamicAverage budget
@@ -52,7 +54,7 @@ const loadCachedSeasonalAverage = (
     // runs in the cohort child, which bounds and queues the work instead.
     const lookup = await computeCohortInBackground({
       kind: "seasonal_average",
-      args: [{ cycleId, period, statistic, dimension, metric, min, max }],
+      args: [{ cycleId, period, statistic, dimension, metric, min, max, ...(archiveAt != null && period === "90d" ? { now: archiveAt } : {}) }],
     });
     if (!lookup.available) throw new SeasonalAverageUnavailableError();
     const result = lookup.result;
@@ -84,7 +86,8 @@ export async function GET(request: NextRequest) {
   const configured = loadSeasonalCycleConfig();
   const params = request.nextUrl.searchParams;
   const cycle = params.get("cycle")?.trim() ?? "";
-  if (!configured || !cycle || cycle !== configured.cycleId || params.getAll("cycle").length !== 1) {
+  const archive = cycle && cycle !== configured?.cycleId ? await resolvePublicSeason(cycle) : null;
+  if (!configured || !cycle || (cycle !== configured.cycleId && !archive) || params.getAll("cycle").length !== 1) {
     timing.finish({ operation: "average", mode: "seasonal", outcome: "invalid", status: 400 });
     return NextResponse.json({ error: "Invalid Seasonal cycle" }, { status: 400 });
   }
@@ -133,9 +136,10 @@ export async function GET(request: NextRequest) {
         },
       });
     }
+    const archiveAt = archive?.archiveAt ?? (configured.endsAt && configured.endsAt <= Date.now() ? configured.endsAt : null);
     const dynamicKey = JSON.stringify(["seasonal", cycle, period, statistic, dimension, metric, min, max]);
     const published = await readAveragePublication(seasonalPublicationScope(cycle), standardAverageVariant(statistic, period));
-    const loaded = await loadDynamicAverage(JSON.stringify([dynamicKey, published?.generation ?? 0]), () => loadCachedSeasonalAverage(cycle, period, statistic, dimension, metric, min, max),
+    const loaded = await loadDynamicAverage(JSON.stringify([dynamicKey, published?.generation ?? 0]), () => loadCachedSeasonalAverage(cycle, period, statistic, dimension, metric, min, max, archiveAt),
       Date.now(), { fallbackKey: dynamicKey, accept: (value) => value.status === "ready" });
     const cached = loaded.value;
     if (cached.status === "not-found") {

@@ -3,7 +3,8 @@ import { notFound } from "next/navigation";
 import LegacyAveragePage from "@/app/average/page";
 import ArenaAverage from "@/components/ArenaAverage";
 import ModeUnavailable from "@/components/ModeUnavailable";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
+import { loadSeasonalCycleConfig } from "@/lib/seasonal/config";
 import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
 import { gameModeFromAppRoute } from "@/types/seasonal";
@@ -28,9 +29,9 @@ export default async function CanonicalAveragePage({ params, searchParams }: Pro
     return <LegacyAveragePage mode={mode} levelBands={levelBands} seasonalCycleId={availableSeasonalCycle?.cycleId} />;
   }
   if (mode === "arena") return <ArenaAverage seasonalCycleId={availableSeasonalCycle?.cycleId} />;
-  const cycle = availableSeasonalCycle;
   const requestedCycle = (await searchParams).cycle;
-  if (!isSeasonalRolloutReady() || !cycle || Array.isArray(requestedCycle) || (requestedCycle && requestedCycle !== cycle.cycleId)) {
+  const cycle = (await resolvePublicSeason(requestedCycle || availableSeasonalCycle?.cycleId))?.cycle;
+  if (!cycle || Array.isArray(requestedCycle)) {
     return <ModeUnavailable seasonal />;
   }
   return <LegacyAveragePage mode="seasonal" cycleId={cycle.cycleId} seasonalCycleId={cycle.cycleId} levelBands={levelBands} />;

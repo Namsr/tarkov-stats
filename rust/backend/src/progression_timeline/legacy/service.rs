@@ -213,14 +213,14 @@ async fn serve(State(app): State<App>, RawQuery(raw): RawQuery) -> Response {
         .config
         .cycle
         .as_deref()
-        .is_none_or(|cycle| !app.config.ready(cycle, now))
+        .is_none_or(|cycle| !app.config.readable(cycle, now))
     {
         return error(StatusCode::NOT_FOUND, "Seasonal progression unavailable");
     }
     let Some(request) = raw.as_deref().and_then(parse) else {
         return error(StatusCode::BAD_REQUEST, "Invalid progression request");
     };
-    if !app.config.ready(&request.key.cycle, now) {
+    if !app.config.readable(&request.key.cycle, now) {
         return error(StatusCode::NOT_FOUND, "Seasonal progression unavailable");
     }
     let fallback = json!([

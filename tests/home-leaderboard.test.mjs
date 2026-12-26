@@ -11,7 +11,8 @@ test("home leaderboard keeps the previous table while the next mode loads", asyn
   ]);
   // No wipe to the loading panel on mode change: that collapses the section
   // and shifts the whole page on every switch.
-  assert.doesNotMatch(component, /setResult\(null\)/);
+  assert.match(component, /onClick=\{\(\) => setMode\(key\)\}/);
+  assert.match(component, /setResult\(null\); setCycle\(id\)/);
   // Stale-while-revalidate: the previous mode's snapshot stays on screen.
   assert.match(component, /result && result\.mode === mode \? result : null/);
   assert.match(component, /current \? current\.data : result\?\.data/);

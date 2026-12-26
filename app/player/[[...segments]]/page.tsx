@@ -5,7 +5,8 @@ import RegularPlayer from "@/components/RegularPlayer";
 import ModeUnavailable from "@/components/ModeUnavailable";
 import { ProfileShellLoading } from "@/components/ProfileShell";
 import SeasonalPlayer from "@/components/SeasonalPlayer";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { configuredPublicCycles, resolvePublicSeason } from "@/lib/seasonal/public-cycles";
+import { getSeasonalStore } from "@/lib/seasonal/storage";
 import { cumulativeLevelBands } from "@/lib/seasonal/ui";
 import { PLAYER_LEVELS_V2026_07_22 } from "@/lib/tarkov-api";
 import { parsePlayerId } from "@/lib/player-id";
@@ -56,10 +57,18 @@ export default async function CanonicalPlayerPage({ params, searchParams }: Prop
     );
   }
   const requestedCycle = Array.isArray(query.cycle) ? null : query.cycle;
-  const cycle = loadSeasonalCycleConfig();
-  if (!isSeasonalRolloutReady() || !cycle || (requestedCycle && requestedCycle !== cycle.cycleId)) {
-    return <ModeUnavailable seasonal />;
+  const config = configuredPublicCycles();
+  if (!config) return <ModeUnavailable seasonal />;
+  let selected = requestedCycle || config.current.cycleId;
+  if (!requestedCycle) {
+    const store = await getSeasonalStore();
+    const previous = await store?.listPlayerCycles(parsedAid, config.current.startsAt);
+    if (previous?.length && !await store?.getProfile({ mode: "seasonal", cycleId: selected, aid: parsedAid })) {
+      selected = previous[0].cycleId;
+    }
   }
+  const cycle = (await resolvePublicSeason(selected, config))?.cycle;
+  if (!cycle) return <ModeUnavailable seasonal />;
   return (
     <Suspense fallback={<ProfileShellLoading mode="seasonal" aid={parsedAid} />}>
       <SeasonalPlayerRoute key={`seasonal:${parsedAid}:${cycle.cycleId}`} aid={parsedAid} cycleId={cycle.cycleId} />

@@ -1,4 +1,5 @@
 "use client";
+import { SeasonPicker, useSeasons } from "@/components/SeasonPicker";
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -31,6 +32,7 @@ export default function ProfileModeSwitch({
   onBeforeNavigate?: (mode: GameMode) => void;
 }) {
   const { t } = useI18n();
+  const seasons = useSeasons(current === "seasonal");
   const { arena: nativeArena } = useNativeRoutes();
   const router = useRouter();
   const pathname = usePathname();
@@ -137,6 +139,7 @@ export default function ProfileModeSwitch({
   }
 
   return (
+    <>
     <nav className="mode-switch" aria-label={t("mode.selectorAria")}>
       {GAME_MODES.map((mode) => {
         const href = profileHref(mode);
@@ -178,5 +181,7 @@ export default function ProfileModeSwitch({
         );
       })}
     </nav>
+    {current === "seasonal" && <SeasonPicker seasons={seasons} cycleId={activeSeasonalCycleId} />}
+    </>
   );
 }

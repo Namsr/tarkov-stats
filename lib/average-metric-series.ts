@@ -14,8 +14,8 @@ export interface AverageMetricSeriesResponse extends AverageMetricSeriesInput {
 }
 
 /** Runs only in the existing computation child, using the same bucket contracts. */
-export async function computeAverageMetricSeries(input: AverageMetricSeriesInput): Promise<AverageMetricSeriesResponse | null> {
-  if (input.mode === "seasonal") return computeSeasonalMetricSeries(input.cycleId, input.period, input.statistic);
+export async function computeAverageMetricSeries(input: AverageMetricSeriesInput & { now?: number }): Promise<AverageMetricSeriesResponse | null> {
+  if (input.mode === "seasonal") return computeSeasonalMetricSeries(input.cycleId, input.period, input.statistic, input.now);
   const store = await getStore(input.mode);
   if (!store) return null;
   const series = {} as AverageMetricSeriesResponse["series"];

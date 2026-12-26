@@ -339,7 +339,7 @@ async fn get_timeline(
             "Invalid progression timeline request",
         );
     };
-    if request.mode == "seasonal" && !app.config.ready(&request.cycle, crate::now_ms()) {
+    if request.mode == "seasonal" && !app.config.readable(&request.cycle, crate::now_ms()) {
         return error(StatusCode::NOT_FOUND, "Seasonal progression unavailable");
     }
     let version = if request.home {

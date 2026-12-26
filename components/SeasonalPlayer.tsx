@@ -29,6 +29,7 @@ import {
 } from "@/lib/client-profile-request";
 
 interface SeasonalProfileResponse {
+  archived?: boolean;
   retryAfter?: number;
   code?: string;
   noRaids?: boolean;
@@ -195,6 +196,7 @@ export default function SeasonalPlayer({
   );
   const benchmarks = useProfileBenchmarks();
   const [progressionRisk, setProgressionRisk] = useState<ProgressionRiskPayload | null>(null);
+  const [archived, setArchived] = useState(Boolean(initialProfile && cachedBody?.archived));
   const [loading, setLoading] = useState(!initialProfile);
   const [error, setError] = useState("");
   const [retryAt, setRetryAt] = useState(0);
@@ -233,6 +235,7 @@ export default function SeasonalPlayer({
       cached.identity.cycleId === cycleId
       ? cached.profile
       : null;
+    setArchived(Boolean(cachedProfile && cached?.archived));
     setLoading(!cachedProfile);
     setError("");
     setProgressionRisk(null);
@@ -258,6 +261,7 @@ export default function SeasonalPlayer({
         if (!ok || !body.profile) {
           if (body.code === "mode_profile_unavailable") {
             if (!cancelled && generation === requestGeneration.current) {
+              setArchived(Boolean(body.archived));
               setModeUnavailable(true);
               setNoRaids(body.noRaids === true);
             }
@@ -276,7 +280,8 @@ export default function SeasonalPlayer({
         if (cancelled || generation !== requestGeneration.current) return null;
         const initialRisk = body.viewModel?.risk ?? body.risk ?? null;
         setServerRisk(initialRisk);
-        if (initialRisk == null) {
+        setArchived(Boolean(body.archived));
+        if (!body.archived && initialRisk == null) {
           void pollSeasonalRisk({
             aid,
             cycleId,
@@ -399,7 +404,7 @@ export default function SeasonalPlayer({
   const unknownValue = t("common.unknown");
   if (modeUnavailable || !profile) {
     return <ProfileEmpty aid={aid} mode="seasonal" cycleId={cycleId} nickname={displayNickname}
-      missing={modeUnavailable} noRaids={noRaids} error={error} onCheck={refreshProfile} retryAt={retryAt} />;
+      archived={archived} missing={modeUnavailable} noRaids={noRaids} error={error} onCheck={refreshProfile} retryAt={retryAt} />;
   }
 
   const stats = seasonalStatsFor(profile, levelBands);
@@ -471,7 +476,7 @@ export default function SeasonalPlayer({
         </div>
       }
       actions={<ProfilePrimaryActions aid={aid} mode="seasonal" cycleId={cycleId} nickname={profile.nickname} />}
-      activity={<ProfileActivity aid={aid} mode="seasonal" updatedAt={profile.profileUpdatedAt} onCheck={refreshProfile} />}
+      activity={<ProfileActivity aid={aid} mode="seasonal" updatedAt={profile.profileUpdatedAt} onCheck={archived ? undefined : refreshProfile} />}
       lastPlayed={<ProfileLastPlayed value={profile.lastAccessAt} />}
       notes={benchmarks.notes(stats.pmcKdRatio, profile.counters.scavRaids)}
       statusNotice={error ? <ProfileErrorNotice>{error}</ProfileErrorNotice> : stats.totalRaids === 0 && <p role="status">{t("player.noRaids")}</p>}

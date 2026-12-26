@@ -265,14 +265,7 @@ async fn preview(
     {
         return invalid();
     }
-    if mode == "pvp-season"
-        && state
-            .app
-            .config
-            .leaderboard_cycle()
-            .zip(value("cycle"))
-            .is_none_or(|(a, b)| a != b)
-    {
+    if mode == "pvp-season" && value("cycle").is_none() {
         return invalid();
     }
     let cycle = value("cycle").filter(|_| mode == "pvp-season");

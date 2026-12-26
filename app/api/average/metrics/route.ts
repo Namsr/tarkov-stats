@@ -1,3 +1,4 @@
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { NextRequest, NextResponse } from "next/server";
 import { parseAveragePeriod, parseAverageStatistic } from "@/lib/db";
 import { loadSeasonalCycleConfig, isSeasonalRolloutReady } from "@/lib/seasonal/config";
@@ -46,15 +47,18 @@ export async function GET(request: NextRequest) {
     return respond({ error: "Invalid metric series query" }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   const cycleId = mode === "seasonal" ? params.get("cycle")?.trim() : "persistent";
-  if (!cycleId || (mode === "seasonal" ? cycleId !== loadSeasonalCycleConfig()?.cycleId : params.has("cycle") && params.get("cycle") !== "persistent")) {
+  const current = mode === "seasonal" ? loadSeasonalCycleConfig() : null;
+  const archive = mode === "seasonal" && cycleId && cycleId !== current?.cycleId ? await resolvePublicSeason(cycleId) : null;
+  if (!cycleId || (mode === "seasonal" ? cycleId !== current?.cycleId && !archive : params.has("cycle") && params.get("cycle") !== "persistent")) {
     return respond({ error: "Invalid cycle" }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   try {
+    const archiveAt = archive?.archiveAt ?? (current?.endsAt && current.endsAt <= Date.now() ? current.endsAt : null);
     const key = JSON.stringify([mode !== "seasonal" && statistic === "median" ? "metric-series-v2" : "metric-series-v1", mode, cycleId, statistic, period]);
     const publication = await readAveragePublication(mode === "seasonal" ? seasonalPublicationScope(cycleId) : mode, standardAverageVariant(statistic, period));
     const averagesStarted = timing.now();
     const loaded = await loadDynamicAverage(JSON.stringify([key, publication?.generation ?? 0]), async () => {
-      const value = await computeCohortInBackground({ kind: "average_metrics", args: [{ mode, cycleId, statistic, period }] }, (phase) => { queueMs = phase.queueMs; workerMs = phase.workerMs; });
+      const value = await computeCohortInBackground({ kind: "average_metrics", args: [{ mode, cycleId, statistic, period, ...(archiveAt != null && period === "90d" ? { now: archiveAt } : {}) }] }, (phase) => { queueMs = phase.queueMs; workerMs = phase.workerMs; });
       if (!value) throw new ComputeUnavailableError("Metric storage unavailable", "storage_unavailable");
       return value;
     }, Date.now(), { fallbackKey: key }).finally(() => { averagesMs = timing.elapsedMs(averagesStarted); });

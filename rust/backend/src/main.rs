@@ -789,7 +789,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     let storage = storage::Storage::start();
     let shutdown_storage = storage.clone();
-    let config = config::Config::from_env();
+    let config = config::Config::from_env().with_archives();
     let portrait = portrait::router(config.clone())?;
     let showcase = showcase::Showcase::start(config.clone());
     let operator_status = operator_status::router(config.clone());
@@ -838,6 +838,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         profile_reads: Default::default(),
     });
     let app = Router::new()
+        .route("/api/seasonal/cycles", get(http::seasons))
         .route("/api/leaderboard", get(leaderboard::get))
         .route(
             "/api/leaderboard/rank",

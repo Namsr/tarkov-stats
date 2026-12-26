@@ -14,11 +14,11 @@ import { getClientIp } from "@/lib/client-ip";
 import { parsePlayerId } from "@/lib/player-id";
 import { getStore, type AchievementBaseline } from "@/lib/db";
 import { isGameMode, normalizeCycleId } from "@/types/seasonal";
-import { resolveSeasonalProfile } from "@/lib/seasonal/profile-service";
+import { readArchivedSeasonalProfile, resolveSeasonalProfile } from "@/lib/seasonal/profile-service";
 import { getSeasonalStore } from "@/lib/seasonal/storage";
 import { getPublishedSeasonalAchievementBaseline } from "@/lib/seasonal/progression-db";
 import { seasonalRiskMatchesIdentity } from "@/lib/seasonal/average-db";
-import { isSeasonalRolloutReady, loadSeasonalCycleConfig } from "@/lib/seasonal/config";
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { validateSeasonalProfile } from "@/lib/seasonal-upstream";
 import { fetchSeasonalPayload } from "@/lib/seasonal/fetch";
 import { recordSeasonalCaptureLifecycle } from "@/lib/seasonal/scanner";
@@ -205,10 +205,11 @@ async function enrichSeasonalViewModel(
   profile: import("@/types/seasonal").SeasonalProfile,
   viewModel: ReturnType<typeof buildSeasonalProfileViewModel>,
   phases?: ProfileEnrichmentPhases,
+  archived = false,
 ) {
   const [baseline, metadata, masteryReferences] = await Promise.all([
     timedEnrichmentPhase(phases, "baselineMs", () => getPublishedSeasonalAchievementBaseline(profile.cycleId)),
-    timedEnrichmentPhase(phases, "metadataMs", () => getAchievements("seasonal").catch(() => new Map())),
+    timedEnrichmentPhase(phases, "metadataMs", () => getAchievements("seasonal", { staleOnly: archived }).catch(() => new Map())),
     viewModel.mastering.items.length > 0
       ? timedEnrichmentPhase(phases, "masteryMs", () => getWeaponMastery({ staleOnly: true }))
       : Promise.resolve([]),
@@ -229,7 +230,7 @@ async function enrichSeasonalViewModel(
       descriptionRu: meta?.descriptionRu ?? achievement.descriptionRu ?? null,
       imageUrl: safeAchievementImageUrl(meta?.imageUrl ?? achievement.imageUrl),
       percentage: row && eligibleN !== null && eligibleN >= 30 ? row.samplePct : null,
-      officialPercentage: meta?.adjustedPlayersCompletedPercent
+      officialPercentage: archived ? null : meta?.adjustedPlayersCompletedPercent
         ?? meta?.playersCompletedPercent
         ?? null,
     };
@@ -546,7 +547,8 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       };
 
   if (mode === "seasonal") {
-    if (!isSeasonalRolloutReady()) {
+    const season = await resolvePublicSeason(cycleId);
+    if (!season) {
       timing.finish({ operation: "player_profile", mode, outcome: "unavailable", status: 404 });
       return NextResponse.json({
         identity: { aid, mode, cycleId },
@@ -555,10 +557,13 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
     }
     const seasonalStarted = timing.now();
     const enrichmentPhases: ProfileEnrichmentPhases = {};
-    const result = await resolveSeasonalProfile(
+    const archived = season.archiveAt !== null;
+    const result = archived
+      ? await readArchivedSeasonalProfile({ aid, mode, cycleId }, getSeasonalStore)
+      : await resolveSeasonalProfile(
       { aid, cycleId, force },
       {
-        loadCycle: loadSeasonalCycleConfig,
+        loadCycle: () => season.cycle,
         validatePayload: (payload, cycle) =>
           validateSeasonalProfile(payload, {
             enabled: cycle.enabled,
@@ -590,7 +595,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       currentStoredRisk.scoreVersion === riskScoreVersion("seasonal", cycleId) &&
       currentStoredRisk.profileUpdatedAt >= result.profile.profileUpdatedAt &&
       Date.now() - currentStoredRisk.evaluatedAt < 5 * 60 * 60 * 1000;
-    if (result.ok && !seasonalRiskIsFresh) {
+    if (!archived && result.ok && !seasonalRiskIsFresh) {
       after(async () => {
         // Let the immediate mode switch finish before scheduling the worker.
         await new Promise((resolve) => setTimeout(resolve, 1_000));
@@ -600,7 +605,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       });
     }
     const publicRisk = seasonalRiskIsCurrent && currentStoredRisk !== null &&
-      (currentStoredRisk.scoreVersion === riskScoreVersion("seasonal", cycleId) || allowStaleRisk)
+      (archived || currentStoredRisk.scoreVersion === riskScoreVersion("seasonal", cycleId) || allowStaleRisk)
       ? toPublicRiskView(currentStoredRisk, { aid, mode: "seasonal", cycleId })
       : null;
     const enrichedSeasonalViewModel = result.ok
@@ -608,12 +613,14 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
           result.profile,
           buildSeasonalProfileViewModel({ profile: result.profile }, publicRisk),
           enrichmentPhases,
+          archived,
         )
       : null;
     const response = NextResponse.json(
       result.ok
         ? {
             profile: { ...result.profile, seasonalStats: result.profile.seasonalStats },
+            archived,
             capture: result.capture,
             identity: { aid, mode, cycleId },
             risk: publicRisk,
@@ -621,7 +628,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
             viewModel: enrichedSeasonalViewModel,
           }
         : result.status === 404
-          ? { identity: { aid, mode, cycleId }, code: "mode_profile_unavailable", noRaids: result.noRaids, error: result.error }
+          ? { identity: { aid, mode, cycleId }, code: "mode_profile_unavailable", archived, noRaids: result.noRaids, error: result.error }
           : { identity: { aid, mode, cycleId }, error: result.error },
       { status: result.ok ? 200 : result.status, headers: result.ok ? profileHeaders : noStore }
     );

@@ -126,11 +126,11 @@ async fn poll(
             .config
             .cycle
             .as_ref()
-            .filter(|id| service.config.ready(id, now))
+            .filter(|id| service.config.readable(id, now))
         else {
             return error(StatusCode::NOT_FOUND, "Seasonal risk unavailable");
         };
-        if active != &cycle {
+        if active != &cycle && !service.config.readable(&cycle, now) {
             return bad_cycle();
         }
     }

@@ -838,9 +838,9 @@ test("profile mode switching is available during loading and capture is post-res
   assert.match(radar, /comparisonCohortMetricValue\(cohort\.strategy, average \?\? \{ value: null, count: 0 \}\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\(mode, cycleId\)/);
   assert.match(backfill, /scoreVersion: riskScoreVersion\("seasonal", cycleId\)/);
-  assert.match(route, /if \(result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
-  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (result.ok && !seasonalRiskIsFresh)"));
-  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal"\)\.catch/);
+  assert.match(route, /if \(!archived && result\.ok && !seasonalRiskIsFresh\) \{[\s\S]*after\(async \(\) => \{[\s\S]*setTimeout\(resolve, 1_000\)[\s\S]*await evaluateSeasonalRiskInBackground/);
+  assert.ok(route.indexOf("const storedRisk = result.ok") < route.indexOf("if (!archived && result.ok && !seasonalRiskIsFresh)"));
+  assert.match(route, /const \[baseline, metadata, masteryReferences\] = await Promise\.all\(\[[\s\S]*getAchievements\("seasonal", \{ staleOnly: archived \}\)\.catch/);
   assert.doesNotMatch(route, /getCachedAchievements\("seasonal"\)/);
   assert.match(route, /metadata\.get\(achievement\.id\)/);
   assert.match(route, /buildWeaponMasteryRows\(viewModel\.mastering\.items, masteryReferences\)/);
@@ -1440,13 +1440,13 @@ test("regular PvP progression precedes the single risk card and radar", async ()
   assert.match(score, /statsKnown === false/);
 });
 
-test("progression APIs keep Seasonal queries on the configured active cycle", async () => {
+test("progression APIs require a public active or archived season", async () => {
   const legacy = await readFile("app/api/seasonal/progression/route.ts", "utf8");
-  assert.match(legacy, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
+  assert.match(legacy, /!await resolvePublicSeason\(input\.cycleId\)/);
   // `/api/progression` used to be the third gate; `/api/progression/timeline` is the
   // route the profile UI actually calls, so it has to hold the same line.
   const timeline = await readFile("app/api/progression/timeline/route.ts", "utf8");
-  assert.match(timeline, /loadSeasonalCycleConfig\(\)\?\.cycleId !== input\.cycleId/);
+  assert.match(timeline, /!await resolvePublicSeason\(input\.cycleId\)/);
 });
 
 test("profile charts reserve space and keep point inspection accessible", async () => {
@@ -1934,6 +1934,7 @@ test("the runtime Arena rollout changes only population ingress to document navi
     "next/navigation": { usePathname: () => pathname, useRouter: () => router,
       useSearchParams: () => new URLSearchParams(query) },
     "@/lib/i18n/context": { useI18n: () => ({ t: (key) => key }) },
+    "@/components/SeasonPicker": { useSeasons: () => [], SeasonPicker: () => null },
     "@/lib/native-routes-context": bridge,
     "@/lib/active-link": active,
     "@/lib/client-profile-request": { warmPlayerProfileResponse: (url) => warms.push(url) },

@@ -66,6 +66,7 @@ GEMINI.md
 # so list the directory contents instead of the directory itself.
 /docs/*
 !/docs/leaderboard-score-hours.md
+!/docs/pvp-season-archives.md
 !/docs/regular-ban-risk.md
 !/docs/achievement-tempo.md
 !/docs/axis-win-probability.md

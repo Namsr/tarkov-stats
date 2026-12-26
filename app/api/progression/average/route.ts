@@ -1,3 +1,4 @@
+import { resolvePublicSeason } from "@/lib/seasonal/public-cycles";
 import { NextResponse } from "next/server";
 import { statisticsCacheHeaders } from "@/lib/average-dynamic-cache";
 import { getPublishedProgressionAverage } from "@/lib/seasonal/progression-average-publication";
@@ -32,7 +33,7 @@ export async function GET(request: Request) {
       if (!isSeasonalRolloutReady()) return NextResponse.json({ error: "Seasonal progression unavailable" }, { status: 404 });
       const cycle = loadSeasonalCycleConfig();
       const cycleId = params.get("cycle") ?? "";
-      if (!cycle || cycleId !== cycle.cycleId || params.getAll("cycle").length !== 1) {
+      if (!cycle || (cycleId !== cycle.cycleId && !await resolvePublicSeason(cycleId)) || params.getAll("cycle").length !== 1) {
         return NextResponse.json({ error: "Invalid Seasonal cycle" }, { status: 400 });
       }
       const loaded = await getPublishedProgressionAverage("seasonal", cycleId);

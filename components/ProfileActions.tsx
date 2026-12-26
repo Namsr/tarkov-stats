@@ -34,7 +34,7 @@ export default function ProfileActions({ aid, mode, cycleId, nickname }: {
 
 export function ProfileActivity({ aid, mode, updatedAt, lastPlayedAt, onCheck }: {
   aid: number; mode: GameMode; updatedAt?: number | null; lastPlayedAt?: number | null;
-  onCheck: () => Promise<RefreshCheckResult>;
+  onCheck?: () => Promise<RefreshCheckResult>;
 }) {
   const { t, lang } = useI18n();
   const formatter = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Moscow" });
@@ -44,7 +44,7 @@ export function ProfileActivity({ aid, mode, updatedAt, lastPlayedAt, onCheck }:
         typeof value === "number" && Number.isFinite(value) && value > 0
           ? <time key={key} dateTime={new Date(value).toISOString()}>{t(String(key), { date: formatter.format(value) })}</time> : null)}
     </div>
-    <RefreshButton key={`${mode}:${aid}`} aid={aid} mode={mode} updatedAt={updatedAt} onCheck={onCheck} />
+    {onCheck && <RefreshButton key={`${mode}:${aid}`} aid={aid} mode={mode} updatedAt={updatedAt} onCheck={onCheck} />}
   </div>;
 }
 
