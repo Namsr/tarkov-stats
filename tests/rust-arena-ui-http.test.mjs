@@ -1,3 +1,4 @@
+import { assertDocumentMessages } from "./fixtures/rust-ssr-assets.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -265,6 +266,7 @@ test("opt-in Rust About serves the existing localized body and shared shell with
     assert.equal(response.headers.vary, "Cookie, Accept-Language");
     const html = response.body.toString("utf8");
     assert.match(html, new RegExp(`<html[^>]*lang="${lang}"`));
+    assertDocumentMessages(html, lang, "about");
     const page = html.match(/<main class="page-frame project-page">([\s\S]*?)<\/main>/)?.[1];
     assert.ok(page);
     for (const key of ["title", "intro", "mission", "source", "openSource", "independence", "supportCta", "communityCta"]) {

@@ -33,3 +33,10 @@ three locks, rank policy, database identity and Seasonal fingerprint guards. Do 
 this operator into the web service. Acceptance requires a completed invocation with exit 0,
 three fresh queue reports, all 12 off-season ranking pointers, and due publication receipts;
 neither an active unit nor HTTP 200 alone establishes success.
+
+A ranking receipt must match both the current row and its stored generation
+(scope, generation ID and publication timestamp). An incremental refresh can
+reuse the ID and advance only the timestamp. A due average, baseline or
+population publication must likewise match its writer's exact pointer. A
+not-due skip preserves its prior pointer; rebuilding Regular owners is not a
+new baseline publication. Neither counts as a fresh display publication.

@@ -265,7 +265,8 @@ pub(in super::super) fn stage(
         params![scope, generation, at],
     )?;
     finish(tx, scope, at, header.started_at, header.source_cursor)?;
-    Ok(
-        json!({"generation":generation,"changedMembers":changed,"touchedSorts":touched.len(),"ordinalMs":ordinal_ms}),
-    )
+    Ok(json!({
+        "generation":generation,"generatedAt":at,
+        "changedMembers":changed,"touchedSorts":touched.len(),"ordinalMs":ordinal_ms
+    }))
 }

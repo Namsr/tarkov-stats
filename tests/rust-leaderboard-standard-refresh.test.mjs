@@ -101,6 +101,9 @@ test("complete native refresh safely chooses full vs incremental and matches TS 
     parity(source,target,"pve");
     const stable=await refresh("regular");
     assert.equal(stable.changedMembers,0);assert.equal(stable.touchedSorts,0);
+    assert.equal(stable.generation,delta.generation);
+    assert.equal(stable.generatedAt,serving(target,"regular").current.generated_at);
+    assert.ok(stable.generatedAt>delta.generatedAt,"an unchanged incremental refresh can advance the timestamp alone");
     source.exec("INSERT INTO excluded_players VALUES (100);");
     assert.equal((await refresh("regular")).fullReason,"exclusions");parity(source,target,"regular");
     assert.equal((await refresh("regular","50")).fullReason,"config");parity(source,target,"regular");
