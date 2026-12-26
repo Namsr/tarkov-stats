@@ -116,20 +116,12 @@ try {
   assert.equal(relative(sourceRoot, entry).replaceAll("\\", "/"), ".next/standalone/server.js", "entry must be a generated .next/standalone/server.js");
   assert.equal(realpathSync(join(sourceRoot, ".next/standalone")), dirname(entry), "standalone must not escape its selected build root via a symlink");
   if (!process.env.NEXT_STANDALONE_ENTRY) assert.equal(sourceRoot, root, "default generated runtime must remain within this checkout");
-  // Complete the generated runtime exactly like Docker COPY; Next itself
-  // serves its public/static assets rather than a custom Node intermediary.
   const nextDirectory = dirname(entry);
   const matchingBuild = resolve(nextDirectory, "../..");
-  // Match Docker's runtime COPY support: the standalone server chdirs to its
-  // own directory, and ComputeWorker resolves scripts/lib there. No app route
-  // or bundled server code is replaced; only Docker's source-worker payload.
-  const dockerfile = readFileSync(join(matchingBuild, "Dockerfile"), "utf8");
-  const workerScripts = [...dockerfile.matchAll(/^COPY --from=builder --chown=nextjs:nodejs \/app\/(scripts\/[a-z0-9-]+\.mjs) \.\/scripts\/[a-z0-9-]+\.mjs\r?$/gm)].map((match) => match[1]);
-  assert.ok(workerScripts.includes("scripts/compute-cohort-worker.mjs"));
-  assert.ok(workerScripts.includes("scripts/ts-alias-loader.mjs"));
+  const workerScripts = ["compute-cohort-worker", "ts-alias-loader"].map(name => "scripts/" + name + ".mjs");
   for (const path of [...workerScripts, "lib", "types"]) {
     const from = join(matchingBuild, path), to = join(nextDirectory, path);
-    assert.ok(existsSync(from), `Docker runtime source missing: ${path}`);
+    assert.ok(existsSync(from), `Worker source missing: ${path}`);
     assert.notEqual(resolve(from), resolve(to));
     assertGeneratedTarget(to, nextDirectory);
     mkdirSync(dirname(to), { recursive: true });

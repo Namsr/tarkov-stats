@@ -87,7 +87,7 @@ test("four-run summary preserves evidence and rejects overwrite or reused contai
     for (const repetition of [1, 2]) for (const backend of BACKENDS) { const { report, inspect } = example(backend, repetition), stem = join(directory, `persistent-round${repetition}-${backend}`); writeFileSync(`${stem}.json`, JSON.stringify(report)); writeFileSync(`${stem}.inspect.json`, JSON.stringify(inspect)); }
     const changed = join(directory, "persistent-round2-rust.inspect.json"), original = readFileSync(changed, "utf8"), reused = JSON.parse(original);
     reused.id = JSON.parse(readFileSync(join(directory, "persistent-round1-typescript.inspect.json"), "utf8")).id;
-    writeFileSync(changed, JSON.stringify(reused)); assert.throws(() => summarizeDirectory(directory), /four distinct fresh containers/); writeFileSync(changed, original);
+    writeFileSync(changed, JSON.stringify(reused)); assert.throws(() => summarizeDirectory(directory), /four distinct fresh runs/); writeFileSync(changed, original);
     const result = summarizeDirectory(directory); assert.equal(result.summary.runs.length, 4); assert.equal(result.summary.comparisons.length, 24); assert.throws(() => summarizeDirectory(directory));
   } finally { if (old === undefined) delete process.env.GITHUB_STEP_SUMMARY; else process.env.GITHUB_STEP_SUMMARY = old; const path = realpathSync(directory); assert.equal(dirname(path), realpathSync(tmpdir())); assert.ok(basename(path).startsWith("rust-persistent-evidence-")); rmSync(path, { recursive: true, force: true }); }
 });

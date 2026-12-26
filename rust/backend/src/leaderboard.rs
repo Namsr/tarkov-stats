@@ -36,14 +36,28 @@ fn arena_scope(mode: &str, arp_id: &str, period: &str) -> String {
     scope
 }
 
-pub(crate) fn arena_rank_scopes(arp_id: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn arena_boards(
+    arp_id: &str,
+) -> impl Iterator<Item = (&'static str, &'static str, String)> + '_ {
     source::arena_source::MODES
         .into_iter()
         .flat_map(move |mode| {
             ["before-pve", "after-pve"]
                 .into_iter()
-                .map(move |period| arena_scope(mode, arp_id, period))
+                .map(move |period| (mode, period, arena_scope(mode, arp_id, period)))
         })
+}
+
+pub(crate) fn arena_rank_scopes(arp_id: &str) -> impl Iterator<Item = String> + '_ {
+    arena_boards(arp_id).map(|(_, _, key)| key)
+}
+
+pub(crate) fn configured_arp_season() -> String {
+    let value = env::var("LEADERBOARD_ARP_SEASON_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "initial".into());
+    crate::config::trim(&value).to_owned()
 }
 
 struct Scope {
@@ -149,11 +163,8 @@ fn parse_subject(
     let pve = int_env("LEADERBOARD_PVE_MINIMUM_RAIDS", 6)?;
     let arena_min = int_env("LEADERBOARD_ARENA_MINIMUM_MATCHES", 6)?;
     let last_hero = int_env("LEADERBOARD_LAST_HERO_MINIMUM_MATCHES", arena_min)?;
-    let arp_id = env::var("LEADERBOARD_ARP_SEASON_ID")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "initial".into());
-    let arp_id = crate::config::trim(&arp_id);
+    let configured_arp = configured_arp_season();
+    let arp_id = configured_arp.as_str();
     let confirmed = arp_id == "initial"
         || env::var("LEADERBOARD_ARP_SEASON_CONFIRMED").as_deref() == Ok("true");
     let seasonal_min = if seasonal.leaderboard_cycle().is_some() {

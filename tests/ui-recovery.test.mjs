@@ -313,3 +313,28 @@ test("clearing the default Arena minimum matches survives a shared link or reloa
   assert.equal(readFilter("teamFight").minMatches, "");
   assert.equal(readFilter("lastHero").minMatches, "10");
 });
+
+test("admin freshness clears a failed refresh and ignores late responses after cleanup", async t => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", (url, init) => new Promise(resolve => requests.push({ url, init, resolve })));
+  const h = harness("components/AdminDataFreshness.tsx");
+  t.after(() => h.close());
+  const sample = { dataset: "leaderboard", mode: "arena", scope: "blastGang", cycleId: "fixture-arp",
+    period: "before-pve", state: "stale", publishedAt: 1, attempt: "incomplete", lastCheckedAt: 2 };
+  h.render();
+  assert.equal(requests[0].url, "/api/admin/data-freshness");
+  assert.equal(requests[0].init.cache, "no-store");
+  requests[0].resolve(Response.json({ rows: [sample] })); await flush();
+  const view = JSON.stringify(h.render());
+  for (const key of ["leaderboard.arenaPeriod.before-pve", "fixture-arp", "admin.dataFreshness.state.stale",
+    "admin.dataFreshness.attempt.incomplete"]) assert.ok(view.includes(key), key);
+  h.replayEffects();
+  requests[1].resolve(new Response(null, { status: 404 })); await flush();
+  assert.ok(elements(h.render()).some(n => n.props.role === "status" && n.props.children === "admin.error.load"));
+  assert.ok(!elements(h.render()).some(n => n.type === "table"));
+  h.replayEffects(); h.close();
+  assert.equal(requests[2].init.signal.aborted, true);
+  const writes = h.stateWrites;
+  requests[2].resolve(Response.json({ rows: [sample] })); await flush();
+  assert.equal(h.stateWrites, writes);
+});

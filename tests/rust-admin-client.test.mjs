@@ -20,7 +20,7 @@ test("the unchanged admin controls compile without Next or server admin data", {
     const body = await readFile(join(directory,manifest.hash,"admin.js"));
     assert.deepEqual(manifest,{version:1,hash:createHash("sha256").update(body).digest("hex"),bytes:body.length});
     const js = body.toString("utf8");
-    for (const endpoint of ["/api/admin/summary","/api/admin/health-signal","/api/admin/accounts","/api/admin/showcase","/api/admin/support","/api/admin/data-audit"]) {
+    for (const endpoint of ["/api/admin/summary","/api/admin/health-signal","/api/admin/accounts","/api/admin/showcase","/api/admin/support","/api/admin/data-audit","/api/admin/data-freshness"]) {
       assert.ok(js.includes(endpoint),`preserves the existing authenticated admin endpoint ${endpoint}`);
     }
     assert.ok(!/\/_next\/|node:fs|node:sqlite|ADMIN_GOOGLE_SUB|AUTH_SECRET/u.test(js));
