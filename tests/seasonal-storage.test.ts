@@ -51,13 +51,15 @@ test("the player archive lists earlier published seasons with player data in new
   }
 });
 
-test("the season picker uses catalog dates for Kord Breach and cycle dates for Untar Control", () => {
+test("the season picker uses the confirmed display calendar without changing stored cycle dates", () => {
   const first = { cycleId: "kord-breach-s1", startsAt: 1000, endsAt: null };
   const second = { cycleId: "untar-control-s2", startsAt: 2000, endsAt: null };
   const kord = seasonLabel(first, "en");
   assert.match(kord, /Kord Breach.*Aug 3.*Dec 7.*2026/);
   assert.equal(first.endsAt, null);
-  assert.match(seasonLabel(second, "en"), /Untar Control.*since Jan 1, 1970/);
+  assert.match(seasonLabel(second, "en"), /Untar Control.*since Dec 26, 2026/);
+  assert.equal(second.startsAt, 2000);
+  assert.match(seasonLabel({ ...second, cycleId: "another-season" }, "en"), /another-season.*since Jan 1, 1970/);
 });
 
 function addFavorite(

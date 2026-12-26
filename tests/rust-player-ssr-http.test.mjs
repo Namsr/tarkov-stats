@@ -108,7 +108,7 @@ test("opt-in Rust serves public profile documents, respects Seasonal scope and o
     SEASONAL_COLLECTION_SOURCE:"operator",
     SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json",
   });
-  for (const [path, expected] of [["42","latest-saved"],["43","pvp-fixture"],["42?cycle=older","older"],
+  for (const [path, expected] of [["42","pvp-fixture"],["43","pvp-fixture"],["42?cycle=latest-saved","latest-saved"],["42?cycle=older","older"],
     ["42?cycle=hidden",null],["42?cycle=pvp-fixture","pvp-fixture"]]) {
     const [initial] = await page(ready,"/player/pvp-season/"+path);
     assert.equal(initial.cycleId,expected,path);

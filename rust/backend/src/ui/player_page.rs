@@ -37,30 +37,6 @@ impl PlayerPage {
         })
     }
 
-    async fn player_cycle(&self, aid: i64, query: Option<&str>) -> Option<String> {
-        let selected = cycle(&self.config, query)?;
-        let seasons = self.config.public_seasons(crate::now_ms());
-        if seasons.len() < 2
-            || url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-                .any(|(key, _)| key == "cycle")
-        {
-            return Some(selected);
-        }
-        let newest = tokio::task::spawn_blocking(move || {
-            let path = crate::tracked_pve_http::configured_path(
-                &["PROGRESSION_SQLITE_PATH","PROGRESSION_DB_PATH"],"/data/progression.db");
-            let db = rusqlite::Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-            let mut stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM player_profiles WHERE mode='seasonal' AND cycle_id=?1 AND aid=?2)").ok()?;
-            for season in seasons {
-                if stmt.query_row(rusqlite::params![season.cycle_id,aid],|r|r.get::<_,bool>(0)).ok()? {
-                    return Some(season.cycle_id);
-                }
-            }
-            None
-        }).await.ok().flatten();
-        newest.or(Some(selected))
-    }
-
     async fn stored_regular_overview(&self, aid: i64) -> Option<Value> {
         // Render the shell immediately rather than queue an optional preview.
         if !self.worker.is_idle() {
@@ -152,7 +128,7 @@ pub(crate) async fn page(
         let package = format!("_rust/arena/{}", ui.hash);
         let (script, css) = player.bundle.paths("player");
         let initial = match mode {
-            "seasonal" => json!({"mode":mode,"aid":aid.to_string(),"cycleId":player.player_cycle(aid,request.uri().query()).await}),
+            "seasonal" => json!({"mode":mode,"aid":aid.to_string(),"cycleId":cycle(&player.config,request.uri().query())}),
             "regular" => {
                 let mut initial = json!({"mode":mode,"aid":aid.to_string()});
                 if let Some(overview) = player.stored_regular_overview(aid).await {

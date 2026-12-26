@@ -2090,3 +2090,51 @@ test("compact season picker keeps dates in the list, marks the active archive an
   assert.doesNotMatch(single, /<details|<summary|<button|<select/);
   assert.equal(render([]), "");
 });
+test("unpinned seasonal player route opens the latest configured season even without a snapshot", async () => {
+  const require = createRequire(import.meta.url);
+  const ts = require("typescript");
+  const source = await readFile("app/player/[[...segments]]/page.tsx", "utf8");
+  const { outputText } = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+    jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+  } });
+  const calls = [];
+  const empty = () => null;
+  const config = { current: { cycleId: "untar-control-s2", startsAt: Date.parse("2026-12-26T00:00:00+03:00") } };
+  const bindings = {
+    "next/server": { connection: async () => {} },
+    "next/navigation": { notFound: () => { throw Error("not found"); } },
+    "@/components/RegularPlayer": empty,
+    "@/components/ModeUnavailable": empty,
+    "@/components/ProfileShell": { ProfileShellLoading: empty },
+    "@/components/SeasonalPlayer": empty,
+    "@/lib/seasonal/public-cycles": {
+      configuredPublicCycles: () => config,
+      resolvePublicSeason: async (id, context) => {
+        assert.equal(context, config);
+        calls.push(id);
+        return ["untar-control-s2", "kord-breach-s1"].includes(id) ? { cycle: { cycleId: id } } : null;
+      },
+    },
+    "@/lib/seasonal/ui": { cumulativeLevelBands: () => [] },
+    "@/lib/tarkov-api": { PLAYER_LEVELS_V2026_07_22: [] },
+    "@/lib/player-id": { parsePlayerId: () => 42 },
+    "@/types/seasonal": { gameModeFromAppRoute: () => "seasonal" },
+    "@/lib/progression-db": { readSeasonalOverview: async () => null },
+    "@/lib/regular-profile-overview": { regularProfileOverview: () => null },
+  };
+  const compiled = { exports: {} };
+  new Function("require", "module", "exports", outputText)(
+    name => bindings[name] ?? require(name), compiled, compiled.exports,
+  );
+  for (const [query, expected] of [
+    [{}, "untar-control-s2"], [{ cycle: "" }, "untar-control-s2"],
+    [{ cycle: "kord-breach-s1" }, "kord-breach-s1"],
+  ]) {
+    const element = await compiled.exports.default({ params: Promise.resolve({ segments: ["pvp-season", "42"] }), searchParams: Promise.resolve(query) });
+    assert.equal(element.props.children.props.cycleId, expected);
+    assert.equal(element.props.fallback.props.seasonalCycle, expected);
+    assert.equal(calls.at(-1), expected);
+  }
+  assert.equal(calls.length, 3);
+});

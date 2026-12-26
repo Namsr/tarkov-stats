@@ -9,7 +9,10 @@ const catalog = new Map<string, Partial<Season> & { name: string }>([
     startsAt: Date.parse("2026-08-03T00:00:00+03:00"),
     endsAt: Date.parse("2026-12-07T00:00:00+03:00"),
   }],
-  ["untar-control-s2", { name: "Untar Control" }],
+  ["untar-control-s2", {
+    name: "Untar Control",
+    startsAt: Date.parse("2026-12-26T00:00:00+03:00"),
+  }],
 ]);
 
 export function seasonName(id: string) {
