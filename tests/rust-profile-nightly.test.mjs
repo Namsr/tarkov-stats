@@ -51,7 +51,7 @@ test("one native night runs real collectors and their legacy-parser replay under
       {Key:["KilledPmc"],Value:1},{Key:["ExitStatus","Survived","Pmc"],Value:7},
     ]}}},achievements:{x:12}};
   const calls=[];
-  let fail=false,hold=false,onHold;
+  let fail=false,hold=false,onHold,newVersion=null;
   server=createServer((req,res)=>{
     const address=new URL(req.url,"http://127.0.0.1");
     assert.equal(req.method,"GET");
@@ -60,9 +60,9 @@ test("one native night runs real collectors and their legacy-parser replay under
     if(address.pathname==="/arena/updated.json"&&hold){onHold();return;}
     if(address.pathname.endsWith("/updated.json")){
       if(address.pathname==="/pve/updated.json"&&fail)return res.writeHead(503).end();
-      return res.end("{}");
+      return res.end(JSON.stringify(address.pathname==="/profile/updated.json" && newVersion ? {981:newVersion} : {}));
     }
-    if(address.pathname==="/profile/981.json")return res.end(JSON.stringify(raw));
+    if(address.pathname==="/profile/981.json")return res.end(JSON.stringify({...raw,updated:newVersion??raw.updated}));
     if(address.pathname==="/regular/items")return res.end(JSON.stringify({data:{playerLevels:[{level:1,exp:0},{level:2,exp:1000}]}}));
     res.writeHead(404).end();
   });
@@ -83,9 +83,26 @@ test("one native night runs real collectors and their legacy-parser replay under
     SEASONAL_PROFILE_UPDATED_URL:"https://players.tarkov.dev/{mode}/updated.json",
     SEASONAL_PROFILE_INDEX_URL:"https://players.tarkov.dev/{mode}/index.json"};
   const args=["run-native-profile-night",players,progression,checkpoint,lock];
-  const run=remaining=>exec(rustBackendBinary(),args,{env:{...env,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+remaining)},timeout:15_000,encoding:"utf8"})
+  const run=(remaining,overrides={})=>exec(rustBackendBinary(),args,{env:{...env,...overrides,PROFILE_QUEUE_DEADLINE_MS:String(Date.now()+remaining)},timeout:15_000,encoding:"utf8"})
     .then(({stdout})=>JSON.parse(stdout));
+  const verifySummaries = (report, expectedModes = ["arena","pve","regular","seasonal"]) => {
+    const modes=report.collectors.modes;
+    assert.deepEqual(Object.keys(modes).sort(), expectedModes);
+    for (const [mode, summary] of Object.entries(modes)) {
+      const metadata = mode === "seasonal"
+        ? history.prepare("SELECT value FROM seasonal_profile_sync_meta WHERE cycle_id=? AND key='last_summary'").get(cycleId)
+        : current.prepare("SELECT value FROM "+mode+"_profile_sync_meta WHERE key='last_summary'").get();
+      const saved=JSON.parse(metadata.value);
+      assert.ok(summary.summaryAt > 0);
+      assert.equal(summary.summaryAt,saved.at);
+      assert.equal(summary.lastAttempted,saved.attempted);
+      assert.equal(summary.lastCompleted,saved.completed);
+      assert.equal(summary.cycleId,mode === "seasonal" ? cycleId : null);
+    }
+  };
   const short=await run(20_000);
+  verifySummaries(short);
+  assert.ok(Object.values(short.collectors.modes).every(mode=>mode.lastAttempted===0 && mode.lastCompleted===0));
   assert.equal(short.ok,true);
   assert.equal(short.legacyParserRefresh,"short_window");
   assert.equal(existsSync(checkpoint),false);
@@ -105,6 +122,17 @@ test("one native night runs real collectors and their legacy-parser replay under
   assert.equal(existsSync(lock),false);
   assert.equal(calls.filter(path=>path==="/profile/981.json").length,1);
   assert.equal(history.prepare("SELECT COUNT(*) AS n FROM progression_snapshots WHERE mode='regular' AND aid=981").get().n,1);
+  newVersion=ts+1_000;
+  const collected=await run(20_000);
+  verifySummaries(collected);
+  assert.equal(collected.collectors.modes.regular.lastAttempted,1);
+  assert.equal(collected.collectors.modes.regular.lastCompleted,1);
+  assert.equal(history.prepare("SELECT MAX(profile_updated_at) AS at FROM progression_snapshots WHERE mode='regular' AND aid=981").get().at,newVersion);
+  const beforeOffseason=calls.length;
+  const offseason=await run(20_000, {TARKOVSTATS_NIGHT_SCOPE:"offseason",
+    SEASONAL_ENABLED:"false",SEASONAL_CYCLE_ID:undefined,TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY:"disabled"});
+  verifySummaries(offseason, ["arena","pve","regular"]);
+  assert.ok(!calls.slice(beforeOffseason).some(path=>path.startsWith("/pvp-season/")));
   hold=true;
   const pending=new Promise(resolve=>{onHold=resolve;});
   const child=spawn(rustBackendBinary(),args,
@@ -117,7 +145,9 @@ test("one native night runs real collectors and their legacy-parser replay under
     await Promise.race([pending,closed.then(code=>assert.fail(`early exit ${code}: ${stderr}`))]);
     child.kill("SIGTERM");
     assert.equal(await closed,143);
-    assert.equal(JSON.parse(stdout).reason,"signal");
+    const interrupted=JSON.parse(stdout);
+    assert.equal(interrupted.reason,"signal");
+    assert.equal(interrupted.collectors.modes.arena.summaryAt,null);
     assert.equal(current.prepare("SELECT COUNT(*) AS n FROM arena_profile_sync_lease").get().n,0);
   } finally {
     if(child.exitCode==null && child.signalCode==null){

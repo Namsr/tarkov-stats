@@ -1,37 +1,30 @@
-name: Native OCR staging
+name: Native package and OCR
 on:
-  pull_request:
-    paths:
-      - ops/Dockerfile.rust-ocr-staging
-      - .github/workflows/native-ocr-staging.yml
-      - scripts/smoke-native-ocr-image.mjs
-      - assets/axis-ocr/**
-      - rust/**
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: native-ocr-staging-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   packaged-ocr:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Test release layout, Night lock and rollback
+        run: python3 -I -B ops/host-deploy/test_deploy.py
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Build unpublished staging candidate
+          node-version: 24.24.0
+          package-manager-cache: false
+      - run: bash scripts/build-native-site.sh
+      - name: Exercise packaged OCR offline
         run: |
-          docker build --platform linux/amd64 --build-arg "SOURCE_REVISION=$GITHUB_SHA" \
-            -f ops/Dockerfile.rust-ocr-staging -t tarkovstats-native-ocr:ci .
-      - name: Run real OCR without Node or networking in the final image
-        run: node scripts/smoke-native-ocr-image.mjs tarkovstats-native-ocr:ci
+          site=$(mktemp -d)
+          tar -xzf "$RUNNER_TEMP/site/tarkovstats-$GITHUB_SHA-linux-x86_64.tar.gz" -C "$site"
+          (cd "$site" && sha256sum --quiet --strict --check SHA256SUMS)
+          chmod -R a+rX "$site"
+          node scripts/smoke-native-ocr.mjs "$site"
