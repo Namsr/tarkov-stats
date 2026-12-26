@@ -68,7 +68,11 @@ and public readers served the result.
    `feedHttpStatus` after verification. Do not
    infer exact per-writer values from timestamps if the installed operator did not
    record them.
-4. **Check publications.** For the 12 rank entries compare each `published` pair
+4. **Check publications.** The exact `published` maps require an installed build with
+   [rank and publication receipts](https://github.com/Namsr/tarkov-stats/pull/948).
+   If a previous build omitted them, matching writer revisions are unproven; do not
+   reconstruct that evidence from later database timestamps. For the 12 rank entries
+   compare each `published` pair
    (`generation`, `generatedAt`) to the same scope in both `leaderboard_current`
    and `leaderboard_generations`. These are regular, PvE, and five Arena modes
    (Blast Gang, Checkpoint, Last Hero, ShootOut Duo, TeamFight) in both periods.
