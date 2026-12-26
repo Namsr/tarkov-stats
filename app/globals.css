@@ -557,10 +557,38 @@ select:focus-visible {
 .compact-details__body { max-width: 760px; display: grid; gap: 8px; padding: 0 0 4px; }
 
 .native-select { min-width: 210px; }
-.native-select.season-picker { display: block; min-width: 0; width: fit-content; max-width: 100%; }
-.leaderboard-controls > .season-picker, .leaderboard-controls > .sample-status { justify-self: start; }
-.profile-header__mode:has(.season-picker, .sample-status) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; min-width: 0; max-width: 100%; }
+/* Compact season selector: variant A approved for the season archive UI. */
+.season-picker { position: relative; display: inline-block; flex: 0 1 auto; min-width: 0; max-width: 100%; vertical-align: middle; --season-color: var(--card-border); }
+.season-picker[data-theme="ember"], .season-picker li[data-theme="ember"] { --season-color: #d99a76; }
+.season-picker[data-theme="frost"], .season-picker li[data-theme="frost"] { --season-color: #8db7d8; }
+.season-picker summary, .season-picker--single { display: inline-flex; align-items: center; gap: 7px; padding: 6px 9px; min-height: 34px; border: 1px solid var(--card-border); border-inline-start: 2px solid var(--season-color); border-radius: 7px; background: var(--input-bg); color: var(--foreground); font-size: 13px; line-height: 1.4; max-width: 100%; overflow-wrap: anywhere; }
+.season-picker summary { cursor: pointer; list-style: none; }
+.season-picker summary::-webkit-details-marker { display: none; }
+.season-picker summary:hover { border-color: var(--muted); border-inline-start-color: var(--season-color); }
+.season-picker summary:focus-visible, .season-picker__list button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.season-picker svg { width: 16px; height: 16px; flex: none; stroke: currentColor; stroke-width: 1.6; fill: none; }
+.season-picker[open] { z-index: 31; }
+.season-picker[open] summary svg { transform: rotate(180deg); }
+.season-picker__list { list-style: none; margin: 0; padding: 5px; background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 10px; position: absolute; inset-inline-start: var(--season-picker-offset, 0px); top: calc(100% + 6px); width: min(278px, calc(100vw - 24px)); max-height: min(320px, 60vh); overflow-y: auto; z-index: 30; display: grid; gap: 3px; box-shadow: 0 12px 30px #0006; }
+.season-picker:not([open]) .season-picker__list { display: none; }
+.season-picker__list button { display: flex; width: 100%; justify-content: space-between; gap: 12px; align-items: center; padding: 8px 10px; min-height: 44px; border: 1px solid transparent; border-inline-start: 2px solid var(--season-color); border-radius: 7px; color: var(--foreground); font-size: 13px; text-align: start; cursor: pointer; }
+.season-picker__list button:hover, .season-picker__list button[aria-current="true"] { border-color: var(--card-border); border-inline-start-color: var(--season-color); background: var(--input-bg); }
+.season-picker__list button > span { min-width: 0; overflow-wrap: anywhere; }
+.season-picker__description { display: flex; flex-wrap: wrap; gap: 4px 8px; color: var(--muted); margin-top: 3px; font-size: 11px; }
+.season-picker__current { color: var(--success); }
+.season-picker__archive { color: var(--muted-strong); }
+.profile-header__mode:has(.season-picker) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; max-width: 100%; }
 .profile-header__mode .mode-switch { min-width: 0; max-width: 100%; }
+.leaderboard-controls:has(> .season-picker), .comparison-toolbar:has(> .season-picker) { grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 10px; }
+.leaderboard-controls > .season-picker, .comparison-toolbar > .season-picker { justify-self: start; }
+.average-hero:has(> .season-picker) { justify-content: flex-start; }
+.average-hero:has(> .season-picker) > .page-title { margin-inline-end: auto; }
+.home-leader-modes:has(+ .season-picker) { margin-inline-end: 10px; vertical-align: middle; }
+.home-leader-modes + .season-picker { margin-bottom: 16px; }
+@media (max-width: 767px) {
+  .leaderboard-controls:has(> .season-picker), .comparison-toolbar:has(> .season-picker) { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .season-picker summary, .season-picker--single { min-height: 44px; }
+}
 .native-select select {
   width: 100%;
   min-height: 44px;

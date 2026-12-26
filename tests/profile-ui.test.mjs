@@ -2045,3 +2045,48 @@ test("player mode tabs share the compact loading, populated and empty masthead",
   assert.match(css, /\.profile-summary \.profile-header__top \{ min-height:/);
   assert.match(css, /\.profile-summary \.mode-switch__item,\s*\.profile-summary \.mode-switch__item\[aria-current="page"\] \{ font-weight: 600/);
 });
+
+test("compact season picker keeps dates in the list, marks the active archive and uses a static chip for one season", async () => {
+  const require = createRequire(import.meta.url);
+  const ts = require("typescript");
+  const { createElement } = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const compile = async (path, bindings = {}) => {
+    const source = await readFile(path, "utf8");
+    const { outputText } = ts.transpileModule(source, { compilerOptions: {
+      module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    } });
+    const compiled = { exports: {} };
+    new Function("require", "module", "exports", outputText)(
+      name => bindings[name] ?? require(name), compiled, compiled.exports,
+    );
+    return compiled.exports;
+  };
+  const presentation = await compile("lib/seasonal/presentation.ts");
+  const { SeasonPicker } = await compile("components/SeasonPicker.tsx", {
+    "@/lib/seasonal/presentation": presentation,
+    "@/lib/i18n/context": { useI18n: () => ({ lang: "en" }) },
+  });
+  const now = Date.now();
+  const current = { cycleId: "untar-control-s2", startsAt: now - 100, endsAt: null };
+  const archive = { cycleId: "kord-breach-s1", startsAt: now - 200, endsAt: now - 100 };
+  const render = (seasons, cycleId) => renderToStaticMarkup(createElement(SeasonPicker, { seasons, cycleId }));
+
+  const html = render([current, archive], archive.cycleId);
+  assert.match(html, /<details[^>]*data-theme="ember"/);
+  assert.match(html, /<summary[^>]*><strong>Kord Breach<\/strong><svg/);
+  assert.match(html, /<button[^>]*aria-current="true"[^>]*>[\s\S]*?<strong>Kord Breach<\/strong>[\s\S]*?Archive[\s\S]*?2026/);
+  assert.match(html, /data-theme="frost"[\s\S]*?Untar Control[\s\S]*?Current/);
+  assert.doesNotMatch(html, /<select|<option/);
+  assert.match(render([current, archive]), /<summary[^>]*><strong>Untar Control<\/strong>/);
+  const missing = render([current, archive], "not-in-list");
+  assert.doesNotMatch(missing, /aria-current="true"/);
+  assert.match(missing, /<summary[^>]*><strong>PvP season<\/strong>/);
+
+  const single = render([archive], archive.cycleId);
+  assert.match(single, /class="season-picker season-picker--single" data-theme="ember"/);
+  assert.match(single, /<strong>Kord Breach<\/strong>/);
+  assert.doesNotMatch(single, /<details|<summary|<button|<select/);
+  assert.equal(render([]), "");
+});

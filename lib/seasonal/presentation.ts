@@ -21,12 +21,19 @@ export function isArchivedSeason(seasons: Season[], id: string | null | undefine
   return end != null && end <= Date.now();
 }
 
-export function seasonLabel(season: Season, lang: string) {
+export function seasonTheme(id: string) {
+  return id === "kord-breach-s1" ? "ember" : id === "untar-control-s2" ? "frost" : undefined;
+}
+
+export function seasonDateLabel(season: Season, lang: string) {
   const entry = catalog.get(season.cycleId);
   const date = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeZone: "Europe/Moscow" });
   const start = entry?.startsAt ?? season.startsAt;
   const end = entry?.endsAt ?? season.endsAt;
-  const range = end !== null && end >= start ? date.formatRange(start, end)
+  return end !== null && end >= start ? date.formatRange(start, end)
     : (lang === "ru" ? "с " : "since ") + date.format(start);
-  return seasonName(season.cycleId) + " · " + range;
+}
+
+export function seasonLabel(season: Season, lang: string) {
+  return seasonName(season.cycleId) + " · " + seasonDateLabel(season, lang);
 }
