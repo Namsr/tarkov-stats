@@ -38,6 +38,7 @@ mod axis_stats;
 mod axis_submission_http;
 mod axis_submission_write;
 mod axis_worker;
+mod axis_worker_db_init;
 mod baseline;
 mod browser_beacon;
 mod cache;
@@ -513,6 +514,9 @@ fn main() {
             }
         }
         return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-axis-worker-db")) {
+        std::process::exit(axis_worker_db_init::run());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("run-axis-worker")) {
         match axis_worker::run(&env::args().skip(2).collect::<Vec<_>>()) {
