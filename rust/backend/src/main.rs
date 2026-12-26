@@ -38,6 +38,8 @@ mod axis_stats;
 mod axis_submission_http;
 mod axis_submission_write;
 mod axis_worker;
+#[cfg(test)]
+mod ban_archive_stage;
 mod baseline;
 mod browser_beacon;
 mod cache;
