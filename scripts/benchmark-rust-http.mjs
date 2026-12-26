@@ -116,9 +116,13 @@ function assertIsolation(resources) {
 
 export async function runBenchmark(options) {
   const { backend, rows, iterations, repetition, output } = options;
-  assert.equal(process.platform, "linux", "the actual experiment requires isolated Linux Docker");
-  assert.equal(process.env.BENCHMARK_RUST_HTTP_ISOLATED, "1", "use benchmark-rust-http-container.sh");
-  assert.ok(existsSync("/.dockerenv"), "Docker container required");
+  assert.equal(process.platform, "linux", "the actual experiment requires isolated Linux");
+  if (process.env.BENCHMARK_PROFILE) {
+    assert.equal(globalThis[Symbol.for("tarkov.nativeIsolation")], "http");
+  } else {
+    assert.equal(process.env.BENCHMARK_RUST_HTTP_ISOLATED, "1", "use benchmark-rust-http-container.sh");
+    assert.ok(existsSync("/.dockerenv"), "Docker container required");
+  }
   assert.equal(process.env.NODE_ENV, "production");
   assert.ok(existsSync("server.js"), "built production standalone server.js required");
   if (output) assert.ok(!existsSync(output), "refusing existing report output");
