@@ -115,7 +115,8 @@ export async function GET(request: NextRequest) {
         timing.finish({ operation: "average_achievements", mode: rawMode, outcome: "not_found", status: 404 });
         return NextResponse.json({ error: "Seasonal average unavailable" }, { status: 404, headers: noStore });
       }
-      if ((cycleId !== cycle.cycleId && !await resolvePublicSeason(cycleId)) || request.nextUrl.searchParams.getAll("cycle").length !== 1) {
+      if (!cycleId || cycleId !== cycleId.trim() || request.nextUrl.searchParams.getAll("cycle").length !== 1 ||
+        (cycleId !== cycle.cycleId && !await resolvePublicSeason(cycleId))) {
         timing.finish({ operation: "average_achievements", mode: rawMode, outcome: "invalid", status: 400 });
         return NextResponse.json({ error: "Invalid Seasonal cycle" }, { status: 400, headers: noStore });
       }

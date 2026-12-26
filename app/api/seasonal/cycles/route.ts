@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export async function GET() {
   const config = configuredPublicCycles();
   const headers = { "Cache-Control": "no-store" };
-  if (!config) return Response.json([], { headers });
+  if (!config || config.current.startsAt > config.now) return Response.json([], { headers });
   const { cycleId, startsAt, endsAt } = config.current;
   const store = await getSeasonalStore();
   const previous = await store?.listPlayerCycles(null, startsAt) ?? [];

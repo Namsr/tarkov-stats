@@ -4,10 +4,13 @@ import { normalizeCycleId, type SeasonCycle } from "@/types/seasonal";
 
 export function configuredPublicCycles(now = Date.now()) {
   const current = loadSeasonalCycleConfig();
-  if (!current?.enabled || current.startsAt > now) return null;
-  const live = current.startsAt <= now &&
-    (current.endsAt === null || current.endsAt > now) && isSeasonalRolloutReady();
-  return { current, live, now };
+  if (!current?.enabled) return null;
+  // The operator's established read contract is independent of the collection
+  // window. The public catalog and live portraits still respect its dates.
+  const ready = isSeasonalRolloutReady();
+  const live = ready && current.startsAt <= now &&
+    (current.endsAt === null || current.endsAt >= now);
+  return { current, ready, live, now };
 }
 
 export async function resolvePublicSeason(
@@ -16,14 +19,14 @@ export async function resolvePublicSeason(
 ): Promise<{ cycle: SeasonCycle; archiveAt: number | null } | null> {
   const cycleId = normalizeCycleId(value, "seasonal");
   if (!cycleId || !configuration) return null;
-  const { current, live, now } = configuration;
+  const { current, ready, now } = configuration;
   if (cycleId === current.cycleId) {
-    if (live) return { cycle: current, archiveAt: null };
-    if (current.enabled && current.endsAt !== null && current.endsAt <= now) {
+    if (current.endsAt !== null && current.endsAt < now) {
       return { cycle: current, archiveAt: current.endsAt };
     }
-    return null;
+    return ready ? { cycle: current, archiveAt: null } : null;
   }
+  if (current.startsAt > now) return null;
   const store = await getSeasonalStore();
   const cycle = await store?.getCycle(cycleId);
   if (!cycle?.enabled || cycle.startsAt >= Math.min(current.startsAt, now)) return null;

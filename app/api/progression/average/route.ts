@@ -33,7 +33,8 @@ export async function GET(request: Request) {
       if (!isSeasonalRolloutReady()) return NextResponse.json({ error: "Seasonal progression unavailable" }, { status: 404 });
       const cycle = loadSeasonalCycleConfig();
       const cycleId = params.get("cycle") ?? "";
-      if (!cycle || (cycleId !== cycle.cycleId && !await resolvePublicSeason(cycleId)) || params.getAll("cycle").length !== 1) {
+      if (!cycle || cycleId !== cycleId.trim() || params.getAll("cycle").length !== 1 ||
+        (cycleId !== cycle.cycleId && !await resolvePublicSeason(cycleId))) {
         return NextResponse.json({ error: "Invalid Seasonal cycle" }, { status: 400 });
       }
       const loaded = await getPublishedProgressionAverage("seasonal", cycleId);

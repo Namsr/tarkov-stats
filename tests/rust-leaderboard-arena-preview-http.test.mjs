@@ -174,7 +174,22 @@ test("Axum cards match the published hover contract across every game mode", asy
     assert.equal(noSnapshot.level,null);
     assert.equal(noSnapshot.metrics[0].value,28/50);
     await compare(query+"&aid=703",404);
+    // seedSeasonal registers every fixture cycle as enabled. A disabled
+    // cycle must stay unavailable; an enabled older one is a real archive.
+    f.source.seasonalDb.exec("UPDATE season_cycles SET enabled=0 WHERE cycle_id='different'");
     await compare("mode=pvp-season&cycle=different&aid=703",400);
+    f.source.seasonalDb.exec("UPDATE season_cycles SET enabled=1, ends_at=999 WHERE cycle_id='different'");
+    f.source.seasonalDb.exec("UPDATE player_profiles SET nickname='Stored archive', profile_updated_at=500 WHERE mode='seasonal' AND cycle_id='different' AND aid=703");
+    // The Rust archive catalog is intentionally loaded at HTTP service startup.
+    const archiveApp=await f.start();
+    const archiveQuery="mode=pvp-season&cycle=different&aid=703";
+    const [rustArchive,tsArchive]=await Promise.all([f.get(archiveApp,archiveQuery,headers),f.get(f.old,archiveQuery,headers)]);
+    assert.equal(rustArchive.status,200);
+    assert.equal(tsArchive.status,200);
+    const archive=await rustArchive.json();
+    equal(archive,await tsArchive.json(),archiveQuery);
+    assert.equal(archive.nickname,"Stored archive");
+    await archiveApp.stop();
     f.source.seasonalDb.exec("UPDATE player_profiles SET confirmed_banned=1 WHERE mode='seasonal' AND cycle_id='fixture' AND aid=702");
     await compare(query+"&aid=702",404);
     f.source.playersDb.exec("INSERT INTO excluded_players (aid,reason,created_at) VALUES(700,'fixture',1)");
