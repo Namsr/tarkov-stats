@@ -187,8 +187,11 @@ def profiles(args):
     started, report = execute("profiles", ["run-native-profile-night", PLAYERS, PROGRESS,
                              DATA / "native-parser-refresh.json", DATA / "native-parser-refresh.lock"],
                              env, ids, frozen)
-    modes = report["collectors"]["modes"]
-    require(report["ok"] is True and set(modes) == set(MODES), "wrong profile scopes")
+    collectors = report["collectors"]
+    modes = collectors["modes"]
+    require(report["ok"] is True and collectors.get("collectorsComplete") is True
+            and collectors.get("reason") == "collectors_complete" and set(modes) == set(MODES),
+            "incomplete collectors or wrong profile scopes")
     receipts = {}
     for mode in MODES:
         row = modes[mode]
@@ -204,11 +207,17 @@ def profiles(args):
         require(type(status) is int and status in (200, 304) and type(saved.get("feedHttpStatus")) is int
                 and status == saved["feedHttpStatus"] == int(m["last_feed_http_status"]),
                 "profile feed HTTP status mismatch")
-        require(row["complete"] is True and "cycleId" in row and row["cycleId"] is None
-                and saved.get("cycleId") is None and receipt["summaryAt"] >= started
-                and int(m["last_poll_at"]) >= started and int(m["last_backlog"]) == 0
-                and int(m["last_errors"]) == 0,
-                "profile receipt mismatch")
+        poll = saved.get("polledAt")
+        require(type(poll) is int and poll == int(m["last_poll_at"]) and poll >= started
+                and receipt["summaryAt"] >= started, "profile poll or summary predates this run or does not match")
+        for field in ("backlog", "errors"):
+            require(type(row.get(field)) is int and type(saved.get(field)) is int
+                    and row[field] == saved[field] == int(m["last_" + field]) == 0,
+                    "profile queue not clean")
+        require(row.get("complete") is True and type(row.get("code")) is int and row["code"] == 0
+                and row.get("interrupted") is False and "cycleId" in row and row["cycleId"] is None
+                and saved.get("cycleId") is None, "profile receipt mismatch")
+        receipt.update(feedHttpStatus=status, lastPollAt=poll)
         receipts[mode] = receipt
     warm = report["legacyParserRefresh"]
     require(isinstance(warm, dict) and not warm["stopped"], "parser refresh incomplete")

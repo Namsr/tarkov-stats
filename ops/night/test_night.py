@@ -34,19 +34,21 @@ class Receipts(unittest.TestCase):
     def test_profile_receipts_bind_last_attempt_to_saved_summary_not_total_writes(self):
         import json
         modes = {mode: {"complete": True, "cycleId": None, "feedHttpStatus": 304, "summaryAt": 12 + i,
+                        "code": 0, "interrupted": False, "errors": 0, "backlog": 0,
                         "lastAttempted": i, "lastCompleted": i} for i, mode in enumerate(night.MODES)}
         meta = {mode + "_profile_sync_meta": {
             "last_backlog": "0", "last_errors": "0", "last_feed_http_status": "304", "last_poll_at": "10",
-            "last_summary": json.dumps({"feedHttpStatus": 304, "at": row["summaryAt"], "attempted": row["lastAttempted"],
+            "last_summary": json.dumps({"feedHttpStatus": 304, "polledAt": 10, "backlog": 0, "errors": 0, "at": row["summaryAt"], "attempted": row["lastAttempted"],
                                         "completed": row["lastCompleted"]})} for mode, row in modes.items()}
-        report = {"ok": True, "collectors": {"modes": modes, "rounds": 2},
+        report = {"ok": True, "collectors": {"modes": modes, "rounds": 2,
+                                              "collectorsComplete": True, "reason": "collectors_complete"},
                   "legacyParserRefresh": {"stopped": False, "processed": 0}}
         args = ({}, set(), "frozen")
         with patch.object(night, "execute", return_value=(10, report)), \
              patch.object(night, "metadata", side_effect=meta.__getitem__), patch.object(night, "event") as event:
             night.profiles(args)
             self.assertEqual(event.call_args.kwargs["modes"]["regular"],
-                             {"summaryAt": 12, "lastAttempted": 0, "lastCompleted": 0})
+                             {"summaryAt": 12, "lastAttempted": 0, "lastCompleted": 0, "lastPollAt": 10, "feedHttpStatus": 304})
             regular = modes["regular"]
             metadata = meta["regular_profile_sync_meta"]
             for observed in (200, 304):
@@ -61,6 +63,20 @@ class Receipts(unittest.TestCase):
                             else:
                                 with self.assertRaisesRegex(RuntimeError, "feed HTTP status mismatch"):
                                     night.profiles(args)
+            for field, bad in (("errors", 9), ("backlog", 9), ("errors", False), ("code", 75),
+                               ("code", False), ("interrupted", True), ("complete", 1)):
+                with self.subTest(field=field), patch.dict(regular, {field: bad}):
+                    with self.assertRaises(RuntimeError):
+                        night.profiles(args)
+            for field, bad in (("errors", 1), ("backlog", False), ("polledAt", 11)):
+                wrong = {**json.loads(metadata["last_summary"]), field: bad}
+                with self.subTest(saved_field=field), patch.dict(metadata,last_summary=json.dumps(wrong)):
+                    with self.assertRaises(RuntimeError):
+                        night.profiles(args)
+            for field, bad in (("collectorsComplete", False), ("reason", "signal")):
+                with self.subTest(field=field), patch.dict(report["collectors"], {field: bad}):
+                    with self.assertRaises(RuntimeError):
+                        night.profiles(args)
             for field, bad in (("summaryAt", 11), ("lastAttempted", 1), ("lastCompleted", False),
                                ("cycleId", "archived")):
                 with self.subTest(field=field), patch.dict(modes["regular"], {field: bad}):
