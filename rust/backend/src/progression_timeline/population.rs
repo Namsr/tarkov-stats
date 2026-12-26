@@ -276,14 +276,7 @@ mod tests {
     #[test]
     fn promotion_retains_the_current_and_previous_generation_after_a_race() -> WriterResult<()> {
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE progression_population_generations (
-                mode TEXT, cycle_id TEXT, generation INTEGER, generated_at INTEGER, payload TEXT,
-                PRIMARY KEY (mode, cycle_id, generation));
-             CREATE TABLE progression_population_current (
-                mode TEXT, cycle_id TEXT, generation INTEGER, generated_at INTEGER,
-                PRIMARY KEY (mode, cycle_id));",
-        )?;
+        db.execute_batch(include_str!("population_schema.sql"))?;
         let scope = Scope {
             mode: "regular",
             cycle: "persistent",
@@ -320,6 +313,45 @@ mod tests {
         promote(&mut db, scope, max, Some(202), "last")?;
         assert!(promote(&mut db, scope, 100, Some(max), "overflow").is_err());
         assert_eq!(retained(&db)?, ["rollback", "last"]);
+        Ok(())
+    }
+    #[test]
+    fn canonical_population_publish_isolated_from_other_modes_and_legacy_chunks() -> WriterResult<()>
+    {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("population_schema.sql"))?;
+        let regular = Scope {
+            mode: "regular",
+            cycle: "persistent",
+        };
+        let seasonal = Scope {
+            mode: "seasonal",
+            cycle: "fixture-season",
+        };
+        let first = promote(&mut db, regular, 100, None, "regular-current")?;
+        let season = promote(&mut db, seasonal, 200, None, "seasonal-old")?;
+        assert!(matches!(first, Publication::Published(_)));
+        assert!(matches!(season, Publication::Published(_)));
+        db.execute(
+            "INSERT INTO progression_population_chunks VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![seasonal.mode, seasonal.cycle, 200, 0, "legacy-chunk"],
+        )?;
+        promote(&mut db, seasonal, 300, Some(200), "seasonal-new")?;
+        let loser = promote(&mut db, seasonal, 250, Some(200), "seasonal-stale")?;
+        assert!(matches!(&loser, Publication::Superseded(_)));
+        assert_eq!(
+            loser.current(),
+            json!({"generation": 300, "generatedAt": 300})
+        );
+        let regular_gen: i64 =
+            db.query_row(CURRENT, params![regular.mode, regular.cycle], |r| r.get(0))?;
+        assert_eq!(regular_gen, 100);
+        let (payload, chunks): (String, i64) = db.query_row(
+            "SELECT payload, count(*) OVER () FROM progression_population_chunks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((payload.as_str(), chunks), ("legacy-chunk", 1));
         Ok(())
     }
 }
