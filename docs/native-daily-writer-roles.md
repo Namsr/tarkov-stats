@@ -1,5 +1,7 @@
 # Proposed pinned native daily writer roles
 
+For the standalone off-season **systemd host**, use the [Night acceptance checklist](../ops/night/README.md#verify-one-scheduled-off-season-run). The container roles below are a separate proposed workflow.
+
 These are opt-in launchers, not installed services or scheduling changes.
 Do not place them behind the old outer flock or let the old and new daily
 units own the same lease. Validate the installed unit projection, volume,
