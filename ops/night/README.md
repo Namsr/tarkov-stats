@@ -45,14 +45,15 @@ and public readers served the result.
    code. For example, `journalctl -u tarkovstats-host-night.service --since … --until …`
    finds the window; `journalctl _SYSTEMD_INVOCATION_ID=<id>` selects that invocation's
    records. An active timer or its next trigger is not execution evidence. A valid manual
-   run proves the writers, not the timer.
+   run proves the writers, not the timer. Wall-clock overlap alone does not establish a timer trigger.
 2. **Follow one host job.** [The operator](night.py) launches Rust subprocesses and
    waits for their results in the same service invocation; there are no separate systemd
    child units to correlate. Match the JSON `run` field to the invocation ID throughout:
    `preflight` (revision and Seasonal fingerprint), the regular/PvE/Arena nickname
    indexes, feed staging, profiles, ranks, publications, then `complete` with
    `scope=offseason` and the same Seasonal fingerprint. Require service success and
-   exit 0. Preflight alone can be `--check`; a phase start is not a phase result. The
+   exit 0. Preflight alone can be `--check`. Feed staging logs its start, not a separate
+   success event: the transition to profiles occurs only after its result passed. The
    guards check the locks, database identities and scope. Compare receipts against
    those same databases, before another writer changes them.
 3. **Check collection.** Require three nonempty indexes and three completed profile
@@ -62,7 +63,9 @@ and public readers served the result.
    snapshot are valid, but neither proves a new profile version. For that claim check
    the actual stored version. Collection evidence depends on the installed build:
    [the collection-receipts change](https://github.com/Namsr/tarkov-stats/pull/949)
-   adds per-index `published_at` and per-mode final summary/counter receipts. Do not
+   distinguishes per-index `last_poll`, `published_at` and `synced`, and logs each
+   mode’s `summaryAt`, `lastAttempted`, `lastCompleted`, `lastPollAt` and
+   `feedHttpStatus` after verification. Do not
    infer exact per-writer values from timestamps if the installed operator did not
    record them.
 4. **Check publications.** For the 12 rank entries compare each `published` pair
