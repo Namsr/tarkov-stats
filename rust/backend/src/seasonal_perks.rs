@@ -177,7 +177,8 @@ pub(crate) async fn collect_catalog(
     let pinned = std::env::var("SEASONAL_CATALOG_ID")
         .ok()
         .filter(|v| !v.is_empty());
-    if !crate::seasonal_wire::valid_perk_id(id)
+    if (cycle.id() == "untar-control-s2" && id != crate::seasonal_probe::UNTAR_CATALOG)
+        || !crate::seasonal_wire::valid_perk_id(id)
         || end <= start
         || end < scope_start
         || scope_end.is_some_and(|e| e < start)

@@ -11,6 +11,7 @@ import urllib.request
 
 OLD = "kord-breach-s1"
 NEW = "untar-control-s2"
+CATALOG = "6ae4930d8814ccf1cd045e5b"
 START = 1798232400000
 STATE = Path("/var/lib/tarkovstats-untar-switch")
 WEB = "tarkovstats-host-web.service"
@@ -30,11 +31,11 @@ def candidate(data, now):
             JOIN seasonal_modifier_catalogs c ON c.cycle_id=s.cycle_id AND c.ends_at=s.ends_at
             WHERE s.mode='seasonal' AND s.cycle_id=? AND s.enabled=1 AND s.starts_at=?
             AND s.upstream_contract='direct_profile' AND s.ends_at>?
-            AND c.starts_at BETWEEN s.starts_at AND s.starts_at+86399999
+            AND c.source_id=? AND c.starts_at>0 AND c.starts_at<=s.starts_at
             AND EXISTS (SELECT 1 FROM season_cycles WHERE mode='seasonal' AND cycle_id=? AND enabled=1)
             AND NOT EXISTS (SELECT 1 FROM season_cycles WHERE mode='seasonal' AND cycle_id<>?
                             AND enabled=1 AND starts_at>=s.starts_at)
-        """, (NEW, START, now, OLD, NEW)).fetchone()
+        """, (NEW, START, now, CATALOG, OLD, NEW)).fetchone()
         if not row:
             return None
         end, raw = row

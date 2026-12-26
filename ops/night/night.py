@@ -23,6 +23,7 @@ RANKS = DATA / "leaderboards.db"
 AVERAGES = DATA / "average-publications.db"
 MODES = ("regular", "pve", "arena")
 UNTAR = "untar-control-s2"
+UNTAR_CATALOG = "6ae4930d8814ccf1cd045e5b"
 START = 1798232400000  # 26 December 2026, 00:00 Moscow
 SAMPLE = "TARKOVSTATS_NATIVE_SEASONAL_RANK_MIN_SAMPLE"
 POLICY = {
@@ -102,6 +103,7 @@ def env_for_jobs(untar=False):
         del env["TARKOVSTATS_NIGHT_SCOPE"], env["TARKOVSTATS_NATIVE_SEASONAL_RANK_POLICY"]
         base = "https://players.tarkov.dev/pvp-season/"
         env.update(SEASONAL_ENABLED="true", SEASONAL_CYCLE_ID=UNTAR, SEASONAL_STARTS_AT=str(START),
+                   TARKOVSTATS_UNTAR_RANGES="true",
                    SEASONAL_UPSTREAM_CONTRACT="direct_profile", SEASONAL_COLLECTION_SOURCE="json_feed",
                    SEASONAL_PROFILE_URL_TEMPLATE=base + "{aid}.json", SEASONAL_PROFILE_INDEX_URL=base + "index.json",
                    SEASONAL_PROFILE_UPDATED_URL=base + "updated.json", SEASONAL_UPSTREAM_FIXTURE_CONFIRMED="true")
@@ -314,9 +316,7 @@ def publications(args):
 def register_untar(probe, *, commit):
     start, end, catalog = probe["start"], probe["end"], probe["catalog"]
     require(probe["cycle"] == UNTAR and type(start) is int and type(end) is int
-            and START <= start < START + 86400000 and start <= now() < end
-            and isinstance(catalog, str) and len(catalog) == 24
-            and all(c in "0123456789abcdef" for c in catalog), "unexpected season")
+            and catalog == UNTAR_CATALOG and 0 < start <= START <= now() < end, "unexpected season")
     with contextlib.closing(sqlite3.connect(PROGRESS.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         require(not db.execute("SELECT 1 FROM season_cycles WHERE mode='seasonal' AND cycle_id<>? AND starts_at>=?",
@@ -336,7 +336,7 @@ def register_untar(probe, *, commit):
 def collect_untar(env, ids, frozen):
     _, probe = execute("probe", ["probe-seasonal-start"], env, ids, frozen)
     if probe.get("ready") is not True:
-        event("waiting", cycle=UNTAR)
+        event("waiting", cycle=UNTAR, reason=probe.get("reason"))
         return
     register_untar(probe, commit=False)
     args = env, ids, seasonal(UNTAR), UNTAR

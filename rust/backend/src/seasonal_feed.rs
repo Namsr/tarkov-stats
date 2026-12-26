@@ -76,6 +76,13 @@ async fn public(
         Validators::default()
     };
     let endpoint = source.seasonal_profile_url(canonical.clone());
+    // At 12 KiB per part the complete feed can exceed the single-request timeout.
+    // The range downloader bounds each part and retries independently.
+    let feed_timeout = if crate::night_ranges::untar(&endpoint) {
+        Duration::from_secs(180)
+    } else {
+        settings.timeout
+    };
     for attempt in 1..=settings.attempts {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -83,7 +90,7 @@ async fn public(
         }
         lease.beat()?;
         let error = match time::timeout(
-            remaining.min(settings.timeout),
+            remaining.min(feed_timeout),
             pve_feed::download(&source.client, &endpoint, &validators, started),
         )
         .await

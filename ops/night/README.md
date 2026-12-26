@@ -12,10 +12,14 @@ Both use the same three locks. A busy host defers the UNTAR job to the next tick
 The standalone archive includes the collection, timer and promotion units. Installing the tested Night
 release and enabling the separate timer are explicit host operations.
 
-The probe requires a new catalog starting on December 26 (Moscow), a complete
+The probe requires the confirmed UNTAR catalog `6ae4930d8814ccf1cd045e5b`, a complete
 updated feed with a version in the past day and a matching decodable profile.
-The index must have a Last-Modified date in the new season. A missing date,
+The catalog starts on October 5. The collector keeps that metadata separate from
+the December 26 midnight Moscow cutoff for feed entries, profile versions and
+activity. The index must have a Last-Modified date in the new season. A missing date,
 conflicting cycle, reused catalog ID or changed boundaries require investigation.
+The UNTAR job uses the same verified HTTP byte ranges as Night for the live feed,
+nickname index and public profiles. The probe reports which stage is still waiting.
 The operator reads the existing seasonal minimum sample from the rank credential.
 It preserves previous cycles, adds translated perk definitions by ID, and
 publishes a season ranking only after the queue drains with a current profile
