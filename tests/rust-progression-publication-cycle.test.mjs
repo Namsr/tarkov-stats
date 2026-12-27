@@ -155,6 +155,9 @@ test("active Seasonal collector publishes real progression and ownership without
     side:"pmc", rarity:"common", playersCompletedPercent:1, adjustedPlayersCompletedPercent:1
   }));
   writeFileSync(join(dir,"achievements-seasonal.json"), JSON.stringify({version:2,mode:"seasonal",savedAt:now,entries:metadata}));
+  // The unscoped legacy reference belongs to Kord, not to the active UNTAR cycle.
+  db.exec("CREATE TABLE seasonal_achievement_catalogs(cycle_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, generated_at INTEGER NOT NULL, entries_json TEXT NOT NULL)");
+  db.prepare("INSERT INTO seasonal_achievement_catalogs VALUES(?,?,?,?)").run(scope,catalog,now,JSON.stringify(metadata.map(entry=>[entry.id,entry])));
   http = await startRustBackend(env);
   const get = async (path) => {
     const response = await fetch(http.base + path + "?mode=seasonal&cycle=" + scope, {signal:AbortSignal.timeout(12_000)});
