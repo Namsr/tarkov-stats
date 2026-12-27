@@ -31,7 +31,9 @@ const METRICS: [&str; 7] = [
     "longest_win_streak",
     "level",
 ];
-const REGULAR_ELIGIBLE: &str = "hours > 0 AND pmc_raids > 0 AND aid != ?1 AND pvp_stats_known = 1 AND profile_updated_at >= ?2 AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = players.aid)";
+// SQLite can probe the exclusion table's rowid directly. IS NOT TRUE also
+// keeps non-matches when an imported exclusion list contains a NULL.
+const REGULAR_ELIGIBLE: &str = "hours > 0 AND pmc_raids > 0 AND aid != ?1 AND pvp_stats_known = 1 AND profile_updated_at >= ?2 AND (players.aid IN (SELECT aid FROM excluded_players)) IS NOT TRUE";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,15 +265,19 @@ fn eligibility(input: &Input, cutoff: i64) -> (String, Vec<rusqlite::types::Valu
     };
     (
         format!(
-            "mode = 'pve' AND hours > 0 AND pmc_raids > 0 AND aid != ?1{recent} AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = mode_players.aid)"
+            "mode = 'pve' AND hours > 0 AND pmc_raids > 0 AND aid != ?1{recent} AND (mode_players.aid IN (SELECT aid FROM excluded_players)) IS NOT TRUE"
         ),
         parameters,
     )
 }
 
 fn range_clause(first: usize) -> String {
+    range_for_hours(first, "hours")
+}
+
+fn range_for_hours(first: usize, column: &str) -> String {
     format!(
-        " AND hours >= ?{first} AND hours <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{}",
+        " AND {column} >= ?{first} AND {column} <= ?{} AND pmc_raids >= ?{} AND pmc_raids <= ?{}",
         first + 1,
         first + 2,
         first + 3
@@ -599,8 +605,21 @@ fn compute(db: &mut Connection, input: &Input) -> Result<Value, String> {
         - 90 * 86_400_000;
     // Count, selection, metrics and tombstones see one consistent WAL snapshot.
     let transaction = db.transaction().map_err(|e| e.to_string())?;
-    let percent = selected_percent(&transaction, input, cutoff)?;
-    let population = read_population(&transaction, input, cutoff, percent)?;
+    // Dense cohorts already have enough peers at the minimum radius. Seek
+    // straight to that interval and use its rows instead of classifying a
+    // prefix of the 30% window and then reading the same peers again.
+    let smallest = Some(PERCENTAGES[0]);
+    let narrow = read_population(&transaction, input, cutoff, smallest)?;
+    let (percent, population) = if narrow.n >= TARGET {
+        (smallest, narrow)
+    } else {
+        drop(narrow);
+        let percent = selected_percent(&transaction, input, cutoff)?;
+        (
+            percent,
+            read_population(&transaction, input, cutoff, percent)?,
+        )
+    };
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(result(
         input,
@@ -1009,6 +1028,54 @@ mod tests {
         let population = read_population(&db, &input(), 50, Some(10)).unwrap();
         assert_eq!(population.n, 21);
         assert_eq!(selected_percent(&db, &input(), 200).unwrap(), None);
+    }
+
+    #[test]
+    fn null_and_duplicate_exclusions_do_not_hide_unrelated_peers() {
+        let db = database();
+        db.execute_batch(
+            "DROP TABLE excluded_players;
+             CREATE TABLE excluded_players(aid INTEGER);
+             INSERT INTO excluded_players VALUES(NULL),(2),(2);
+             INSERT INTO players(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+               VALUES (1,100,100,1,100),(2,100,100,1,100),(3,100,100,1,100);
+             INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT 'pve',aid,hours,pmc_raids,pvp_stats_known,profile_updated_at FROM players;",
+        )
+        .unwrap();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            for window in [None, Some(10)] {
+                assert_eq!(read_population(&db, &input, 50, window).unwrap().n, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_window_skips_outer_band_and_keeps_threshold_fallback() {
+        let mut db = database();
+        db.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<2069)
+             INSERT INTO players(aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT i, CASE WHEN i<2050 THEN 75 ELSE 100 END,100,1,4102444800000 FROM ids;
+             INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,profile_updated_at)
+             SELECT 'pve',aid,hours,pmc_raids,pvp_stats_known,profile_updated_at FROM players;",
+        )
+        .unwrap();
+        for mode in [Mode::Regular, Mode::Pve] {
+            let input = Input { mode, ..input() };
+            db.progress_handler(10_000, Some(|| true)).unwrap();
+            let dense = compute(&mut db, &input).unwrap();
+            assert_eq!(dense["percent"], 10);
+            assert_eq!(dense["n"], 20);
+            db.progress_handler(0, None::<fn() -> bool>).unwrap();
+            db.execute("INSERT INTO excluded_players VALUES (2050)", [])
+                .unwrap();
+            let wider = compute(&mut db, &input).unwrap();
+            assert_eq!(wider["percent"], 30);
+            assert_eq!(wider["n"], 2067);
+            db.execute("DELETE FROM excluded_players", []).unwrap();
+        }
     }
 
     #[test]
