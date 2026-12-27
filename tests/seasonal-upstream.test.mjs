@@ -326,6 +326,14 @@ test("rejects a mismatched cycle and out-of-season activity while keeping zero-r
   outsideSeason.profile.skills.Common[0].LastAccess = 1_782_000_000;
   assert.equal(validateSeasonalProfile(outsideSeason, options).code, "outside_season");
 
+  const missingName = structuredClone(outsideSeason);
+  delete missingName.profile.info.nickname;
+  const badHours = structuredClone(outsideSeason);
+  badHours.profile.pmcStats.eft.totalInGameTime = "broken";
+  for (const old of [missingName, badHours]) {
+    assert.equal(validateSeasonalProfile(old, options).code, "outside_season");
+  }
+
   const zeroRaids = structuredClone(payload);
   zeroRaids.profile.pmcStats.eft.overAllCounters.Items.find(
     (item) => item.Key[0] === "Sessions"

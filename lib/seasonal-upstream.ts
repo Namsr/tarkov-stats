@@ -510,20 +510,6 @@ export function parseSeasonalProfile(
   const lastAccessAt = seasonalLastAccess(extracted.profile);
   const leaderboardActivityAt = seasonalLeaderboardActivity(extracted.profile);
   const profileUpdatedAt = unixMilliseconds(extracted.profile.updated, "profile.updated");
-
-  const info = requiredRecord(extracted.profile.info, "profile.info");
-  const side = optionalString(info.side);
-  const lifetimePvpHours = options.lifetimePvpHours === undefined
-    ? totalInGameTimeHours(extracted.profile)
-    : options.lifetimePvpHours;
-  if (lifetimePvpHours !== null && (!Number.isFinite(lifetimePvpHours) || lifetimePvpHours < 0)) {
-    throw new SeasonalValidationError(
-      "invalid_payload",
-      "lifetimePvpHours must be null or a non-negative finite number"
-    );
-  }
-
-  const nickname = requiredString(info.nickname, "profile.info.nickname");
   const seasonEndsAt = options.seasonEndsAt ?? null;
   if (
     lastAccessAt < options.seasonStartsAt ||
@@ -537,11 +523,23 @@ export function parseSeasonalProfile(
     );
   }
 
+  const info = requiredRecord(extracted.profile.info, "profile.info");
+  const side = optionalString(info.side);
+  const lifetimePvpHours = options.lifetimePvpHours === undefined
+    ? totalInGameTimeHours(extracted.profile)
+    : options.lifetimePvpHours;
+  if (lifetimePvpHours !== null && (!Number.isFinite(lifetimePvpHours) || lifetimePvpHours < 0)) {
+    throw new SeasonalValidationError(
+      "invalid_payload",
+      "lifetimePvpHours must be null or a non-negative finite number"
+    );
+  }
+
   const result: SeasonalProfile = {
     mode: "seasonal",
     cycleId: options.cycleId,
     aid: extracted.aid,
-    nickname,
+    nickname: requiredString(info.nickname, "profile.info.nickname"),
     ...(side ? { side } : {}),
     profileUpdatedAt,
     lastAccessAt,

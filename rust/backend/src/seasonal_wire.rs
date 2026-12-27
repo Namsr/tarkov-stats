@@ -399,24 +399,31 @@ fn parse_inner(raw: &Value, opt: &Options, expected_aid: Option<i64>) -> Validat
         .access
         .max(ach.iter().flatten().map(|(_, at)| *at).max())
         .unwrap_or(updated);
-    let nickname = required(field(info, "nickname"), "profile.info.nickname")?;
-    let hours = match opt.lifetime_pvp_hours {
-        Some(hours) => hours,
-        None => side_hours(efts)?,
+    let profile_details = || {
+        let nickname = required(field(info, "nickname"), "profile.info.nickname")?;
+        let hours = match opt.lifetime_pvp_hours {
+            Some(hours) => hours,
+            None => side_hours(efts)?,
+        };
+        if hours.is_some_and(|n| !n.is_finite() || n < 0.0) {
+            return Err(invalid(
+                "lifetimePvpHours must be null or a non-negative finite number",
+            ));
+        }
+        Ok((nickname, hours))
     };
-    if hours.is_some_and(|n| !n.is_finite() || n < 0.0) {
-        return Err(invalid(
-            "lifetimePvpHours must be null or a non-negative finite number",
-        ));
-    }
-    // Reject malformed mandatory fields before classifying a profile as
-    // absent from the requested cycle. This must not relax the date bounds.
     if !in_cycle(opt, last_access, updated) {
+        // Only HTTP needs a well-formed document to report absence. The
+        // collector must retire stale feed entries even with broken details.
+        if expected_aid.is_some() {
+            profile_details()?;
+        }
         return Err((
             "outside_season",
             "Latest Seasonal activity is outside the configured cycle".to_owned(),
         ));
     }
+    let (nickname, hours) = profile_details()?;
     let mut result = json!({
       "ok":true,
       "profile":{
