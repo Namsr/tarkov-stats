@@ -616,12 +616,15 @@ jobs:
           if [ "$FULL" = true ]; then
             test "$APP_SHARDS" = success
           else
-            test "$FULL" = false && test "$APP_SHARDS" = skipped
+            test "$FULL" = false
+            test "$APP_SHARDS" = skipped
           fi
           if [ "$IMAGE" = true ]; then
             test "$NATIVE_CHECKS" = success && test "$UI_CHECKS" = success
           else
-            test "$IMAGE" = false && test "$NATIVE_CHECKS" = skipped && test "$UI_CHECKS" = skipped
+            test "$IMAGE" = false
+            test "$NATIVE_CHECKS" = skipped
+            test "$UI_CHECKS" = skipped
           fi
 
   ocr_backend:

@@ -217,6 +217,7 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ["success,success,success,success", "true", "skipped", false],
     ["success,success,success,success", "true", "failure", false],
     ["success,success,success,success", "false", "skipped", true],
+    ["success,success,success,success", "", "skipped", false],
     ["success,success,success,success", "false", "skipped", true, "false", "skipped", "skipped"],
     ["success,success,success,success", "true", "success", false, "true", "failure", "success"],
     ["success,success,success,success", "true", "success", false, "true", "success", "skipped"],
