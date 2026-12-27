@@ -24,8 +24,14 @@ The operator reads the existing seasonal minimum sample from the rank credential
 It preserves previous cycles, adds translated perk definitions by ID, and
 publishes a season ranking only after the queue drains with a current profile
 and a matching modifier catalog. A waiting, deferred or pending event does
-not certify publication. Achievement IDs are stored with profiles. The web
-service refreshes achievement names separately from the tasks dictionaries.
+not certify publication. Once the ranking commits, the collector refreshes only
+the active season's population and progression (including achievement percentages)
+at most hourly after success, and its bilingual achievement reference every six hours.
+Reference metadata is separate from percentages computed from the profile sample.
+An unavailable reference does not undo ranking or block the other stages. Look for
+`retained` versus `published` with the serving SQLite receipt, or `partial` with the
+failed stage names. A failed stage is retried on the next eligible tick; fresh
+successful stages are retained. The archive is not a fallback publication target.
 
 After a successful collector exit, the promotion service checks committed state
 under the deployment lock. The unprivileged reader requires a completed queue,

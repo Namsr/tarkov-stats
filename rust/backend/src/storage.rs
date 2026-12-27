@@ -15,6 +15,11 @@ enum Command {
     ArenaVersion(oneshot::Sender<u64>),
     AchievementBaseline(String, i64, oneshot::Sender<Option<AchievementRead>>),
     SeasonalAchievementBaseline(String, i64, oneshot::Sender<Option<AchievementRead>>),
+    SeasonalReference(
+        String,
+        Option<i64>,
+        oneshot::Sender<Option<crate::reference::scoped::Read>>,
+    ),
     ReadReference(crate::reference::Mode, oneshot::Sender<Option<Value>>),
     WriteReference(crate::reference::Mode, Value, oneshot::Sender<()>),
     Publication(
@@ -22,6 +27,11 @@ enum Command {
         String,
         i64,
         oneshot::Sender<Option<Publication>>,
+    ),
+    ActiveOwnership(
+        String,
+        i64,
+        oneshot::Sender<Option<crate::progression::ownership::Read>>,
     ),
     Progression(
         String,
@@ -228,7 +238,18 @@ impl State {
             return Ok(());
         }
         let db = self.cache(true)?;
-        db.prepare_cached("INSERT INTO statistics_response_cache(cache_key,payload_json,generated_at,payload_bytes)VALUES(?,?,?,?)ON CONFLICT(cache_key)DO UPDATE SET payload_json=excluded.payload_json,generated_at=excluded.generated_at,payload_bytes=excluded.payload_bytes WHERE excluded.generated_at>=statistics_response_cache.generated_at")?.execute(params![key,text,generated_at,text.len() as i64])?;
+        let source_gen = key
+            .starts_with("statistics-v1:achievement-baseline:seasonal:")
+            .then(|| value.get("ownershipGeneration").and_then(Value::as_i64))
+            .flatten();
+        db.prepare_cached("INSERT INTO statistics_response_cache(cache_key,payload_json,generated_at,payload_bytes)
+          VALUES(?1,?2,?3,?4) ON CONFLICT(cache_key) DO UPDATE SET payload_json=excluded.payload_json,
+            generated_at=excluded.generated_at,payload_bytes=excluded.payload_bytes
+          WHERE CASE WHEN ?5 IS NULL THEN excluded.generated_at>=statistics_response_cache.generated_at
+                     WHEN json_valid(statistics_response_cache.payload_json) THEN
+                       ?5>=COALESCE(json_extract(statistics_response_cache.payload_json,'$.ownershipGeneration'),0)
+                     ELSE 1 END")?
+          .execute(params![key,text,generated_at,text.len() as i64,source_gen])?;
         db.execute("DELETE FROM statistics_response_cache WHERE cache_key IN(SELECT cache_key FROM(SELECT cache_key,ROW_NUMBER()OVER(ORDER BY generated_at DESC,cache_key)AS position,SUM(payload_bytes)OVER(ORDER BY generated_at DESC,cache_key)AS bytes FROM statistics_response_cache)WHERE position>4096 OR bytes>67108864)",[])?;
         Ok(())
     }
@@ -433,6 +454,7 @@ impl Storage {
             .name("rust-api-storage".into())
             .spawn(move || {
                 let mut state = initialize();
+                let mut active_ownership = crate::progression::ownership::Latest::default();
                 let mut retry_analytics = std::time::Instant::now();
                 let mut finished = 0_u64;
                 let mut failed = 0_u64;
@@ -476,6 +498,22 @@ impl Storage {
                                 error: false,
                             }));
                         }
+                        Command::SeasonalReference(cycle, known, reply) => {
+                            let loaded = if cycle == crate::reference::scoped::ACTIVE {
+                                crate::progression::open()
+                                    .and_then(|db| crate::reference::scoped::changed(&db, known))
+                            } else {
+                                state
+                                    .read_reference(crate::reference::Mode::Seasonal)
+                                    .and_then(|root| {
+                                        crate::reference::scoped::legacy(&root, &cycle)
+                                    })
+                                    .map(|entries| {
+                                        crate::reference::scoped::Read::Published(entries, 0)
+                                    })
+                            };
+                            let _ = reply.send(loaded);
+                        }
                         Command::ReadReference(mode, reply) => {
                             let _ = reply.send(state.read_reference(mode));
                         }
@@ -487,6 +525,9 @@ impl Storage {
                         }
                         Command::Publication(scope, variant, now, reply) => {
                             let _ = reply.send(state.publication(scope, &variant, now));
+                        }
+                        Command::ActiveOwnership(cycle, now, reply) => {
+                            let _ = reply.send(active_ownership.read(&cycle, now));
                         }
                         Command::Progression(mode, cycle, now, reply) => {
                             let _ = reply.send(crate::progression::read(&mode, &cycle, now));
@@ -581,6 +622,17 @@ impl Storage {
             .ok()?;
         answer.await.ok().flatten()
     }
+    pub(crate) async fn active_ownership(
+        &self,
+        cycle: String,
+        now: i64,
+    ) -> Option<crate::progression::ownership::Read> {
+        let (reply, answer) = oneshot::channel();
+        self.sender
+            .try_send(Command::ActiveOwnership(cycle, now, reply))
+            .ok()?;
+        answer.await.ok().flatten()
+    }
     pub async fn progression(
         &self,
         mode: String,
@@ -608,6 +660,17 @@ impl Storage {
         let (reply, answer) = oneshot::channel();
         self.sender
             .try_send(Command::SeasonalAchievementBaseline(cycle, now, reply))
+            .ok()?;
+        answer.await.ok().flatten()
+    }
+    pub(crate) async fn seasonal_reference(
+        &self,
+        cycle: &str,
+        known: Option<i64>,
+    ) -> Option<crate::reference::scoped::Read> {
+        let (reply, answer) = oneshot::channel();
+        self.sender
+            .try_send(Command::SeasonalReference(cycle.into(), known, reply))
             .ok()?;
         answer.await.ok().flatten()
     }

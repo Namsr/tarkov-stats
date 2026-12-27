@@ -114,7 +114,13 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
     if !url.as_str().starts_with(ORIGIN) {
         return Err("unexpected origin");
     }
-    let client = Client::builder()
+    let client = range_client()?;
+    let limit = if profile { 8 * 1024 * 1024 } else { MAX };
+    download_parts(&client, &request, profile, false, limit).await
+}
+
+fn range_client() -> Result<Client> {
+    Client::builder()
         .https_only(true)
         .http1_only()
         .pool_max_idle_per_host(0)
@@ -122,8 +128,72 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("tarkovstats.ru")
         .build()
-        .map_err(|_| "client unavailable")?;
-    let limit = if profile { 8 * 1024 * 1024 } else { MAX };
+        .map_err(|_| "client unavailable")
+}
+
+// The reference writer calls only the four fixed static documents. Reuse
+// segment/validator/decompression checks, not the player-feed origin policy.
+pub(crate) async fn catalog_document(
+    source: &crate::tracked_pve_http::Source,
+    resource: &str,
+    limit: usize,
+) -> Result<serde_json::Value> {
+    if !matches!(resource, "tasks" | "tasks_en" | "tasks_ru" | "season") {
+        return Err("invalid reference resource");
+    }
+    let url = source.seasonal_profile_url(
+        url::Url::parse(&format!("https://json.tarkov.dev/pvp-season/{resource}"))
+            .map_err(|_| "invalid catalog URL")?,
+    );
+    let request = source
+        .client
+        .get(url)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "tarkovstats.ru")
+        .header(CACHE_CONTROL, "no-cache")
+        .build()
+        .map_err(|_| "invalid reference request")?;
+    // A normal complete download is one request on healthy networks. The VPS
+    // can interrupt large bodies; retry those with strongly validated ranges.
+    if let Ok(r) = source
+        .client
+        .execute(request.try_clone().ok_or("invalid reference request")?)
+        .await
+    {
+        if r.status() == StatusCode::OK {
+            if let Ok(r) = whole_profile(r, limit).await
+                && let Ok(b) = r.bytes().await
+                && let Ok(value) = serde_json::from_slice(&b)
+            {
+                return Ok(value);
+            }
+        } else if r.status() != StatusCode::PARTIAL_CONTENT {
+            return Err("reference HTTP unavailable");
+        }
+    }
+    // Match the proven VPS transport: fresh HTTP/1 connections per segment.
+    // The strictly loopback debug fixture uses its existing no-proxy client.
+    let client = if request.url().scheme() == "https" {
+        range_client()?
+    } else {
+        source.client.clone()
+    };
+    let r = download_parts(&client, &request, false, true, limit).await?;
+    if r.status() != StatusCode::OK {
+        return Err("unexpected reference status");
+    }
+    serde_json::from_slice(&r.bytes().await.map_err(|_| "incomplete reference body")?)
+        .map_err(|_| "invalid reference JSON")
+}
+
+async fn download_parts(
+    client: &Client,
+    request: &reqwest::Request,
+    profile: bool,
+    catalog: bool,
+    limit: usize,
+) -> Result<Response> {
+    let url = request.url();
     let mut bytes = Vec::new();
     let mut total = None;
     let mut headers = HeaderMap::new();
@@ -141,8 +211,14 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
                     (start + STEP).min(total.unwrap_or(limit)) - 1
                 ),
             );
-        for key in [ACCEPT, CACHE_CONTROL, IF_NONE_MATCH, IF_MODIFIED_SINCE] {
-            if (start == 0 || key == ACCEPT || key == CACHE_CONTROL)
+        for key in [
+            ACCEPT,
+            USER_AGENT,
+            CACHE_CONTROL,
+            IF_NONE_MATCH,
+            IF_MODIFIED_SINCE,
+        ] {
+            if (start == 0 || key == ACCEPT || key == USER_AGENT || key == CACHE_CONTROL)
                 && let Some(v) = request.headers().get(&key)
             {
                 part = part.header(key, v);
@@ -153,7 +229,7 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
         }
         let begin = tokio::time::Instant::now();
         let sent = part.send().await;
-        if !profile {
+        if !profile && !catalog {
             tokio::time::sleep_until(begin + Duration::from_millis(500)).await;
         }
         let mut r = match sent {
@@ -181,13 +257,16 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
         {
             return Ok(r);
         }
-        if start == 0 && profile && r.status() == StatusCode::OK && untar(url.as_str()) {
+        if start == 0
+            && (catalog || (profile && untar(url.as_str())))
+            && r.status() == StatusCode::OK
+        {
             return whole_profile(r, limit).await;
         }
         if r.status() != StatusCode::PARTIAL_CONTENT {
             return Err("expected partial response");
         }
-        let current = wire_coding(r.headers(), profile)?;
+        let current = wire_coding(r.headers(), profile || catalog)?;
         if coding.is_some_and(|previous| previous != current) {
             return Err("changed content encoding");
         }

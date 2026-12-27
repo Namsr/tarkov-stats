@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -49,9 +50,9 @@ def event(phase, **data):
     print(json.dumps(dict(phase=phase, at=now(), run=RUN, **data)), flush=True)
 
 
-def query(path, sql):
+def query(path, sql, params=()):
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
-        return db.execute(sql).fetchall()
+        return db.execute(sql, params).fetchall()
 
 
 def pointers():
@@ -131,17 +132,48 @@ def progress(name):
         event(name, generations=pointers())
 
 
+class PhaseFailure(RuntimeError):
+    """One native phase failed, independently of the host safety invariants."""
+
+
+def checked_guard(ids, frozen, writable):
+    # A busy/broken guard is NOT a recoverable publication failure.
+    try:
+        guard(ids, frozen, writable)
+    except sqlite3.Error as exc:
+        raise RuntimeError("unavailable host safety guard") from exc
+
+
+# The existing unit keeps its 25-minute cgroup-wide limit. Bound optional
+# jobs individually too, so one stalled process cannot consume the whole run.
+PUBLICATION_TIMEOUT = {"seasonal-progress": 360, "seasonal-average": 160,
+                       "seasonal-achievements": 180, "seasonal-verify-achievements": 180,
+                       "seasonal-verify-progress": 25, "seasonal-verify-average": 25}
+
+
 def execute(name, args, env, ids, frozen, writable=None):
-    guard(ids, frozen, writable)
+    checked_guard(ids, frozen, writable)
+    budget = PUBLICATION_TIMEOUT.get(name)
     started = now()
     event(name, state="start")
     with subprocess.Popen([APP / "tarkov-backend", *args], env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(3, 4, 5)) as p:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(3, 4, 5),
+                          start_new_session=budget is not None) as p:
         while True:
             try:
-                stdout, stderr = p.communicate(timeout=180)
+                stdout, stderr = p.communicate(timeout=budget or 180)
                 break
             except subprocess.TimeoutExpired:
+                if budget is not None:
+                    # Include the cohort worker: descendants must not keep writing or
+                    # inherit the production locks after this phase times out.
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    p.communicate()
+                    event(name, state="failure", tags=["timeout"])
+                    raise PhaseFailure("phase timed out: " + name)
                 try:
                     progress(name)
                 except sqlite3.Error:
@@ -167,8 +199,8 @@ def execute(name, args, env, ids, frozen, writable=None):
                         if isinstance(modes.get(mode), dict) and type(modes[mode].get("stalledSingleRounds")) is int
                         and modes[mode]["stalledSingleRounds"] >= 3]
         event(name, state="failure", exit=p.returncode, tags=tags, **diagnostics)
-        raise RuntimeError("native phase failed: " + name)
-    guard(ids, frozen, writable)
+        raise PhaseFailure("native phase failed: " + name)
+    checked_guard(ids, frozen, writable)
     return started, result
 
 
@@ -333,6 +365,118 @@ def register_untar(probe, *, commit):
                           VALUES('seasonal',?,?,?,?,?)""", (UNTAR, *expected))
 
 
+# Population writers scan the active season and run serially under the existing
+# background/deploy/sync locks. Hourly keeps within the six-hour web freshness
+# budget without rescanning all profiles on every 15-minute feed poll.
+HOUR = 3600_000
+VARIANTS = {"standard:" + stat + ":" + period for stat in ("median", "trimmed_mean")
+            for period in ("all", "90d")}
+
+
+def positive(value):
+    return type(value) is int and 0 < value <= 9007199254740991
+
+
+def untar_saved(kind):
+    """Read back the committed pointers, not the native command's copy of them.
+
+    The Rust --check-current path owns schema/semantic validation of retained
+    data; do not introduce a second, diverging copy of the HTTP validators here.
+    """
+    if kind == "achievements":
+        if not query(PROGRESS, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='seasonal_achievement_catalogs'"):
+            return None  # First deployment.
+        rows = query(PROGRESS, """SELECT source_id, generated_at,
+            CASE WHEN json_valid(entries_json) THEN json_array_length(entries_json) END
+            FROM seasonal_achievement_catalogs WHERE cycle_id=?""", (UNTAR,))
+        if rows and rows[0][0] == UNTAR_CATALOG and all(positive(n) for n in rows[0][1:]):
+            return dict(sourceId=UNTAR_CATALOG, generatedAt=rows[0][1], entryCount=rows[0][2])
+    elif kind == "average":
+        rows = query(AVERAGES, """SELECT c.generation,c.generated_at,p.variant FROM average_publication_current c
+            JOIN average_publication_payloads p USING(scope,generation,generated_at)
+            WHERE c.scope=?""", ("seasonal:" + UNTAR,))
+        if (len(rows) == len(VARIANTS) and {r[2] for r in rows} == VARIANTS
+                and all(positive(n) for n in rows[0][:2])):
+            return dict(generation=rows[0][0], generatedAt=rows[0][1], variants=len(rows))
+    else:
+        rows = query(PROGRESS, """SELECT c.generation,c.generated_at,m.generation,
+                COALESCE(json_extract(g.payload,'$.achievementBaseline.eligibleN'),0)
+            FROM progression_population_current c JOIN progression_population_generations g
+            USING(mode,cycle_id,generation,generated_at)
+            JOIN progression_materializations m USING(mode,cycle_id)
+            WHERE c.mode='seasonal' AND c.cycle_id=? AND json_valid(g.payload)""", (UNTAR,))
+        if rows and all(positive(n) for n in rows[0][:3]):
+            return dict(generation=rows[0][0], generatedAt=rows[0][1], aggregateGeneration=rows[0][2],
+                        achievementEligibleN=rows[0][3])
+    return None
+
+
+def matches(receipt, kind, saved):
+    return (saved is not None
+            and (kind == "average" or receipt.get("cycleId") == UNTAR)
+            and (kind != "progress" or receipt.get("mode") == "seasonal")
+            and all(type(receipt.get(k)) is type(v) and receipt[k] == v for k, v in saved.items()))
+
+
+def untar_publications(args):
+    scope = "seasonal:" + UNTAR
+    failed, unavailable = [], []
+    for kind in ("progress", "average", "achievements"):
+        name = "seasonal-" + kind
+        stamp = now()
+        try:
+            previous = untar_saved(kind)
+            ttl = 6 * HOUR if kind == "achievements" else HOUR
+            recent = previous and 0 <= stamp - previous["generatedAt"] < ttl
+            command = {
+                "progress": ["materialize-progression-population", PROGRESS, "seasonal", UNTAR, str(stamp), "--active-season"],
+                "average": ["refresh-average-publication", scope, PROGRESS, AVERAGES, APP / "tarkov-cohort-worker"],
+                "achievements": ["refresh-seasonal-achievements", PROGRESS, UNTAR],
+            }[kind]
+            retained = False
+            if recent and kind != "achievements":
+                # A physically present JSON row can still be unservable. Use
+                # the native reader's validator; never count a warm pointer alone.
+                check = command[:-1] if kind == "progress" else command
+                _, verified = execute("seasonal-verify-" + kind, [*check, "--check-current"], *args)
+                if verified.get("valid") is True:
+                    if not matches(verified, kind, previous):
+                        raise PhaseFailure("retained receipt mismatch: " + name)
+                    retained = True
+                elif verified.get("valid") is not False:
+                    raise PhaseFailure("missing validation result: " + name)
+            if retained:
+                saved = previous
+            else:
+                # The catalog CLI itself validates every entry and the TTL
+                # before networking; a corrupt but recent file is repaired.
+                phase = "seasonal-verify-achievements" if kind == "achievements" and recent else name
+                started, receipt = execute(phase, command, *args)
+                saved = untar_saved(kind)
+                retained = bool(kind == "achievements" and recent and saved == previous)
+                since = stamp if kind == "progress" else started
+                if (not matches(receipt, kind, saved)
+                        or not retained and (saved == previous or not since <= saved["generatedAt"] <= now()
+                                            or kind == "progress" and saved["generatedAt"] != stamp)):
+                    raise PhaseFailure("publication receipt mismatch: " + name)
+            event(name, state="retained" if retained else "published", scope=scope, **saved)
+            if kind == "progress" and saved["achievementEligibleN"] == 0:
+                unavailable.append("achievement_sample")
+        except (PhaseFailure, sqlite3.Error) as exc:
+            # Distinct writer transactions and TTLs: if one fails the other can
+            # still publish. Never convert guard failures into optional misses.
+            checked_guard(args[1], args[2], args[3])
+            failed.append(kind)
+            event(name, state="unverified", scope=scope, reason=type(exc).__name__)
+    if failed or unavailable:
+        event("partial", scope=UNTAR, failed=failed, unavailable=unavailable)
+        if any(kind != "achievements" for kind in failed):
+            raise PhaseFailure("incomplete seasonal population publications")
+        # A reference outage must not block promotion of a good profile/rank.
+        return False
+    return True
+
+
 def collect_untar(env, ids, frozen):
     _, probe = execute("probe", ["probe-seasonal-start"], env, ids, frozen)
     if probe.get("ready") is not True:
@@ -360,7 +504,9 @@ def collect_untar(env, ids, frozen):
                              RANKS, env["TARKOVSTATS_NATIVE_RANK_ACTIVITY_CUTOFF_MS"], env[SAMPLE]], *args)
     require(rank["generatedAt"] >= started and pointers()["rank"]["seasonal:" + UNTAR]
             == (rank["generation"], rank["generatedAt"]), "seasonal publication not committed")
-    event("complete", scope=UNTAR, current=report["current"], generation=rank["generation"])
+    event("seasonal-ranking", state="published", scope=UNTAR, generation=rank["generation"], generatedAt=rank["generatedAt"])
+    if untar_publications(args):
+        event("complete", scope=UNTAR, current=report["current"], generation=rank["generation"])
 
 
 def main():

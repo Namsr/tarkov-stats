@@ -573,6 +573,11 @@ fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sync-weapon-mastery")) {
         std::process::exit(mastery_reference::run());
     }
+    if env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("refresh-seasonal-achievements"))
+    {
+        std::process::exit(reference::scoped::run());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("render-seasonal-enriched")) {
         std::process::exit(profile_enrichment::run_seasonal());
     }

@@ -118,6 +118,11 @@ fn validate(batch: &Batch) -> Result<Vec<(&str, String)>, Failure> {
         for statistic in STATS {
             for period in PERIODS {
                 add(format!("standard:{statistic}:{period}"), &|body| {
+                    if let Some(cycle) = seasonal {
+                        return crate::seasonal_population::valid_standard_body(
+                            body, cycle, statistic, period,
+                        );
+                    }
                     body["mode"] == mode
                         && body["cycleId"] == cycle
                         && body["dimension"] == "hours"
@@ -156,11 +161,116 @@ pub(super) fn current(path: &Path, scope: &str) -> Result<Option<Token>, Failure
         [],|row|row.get::<_,bool>(0))?;
     Ok(if exists { token(&db, scope)? } else { None })
 }
+/// Read one SQLite snapshot, using the exact HTTP validator for every Seasonal
+/// standard variant. Never repair/migrate or start a worker on this path.
+pub(super) fn check_current(path: &Path, scope: &str) -> Result<Value, Failure> {
+    use rusqlite::types::ValueRef;
+    let cycle = scope
+        .strip_prefix("seasonal:")
+        .filter(|id| crate::config::canonical_cycle(id).is_some())
+        .ok_or("current average check requires a Seasonal scope")?;
+    let invalid = || json!({"valid":false});
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("average current check requires a SQLite file".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(invalid()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let tx = db.transaction()?;
+    for table in [
+        "average_publication_current",
+        "average_publication_payloads",
+        "average_publication_state",
+    ] {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+            [table],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(invalid());
+        }
+    }
+    let current = tx
+        .query_row(
+            "SELECT generation,generated_at FROM average_publication_current WHERE scope=?1",
+            [scope],
+            |r| {
+                Ok(match (r.get_ref(0)?, r.get_ref(1)?) {
+                    (ValueRef::Integer(generation), ValueRef::Integer(generated_at))
+                        if positive(generation) && positive(generated_at) =>
+                    {
+                        Some(Token {
+                            generation,
+                            generated_at,
+                        })
+                    }
+                    _ => None,
+                })
+            },
+        )
+        .optional()?
+        .flatten();
+    let Some(token) = current else {
+        return Ok(invalid());
+    };
+    let mut expected = STATS
+        .iter()
+        .flat_map(|stat| {
+            PERIODS
+                .iter()
+                .map(move |period| (format!("standard:{stat}:{period}"), (*stat, *period)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut statement = tx.prepare(
+        "SELECT p.variant,p.generated_at,
+          CASE WHEN length(CAST(p.payload_json AS BLOB))<=?3 THEN p.payload_json END,
+          s.last_error
+         FROM average_publication_payloads p LEFT JOIN average_publication_state s ON s.scope=p.scope
+         WHERE p.scope=?1 AND p.generation=?2 LIMIT 5")?;
+    let mut rows = statement.query(params![scope, token.generation, MAX_JSON as i64])?;
+    while let Some(row) = rows.next()? {
+        let (ValueRef::Text(variant), ValueRef::Integer(at), ValueRef::Text(raw)) =
+            (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?)
+        else {
+            return Ok(invalid());
+        };
+        if at != token.generated_at
+            || matches!(row.get_ref(3)?,ValueRef::Integer(n) if !(-MAX_SAFE..=MAX_SAFE).contains(&n))
+        {
+            return Ok(invalid());
+        }
+        let Ok(variant) = std::str::from_utf8(variant) else {
+            return Ok(invalid());
+        };
+        let Some((stat, period)) = expected.remove(variant) else {
+            return Ok(invalid());
+        };
+        let Ok(body) = serde_json::from_slice::<Value>(raw) else {
+            return Ok(invalid());
+        };
+        if !crate::seasonal_population::valid_standard_body(&body, cycle, stat, period) {
+            return Ok(invalid());
+        }
+    }
+    if !expected.is_empty() {
+        return Ok(invalid());
+    }
+    Ok(
+        json!({"valid":true,"generation":token.generation,"generatedAt":token.generated_at,"variants":4}),
+    )
+}
+
 pub(super) fn mark_failure(
     path: &Path,
     scope: &str,
     prior: Option<Token>,
     started_at: i64,
+    fence: Option<&crate::average_refresh::SeasonalFence<'_>>,
 ) -> Result<(), Failure> {
     let mut db = Connection::open_with_flags(
         path,
@@ -168,6 +278,7 @@ pub(super) fn mark_failure(
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let guard = fence.map(|fence| fence.lock(path)).transpose()?;
     tx.execute_batch(SCHEMA)?;
     if token(&tx, scope)? == prior {
         tx.execute("INSERT INTO average_publication_state(scope,last_started_at,last_error)
@@ -176,10 +287,20 @@ pub(super) fn mark_failure(
             last_error=excluded.last_error WHERE COALESCE(average_publication_state.last_started_at,0)<=?2",
             params![scope,started_at])?;
     }
+    if let Some(guard) = &guard {
+        guard.verify()?;
+    }
     tx.commit()?;
     Ok(())
 }
 pub(super) fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
+    publish_scoped(path, batch, None)
+}
+pub(super) fn publish_scoped(
+    path: &Path,
+    batch: Batch,
+    fence: Option<&crate::average_refresh::SeasonalFence<'_>>,
+) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("average publication requires an existing explicit SQLite database".into());
     }
@@ -190,6 +311,7 @@ pub(super) fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let guard = fence.map(|fence| fence.lock(path)).transpose()?;
     tx.execute_batch(SCHEMA)?;
     let scope = batch.scope.as_str();
     let current = token(&tx, scope)?;
@@ -235,6 +357,9 @@ pub(super) fn publish(path: &Path, batch: Batch) -> Result<Value, Failure> {
     tx.execute("DELETE FROM average_publication_payloads WHERE scope=?1 AND generation NOT IN
         (SELECT generation FROM average_publication_payloads WHERE scope=?1 GROUP BY generation ORDER BY generation DESC LIMIT 2)",
         [scope])?;
+    if let Some(guard) = &guard {
+        guard.verify()?;
+    }
     tx.commit()?;
     Ok(json!({"generation":generation,"generatedAt":batch.generated_at,"variants":entries.len()}))
 }

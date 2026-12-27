@@ -228,6 +228,171 @@ class Untar(unittest.TestCase):
         self.pointers = self.enterContext(patch.object(night, "pointers", return_value={
             "rank": {"seasonal:kord-breach-s1": (12, 45)}}))
 
+        # Real SQLite serving rows, including previous archive pointers. The
+        # transport is faked here; native writers/HTTP are tested separately.
+        self.enterContext(patch.object(night, "AVERAGES", path))
+        self.db.executescript("""
+            CREATE TABLE progression_population_current(mode,cycle_id,generation,generated_at,PRIMARY KEY(mode,cycle_id));
+            CREATE TABLE progression_population_generations(mode,cycle_id,generation,generated_at,payload,PRIMARY KEY(mode,cycle_id,generation));
+            CREATE TABLE progression_materializations(mode,cycle_id,generation,PRIMARY KEY(mode,cycle_id));
+            CREATE TABLE average_publication_current(scope PRIMARY KEY,generation,generated_at);
+            CREATE TABLE average_publication_payloads(scope,generation,variant,generated_at,payload_json,PRIMARY KEY(scope,generation,variant));
+            INSERT INTO progression_population_current VALUES('seasonal','kord-breach-s1',12,45);
+            INSERT INTO average_publication_current VALUES('seasonal:kord-breach-s1',12,45);
+        """)
+        self.args = (self.env, {}, "frozen", night.UNTAR)
+
+    def publish(self, name, command, *_):
+        import json
+        stamp = night.now()
+        if name.startswith("seasonal-verify-"):
+            kind = name.removeprefix("seasonal-verify-")
+            saved = night.untar_saved(kind)
+            if kind == "achievements":
+                self.assertEqual(command, ["refresh-seasonal-achievements", night.PROGRESS, night.UNTAR])
+                return stamp, dict(cycleId=night.UNTAR, **saved)
+            self.assertEqual(command[-1], "--check-current")
+            extra = dict(mode="seasonal", cycleId=night.UNTAR) if kind == "progress" else {}
+            return stamp, (dict(valid=True, **saved, **extra) if saved else {"valid":False})
+        if name == "seasonal-achievements":
+            self.assertEqual(command, ["refresh-seasonal-achievements", night.PROGRESS, night.UNTAR])
+            with self.db as db:
+                db.execute("CREATE TABLE IF NOT EXISTS seasonal_achievement_catalogs(cycle_id PRIMARY KEY,source_id,generated_at,entries_json)")
+                db.execute("INSERT OR REPLACE INTO seasonal_achievement_catalogs VALUES(?,?,?,'[{}]')",
+                           (night.UNTAR, night.UNTAR_CATALOG, stamp))
+            return stamp, dict(cycleId=night.UNTAR, generatedAt=stamp, sourceId=night.UNTAR_CATALOG, entryCount=1)
+        if name == "seasonal-progress":
+            self.assertEqual(command, ["materialize-progression-population", night.PROGRESS,
+                                      "seasonal", night.UNTAR, str(stamp), "--active-season"])
+            identity = ("seasonal", night.UNTAR, stamp, stamp)
+            payload = dict(average=dict(mode="seasonal",cycleId=night.UNTAR,series={}),metrics={},riskBaselines=[],
+                           achievementBaseline=dict(eligibleN=1,achievements=[]))
+            with self.db as db:
+                db.execute("INSERT OR REPLACE INTO progression_materializations VALUES(?,?,1)", identity[:2])
+                db.execute("INSERT OR REPLACE INTO progression_population_current VALUES(?,?,?,?)", identity)
+                db.execute("INSERT OR REPLACE INTO progression_population_generations VALUES(?,?,?,?,?)",
+                           (*identity,json.dumps(payload)))
+            return stamp, dict(mode="seasonal",cycleId=night.UNTAR,generation=stamp,generatedAt=stamp,aggregateGeneration=1,achievementEligibleN=1)
+        scope = "seasonal:" + night.UNTAR
+        self.assertEqual(command, ["refresh-average-publication", scope, night.PROGRESS,
+                                  night.AVERAGES, night.APP / "tarkov-cohort-worker"])
+        with self.db as db:
+            db.execute("INSERT OR REPLACE INTO average_publication_current VALUES(?,?,?)",(scope,stamp,stamp))
+            for stat in ("trimmed_mean","median"):
+                for period in ("all","90d"):
+                    payload = dict(mode="seasonal",cycleId=night.UNTAR,statistic=stat,period=period,
+                                   total=1,metricCounts={},buckets=[])
+                    db.execute("INSERT OR REPLACE INTO average_publication_payloads VALUES(?,?,?,?,?)",
+                               (scope,stamp,"standard:"+stat+":"+period,stamp,json.dumps(payload)))
+        return stamp, dict(generation=stamp,generatedAt=stamp,variants=4)
+
+    def test_partial_busy_retries_only_the_failed_stage(self):
+        def fail_progress(name, command, *args):
+            if name == "seasonal-progress":
+                raise sqlite3.OperationalError("database is busy")
+            return self.publish(name, command, *args)
+        with patch.object(night, "execute", side_effect=fail_progress), patch.object(night, "guard"):
+            with self.assertRaisesRegex(night.PhaseFailure, "incomplete"):
+                night.untar_publications(self.args)
+        for kind in ("average", "achievements"):
+            self.assertIsNotNone(night.untar_saved(kind))
+        self.assertIsNone(night.untar_saved("progress"))
+        with patch.object(night, "execute", side_effect=self.publish) as run:
+            self.assertTrue(night.untar_publications(self.args))
+            self.assertEqual([c.args[0] for c in run.call_args_list if "-verify-" not in c.args[0]], ["seasonal-progress"])
+        self.assertEqual(self.db.execute("SELECT generation FROM average_publication_current WHERE scope LIKE '%kord%'").fetchall(), [(12,)])
+        with patch.object(night, "now", return_value=night.now()+night.HOUR), patch.object(night, "execute", side_effect=self.publish) as run:
+            self.assertTrue(night.untar_publications(self.args))
+            self.assertEqual([c.args[0] for c in run.call_args_list if "-verify-" not in c.args[0]], ["seasonal-progress","seasonal-average"])
+
+    def test_dangling_corrupt_or_zero_pointer_is_not_a_fresh_publication(self):
+        with patch.object(night, "execute", side_effect=self.publish):
+            self.assertTrue(night.untar_publications(self.args))
+        for sql in ("UPDATE progression_population_current SET generation=0 WHERE cycle_id=?",
+                    "UPDATE progression_population_generations SET payload='invalid' WHERE cycle_id=?"):
+            with self.subTest(sql=sql), self.db as db:
+                db.execute(sql, (night.UNTAR,))
+                db.commit()
+                self.assertIsNone(night.untar_saved("progress"))
+                with patch.object(night, "execute", side_effect=self.publish) as run:
+                    self.assertTrue(night.untar_publications(self.args))
+                    self.assertEqual([c.args[0] for c in run.call_args_list if "-verify-" not in c.args[0]], ["seasonal-progress"])
+        with self.db as db:
+            db.execute("DELETE FROM average_publication_payloads WHERE variant='standard:median:90d'")
+        self.assertIsNone(night.untar_saved("average"))
+
+    def test_unservable_recent_rows_cannot_be_reported_as_retained(self):
+        with patch.object(night, "execute", side_effect=self.publish):
+            self.assertTrue(night.untar_publications(self.args))
+        def repair(name, command, *args):
+            if name == "seasonal-verify-average":
+                return night.now(), {"valid": False}
+            return self.publish(name, command, *args)
+        with patch.object(night, "now", return_value=night.now()+10), patch.object(night, "execute", side_effect=repair) as run:
+            self.assertTrue(night.untar_publications(self.args))
+            self.assertEqual([c.args[0] for c in run.call_args_list if "-verify-" not in c.args[0]], ["seasonal-average"])
+
+    def test_partial_population_without_achievement_sample_is_not_a_complete_run(self):
+        def partial(name, command, *args):
+            start, receipt = self.publish(name, command, *args)
+            if name == "seasonal-progress":
+                with self.db as db:
+                    db.execute("UPDATE progression_population_generations SET payload=json_set(payload,'$.achievementBaseline',NULL) WHERE cycle_id=?",(night.UNTAR,))
+                receipt["achievementEligibleN"] = 0
+            return start, receipt
+        with patch.object(night, "execute", side_effect=partial) as run, patch.object(night, "event") as events:
+            self.assertFalse(night.untar_publications(self.args))
+            self.assertFalse(night.untar_publications(self.args))
+            events.assert_any_call("partial", scope=night.UNTAR, failed=[], unavailable=["achievement_sample"])
+            self.assertEqual(len([c for c in run.call_args_list if "-verify-" not in c.args[0]]), 3)
+
+    def test_receipt_must_match_this_scope_timestamp_and_committed_data(self):
+        for changed in ({"cycleId":"kord-breach-s1"},{"aggregateGeneration":True},{"generatedAt":night.now()+1}):
+            def wrong(name, cmd, *args):
+                started, receipt = self.publish(name, cmd, *args)
+                return started, receipt | (changed if name=="seasonal-progress" else {})
+            with self.subTest(changed=changed), self.db as db:
+                db.execute("DELETE FROM progression_population_current WHERE cycle_id=?", (night.UNTAR,))
+                db.commit()
+                with patch.object(night, "execute", side_effect=wrong), patch.object(night, "guard"):
+                    with self.assertRaises(night.PhaseFailure):
+                        night.untar_publications(self.args)
+
+    def test_optional_reference_failure_preserves_ranking_and_last_good_catalog(self):
+        with patch.object(night, "execute", side_effect=self.publish):
+            self.assertTrue(night.untar_publications(self.args))
+        previous = night.untar_saved("achievements")
+        def broken(name, command, *args):
+            if name == "seasonal-achievements":
+                raise night.PhaseFailure("source unavailable")
+            return self.publish(name, command, *args)
+        with patch.object(night, "now", return_value=night.now()+6*night.HOUR), patch.object(night, "guard"), \
+                patch.object(night, "execute", side_effect=broken), patch.object(night,"event") as events:
+            self.assertFalse(night.untar_publications(self.args))
+            events.assert_any_call("partial", scope=night.UNTAR, failed=["achievements"], unavailable=[])
+            self.assertEqual(previous, night.untar_saved("achievements"))
+
+    @unittest.skipUnless(hasattr(night.signal, "SIGKILL"), "Linux host process groups")
+    def test_stalled_subprocess_group_is_stopped_and_never_accepted(self):
+        with patch.object(night, "checked_guard"), patch.object(night, "event") as events, \
+                patch.object(night.subprocess, "Popen") as popen, patch.object(night.os, "killpg", create=True) as kill:
+            process = popen.return_value.__enter__.return_value
+            process.pid = 4000
+            process.communicate.side_effect = [night.subprocess.TimeoutExpired("test", 160), (b'{}', b'')]
+            with self.assertRaisesRegex(night.PhaseFailure, "timed out"):
+                night.execute("seasonal-average", [], *self.args)
+            kill.assert_called_once_with(4000, night.signal.SIGKILL)
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            self.assertEqual(popen.call_args.kwargs["pass_fds"], (3, 4, 5))
+            events.assert_any_call("seasonal-average", state="failure", tags=["timeout"])
+
+    def test_guard_drift_aborts_even_after_recoverable_native_failure(self):
+        with patch.object(night,"guard",side_effect=RuntimeError("archive changed")), \
+                patch.object(night,"execute",side_effect=night.PhaseFailure("busy")) as run:
+            with self.assertRaisesRegex(RuntimeError,"archive changed"):
+                night.untar_publications(self.args)
+            self.assertEqual(run.call_count,1)
+
     def test_waiting_touches_no_cycle_and_runs_no_writer(self):
         with patch.object(night, "execute", return_value=(1, {"ready": False})) as run:
             night.collect_untar(self.env, {}, night.seasonal())
@@ -266,6 +431,8 @@ class Untar(unittest.TestCase):
                 return 4, report
             if name == "seasonal-journal":
                 return 11, {"journalRevision": 1}
+            if name.startswith("seasonal-") and name != "seasonal-ranking":
+                return self.publish(name, command)
             self.assertEqual(command[1], night.UNTAR)
             self.pointers.return_value["rank"]["seasonal:"+night.UNTAR] = (1, 13)
             return 12, dict(generation=1, generatedAt=13)
@@ -278,9 +445,14 @@ class Untar(unittest.TestCase):
                 night.collect_untar(self.env, {}, night.seasonal())
             self.db.execute("INSERT INTO seasonal_modifier_catalogs VALUES(:cycle,:catalog,:start,:end)", self.probe)
             self.db.commit()
+            for kind in ("average", "progress"):
+                self.pointers.return_value[kind] = {"seasonal:kord-breach-s1": (12, 45)}
             before = night.seasonal(night.UNTAR)
             night.collect_untar(self.env, {}, night.seasonal())
-            self.assertEqual(calls[-1], "seasonal-ranking")
+            self.assertEqual(calls[-3:], ["seasonal-progress", "seasonal-average", "seasonal-achievements"])
+            night.untar_publications((self.env, {}, before, night.UNTAR))
+            for kind in ("progress", "average", "achievements"):
+                self.assertEqual(calls.count("seasonal-" + kind), 1)
             self.assertEqual(before, night.seasonal(night.UNTAR))
             self.pointers.return_value["rank"]["seasonal:kord-breach-s1"] = (13, 61)
             self.assertNotEqual(before, night.seasonal(night.UNTAR))

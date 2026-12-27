@@ -622,7 +622,7 @@ test("native enriched Seasonal portrait uses only validated local references and
     assert.equal(without.viewModel.seasonalAchievements[0].name,"first_raid");
     assert.equal(without.viewModel.seasonalAchievements[0].percentage,null);
     assert.deepEqual(without.viewModel.mastering.items,[]);
-    await writeFile(path,JSON.stringify({version:2,mode:"seasonal",savedAt:now,entries}));
+    await writeFile(path,JSON.stringify({version:2,mode:"seasonal",cycleId:cycle.cycleId,savedAt:now,entries}));
     await writeFile(mastery,JSON.stringify({version:1,savedAt:now,entries:[{id:"One",weapons:["m4"],level2:11,level3:33}]}));
     db.prepare("INSERT INTO progression_population_generations VALUES('seasonal',?,1,?,?)").run(cycle.cycleId,now,
       baseline(50,[{id:"first_raid",owners:10,samplePct:20},{id:"unsafe",owners:25,samplePct:50}]));

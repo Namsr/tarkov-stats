@@ -1,4 +1,5 @@
 //! Scheduled, opt-in publisher. Node owns schema setup, due checks and retries.
+mod active;
 mod average;
 mod baseline;
 pub(super) mod metric;
@@ -145,7 +146,12 @@ fn timeline_metrics(db: &Connection, scope: Scope<'_>) -> WriterResult<Map<Strin
     Ok(result)
 }
 
-fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<String> {
+fn build_payload(
+    db: &Connection,
+    scope: Scope<'_>,
+    now: i64,
+    aggregate: Option<i64>,
+) -> WriterResult<(String, u64)> {
     let cycle = if scope.mode == "seasonal" {
         db.query_row(
             "SELECT starts_at FROM season_cycles WHERE mode = 'seasonal' AND cycle_id = ?",
@@ -158,15 +164,20 @@ fn build_payload(db: &Connection, scope: Scope<'_>, now: i64) -> WriterResult<St
     };
     let starts_at = cycle.as_ref().and_then(|row| number(row, "starts_at"));
     let achievements = baseline::achievements(db, scope, starts_at)?;
-    let payload = json!({
+    let eligible = achievements["eligibleN"].as_u64().unwrap_or(0);
+    let mut payload = json!({
         "intervalMetricVersion": super::INTERVAL_METRIC_VERSION,
         "metrics": timeline_metrics(db, scope)?,
         "riskBaselines": baseline::risk(db, scope)?,
         "achievementBaseline": achievements,
         "progressionPercentiles": baseline::percentiles(db, scope)?,
-        "average": average::build(db, scope, now, cycle.is_some())?,
+        "average": average::build(db, scope, now, cycle.is_some(), aggregate.is_some())?,
     });
-    Ok(serde_json::to_string(&payload)?)
+    if let Some(generation) = aggregate {
+        payload["aggregateGeneration"] = generation.into();
+        payload["achievementEligibleN"] = eligible.into();
+    }
+    Ok((serde_json::to_string(&payload)?, eligible))
 }
 
 const JS_INTEGERS: std::ops::RangeInclusive<i64> = -9_007_199_254_740_991..=9_007_199_254_740_991;
@@ -192,29 +203,70 @@ impl Publication {
     }
 }
 
-fn materialize(db: &mut Connection, scope: Scope<'_>, now: i64) -> WriterResult<Publication> {
+fn materialize(
+    db: &mut Connection,
+    scope: Scope<'_>,
+    now: i64,
+    active: Option<&active::Season>,
+) -> WriterResult<Publication> {
     let read = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    if let Some(active) = active {
+        active.check(&read)?;
+    }
     let observed: Option<i64> = read
         .query_row(CURRENT, params![scope.mode, scope.cycle], |row| {
             safe_integer(row, 0)
         })
         .optional()?;
-    let payload = build_payload(&read, scope, now)?;
+    let (payload, eligible) = build_payload(&read, scope, now, active.and_then(|s| s.aggregate))?;
+    if active.is_some()
+        && eligible == 0
+        && let Some(previous) = observed
+    {
+        // Never replace a previously published ownership sample with unknown.
+        // A first publication can still expose honest progression-only data.
+        let had_baseline: bool = read.query_row(
+            "SELECT CASE WHEN json_valid(payload) THEN COALESCE(json_type(payload,'$.achievementBaseline')='object',0) ELSE 0 END
+             FROM progression_population_generations WHERE mode=? AND cycle_id=? AND generation=?",
+            params![scope.mode,scope.cycle,previous], |r| r.get(0))?;
+        if had_baseline {
+            return Err(
+                "refusing to replace the last Seasonal achievement baseline with unknown data"
+                    .into(),
+            );
+        }
+    }
     read.commit()?;
-    promote(db, scope, now, observed, &payload)
+    let mut result = promote_checked(db, scope, now, observed, &payload, active)?;
+    if active.is_some()
+        && let Publication::Published(current) = &mut result
+    {
+        current["achievementEligibleN"] = json!(eligible);
+    }
+    Ok(result)
 }
 
-fn promote(
+fn promote_checked(
     db: &mut Connection,
     scope: Scope<'_>,
     now: i64,
     observed: Option<i64>,
     payload: &str,
+    active: Option<&active::Season>,
 ) -> WriterResult<Publication> {
     // Read lock is gone before reserving the main writer. Allocate a generation
     // under that writer, then promote only if the observed generation is still
     // current or this run has a newer timestamp.
     let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(active) = active {
+        active.check(&write)?;
+        let current: Option<i64> = write
+            .query_row(CURRENT, params![scope.mode, scope.cycle], |r| r.get(0))
+            .optional()?;
+        if observed != current {
+            return Err("seasonal population was superseded".into());
+        }
+    }
     let generation: i64 = write.query_row(
         "INSERT INTO progression_population_generations
       (mode, cycle_id, generation, generated_at, payload) VALUES (?1, ?2,
@@ -228,6 +280,9 @@ fn promote(
         generation = excluded.generation, generated_at = excluded.generated_at
         WHERE progression_population_current.generation IS ?5 OR excluded.generated_at > progression_population_current.generated_at",
       params![scope.mode, scope.cycle, generation, now, observed])?;
+    if active.is_some() && advanced != 1 {
+        return Err("seasonal population not promoted".into());
+    }
     write.execute("DELETE FROM progression_population_generations WHERE mode = ?1 AND cycle_id = ?2
       AND generation != (SELECT generation FROM progression_population_current WHERE mode = ?1 AND cycle_id = ?2)
       AND generation NOT IN (SELECT generation FROM progression_population_generations
@@ -238,6 +293,12 @@ fn promote(
     let current = write.query_row(CURRENT, params![scope.mode, scope.cycle], |row| {
         Ok(json!({"generation": safe_integer(row, 0)?, "generatedAt": safe_integer(row, 1)?}))
     })?;
+    if active.is_some()
+        && (current["generation"].as_i64() != Some(generation)
+            || current["generatedAt"].as_i64() != Some(now))
+    {
+        return Err("Seasonal population receipt does not match the promoted generation".into());
+    }
     write.commit()?;
     Ok(if advanced == 0 {
         Publication::Superseded(current)
@@ -247,6 +308,14 @@ fn promote(
 }
 
 pub fn run(args: &[String]) -> WriterResult<Value> {
+    if let [path, mode, cycle, now, flag] = args {
+        if flag == "--active-season" {
+            return active::publish(path, mode, cycle, now);
+        }
+        if flag == "--check-current" {
+            return active::check_current(path, mode, cycle, now);
+        }
+    }
     run_with_receipt(args).map(Publication::current)
 }
 
@@ -261,17 +330,32 @@ pub(crate) fn run_with_receipt(args: &[String]) -> WriterResult<Publication> {
     if !JS_INTEGERS.contains(&now) {
         return Err("invalid progression population timestamp".into());
     }
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = open(path)?;
+    materialize(&mut db, Scope { mode, cycle }, now, None)
+}
+
+fn open(path: &str) -> WriterResult<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(250))?;
     db.pragma_update(None, "foreign_keys", true)?;
     // Bound process memory even if the bundled SQLite defaults to in-memory temp tables.
     db.pragma_update(None, "temp_store", "FILE")?;
-    materialize(&mut db, Scope { mode, cycle }, now)
+    Ok(db)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn promote(
+        db: &mut Connection,
+        scope: Scope<'_>,
+        now: i64,
+        observed: Option<i64>,
+        payload: &str,
+    ) -> WriterResult<Publication> {
+        promote_checked(db, scope, now, observed, payload, None)
+    }
 
     #[test]
     fn promotion_retains_the_current_and_previous_generation_after_a_race() -> WriterResult<()> {
