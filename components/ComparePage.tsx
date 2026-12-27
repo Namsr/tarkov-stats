@@ -329,6 +329,7 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
     };
     loadAverageJson<unknown>(requestUrl, {
       signal: controller.signal, retryUnavailable: true, onUpdate: apply,
+      onUnavailable: () => { if (active()) setState(current => ({ ...current, error: t("compare.cohortError") })); },
     })
       .then(apply)
       .catch(() => {
@@ -344,10 +345,10 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
     };
   }, [aid, scope, scopeKey, t]);
 
-  const reload = useCallback(async (profile: StoredProfile) => {
+  const reload = useCallback(async (profile?: StoredProfile) => {
     if (!scope || aid === null) return;
-    const nextRevision = profileRevision(profile);
-    revision.current = { scopeKey, aid, value: nextRevision };
+    const nextRevision = profile ? profileRevision(profile) : revision.current?.value;
+    if (nextRevision) revision.current = { scopeKey, aid, value: nextRevision };
     const generation = requestGeneration.current + 1;
     requestGeneration.current = generation;
     activeController.current?.abort();
@@ -362,8 +363,10 @@ function useComparisonCohort(scope: ComparisonScope | null, scopeKey: string, ai
         if (!adapted) throw new Error("cohort identity mismatch");
         setState({ scopeKey, aid, data: adapted, loading: false, error: "" });
       };
-      const body = await loadAverageJson<unknown>(cohortRevisionRequestUrl(scope, aid, nextRevision), {
+      const url = nextRevision ? cohortRevisionRequestUrl(scope, aid, nextRevision) : comparisonCohortRequestUrl(scope, aid);
+      const body = await loadAverageJson<unknown>(url, {
         signal: controller.signal, forceRefresh: true, retryUnavailable: true, onUpdate: apply,
+        onUnavailable: () => { if (active()) setState(current => ({ ...current, error: t("compare.cohortError") })); },
       });
       apply(body);
     } catch {
@@ -671,8 +674,8 @@ export default function ComparePage({ seasonalCycleId, searchParams, replace }: 
           secondaryAid !== null && (secondaryCurrent === null || secondaryCurrent.loading),
         ]}
         cohorts={[
-          { data: cohortCurrent?.data ?? null, loading: primaryAid !== null && (cohortCurrent === null || cohortCurrent.loading), error: cohortCurrent?.error ?? "" },
-          { data: secondaryCohortCurrent?.data ?? null, loading: secondaryAid !== null && (secondaryCohortCurrent === null || secondaryCohortCurrent.loading), error: secondaryCohortCurrent?.error ?? "" },
+          { data: cohortCurrent?.data ?? null, loading: primaryAid !== null && (cohortCurrent === null || cohortCurrent.loading), error: cohortCurrent?.error ?? "", onRetry: () => void cohortController.reload() },
+          { data: secondaryCohortCurrent?.data ?? null, loading: secondaryAid !== null && (secondaryCohortCurrent === null || secondaryCohortCurrent.loading), error: secondaryCohortCurrent?.error ?? "", onRetry: () => void secondaryCohortController.reload() },
         ]}
         progression={bothPlayersSelected && scope.mode !== "arena" ? <CompareProgressionSection
           key={`${scopeKey}:${primaryAid}:${secondaryAid}`}
