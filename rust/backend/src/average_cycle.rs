@@ -115,7 +115,7 @@ fn run_job(
         ("pve".to_owned(), players),
         ("arena".to_owned(), players),
     ];
-    if let Some(cycle) = conf.leaderboard_cycle() {
+    if let Some(cycle) = conf.active_leaderboard_cycle(crate::now_ms()) {
         if !progression.is_file() || crate::leaderboard::publication_same_file(progression, dest)? {
             return Err("Seasonal average cycle requires distinct existing progression and publication databases".into());
         }

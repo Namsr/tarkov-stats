@@ -235,44 +235,48 @@ impl AchievementsService {
         let key = format!("achievement-baseline:{memo}");
         let observation = Arc::new(Mutex::new(None));
         let observed = observation.clone();
-        let baseline = self
-            .cache
-            .load_with(
-                key.clone(),
-                key,
-                json!({"kind":"achievement_baseline","mode":mode,"args":[mode,cycle]}),
-                now,
-                async move {
-                    let read = if selected == "seasonal" {
-                        storage
-                            .seasonal_achievement_baseline(selected_cycle.unwrap_or_default(), now)
-                            .await
-                    } else {
-                        storage.achievement_baseline(selected, now).await
-                    }
-                    .ok_or_else(|| Failure {
-                        reason: "achievement_storage_unavailable",
-                        message: "Achievement baseline is unavailable".into(),
-                    })?;
-                    *observed.lock().unwrap() = Some(read.store_open_ms);
-                    if read.error {
-                        return Err(Failure {
-                            reason: "calculation_error",
-                            message: "Achievement publication query failed".into(),
-                        });
-                    }
-                    let value = read.value.ok_or_else(|| Failure {
-                        reason: "achievement_storage_unavailable",
-                        message: "Achievement baseline is unavailable".into(),
-                    })?;
-                    Ok(Computed {
-                        value,
-                        queue_ms: 0,
-                        worker_ms: 0,
-                    })
-                },
-            )
-            .await;
+        let legacy = self.cache.load_with(
+            key.clone(),
+            key.clone(),
+            json!({"kind":"achievement_baseline","mode":mode,"args":[mode,cycle]}),
+            now,
+            async move {
+                let read = if selected == "seasonal" {
+                    storage
+                        .seasonal_achievement_baseline(selected_cycle.unwrap_or_default(), now)
+                        .await
+                } else {
+                    storage.achievement_baseline(selected, now).await
+                }
+                .ok_or_else(|| Failure {
+                    reason: "achievement_storage_unavailable",
+                    message: "Achievement baseline is unavailable".into(),
+                })?;
+                *observed.lock().unwrap() = Some(read.store_open_ms);
+                if read.error {
+                    return Err(Failure {
+                        reason: "calculation_error",
+                        message: "Achievement publication query failed".into(),
+                    });
+                }
+                let value = read.value.ok_or_else(|| Failure {
+                    reason: "achievement_storage_unavailable",
+                    message: "Achievement baseline is unavailable".into(),
+                })?;
+                Ok(Computed {
+                    value,
+                    queue_ms: 0,
+                    worker_ms: 0,
+                })
+            },
+        );
+        let baseline = if let Some(current) = cycle.filter(|id| {
+            mode == "seasonal" && self.config.active_leaderboard_cycle(now) == Some(*id)
+        }) {
+            crate::progression::ownership::load(&self.storage, current, key, now).await
+        } else {
+            legacy.await
+        };
         let elapsed = started.elapsed().as_millis() as u64;
         let loaded = match baseline {
             Ok(value) => value,
@@ -302,7 +306,24 @@ impl AchievementsService {
         } else {
             "achievement-metadata:regular".to_string()
         };
-        let metadata = self
+        // The old statistics wrapper was named per cycle but sourced from
+        // a single moving URL. Trust neither a warm UNTAR nor a warm Kord
+        // wrapper: read their separately owned publication/frozen file.
+        let scoped = if let Some(id) = cycle.filter(|id| {
+            matches!(
+                *id,
+                crate::reference::scoped::ACTIVE | crate::reference::scoped::ARCHIVE
+            ) && mode == "seasonal"
+        }) {
+            Some(reference.seasonal(id).await)
+        } else {
+            None
+        };
+        let owned_cycle = cycle.map(str::to_owned);
+        let metadata = if scoped.is_some() {
+            None
+        } else {
+            self
             .cache
             .load_with(
                 key.clone(),
@@ -311,18 +332,23 @@ impl AchievementsService {
                 crate::now_ms(),
                 async move {
                     Ok(Computed {
-                        value: reference.get(reference_mode).await,
+                        value: match owned_cycle {
+                            Some(cycle) => reference.seasonal(&cycle).await.0.as_ref().clone(),
+                            None => reference.get(Mode::Regular).await,
+                        },
                         queue_ms: 0,
                         worker_ms: 0,
                     })
                 },
             )
             .await
-            .ok();
+            .ok()
+        };
         let metadata_ms = started.elapsed().as_millis() as u64;
-        let meta: HashMap<&str, &Value> = metadata
+        let meta: HashMap<&str, &Value> = scoped
             .as_ref()
-            .and_then(|value| value.value.as_array())
+            .and_then(|p| p.0.as_array())
+            .or_else(|| metadata.as_ref().and_then(|value| value.value.as_array()))
             .map(|entries| {
                 entries
                     .iter()
@@ -336,9 +362,13 @@ impl AchievementsService {
         let achievements:Vec<Value>=rows.iter().map(|row|{
             let id=row["id"].as_str().unwrap();let metadata=meta.get(id).copied();
             let field=|name:&str|metadata.and_then(|value|value.get(name)).cloned().unwrap_or(Value::Null);
-            json!({"id":id,"name":metadata.and_then(|value|value.get("name")).and_then(Value::as_str).unwrap_or(id),"nameRu":field("nameRu"),"description":field("descriptionEn"),"descriptionRu":field("descriptionRu"),"imageUrl":crate::reference::image(metadata.and_then(|value|value.get("imageUrl"))),"side":metadata.and_then(|value|value.get("side")).and_then(Value::as_str).unwrap_or(""),"rarity":metadata.and_then(|value|value.get("rarity")).and_then(Value::as_str).unwrap_or(""),"owners":row["owners"],"samplePct":row["samplePct"],"officialPct":metadata.and_then(|value|value.get("playersCompletedPercent")).cloned().unwrap_or(json!(0)),"meanHours":row["meanHours"],"stdHours":row["stdHours"],"earlyHours":row["earlyHours"],"unlockHours":row["unlockHours"]})
+            json!({"id":id,"name":metadata.and_then(|value|value.get("name")).and_then(Value::as_str).unwrap_or(id),"nameRu":field("nameRu"),"description":field("descriptionEn"),"descriptionRu":field("descriptionRu"),"imageUrl":crate::reference::image(metadata.and_then(|value|value.get("imageUrl"))),"side":metadata.and_then(|value|value.get("side")).and_then(Value::as_str).unwrap_or(""),"rarity":metadata.and_then(|value|value.get("rarity")).and_then(Value::as_str).unwrap_or(""),"owners":row["owners"],"samplePct":row["samplePct"],"officialPct":metadata.and_then(|value|value.get("playersCompletedPercent")).cloned().unwrap_or(if cycle==Some(crate::reference::scoped::ACTIVE){Value::Null}else{json!(0)}),"meanHours":row["meanHours"],"stdHours":row["stdHours"],"earlyHours":row["earlyHours"],"unlockHours":row["unlockHours"]})
         }).collect();
-        let stale = loaded.stale || metadata.as_ref().is_none_or(|value| value.stale);
+        let stale = loaded.stale
+            || scoped.as_ref().map_or_else(
+                || metadata.as_ref().is_none_or(|value| value.stale),
+                |p| p.1,
+            );
         let mut headers = HeaderMap::new();
         headers.insert("cache-control", HeaderValue::from_static("no-store"));
         headers.insert(

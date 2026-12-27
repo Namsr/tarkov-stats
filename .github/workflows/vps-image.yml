@@ -194,6 +194,16 @@ jobs:
           RUST_BACKEND_TEST_BINARY: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
           PVE_SYNC_HTTP_FIXTURE: '1'
         run: node --experimental-strip-types --experimental-sqlite --test --test-name-pattern='native Seasonal' tests/seasonal-profile-sync.test.mjs
+      - name: Verify live UNTAR publication with the host coordinator and loopback-only upstream
+        if: needs.scope.outputs.full == 'true'
+        run: |
+          # Keep production HTTPS unreachable even if a release binary is accidentally substituted.
+          sudo unshare --net -- sh -ec '
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --init-groups --reset-env /usr/bin/env \
+              TARKOVSTATS_UNTAR_ISOLATED_E2E=1 "$3" \
+              --experimental-strip-types --experimental-sqlite --test tests/untar-active-publications-http.test.mjs
+          ' sh "$(id -u)" "$(id -g)" "$(command -v node)"
       - name: Install the Rust pilot toolchain
         if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true')
         run: |

@@ -15,6 +15,9 @@ const STATS=["trimmed_mean","median"],PERIODS=["all","90d"];
 const MODES=["teamFight","lastHero","checkpoint","blastGang","shootOutDuo"];
 function batches(scope,revision){
   const payloads={};
+  const counts=Object.fromEntries(["hours","total_raids","pmc_raids","scav_raids","survival_rate","kd_ratio",
+    "pmc_kd_ratio","kills_per_raid","total_kills","deaths","killed_pmc","run_through","longest_win_streak",
+    "achv_count","level","prestige","pmc_survival_rate"].map(key=>[key,0]));
   if(scope==="arena"){
     for(const mode of MODES)for(const statistic of STATS){
       payloads["standard:"+mode+":"+statistic]={filterIdentity:{mode,statistic,dimension:"matches",metric:"players",
@@ -24,7 +27,8 @@ function batches(scope,revision){
     const seasonal=scope.startsWith("seasonal:");
     for(const statistic of STATS)for(const period of PERIODS){
       payloads["standard:"+statistic+":"+period]={mode:seasonal?"seasonal":scope,cycleId:seasonal?scope.slice(9):"persistent",
-        dimension:"hours",metric:"players",statistic,period, sample:{revision,players:30}};
+        dimension:"hours",metric:"players",statistic,period,
+        ...(seasonal?{total:0,averages:null,buckets:[],bounds:{min:0,max:5000},metricCounts:counts}:{}),sample:{revision,players:30}};
     }
   }
   return payloads;
@@ -104,6 +108,10 @@ test("incomplete, superseded or rejected average batches cannot replace serving 
     const next={...first,startedAt:1300,generatedAt:1400,expectedCurrent:{generation:initial.generation,generatedAt:initial.generatedAt}};
     const broken={...next,payloads:{...payloads}};delete broken.payloads["standard:median:all"];
     await assert.rejects(run(broken),/incomplete average/);
+    const unreadable=structuredClone(next);
+    delete unreadable.payloads["standard:median:90d"].metricCounts;
+    await assert.rejects(run(unreadable),/variant/);
+    assert.deepEqual(dump(native),before,"a body rejected by the serving endpoint must not displace live data");
     const wrong={...next,payloads:batches("seasonal:other-cycle",1)};
     await assert.rejects(run(wrong),/variant identity does not match/);
     const without={...next};delete without.expectedCurrent;

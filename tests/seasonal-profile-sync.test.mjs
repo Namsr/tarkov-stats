@@ -1042,3 +1042,71 @@ test("native Seasonal combined collector shares one lease and publishes operator
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test("native Seasonal catalog ranges, UTC TTL, atomic failures and archive fence", async t => {
+  const binary = process.env.RUST_BACKEND_TEST_BINARY;
+  if (!binary || process.env.PVE_SYNC_HTTP_FIXTURE !== "1") return t.skip("debug native backend and local fixture required");
+  const cycle = "untar-control-s2", archive = "kord-breach-s1", source = "6ae4930d8814ccf1cd045e5b";
+  const start = 1798232400000, end = Date.now()+86400000, id = "6b1575494ee02bd85f35cd92";
+  const dir = await mkdtemp(join(tmpdir(), "seasonal-achievement-catalog-")), file = join(dir,"progression.db");
+  const db = new DatabaseSync(file);
+  let mode = "good", calls = 0, rangeParts = 0;
+  const seen = new Set();
+  const server = createServer((req,res) => {
+    calls++; const name = new URL(req.url,"http://127.0.0.1").pathname.split("/").pop();
+    seen.add(req.headers["user-agent"]);
+    if (name === "season") {res.end(JSON.stringify({data:{id:mode==="rollover" ? archive : source,start,end}}));return;}
+    if (mode === "down") {res.writeHead(503).end();return;}
+    if (name==="tasks_en" || name==="tasks_ru") {
+      const en=name==="tasks_en";
+      res.end(JSON.stringify({data:mode==="wrong-locale" ? {other:"unrelated"} : {n: en?"Finders Keepers":"Что найдено, то не пропадёт",d:en?"Description":"Описание", ...(mode==="partial-locale"&&!en ? {} : {second:en?"Second":"Второе",secondD:en?"Two":"Два"})}}));return;
+    }
+    if (name!=="tasks") {res.writeHead(404).end();return;}
+    const task = {id, name:"n", description:"d", normalizedRarity:"new-category", side:"Pmc", imageLink:"https://assets.tarkov.dev/fixture.webp",playersCompletedPercent:0};
+    const payload = Buffer.from(JSON.stringify({padding:"p".repeat(13200), data:{achievements:{[id]:task,second:{...task,id:"second",name:"second",description:"secondD"}, ...(mode==="partial-locale"?{future:{...task,id:"future",name:"absent",description:"absent"}}:{})}}}));
+    if (!req.headers.range) {res.end('{"cut":');return;} // a common failure: 200 followed by incomplete JSON.
+    const [low,high] = req.headers.range.slice(6).split("-").map(Number);
+    const last=Math.min(payload.length-1,high);rangeParts++;
+    if (low && req.headers["if-match"]!=='"tag"') {res.writeHead(412).end();return;}
+    res.writeHead(206, {etag:low && mode==="changed-tag" ? '"other"' : '"tag"',
+      "content-range":`bytes ${low}-${last}/${payload.length}`}).end(payload.subarray(low,last+1));
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{ await new Promise(resolve=>server.close(resolve)); db.close();await rm(dir,{recursive:true,force:true}); });
+  db.exec("CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract); CREATE TABLE seasonal_modifier_catalogs(cycle_id,source_id,starts_at,ends_at);");
+  db.prepare("INSERT INTO season_cycles VALUES('seasonal',?,?,?,1,'direct_profile')").run(cycle,start,end);
+  db.prepare("INSERT INTO seasonal_modifier_catalogs VALUES(?,?,?,?)").run(cycle,source,start,end);
+  const base="https://players.tarkov.dev/pvp-season/";
+  const env={...process.env,NODE_ENV:"test",RUST_PVE_SYNC_TEST_ORIGIN:`http://127.0.0.1:${server.address().port}`,
+    SEASONAL_CYCLE_ID:cycle,SEASONAL_ENABLED:"true",SEASONAL_STARTS_AT:String(start),SEASONAL_ENDS_AT:"",
+    SEASONAL_COLLECTION_SOURCE:"json_feed",SEASONAL_UPSTREAM_CONTRACT:"direct_profile",
+    SEASONAL_PROFILE_URL_TEMPLATE:base+"{aid}.json",SEASONAL_PROFILE_UPDATED_URL:base+"updated.json",
+    SEASONAL_PROFILE_INDEX_URL:base+"index.json", SEASONAL_UPSTREAM_FIXTURE_CONFIRMED:"true"};
+  const run=async(scope=cycle)=>JSON.parse((await execFileAsync(binary,["refresh-seasonal-achievements",file,scope],{env,timeout:12000})).stdout);
+  const row=()=>db.prepare("SELECT * FROM seasonal_achievement_catalogs WHERE cycle_id=?").get(cycle);
+  await assert.rejects(run(archive)); assert.equal(calls,0);
+  const first=await run();assert.equal(first.sourceId,source);assert.equal(first.entryCount,2);assert.equal(first.generatedAt,row().generated_at);
+  assert.equal(rangeParts,2);assert.deepEqual([...seen],["tarkovstats.ru"]);
+  const [[key,meta]]=JSON.parse(row().entries_json);
+  assert.equal(key,id);assert.equal(meta.nameRu,"Что найдено, то не пропадёт");assert.equal(meta.descriptionRu,"Описание");
+  assert.equal(meta.rarity,"new-category");assert.equal(meta.side,"Pmc");assert.equal(meta.imageUrl,"https://assets.tarkov.dev/fixture.webp");
+  assert.equal(meta.playersCompletedPercent,0);assert.equal(meta.adjustedPlayersCompletedPercent,null);
+  const warm=calls;assert.deepEqual(await run(),first);assert.equal(calls,warm);
+  db.prepare("INSERT INTO seasonal_achievement_catalogs VALUES(?,?,?,?)").run(archive,"archive-source",42,"archive-sentinel");
+  db.prepare("UPDATE seasonal_achievement_catalogs SET generated_at=1 WHERE cycle_id=?").run(cycle);
+  const old=row();
+  for(mode of ["down","rollover","changed-tag","wrong-locale"]) {await assert.rejects(run());assert.deepEqual(row(),old,mode);}
+  mode="partial-locale";
+  const parallel=await Promise.all([run(),run()]);assert.deepEqual(parallel[0],parallel[1]);assert.ok(parallel[0].generatedAt>1);
+  assert.deepEqual([...Object.values(db.prepare("SELECT source_id,generated_at,entries_json FROM seasonal_achievement_catalogs WHERE cycle_id=?").get(archive))],["archive-source",42,"archive-sentinel"]);
+  assert.equal(parallel[0].entryCount,3);
+  const next=Object.fromEntries(JSON.parse(row().entries_json));
+  assert.equal(next.second.nameRu,"Второе");assert.equal(next.second.descriptionRu,"Два");
+  assert.equal(next.future.nameRu,null);assert.equal(next.future.descriptionRu,null);
+  db.prepare("INSERT INTO season_cycles VALUES('seasonal','next-cycle',?,NULL,1,'direct_profile')").run(start);
+  await assert.rejects(run());db.exec("DELETE FROM season_cycles WHERE cycle_id='next-cycle'");
+  db.prepare("UPDATE season_cycles SET ends_at=? WHERE cycle_id=?").run(end-1,cycle);
+  await assert.rejects(run());db.prepare("UPDATE season_cycles SET ends_at=? WHERE cycle_id=?").run(end,cycle);
+  db.exec("UPDATE seasonal_modifier_catalogs SET source_id='wrong'");const before=calls;
+  await assert.rejects(run());assert.equal(calls,before,"a fresh cache cannot authorize a misconfigured scope");
+});

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -10,7 +11,7 @@ import { promisify } from "node:util";
 import { rustCohortBinary, syntheticCohortRows } from "./fixtures/rust-cohort-data.mjs";
 import { ARENA_TEST_MODES, syntheticArenaRows } from "./fixtures/rust-arena-seasonal-data.mjs";
 import { createSeasonalPopulationFixture, seasonalPopulationRows, SEASONAL_TEST_CYCLE } from "./fixtures/rust-seasonal-population-data.mjs";
-import { rustBackendBinary } from "./fixtures/rust-seasonal-http.mjs";
+import { rustBackendBinary, startRustBackend } from "./fixtures/rust-seasonal-http.mjs";
 
 const exec=promisify(execFile);
 const session=(scope,source,out,worker,settings=[],extra={})=>exec(rustBackendBinary(),[
@@ -24,7 +25,7 @@ const jobFor=(scope,startedAt)=>scope==="arena"
     ?{kind:"seasonal_publication",mode:"seasonal",args:[scope.slice(9),startedAt]}
     :{kind:"persistent_publication",mode:scope,args:[36,startedAt]};
 
-test("offline native average refresh runs the actual Rust worker for all four SQLite scopes", {timeout:45_000},async()=>{
+test("offline native average refresh runs the actual Rust worker for all four SQLite scopes", {timeout:45_000},async t=>{
   const worker=rustCohortBinary();
   assert.ok(existsSync(worker),`build the Rust cohort worker before this test: ${worker}`);
   const previous={SQLITE_PATH:process.env.SQLITE_PATH,PROGRESSION_SQLITE_PATH:process.env.PROGRESSION_SQLITE_PATH};
@@ -80,6 +81,8 @@ test("offline native average refresh runs the actual Rust worker for all four SQ
     await assert.rejects(cycle(missing),err=>err.code===1&&JSON.parse(err.stdout).scopes[0].status==="failed");
     assert.deepEqual(read(out,"regular"),preserved);
     await assert.rejects(cycle(worker,{SEASONAL_UPSTREAM_CONTRACT:"invalid"}),/invalid cycle configuration/);
+    await t.test("only the active season is published and served; archive and last valid result survive failure",
+      async t=>checkSeasonalRefresh(f,t));
 
   }finally{
     try { try { out?.close(); } finally { await f?.cleanup(); } } finally {
@@ -109,3 +112,142 @@ test("offline native average worker timeout or malformed response never writes p
     try { input?.close(); } finally { out?.close(); }
   }
 });
+
+async function checkSeasonalRefresh(f,t){
+  const active="untar-control-s2", archive="kord-breach-s1";
+  const source=process.env.PROGRESSION_SQLITE_PATH, path=join(f.directory,"untar-averages.db");
+  const db=new DatabaseSync(path), worker=rustCohortBinary();
+  let web;
+  t.after(async()=>{try{await web?.stop();}finally{db.close();}});
+  const now=Date.now(), day=86_400_000;
+  const refresh=(cycle,extra={},bin=worker)=>session("seasonal:"+cycle,source,path,bin,[],{SEASONAL_CYCLE_ID:cycle,...extra});
+  // Publish a real older season first. Its source rows deliberately reuse AIDs and have extreme counters.
+  f.seed([{aid:1,cycle_id:archive,lifetime_pvp_hours:90000,snapshot:{deaths:1,total_kills:50000}}],now);
+  f.seasonalDb.prepare("UPDATE season_cycles SET starts_at=? WHERE cycle_id=?").run(now-200*day,archive);
+  const old=await refresh(archive);
+  function saved(cycle){
+    const scope="seasonal:"+cycle;
+    return Object.fromEntries(["current","state","payloads"].map(name=>[name,db.prepare(
+      "SELECT * FROM average_publication_"+name+" WHERE scope=?"+(name==="payloads"?" ORDER BY generation,variant":""),
+    ).all(scope)]));
+  }
+  const archiveBefore=saved(archive);
+  const url=cycle=>"/api/seasonal/average?cycle="+cycle;
+  f.seed([{aid:1,cycle_id:active,lifetime_pvp_hours:10,profile_updated_at:now-day,snapshot:{deaths:2,total_kills:8}},
+    {aid:2,cycle_id:active,lifetime_pvp_hours:null,profile_updated_at:now-91*day,snapshot:{deaths:0,total_kills:0}}],now);
+  f.seasonalDb.prepare("UPDATE season_cycles SET starts_at=? WHERE mode='seasonal' AND cycle_id=?").run(now-150*day,active);
+  const env={SEASONAL_ENABLED:"true",SEASONAL_CYCLE_ID:active,SEASONAL_STARTS_AT:String(now-150*day),
+    SEASONAL_UPSTREAM_CONTRACT:"direct_profile", SEASONAL_PROFILE_URL_TEMPLATE:"https://players.tarkov.dev/pvp-season/{aid}.json",
+    AVERAGE_PUBLICATION_SQLITE_PATH:path,AVERAGE_PUBLICATIONS_ENABLED:"true",RUST_COHORT_BIN:worker};
+  web=await startRustBackend(env);
+  const get=async q=>{const r=await fetch(web.base+q,{signal:AbortSignal.timeout(6000)});return [r,await r.json()];};
+  const check=(cycle=active,file=path)=>session("seasonal:"+cycle,join(f.directory,"unused-source"),file,
+    join(f.directory,"unused-worker"),["--check-current"],{SEASONAL_CYCLE_ID:cycle});
+  assert.deepEqual(await check(),{valid:false});
+  assert.deepEqual(await check(active,join(f.directory,"absent-current.db")),{valid:false});
+  assert.equal(existsSync(join(f.directory,"absent-current.db")),false);
+  assert.equal((await get(url(active)))[0].status,503);
+  const before=Date.now(), published=await refresh(active), after=Date.now();
+  assert.ok(published.generatedAt>=before && published.generatedAt<=after);
+  assert.equal(published.variants,4);
+  for(const period of ["all","90d"])for(const statistic of ["median","trimmed_mean"]){
+    const [r,body]=await get(url(active)+"&statistic="+statistic+"&period="+period);
+    assert.equal(r.status,200);assert.equal(r.headers.get("x-average-source"),"publication");
+    assert.equal(r.headers.get("x-average-generation"),String(published.generation));
+    assert.equal(r.headers.get("x-average-generated-at"),String(published.generatedAt));
+    assert.equal(body.cycleId,active);assert.equal(body.statistic,statistic);assert.equal(body.period,period);
+    assert.equal(body.total,period==="all"?2:1);assert.equal(body.averages.kd_ratio,period==="all"?2:4);
+    assert.equal(body.metricCounts.hours,1);assert.equal(body.buckets.reduce((n,b)=>n+b.n,0),1);
+  }
+  const [archived,archBody]=await get(url(archive));
+  assert.equal(archived.status,200);assert.equal(archived.headers.get("x-average-generation"),String(old.generation));
+  assert.equal(archBody.cycleId,archive);assert.equal(archBody.averages.kd_ratio,50000);
+  const activeBefore=saved(active);
+  assert.deepEqual(await check(),{valid:true,...published});
+  assert.deepEqual(await check(archive),{valid:true,...old});
+  const variant=activeBefore.payloads.find(row=>row.generation===published.generation&&row.variant==="standard:trimmed_mean:all");
+  const changePayload=(payload,at=variant.generated_at)=>db.prepare("UPDATE average_publication_payloads SET payload_json=?,generated_at=? WHERE scope=? AND generation=? AND variant=?").run(payload,at,variant.scope,variant.generation,variant.variant);
+  try{
+    const malformed=JSON.parse(variant.payload_json);
+    delete malformed.metricCounts;
+    changePayload(JSON.stringify(malformed));
+    assert.deepEqual(await check(),{valid:false});
+    assert.equal((await get(url(active)))[0].status,503);
+    changePayload("{truncated");
+    assert.deepEqual(await check(),{valid:false});
+    changePayload(variant.payload_json,variant.generated_at+1);
+    assert.deepEqual(await check(),{valid:false});
+  }finally{changePayload(variant.payload_json);}
+  db.prepare("DELETE FROM average_publication_payloads WHERE scope=? AND generation=? AND variant=?").run(variant.scope,variant.generation,variant.variant);
+  try{assert.deepEqual(await check(),{valid:false});}
+  finally{db.prepare("INSERT INTO average_publication_payloads(scope,generation,variant,generated_at,payload_json) VALUES(?,?,?,?,?)").run(
+    variant.scope,variant.generation,variant.variant,variant.generated_at,variant.payload_json);}
+  assert.deepEqual(await check(),{valid:true,...published});
+  assert.deepEqual(saved(active),activeBefore,"read-only verification preserves current and state");
+  const tied="same-start";
+  f.seasonalDb.prepare("INSERT INTO season_cycles(mode,cycle_id,starts_at,enabled,upstream_contract) VALUES('seasonal',?,?,1,'direct_profile')").run(tied,now-150*day);
+  try{
+    await assert.rejects(refresh(active),/inactive Seasonal/);
+    await assert.rejects(refresh(tied),/inactive Seasonal/);
+  }finally{f.seasonalDb.prepare("DELETE FROM season_cycles WHERE mode='seasonal' AND cycle_id=?").run(tied);}
+  f.seasonalDb.prepare("UPDATE season_cycles SET ends_at=? WHERE cycle_id=?").run(Date.now(),active);
+  try{await assert.rejects(refresh(active),/inactive Seasonal/);}
+  finally{f.seasonalDb.prepare("UPDATE season_cycles SET ends_at=NULL WHERE cycle_id=?").run(active);}
+  for(const extra of [{SEASONAL_ENDS_AT:String(now-1)}, {SEASONAL_STARTS_AT:String(now+day)}]){
+    await assert.rejects(refresh(active,extra),/inactive Seasonal/);
+  }
+  // An old .env can still identify the superseded open-ended cycle; no failure marker may touch it.
+  await assert.rejects(refresh(archive),/inactive Seasonal/);
+  await assert.rejects(refresh("not-registered"),/inactive Seasonal/);
+  assert.deepEqual(saved("not-registered"),{current:[],state:[],payloads:[]});
+  assert.deepEqual(saved(archive),archiveBefore);assert.deepEqual(saved(active),activeBefore);
+  if(process.platform!=="win32"){
+    // The real worker finishes while destination writer lock is held. Disable
+    // the source before that lock is released; both publication and failure
+    // marker must then refuse to modify the now-closed cycle.
+    const marker=join(f.directory,"worker-done"),wrapper=join(f.directory,"worker-wrapper");
+    const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+    writeFileSync(wrapper,"#!/bin/sh\n"+quote(worker)+" \"$@\" || exit $?\nprintf done > "+quote(marker)+"\n",{mode:0o700});
+    db.exec("BEGIN IMMEDIATE");
+    let outstanding;
+    try{
+      let settled=false;
+      outstanding=refresh(active,{},wrapper).then(value=>{settled=true;return {value};},error=>{settled=true;return {error};});
+      const deadline=Date.now()+4000;
+      while(!existsSync(marker)&&!settled&&Date.now()<deadline)await delay(15);
+      assert.equal(existsSync(marker),true,"worker must complete before we mutate the registered season");
+      // Give the backend time to reach the blocked write transaction.
+      await delay(350);
+      assert.equal(settled,false,"writer still waits for the destination lock");
+      f.seasonalDb.prepare("UPDATE season_cycles SET enabled=0 WHERE cycle_id=?").run(active);
+    }finally{db.exec("ROLLBACK");}
+    try{
+      const result=await outstanding;
+      assert.match(result.error?.message??"",/inactive Seasonal/);
+      assert.deepEqual(saved(active),activeBefore,"no payload, pointer or failure-state write after disabling source");
+      assert.deepEqual(saved(archive),archiveBefore);
+    }finally{f.seasonalDb.prepare("UPDATE season_cycles SET enabled=1 WHERE cycle_id=?").run(active);}
+    // No transaction is left holding either database.
+    f.seasonalDb.exec("BEGIN IMMEDIATE; ROLLBACK;");
+    db.exec("BEGIN IMMEDIATE; ROLLBACK;");
+    const busyStart=Date.now();
+    f.seasonalDb.exec("BEGIN IMMEDIATE");
+    try{await assert.rejects(refresh(active),/database is locked/);}
+    finally{f.seasonalDb.exec("ROLLBACK");}
+    assert.ok(Date.now()-busyStart<3000,"source lock attempt must be bounded and not hang under reversed order");
+    assert.deepEqual(saved(active),activeBefore,"source lock contention must preserve publication");
+    db.exec("BEGIN IMMEDIATE; ROLLBACK;");
+    // In rollback-journal mode a genuine exclusive SQLite lock blocks the
+    // read-only validation; an error must not be interpreted as invalid data.
+    const lockedPath=join(f.directory,"locked-check.db"),locked=new DatabaseSync(lockedPath);
+    try{
+      locked.exec("CREATE TABLE hold(n); BEGIN EXCLUSIVE;");
+      await assert.rejects(check(active,lockedPath),/database is locked/);
+    }finally{locked.exec("ROLLBACK");locked.close();}
+  }
+  await assert.rejects(refresh(active,{},join(f.directory,"missing-worker")),/existing worker and source/);
+  const [stale,staleBody]=await get(url(active));
+  assert.equal(stale.status,200);assert.equal(stale.headers.get("x-average-stale"),"1");
+  assert.equal(stale.headers.get("x-average-generation"),String(published.generation));assert.equal(staleBody.total,2);
+  assert.deepEqual(saved(active).payloads,activeBefore.payloads);assert.deepEqual(saved(archive),archiveBefore);
+}

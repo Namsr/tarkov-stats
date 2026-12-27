@@ -45,7 +45,7 @@ const CUMULATIVE_SOURCE: &str = "WITH ranked AS (
     ) SELECT r.aid, r.local_date, r.experience, r.pmc_raids, r.profile_updated_at
     FROM ranked r JOIN player_profiles p ON p.mode = ? AND p.cycle_id = ? AND p.aid = r.aid
       AND p.confirmed_banned = 0 WHERE r.rank = 1
-    ORDER BY r.pmc_raids, r.aid";
+    ";
 
 const UNCHANGED_INTERVAL: &str = "EXISTS (SELECT 1 FROM progression_interval_state old WHERE old.id = i.id
     AND (i.mode, i.cycle_id, i.aid, i.from_snapshot_id, i.to_snapshot_id, i.ended_at, i.local_date, i.elapsed_days, i.status, i.experience, i.pmc_raids, i.scav_raids, i.pmc_survived, i.pmc_deaths, i.pmc_kills, i.killed_pmc, i.confidence)
@@ -275,7 +275,7 @@ struct Refresh {
     generation: i64,
 }
 
-fn stage(db: &Connection, scope: Scope<'_>) -> Result<Refresh> {
+fn stage(db: &Connection, scope: Scope<'_>, active: bool) -> Result<Refresh> {
     let Scope {
         mode,
         cycle,
@@ -305,13 +305,18 @@ fn stage(db: &Connection, scope: Scope<'_>) -> Result<Refresh> {
         "CREATE UNIQUE INDEX progression_interval_state_id ON progression_interval_state(id)",
     )?;
 
+    let exclude = if active {
+        "AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=p.aid)"
+    } else {
+        ""
+    };
     let (buckets, query) = match bucket {
         Some(0.0) => return Ok(Refresh { intervals: 0, aggregates: 0, generation }),
-        Some(value) => (vec![value], format!("{INTERVAL_SOURCE}
+        Some(value) => (vec![value], format!("{INTERVAL_SOURCE} {exclude}
           AND ((s.pmc_raids - 1) / 10 + 1) * 10 = ? ORDER BY dimension_raids, i.aid, i.ended_at, i.id")),
         None => {
             db.execute(&format!("CREATE TEMP TABLE progression_interval_source AS
-              SELECT source.*, ((dimension_raids - 1) / 10 + 1) * 10 AS bucket FROM ({INTERVAL_SOURCE}) source"),
+              SELECT source.*, ((dimension_raids - 1) / 10 + 1) * 10 AS bucket FROM ({INTERVAL_SOURCE} {exclude}) source"),
               params![mode, cycle])?;
             db.execute_batch("CREATE INDEX progression_interval_source_bucket
               ON progression_interval_source (bucket, dimension_raids, aid, ended_at, id)")?;
@@ -331,7 +336,9 @@ fn stage(db: &Connection, scope: Scope<'_>) -> Result<Refresh> {
         "INSERT INTO progression_aggregate_stage
         VALUES (?, ?, ?, ?, 'pmc_raids', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
-    let mut cumulative = db.prepare(CUMULATIVE_SOURCE)?;
+    let mut cumulative = db.prepare(&format!(
+        "{CUMULATIVE_SOURCE} {exclude} ORDER BY r.pmc_raids, r.aid"
+    ))?;
     for value in buckets {
         let args: &[&dyn ToSql] = if bucket.is_none() {
             &[&value]
@@ -501,12 +508,21 @@ pub(crate) fn refresh_pve_bootstrap(db: &Connection, now: i64) -> Result<()> {
         cycle: "persistent",
         bucket: None,
     };
-    let staged = stage(db, scope)?;
+    let staged = stage(db, scope, false)?;
     publish(db, scope, staged.generation, now)?;
     Ok(())
 }
 
 fn refresh(path: &Path, scope: Scope<'_>) -> Result<(Refresh, AggregatePublication)> {
+    refresh_checked(path, scope, false, |_| Ok(()))
+}
+
+fn refresh_checked<E: From<Error>>(
+    path: &Path,
+    scope: Scope<'_>,
+    active: bool,
+    check: impl Fn(&Connection) -> std::result::Result<(), E>,
+) -> std::result::Result<(Refresh, AggregatePublication), E> {
     // The scheduled Node job has already initialized the schema. Do not create
     // a database or run migrations on this connection.
     let mut db = Connection::open_with_flags(
@@ -516,14 +532,34 @@ fn refresh(path: &Path, scope: Scope<'_>) -> Result<(Refresh, AggregatePublicati
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = FILE")?;
     let read = db.transaction()?;
-    let staged = stage(&read, scope)?;
+    check(&read)?;
+    let staged = stage(&read, scope, active)?;
     read.commit()?;
     // A fresh transaction takes the writer only for reconciliation. The
     // staged revision checks protect rows changed since the read snapshot.
     let write = db.transaction()?;
+    check(&write)?;
     let publication = publish(&write, scope, staged.generation, crate::now_ms())?;
     write.commit()?;
     Ok((staged, publication))
+}
+
+pub(crate) fn refresh_checked_season<E: From<Error>>(
+    path: &Path,
+    cycle: &str,
+    check: impl Fn(&Connection) -> std::result::Result<(), E>,
+) -> std::result::Result<AggregatePublication, E> {
+    refresh_checked(
+        path,
+        Scope {
+            mode: "seasonal",
+            cycle,
+            bucket: None,
+        },
+        true,
+        check,
+    )
+    .map(|(_, publication)| publication)
 }
 
 pub(crate) fn refresh_scope(path: &Path, mode: &str, cycle: &str) -> Result<AggregatePublication> {

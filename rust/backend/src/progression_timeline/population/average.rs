@@ -10,7 +10,7 @@ const DAY: i64 = 86_400_000;
 
 // The published average mirrors progressionDailySql. Its score sources and
 // eligibility differ from the public timeline's rate metrics.
-fn average_sql(kind: &str) -> String {
+fn average_sql(kind: &str, active: bool) -> String {
     let ranked = if kind == "cumulative" {
         "SELECT s.aid, s.local_date, s.profile_updated_at AS observed_at, s.experience AS value,
             s.pmc_raids, s.level, ((s.pmc_raids - 1) / 10 + 1) * 10 AS raid_bucket, 1.0 AS confidence,
@@ -36,13 +36,18 @@ fn average_sql(kind: &str) -> String {
             AND i.{score} IS NOT NULL AND i.pmc_raids > 0 AND s.pmc_raids > 0"
         )
     };
+    let eligible = if active {
+        "r.rank=1 AND p.confirmed_banned=0 AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=p.aid)"
+    } else {
+        "(r.rank = 1 AND p.confirmed_banned = 0) OR r.aid = -1"
+    };
     format!(
         "WITH ranked AS ({ranked})
       SELECT r.aid, r.local_date, r.observed_at, r.value, r.raid_bucket,
              r.observed_at AS freshness_at, r.confidence, r.level
       FROM ranked r
       JOIN player_profiles p ON p.mode = ?1 AND p.cycle_id = ?2 AND p.aid = r.aid
-      WHERE (r.rank = 1 AND p.confirmed_banned = 0) OR r.aid = -1
+      WHERE {eligible}
       ORDER BY r.pmc_raids, r.observed_at, r.aid"
     )
 }
@@ -60,9 +65,19 @@ const SEASONAL_POPULATION: &str = "SELECT COUNT(*) AS n, MAX(profile_updated_at)
   WHERE mode = 'seasonal' AND cycle_id = ?4 AND confirmed_banned = 0
     AND (pmc_raids >= 1 OR scav_raids >= 1)";
 
-fn seasonal_summary(db: &Connection, scope: Scope<'_>, now: i64) -> rusqlite::Result<Value> {
+fn seasonal_summary(
+    db: &Connection,
+    scope: Scope<'_>,
+    now: i64,
+    active: bool,
+) -> rusqlite::Result<Value> {
+    let exclude = if active {
+        "AND NOT EXISTS (SELECT 1 FROM excluded_players e WHERE e.aid=player_profiles.aid)"
+    } else {
+        ""
+    };
     let row = db.query_row(
-        SEASONAL_POPULATION,
+        &format!("{SEASONAL_POPULATION} {exclude}"),
         params![now - DAY, now - 3 * DAY, now - 7 * DAY, scope.cycle],
         storage::row,
     )?;
@@ -76,7 +91,7 @@ fn seasonal_summary(db: &Connection, scope: Scope<'_>, now: i64) -> rusqlite::Re
         "SELECT CASE {cases} ELSE 7 END AS band, COUNT(*) AS n
       FROM player_profiles
       WHERE mode = ? AND cycle_id = ? AND confirmed_banned = 0
-        AND (pmc_raids >= 1 OR scav_raids >= 1) AND lifetime_pvp_hours IS NOT NULL
+        AND (pmc_raids >= 1 OR scav_raids >= 1) AND lifetime_pvp_hours IS NOT NULL {exclude}
       GROUP BY band"
     );
     let mut band_counts = [0_i64; BANDS.len()];
@@ -115,6 +130,7 @@ pub fn build(
     scope: Scope<'_>,
     now: i64,
     cycle_exists: bool,
+    active: bool,
 ) -> WriterResult<Value> {
     if scope.mode == "seasonal" && !cycle_exists {
         return Ok(Value::Null);
@@ -124,7 +140,7 @@ pub fn build(
         let mut metric = Metric::new(kind, kind != "cumulative", false);
         each(
             db,
-            &average_sql(kind),
+            &average_sql(kind, active),
             params![scope.mode, scope.cycle],
             |row| -> WriterResult<()> {
                 if let Some(member) = Member::average(&row) {
@@ -137,7 +153,7 @@ pub fn build(
     }
     let mut result = json!({"mode": scope.mode, "cycleId": scope.cycle, "series": series});
     if scope.mode == "seasonal" {
-        result["population"] = seasonal_summary(db, scope, now)?;
+        result["population"] = seasonal_summary(db, scope, now, active)?;
     } else {
         result["axis"] = json!("pmc_raids");
     }

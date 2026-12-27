@@ -127,14 +127,104 @@ pub(super) async fn worker_request(
         .await
         .map_err(|_| "native worker timed out")?
 }
-fn scope_ok(scope: &str) -> bool {
-    if matches!(scope, "regular" | "pve" | "arena") {
-        return true;
+// A stale environment must not reopen an enabled archive. Snapshot the registered
+// identity before calculation, then lock it during the short destination commit.
+type Identity = (i64, Option<i64>, Option<String>);
+
+pub(super) struct SeasonalFence<'a> {
+    source: &'a Path,
+    cycle: &'a str,
+    identity: Identity,
+}
+
+impl<'a> SeasonalFence<'a> {
+    fn registered_identity(
+        db: &rusqlite::Connection,
+        cycle: &str,
+        now: i64,
+    ) -> Result<Option<Identity>, Failure> {
+        use rusqlite::OptionalExtension;
+        Ok(db
+            .query_row(
+                "SELECT s.starts_at,s.ends_at,s.upstream_contract FROM season_cycles s
+             WHERE s.mode='seasonal' AND s.cycle_id=?1
+             AND s.enabled=1 AND s.starts_at<=?2 AND (s.ends_at IS NULL OR s.ends_at>?2)
+             AND NOT EXISTS(SELECT 1 FROM season_cycles next WHERE next.mode='seasonal'
+                 AND next.enabled=1 AND next.cycle_id<>s.cycle_id
+                 AND next.starts_at>=s.starts_at AND next.starts_at<=?2)",
+                rusqlite::params![cycle, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
-    let config = crate::config::Config::from_env();
-    scope
-        .strip_prefix("seasonal:")
-        .is_some_and(|cycle| config.leaderboard_cycle() == Some(cycle))
+
+    fn load(scope: &'a str, source: &'a Path, now: i64) -> Result<Option<Self>, Failure> {
+        if matches!(scope, "regular" | "pve" | "arena") {
+            return Ok(None);
+        }
+        let inactive = "unsupported average scope or inactive Seasonal cycle";
+        let cycle = scope.strip_prefix("seasonal:").ok_or(inactive)?;
+        if !configuration_active(cycle, now) {
+            return Err(inactive.into());
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let identity = Self::registered_identity(&db, cycle, now)?.ok_or(inactive)?;
+        Ok(Some(Self {
+            source,
+            cycle,
+            identity,
+        }))
+    }
+
+    // Always acquire the destination write transaction first; never hold a
+    // source writer lock during the calculation or the destination lock wait.
+    // The short source timeout also avoids hanging on a reversed lock order
+    // from another process. No changes are made to the source transaction.
+    pub(super) fn lock(&self, destination: &Path) -> Result<SeasonalGuard<'_>, Failure> {
+        if leaderboard::publication_same_file(self.source, destination)? {
+            return Err("average refresh source and destination became aliased".into());
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            self.source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let guard = SeasonalGuard { db, fence: self };
+        guard.verify()?;
+        Ok(guard)
+    }
+}
+
+fn configuration_active(cycle: &str, now: i64) -> bool {
+    configured_window_active(&crate::config::Config::from_env(), cycle, now)
+}
+fn configured_window_active(conf: &crate::config::Config, cycle: &str, now: i64) -> bool {
+    conf.active_leaderboard_cycle(now) == Some(cycle)
+        // The leaderboard helper permits the exact configured end instant;
+        // for publication the season end is exclusive.
+        && conf.archive_end(cycle, now.saturating_add(1)).is_none()
+}
+
+pub(super) struct SeasonalGuard<'a> {
+    db: rusqlite::Connection,
+    fence: &'a SeasonalFence<'a>,
+}
+impl SeasonalGuard<'_> {
+    pub(super) fn verify(&self) -> Result<(), Failure> {
+        let now = crate::now_ms();
+        if !configuration_active(self.fence.cycle, now)
+            || SeasonalFence::registered_identity(&self.db, self.fence.cycle, now)?.as_ref()
+                != Some(&self.fence.identity)
+        {
+            return Err("inactive Seasonal cycle or changed registered identity at average publication completion".into());
+        }
+        Ok(())
+    }
 }
 pub(super) fn run_job(
     scope: String,
@@ -143,22 +233,20 @@ pub(super) fn run_job(
     worker: &Path,
     timeout: u64,
 ) -> Result<Value, Failure> {
-    if !scope_ok(&scope) {
-        return Err("unsupported average scope or inactive Seasonal cycle".into());
-    }
     if !source.is_file() || !dest.is_file() || leaderboard::publication_same_file(source, dest)? {
         return Err(
             "average refresh requires distinct existing source and publication databases".into(),
         );
     }
     let started_at = crate::now_ms();
+    let fence = SeasonalFence::load(&scope, source, started_at)?;
     let expected_current = average_writer::current(dest, &scope)?;
     let result = (|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let payloads = rt.block_on(calculate(worker, source, &scope, started_at, timeout))?;
-        average_writer::publish(
+        average_writer::publish_scoped(
             dest,
             Batch {
                 scope: scope.clone(),
@@ -167,10 +255,17 @@ pub(super) fn run_job(
                 generated_at: crate::now_ms().max(started_at),
                 payloads,
             },
+            fence.as_ref(),
         )
     })();
     if result.is_err() {
-        let _ = average_writer::mark_failure(dest, &scope, expected_current, started_at);
+        let _ = average_writer::mark_failure(
+            dest,
+            &scope,
+            expected_current,
+            started_at,
+            fence.as_ref(),
+        );
     }
     result
 }
@@ -181,6 +276,7 @@ pub(crate) fn run() -> i32 {
     let dest = args.next();
     let worker = args.next();
     let supplied = args.next();
+    let check = supplied.as_deref() == Some(std::ffi::OsStr::new("--check-current"));
     let timeout = supplied
         .as_ref()
         .and_then(|v| v.to_str())
@@ -190,21 +286,26 @@ pub(crate) fn run() -> i32 {
         (scope, source, dest, worker, args.next())
     else {
         eprintln!(
-            "refresh-average-publication SCOPE SOURCE_SQLITE PUBLICATION_SQLITE RUST_WORKER [TIMEOUT_MS]"
+            "refresh-average-publication SCOPE SOURCE_SQLITE PUBLICATION_SQLITE RUST_WORKER [TIMEOUT_MS | --check-current]"
         );
         return 2;
     };
-    if supplied.is_some() && timeout.is_none() {
+    if supplied.is_some() && !check && timeout.is_none() {
         eprintln!("invalid average worker timeout");
         return 2;
     }
-    match run_job(
-        scope,
-        Path::new(&source),
-        Path::new(&dest),
-        Path::new(&worker),
-        timeout.unwrap_or(DEFAULT_BUDGET_MS),
-    ) {
+    let result = if check {
+        average_writer::check_current(Path::new(&dest), &scope)
+    } else {
+        run_job(
+            scope,
+            Path::new(&source),
+            Path::new(&dest),
+            Path::new(&worker),
+            timeout.unwrap_or(DEFAULT_BUDGET_MS),
+        )
+    };
+    match result {
         Ok(value) => {
             println!("{value}");
             0
@@ -214,4 +315,41 @@ pub(crate) fn run() -> i32 {
             1
         }
     }
+}
+
+#[test]
+fn season_publication_windows_have_exclusive_end_and_reject_ties() {
+    let conf = crate::config::Config::from_map(&std::collections::HashMap::from([
+        ("SEASONAL_ENABLED".into(), "true".into()),
+        ("SEASONAL_CYCLE_ID".into(), "s2".into()),
+        ("SEASONAL_STARTS_AT".into(), "1798232400000".into()),
+        ("SEASONAL_ENDS_AT".into(), "1798232400002".into()),
+        ("SEASONAL_UPSTREAM_CONTRACT".into(), "direct_profile".into()),
+    ]));
+    let now = 1798232400000;
+    assert!(!configured_window_active(&conf, "s2", now - 1));
+    assert!(configured_window_active(&conf, "s2", now));
+    assert!(configured_window_active(&conf, "s2", now + 1));
+    assert!(!configured_window_active(&conf, "s2", now + 2));
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract);
+        INSERT INTO season_cycles VALUES('seasonal','s2',100,102,1,'direct_profile');",
+    )
+    .unwrap();
+    let active = |cycle, at| {
+        SeasonalFence::registered_identity(&db, cycle, at)
+            .unwrap()
+            .is_some()
+    };
+    assert!(!active("s2", 99));
+    assert!(active("s2", 100));
+    assert!(active("s2", 101));
+    assert!(!active("s2", 102));
+    db.execute_batch(
+        "INSERT INTO season_cycles VALUES('seasonal','s3',100,NULL,1,'direct_profile');",
+    )
+    .unwrap();
+    assert!(!active("s2", 101));
+    assert!(!active("s3", 101));
 }
