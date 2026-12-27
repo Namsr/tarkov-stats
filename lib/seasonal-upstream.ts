@@ -510,18 +510,6 @@ export function parseSeasonalProfile(
   const lastAccessAt = seasonalLastAccess(extracted.profile);
   const leaderboardActivityAt = seasonalLeaderboardActivity(extracted.profile);
   const profileUpdatedAt = unixMilliseconds(extracted.profile.updated, "profile.updated");
-  const seasonEndsAt = options.seasonEndsAt ?? null;
-  if (
-    lastAccessAt < options.seasonStartsAt ||
-    profileUpdatedAt < options.seasonStartsAt ||
-    (seasonEndsAt !== null &&
-      (lastAccessAt > seasonEndsAt || profileUpdatedAt > seasonEndsAt))
-  ) {
-    throw new SeasonalValidationError(
-      "outside_season",
-      "Latest Seasonal activity is outside the configured cycle"
-    );
-  }
 
   const info = requiredRecord(extracted.profile.info, "profile.info");
   const side = optionalString(info.side);
@@ -535,11 +523,25 @@ export function parseSeasonalProfile(
     );
   }
 
+  const nickname = requiredString(info.nickname, "profile.info.nickname");
+  const seasonEndsAt = options.seasonEndsAt ?? null;
+  if (
+    lastAccessAt < options.seasonStartsAt ||
+    profileUpdatedAt < options.seasonStartsAt ||
+    (seasonEndsAt !== null &&
+      (lastAccessAt > seasonEndsAt || profileUpdatedAt > seasonEndsAt))
+  ) {
+    throw new SeasonalValidationError(
+      "outside_season",
+      "Latest Seasonal activity is outside the configured cycle"
+    );
+  }
+
   const result: SeasonalProfile = {
     mode: "seasonal",
     cycleId: options.cycleId,
     aid: extracted.aid,
-    nickname: requiredString(info.nickname, "profile.info.nickname"),
+    nickname,
     ...(side ? { side } : {}),
     profileUpdatedAt,
     lastAccessAt,

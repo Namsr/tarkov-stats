@@ -432,6 +432,8 @@ pub(crate) struct Phases {
     pub(crate) store: Option<u64>,
     pub(crate) profile: Option<u64>,
     risk: Option<u64>,
+    pub(crate) seasonal_cycle: Option<String>,
+    pub(crate) seasonal_failure: Option<(&'static str, &'static str)>,
 }
 fn elapsed(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
@@ -614,12 +616,25 @@ async fn respond(
         value if value.is_client_error() => "invalid",
         _ => "error",
     };
-    let event = json!({"event":"request_timing_v1","at":now_ms(),"pid":std::process::id(),"entry":"api","operation":"player_profile",
+    let mut event = json!({"event":"request_timing_v1","at":now_ms(),"pid":std::process::id(),"entry":"api","operation":"player_profile",
         "mode":matches!(mode,"arena"|"regular"|"pve"|"seasonal").then_some(mode),
         "host":headers.get("x-forwarded-host").or_else(||headers.get("host")).and_then(|host|host.to_str().ok()).and_then(arena::normalized_host),
         "aid":aid,"force":force,"source":reply.source,
         "store_read_ms":phases.store,"risk_ms":phases.risk,"profile_ms":phases.profile,
         "cache":if reply.source=="stored"{"hit"}else{"miss"},"outcome":outcome,"status":reply.status.as_u16(),"total_ms":total});
+    if mode == "seasonal" {
+        event["cycle"] = json!(phases.seasonal_cycle);
+        event["request_id"] = json!(
+            headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| http::uuid(v))
+        );
+        if let Some((stage, code)) = phases.seasonal_failure {
+            event["failure_stage"] = json!(stage);
+            event["error_code"] = json!(code);
+        }
+    }
     state.app.storage.event(event.clone());
     if !reply.status.is_success() || total >= 1000 {
         crate::log_json(&event);

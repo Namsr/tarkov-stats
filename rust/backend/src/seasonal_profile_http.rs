@@ -56,14 +56,48 @@ pub(crate) struct Service {
 enum Upstream {
     Missing,
     Invalid,
-    Failed,
-    Unavailable,
+    Failed(&'static str),
+    Unavailable(&'static str),
     Loaded(Value),
+}
+
+// Transport helpers return a bounded set of static error strings. Store only
+// these fixed diagnostic categories, never an upstream body, URL or headers.
+fn upstream_failure(reason: &str) -> &'static str {
+    match reason {
+        "public profile request returned an unsuccessful status" => "seasonal_upstream_http_status",
+        "public profile request failed" | "range request failed" => "seasonal_upstream_transport",
+        "public profile response interrupted" | "interrupted range" | "interrupted profile" => {
+            "seasonal_upstream_interrupted"
+        }
+        "expected partial response" => "seasonal_upstream_range_status",
+        "public profile response is too large" | "oversized range" | "oversized profile" => {
+            "seasonal_upstream_size"
+        }
+        "missing entity tag"
+        | "weak or changed entity tag"
+        | "missing content range"
+        | "missing range total"
+        | "invalid range total"
+        | "invalid or changed source size"
+        | "non-contiguous range"
+        | "corrupt gzip source"
+        | "invalid decoded source size"
+        | "multiple content encodings"
+        | "unsupported content encoding"
+        | "changed content encoding"
+        | "missing source encoding"
+        | "invalid identity source size"
+        | "ambiguous profile response"
+        | "invalid source metadata" => "seasonal_upstream_range_integrity",
+        _ => "seasonal_upstream_failed",
+    }
 }
 enum Capture {
     Loaded(Value, Value),
     Wrong,
     Missing,
+    OutsideSeason,
     Invalid,
     Unavailable,
 }
@@ -194,12 +228,12 @@ impl Service {
                 .ok()
                 .and_then(|template| seasonal_operator::endpoint(&template, aid)),
         ) else {
-            return Upstream::Unavailable;
+            return Upstream::Unavailable("seasonal_upstream_unconfigured");
         };
         let Ok(Ok(_permit)) =
             tokio::time::timeout(Duration::from_secs(2), self.fetch.clone().acquire_owned()).await
         else {
-            return Upstream::Unavailable;
+            return Upstream::Unavailable("seasonal_upstream_admission");
         };
         let url = source.seasonal_profile_url(url);
         // A multipart request must not keep a shared web fetch permit indefinitely.
@@ -214,7 +248,7 @@ impl Service {
         })
         .await
         else {
-            return Upstream::Failed;
+            return Upstream::Failed("seasonal_upstream_timeout");
         };
         match upstream {
             Ok(Profile::Missing) => Upstream::Missing,
@@ -222,7 +256,7 @@ impl Service {
                 .map(Upstream::Loaded)
                 .unwrap_or(Upstream::Invalid),
             Err("public profile returned invalid JSON") => Upstream::Invalid,
-            Err(_) => Upstream::Failed,
+            Err(reason) => Upstream::Failed(upstream_failure(reason)),
         }
     }
 
@@ -234,7 +268,7 @@ impl Service {
                 job.clone()
             } else {
                 if active.len() >= LIMIT {
-                    return Arc::new(Upstream::Unavailable);
+                    return Arc::new(Upstream::Unavailable("seasonal_upstream_admission"));
                 }
                 let (send, recv) = watch::channel(None);
                 active.insert(key.clone(), recv.clone());
@@ -252,7 +286,7 @@ impl Service {
                 return value;
             }
             if pending.changed().await.is_err() {
-                return Arc::new(Upstream::Unavailable);
+                return Arc::new(Upstream::Unavailable("seasonal_upstream_flight_closed"));
             }
         }
     }
@@ -388,14 +422,13 @@ impl Service {
         let Upstream::Loaded(document) = upstream else {
             return (Capture::Unavailable, None);
         };
-        let mut parsed = match seasonal_wire::parse(document, &options) {
+        let mut parsed = match seasonal_wire::parse_for_account(document, &options, aid) {
             Ok(data) => data["profile"].clone(),
+            Err(("account_mismatch", _)) => return (Capture::Wrong, None),
+            Err(("outside_season", _)) => return (Capture::OutsideSeason, None),
             Err(("no_completed_raids", _)) => return (Capture::Missing, None),
             Err(_) => return (Capture::Invalid, None),
         };
-        if parsed["aid"].as_i64() != Some(aid) {
-            return (Capture::Wrong, None);
-        }
         let stored =
             seasonal_capture::store(&self.history, document, &options, aid, 1, at, None).ok();
         let Some(record) = stored.filter(|v| v["ok"] == true) else {
@@ -510,7 +543,9 @@ impl Service {
         phases: &mut Phases,
     ) -> Reply {
         if self.app.config.archive_end(cycle, now_ms()).is_some() {
+            phases.seasonal_cycle = Some(cycle.to_owned());
             let Ok(saved) = self.stored(cycle, aid).await else {
+                phases.seasonal_failure = Some(("storage", "seasonal_storage_read"));
                 return error(
                     cycle,
                     aid,
@@ -519,6 +554,7 @@ impl Service {
                 );
             };
             let Some(profile) = saved else {
+                phases.seasonal_failure = Some(("storage", "seasonal_archive_missing"));
                 let mut reply = error(
                     cycle,
                     aid,
@@ -551,8 +587,9 @@ impl Service {
                 "Seasonal profile unavailable",
             );
         }
+        phases.seasonal_cycle = Some(cycle.to_owned());
         let started = Instant::now();
-        let saved = self.stored(cycle, aid).await.ok().flatten();
+        let mut saved = self.stored(cycle, aid).await.ok().flatten();
         phases.store = Some(started.elapsed().as_millis() as u64);
         if let Some(saved) = saved
             .as_ref()
@@ -565,7 +602,7 @@ impl Service {
         let started = Instant::now();
         let upstream = self.upstream(cycle, aid, force).await;
         phases.profile = Some(started.elapsed().as_millis() as u64);
-        let (failure, message) = match upstream.as_ref() {
+        let (failure, message, reason) = match upstream.as_ref() {
             Upstream::Loaded(_) => {
                 let at = now_ms();
                 match self.capture(cycle, aid, upstream, at).await {
@@ -590,6 +627,7 @@ impl Service {
                             .await;
                     }
                     Capture::Wrong => {
+                        phases.seasonal_failure = Some(("upstream", "seasonal_account_mismatch"));
                         return error(
                             cycle,
                             aid,
@@ -597,11 +635,23 @@ impl Service {
                             "Seasonal profile account mismatch",
                         );
                     }
-                    Capture::Missing => (StatusCode::NOT_FOUND, "Invalid Seasonal profile payload"),
-                    Capture::Invalid => {
-                        (StatusCode::BAD_GATEWAY, "Invalid Seasonal profile payload")
-                    }
+                    Capture::Missing => (
+                        StatusCode::NOT_FOUND,
+                        "Seasonal profile not found",
+                        "seasonal_no_completed_raids",
+                    ),
+                    Capture::OutsideSeason => (
+                        StatusCode::NOT_FOUND,
+                        "Seasonal profile not found",
+                        "seasonal_outside_season",
+                    ),
+                    Capture::Invalid => (
+                        StatusCode::BAD_GATEWAY,
+                        "Invalid Seasonal profile payload",
+                        "seasonal_invalid_payload",
+                    ),
                     Capture::Unavailable => {
+                        phases.seasonal_failure = Some(("storage", "seasonal_storage_capture"));
                         return error(
                             cycle,
                             aid,
@@ -611,14 +661,44 @@ impl Service {
                     }
                 }
             }
-            Upstream::Missing => (StatusCode::NOT_FOUND, "Seasonal profile not found"),
-            Upstream::Invalid => (StatusCode::BAD_GATEWAY, "Invalid Seasonal profile payload"),
-            Upstream::Failed => (StatusCode::BAD_GATEWAY, "Failed to fetch Seasonal profile"),
-            Upstream::Unavailable => (
+            Upstream::Missing => (
+                StatusCode::NOT_FOUND,
+                "Seasonal profile not found",
+                "seasonal_upstream_missing",
+            ),
+            Upstream::Invalid => (
+                StatusCode::BAD_GATEWAY,
+                "Invalid Seasonal profile payload",
+                "seasonal_invalid_json",
+            ),
+            Upstream::Failed(reason) => (
+                StatusCode::BAD_GATEWAY,
+                "Failed to fetch Seasonal profile",
+                *reason,
+            ),
+            Upstream::Unavailable(reason) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Seasonal upstream endpoint is not configured",
+                *reason,
             ),
         };
+        phases.seasonal_failure = Some(("upstream", reason));
+        if failure == StatusCode::NOT_FOUND && saved.is_none() {
+            // A failed read is not proof of absence. Also recheck for a
+            // concurrent capture of this same cycle while we fetched.
+            match self.stored(cycle, aid).await {
+                Ok(snapshot) => saved = snapshot,
+                Err(()) => {
+                    phases.seasonal_failure = Some(("storage", "seasonal_storage_read"));
+                    return error(
+                        cycle,
+                        aid,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Seasonal profile storage unavailable",
+                    );
+                }
+            }
+        }
         if let Some(saved) = saved {
             let mut reply = self.saved(cycle, aid, saved, force, allow_stale).await;
             // Keep the last good profile visible without reporting a successful refresh.

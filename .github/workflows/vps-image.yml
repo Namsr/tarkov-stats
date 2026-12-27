@@ -194,6 +194,12 @@ jobs:
           RUST_BACKEND_TEST_BINARY: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
           PVE_SYNC_HTTP_FIXTURE: '1'
         run: node --experimental-strip-types --experimental-sqlite --test --test-name-pattern='native Seasonal' tests/seasonal-profile-sync.test.mjs
+      - name: Verify Seasonal HTTP absence and dependency errors with a local upstream
+        if: needs.scope.outputs.full == 'true'
+        env:
+          RUST_BACKEND_BIN: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
+          PVE_SYNC_HTTP_FIXTURE: '1'
+        run: node --experimental-strip-types --experimental-sqlite --test tests/rust-seasonal-profile-errors.test.mjs
       - name: Install the Rust pilot toolchain
         if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true')
         run: |

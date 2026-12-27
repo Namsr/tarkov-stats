@@ -274,6 +274,16 @@ fn seasonal_open_ended_kord_rejects_untar() {
 }
 
 pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
+    parse_inner(raw, opt, None)
+}
+
+/// The public profile endpoint must establish identity before interpreting
+/// a valid but out-of-season document as missing.
+pub(crate) fn parse_for_account(raw: &Value, opt: &Options, aid: i64) -> Validation<Value> {
+    parse_inner(raw, opt, Some(aid))
+}
+
+fn parse_inner(raw: &Value, opt: &Options, expected_aid: Option<i64>) -> Validation<Value> {
     if !opt.enabled {
         return Err((
             "feature_disabled",
@@ -307,6 +317,12 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
     let aid = integer(field(root, "aid"), "aid")?;
     if aid == 0 {
         return Err(invalid("aid must be a positive safe integer"));
+    }
+    if expected_aid.is_some_and(|expected| aid != expected) {
+        return Err((
+            "account_mismatch",
+            "Seasonal profile account mismatch".to_owned(),
+        ));
     }
     let cycle = section
         .map(|s| required(field(s, "cycleId"), cycle_key))
@@ -383,12 +399,6 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
         .access
         .max(ach.iter().flatten().map(|(_, at)| *at).max())
         .unwrap_or(updated);
-    if !in_cycle(opt, last_access, updated) {
-        return Err((
-            "outside_season",
-            "Latest Seasonal activity is outside the configured cycle".to_owned(),
-        ));
-    }
     let nickname = required(field(info, "nickname"), "profile.info.nickname")?;
     let hours = match opt.lifetime_pvp_hours {
         Some(hours) => hours,
@@ -397,6 +407,14 @@ pub(crate) fn parse(raw: &Value, opt: &Options) -> Validation<Value> {
     if hours.is_some_and(|n| !n.is_finite() || n < 0.0) {
         return Err(invalid(
             "lifetimePvpHours must be null or a non-negative finite number",
+        ));
+    }
+    // Reject malformed mandatory fields before classifying a profile as
+    // absent from the requested cycle. This must not relax the date bounds.
+    if !in_cycle(opt, last_access, updated) {
+        return Err((
+            "outside_season",
+            "Latest Seasonal activity is outside the configured cycle".to_owned(),
         ));
     }
     let mut result = json!({
