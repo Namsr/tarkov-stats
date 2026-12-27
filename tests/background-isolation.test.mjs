@@ -193,7 +193,7 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
 });
 
 const shell = process.platform === "win32"
-  ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "/bin/sh";
+  ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "/bin/bash";
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 test("parallel CI selects independent suites and refuses incomplete release checks", async () => {
