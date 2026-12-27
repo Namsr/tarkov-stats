@@ -91,6 +91,23 @@ fn response(status: StatusCode, headers: &HeaderMap, data: Vec<u8>) -> Result<Re
         .map_err(|_| "invalid source metadata")
 }
 
+// A CDN may ignore Range and send one complete object. Never combine that
+// response with earlier parts or accept it in place of a validated feed.
+async fn whole_profile(mut r: Response, limit: usize) -> Result<Response> {
+    if r.headers().contains_key(CONTENT_RANGE) {
+        return Err("ambiguous profile response");
+    }
+    let coding = wire_coding(r.headers(), true)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|_| "interrupted profile")? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("oversized profile");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    response(StatusCode::OK, r.headers(), assemble(bytes, limit, coding)?)
+}
+
 pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) -> Result<Response> {
     let request = request.build().map_err(|_| "invalid request")?;
     let url = request.url();
@@ -163,6 +180,9 @@ pub(crate) async fn download(request: reqwest::RequestBuilder, profile: bool) ->
                 || (profile && r.status() == StatusCode::NOT_FOUND))
         {
             return Ok(r);
+        }
+        if start == 0 && profile && r.status() == StatusCode::OK && untar(url.as_str()) {
+            return whole_profile(r, limit).await;
         }
         if r.status() != StatusCode::PARTIAL_CONTENT {
             return Err("expected partial response");
@@ -294,6 +314,19 @@ pub(crate) fn feed(endpoint: &str, etag: Option<&str>) -> Result<Option<(std::fs
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn whole_profile_is_bounded_and_unambiguous() {
+        let make = |bytes: Vec<u8>| response(StatusCode::OK, &HeaderMap::new(), bytes).unwrap();
+        let result = whole_profile(make(b"{}".to_vec()), 2).await.unwrap();
+        assert_eq!(result.bytes().await.unwrap().as_ref(), b"{}");
+        assert!(whole_profile(make(b"{}".to_vec()), 1).await.is_err());
+        assert!(whole_profile(make(vec![]), 2).await.is_err());
+        let mut partial = make(b"{}".to_vec());
+        partial
+            .headers_mut()
+            .insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-1/4"));
+        assert!(whole_profile(partial, 2).await.is_err());
+    }
     #[test]
     fn exact_ranges_only() {
         assert_eq!(

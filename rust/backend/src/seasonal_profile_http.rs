@@ -204,7 +204,9 @@ impl Service {
         let url = source.seasonal_profile_url(url);
         // A multipart request must not keep a shared web fetch permit indefinitely.
         let Ok(upstream) = tokio::time::timeout(Duration::from_secs(8), async {
-            if force {
+            // A cold UNTAR read has no usable snapshot. Request a fresh version
+            // just like a manual refresh, without changing archive/cache hits.
+            if force || crate::night_ranges::untar(&url) {
                 tracked_profile_sync::fetch(&source.client, &url).await
             } else {
                 tracked_profile_sync::fetch_cached(&source.client, &url).await
