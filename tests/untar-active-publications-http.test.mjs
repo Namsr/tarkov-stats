@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -24,7 +25,19 @@ const read = async (server, path) => {
   return { status: r.status, body: await r.json(), headers: r.headers };
 };
 
-test("live Seasonal web sees separate native publications without archive leakage or fake small-sample series", { timeout: 50000 }, async t => {
+test("live Seasonal web sees separate native publications without archive leakage or fake small-sample series", {
+  timeout: 50000,
+  skip: process.env.TARKOVSTATS_UNTAR_ISOLATED_E2E !== "1" && "requires dedicated Linux loopback-only CI step",
+}, async t => {
+  // The regular npm gate registers this suite, but the dedicated CI invocation
+  // is the only one with a physically isolated network namespace. A requested
+  // run fails loudly rather than skipping if that isolation or artifact is absent.
+  assert.equal(process.platform, "linux");
+  const addresses = Object.values(networkInterfaces()).flat();
+  assert.ok(addresses.length > 0 && addresses.every(address => address.internal),
+    "isolated UNTAR fixture may only run with loopback networking");
+  assert.ok(existsSync(binary), "isolated UNTAR fixture requires the debug native backend");
+  assert.ok(existsSync(worker), "isolated UNTAR fixture requires the native cohort worker");
   const f = await createSeasonalPopulationFixture("untar-active-integration-"), db = f.seasonalDb;
   const now = Date.now(), end = Math.max(now, start) + 10 * day, latest = now - 1000;
   const { PROGRESSION_SQLITE_PATH: file, AVERAGE_PUBLICATION_SQLITE_PATH: averages } = process.env;

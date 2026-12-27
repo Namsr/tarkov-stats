@@ -200,7 +200,8 @@ jobs:
           # Keep production HTTPS unreachable even if a release binary is accidentally substituted.
           sudo unshare --net -- sh -ec '
             ip link set lo up
-            exec setpriv --reuid "$1" --regid "$2" --init-groups --reset-env "$3" \
+            exec setpriv --reuid "$1" --regid "$2" --init-groups --reset-env /usr/bin/env \
+              TARKOVSTATS_UNTAR_ISOLATED_E2E=1 "$3" \
               --experimental-strip-types --experimental-sqlite --test tests/untar-active-publications-http.test.mjs
           ' sh "$(id -u)" "$(id -g)" "$(command -v node)"
       - name: Install the Rust pilot toolchain
