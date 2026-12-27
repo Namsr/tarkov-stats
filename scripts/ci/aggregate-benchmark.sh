@@ -20,7 +20,25 @@ for part in "${parts[@]}"; do
   [[ -d $dir && ! -L $dir ]]
   if [[ $suite == arena ]]; then
     [[ -s $dir/image-provenance.json && -d $dir/evidence ]]
-    node -e 'const p=require(process.argv[1]); if (p.runtimeDigest!==process.env.RUNTIME_DIGEST||p.sourceRevision!==process.env.GITHUB_SHA||p.execution!=="native") process.exit(1)' "$dir/image-provenance.json"
+    for evidence in raw.json summary.md next.png rust.png; do
+      [[ -s $dir/evidence/$evidence && ! -L $dir/evidence/$evidence ]]
+    done
+    node - "$dir" <<'NODE'
+const assert = require("node:assert/strict");
+const {readFileSync} = require("node:fs");
+const root = process.argv[2];
+const p = JSON.parse(readFileSync(root + "/image-provenance.json"));
+assert.equal(p.runtimeDigest, process.env.RUNTIME_DIGEST);
+assert.equal(p.sourceRevision, process.env.GITHUB_SHA);
+assert.equal(p.execution, "native");
+const r = JSON.parse(readFileSync(root + "/evidence/raw.json"));
+assert.equal(r.failure, null);
+assert.equal(r.samples.length, 20);
+assert.equal(r.functional.length, 2);
+assert.equal(r.warmups.length, 2);
+assert.equal(r.versions.imageId, process.env.RUNTIME_DIGEST);
+assert.equal(r.versions.head, process.env.GITHUB_SHA);
+NODE
     cp -a "$dir/image-provenance.json" "$dir/evidence" "$output/"
     continue
   fi
@@ -44,5 +62,21 @@ for part in "${parts[@]}"; do
   done
 done
 if [[ $suite != arena ]]; then
+  node - "$suite" "$output" <<'NODE'
+const assert = require("node:assert/strict");
+const {readFileSync,readdirSync} = require("node:fs");
+const [suite,root] = process.argv.slice(2);
+const pairs = new Map();
+for (const name of readdirSync(root).filter(v => v.endsWith(".json") && !v.endsWith(".inspect.json"))) {
+  const r = JSON.parse(readFileSync(root + "/" + name));
+  assert.equal(suite === "persistent" ? r.rows : r.fixture.peerAccounts, 30000);
+  assert.equal(suite === "persistent" ? r.iterations : r.methodology.iterations, 20);
+  const pair = name.replace(/-(typescript|next-rust|rust)\.json$/, "");
+  assert.equal(typeof r.environment.cpu, "string");
+  const environment = [r.environment.cpu, r.environment.node, r.environment.release];
+  if (pairs.has(pair)) assert.deepEqual(pairs.get(pair), environment, "benchmark pair must share its runner");
+  else pairs.set(pair, environment);
+}
+NODE
   node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"
 fi

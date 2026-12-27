@@ -201,6 +201,10 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   assert.match(jobs.tests, /needs: \[scope, native, ui, ui_checks, backend_release, worker_release\]/);
   assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
   assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
+  assert.ok(jobs.benchmark.includes("if: matrix.suite == 'arena'"));
+  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
+  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
+
   assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests\]/);
   const qualityGate = jobs.checks.split("run: ")[1];
