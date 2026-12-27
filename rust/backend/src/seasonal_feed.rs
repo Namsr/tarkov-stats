@@ -29,6 +29,25 @@ fn policy(cycle: &str) -> &'static str {
         POLICY
     }
 }
+// With no index fallback, even a delayed first update is the only evidence
+// that an account participated in this season.
+fn discovery_start(cycle: &str, first: i64, started: i64) -> i64 {
+    if cycle == UNTAR {
+        first.max(crate::seasonal_probe::UNTAR_START)
+    } else {
+        first.max(started - DAY)
+    }
+}
+
+#[test]
+fn delayed_untar_discovery_keeps_the_wipe_boundary() {
+    let first = crate::seasonal_probe::UNTAR_START;
+    let poll = first + 3 * DAY;
+    assert_eq!(discovery_start(UNTAR, first - DAY, poll), first);
+    assert_eq!(discovery_start(UNTAR, first, poll), first);
+    assert_eq!(discovery_start(UNTAR, first + DAY, poll), first + DAY);
+    assert_eq!(discovery_start("other", first, poll), poll - DAY);
+}
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
@@ -136,10 +155,15 @@ fn apply(
     started: i64,
     until: Instant,
 ) -> Result<Option<Summary>> {
-    let first = cycle.starts_at();
+    let first = if cycle.id() == UNTAR {
+        cycle.starts_at().max(crate::seasonal_probe::UNTAR_START)
+    } else {
+        cycle.starts_at()
+    };
     let mut counters = Summary::default();
     let mut plan = Vec::new();
     let mut at_boundary = Vec::new();
+    let mut has_cycle_version = false;
     if let Some(input) = feed.read() {
         let snapshots = {
             let mut q = lease.db.prepare(
@@ -178,6 +202,7 @@ fn apply(
                 counters.pre_cycle_ignored += 1;
                 return Ok(());
             }
+            has_cycle_version = true;
             if blocked.contains(&aid) {
                 counters.excluded += 1;
                 return Ok(());
@@ -190,7 +215,7 @@ fn apply(
                     counters.up_to_date += 1;
                     return Ok(());
                 }
-            } else if version < started - DAY {
+            } else if version < discovery_start(cycle.id(), first, started) {
                 counters.old_unknown_ignored += 1;
                 return Ok(());
             }
@@ -261,7 +286,7 @@ fn apply(
         if cycle_id == UNTAR
             && get(&tx, &cycle_id, "feed_policy")?.as_deref() != Some(policy(UNTAR))
         {
-            if counters.feed_not_modified || counters.max_feed_updated_at < first {
+            if !has_cycle_version {
                 return Err("UNTAR migration requires a current full feed".into());
             }
             retire_placeholders(&tx, first, &at_boundary)?;
@@ -295,13 +320,13 @@ fn apply(
     )?;
     // The nickname directory spans wipes. Only updated.json establishes a version for UNTAR.
     if cycle_id != UNTAR {
-        counters.indexed_missing_queued=tx.execute(
-        "INSERT OR IGNORE INTO seasonal_profile_sync_queue(cycle_id,aid,feed_updated_at,status,attempts,updated_at)
-        SELECT i.cycle_id,i.aid,?2,'pending',0,?3 FROM seasonal_player_index i WHERE i.cycle_id=?1
-        AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=i.aid)
-        AND NOT EXISTS(SELECT 1 FROM progression_snapshots p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",
-        params![cycle_id,first,now],
-    )?;
+        counters.indexed_missing_queued = tx.execute(
+            "INSERT OR IGNORE INTO seasonal_profile_sync_queue(cycle_id,aid,feed_updated_at,status,attempts,updated_at)
+            SELECT i.cycle_id,i.aid,?2,'pending',0,?3 FROM seasonal_player_index i WHERE i.cycle_id=?1
+            AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=i.aid)
+            AND NOT EXISTS(SELECT 1 FROM progression_snapshots p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",
+            params![cycle_id,first,now],
+        )?;
     }
     remove_excluded(&tx, &cycle_id)?;
     if Instant::now() >= until {
