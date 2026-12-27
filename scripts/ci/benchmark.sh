@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Baseline full CI experiment; no behavior changes.
 set -euo pipefail
 suite=$1 output=$2
 [[ $GITHUB_ACTIONS == true && $(uname -s) == Linux && $RUNTIME_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
