@@ -21,6 +21,14 @@ use tokio::time::{self, Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const DAY: i64 = 86_400_000;
 const POLICY: &str = "tracked-versions-v2";
+const UNTAR: &str = "untar-control-s2";
+fn policy(cycle: &str) -> &'static str {
+    if cycle == UNTAR {
+        "untar-feed-only-v1"
+    } else {
+        POLICY
+    }
+}
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
@@ -65,7 +73,7 @@ async fn public(
     let canonical = cycle.feed_url();
     let validators = if get(&lease.db, cycle.id(), "feed_source_url")?.as_deref()
         == Some(canonical.as_str())
-        && get(&lease.db, cycle.id(), "feed_policy")?.as_deref() == Some(POLICY)
+        && get(&lease.db, cycle.id(), "feed_policy")?.as_deref() == Some(policy(cycle.id()))
     {
         Validators {
             etag: get(&lease.db, cycle.id(), "feed_etag")?.filter(|v| !v.is_empty()),
@@ -131,6 +139,7 @@ fn apply(
     let first = cycle.starts_at();
     let mut counters = Summary::default();
     let mut plan = Vec::new();
+    let mut at_boundary = Vec::new();
     if let Some(input) = feed.read() {
         let snapshots = {
             let mut q = lease.db.prepare(
@@ -172,6 +181,9 @@ fn apply(
             if blocked.contains(&aid) {
                 counters.excluded += 1;
                 return Ok(());
+            }
+            if cycle.id() == UNTAR && version == first {
+                at_boundary.push(aid);
             }
             if let Some(saved) = snapshots.get(&aid) {
                 if *saved >= version {
@@ -246,7 +258,15 @@ fn apply(
     }
     if live {
         set(&tx, &cycle_id, "feed_source_url", cycle.feed_url().as_str())?;
-        set(&tx, &cycle_id, "feed_policy", POLICY)?;
+        if cycle_id == UNTAR
+            && get(&tx, &cycle_id, "feed_policy")?.as_deref() != Some(policy(UNTAR))
+        {
+            if counters.feed_not_modified || counters.max_feed_updated_at < first {
+                return Err("UNTAR migration requires a current full feed".into());
+            }
+            retire_placeholders(&tx, first, &at_boundary)?;
+        }
+        set(&tx, &cycle_id, "feed_policy", policy(&cycle_id))?;
         if !counters.feed_not_modified {
             for (key, value) in [
                 ("feed_etag", feed.validators.etag),
@@ -273,13 +293,16 @@ fn apply(
         [&cycle_id],
         |r| r.get(0),
     )?;
-    counters.indexed_missing_queued=tx.execute(
+    // The nickname directory spans wipes. Only updated.json establishes a version for UNTAR.
+    if cycle_id != UNTAR {
+        counters.indexed_missing_queued=tx.execute(
         "INSERT OR IGNORE INTO seasonal_profile_sync_queue(cycle_id,aid,feed_updated_at,status,attempts,updated_at)
         SELECT i.cycle_id,i.aid,?2,'pending',0,?3 FROM seasonal_player_index i WHERE i.cycle_id=?1
         AND NOT EXISTS(SELECT 1 FROM excluded_players e WHERE e.aid=i.aid)
         AND NOT EXISTS(SELECT 1 FROM progression_snapshots p WHERE p.mode='seasonal' AND p.cycle_id=i.cycle_id AND p.aid=i.aid)",
         params![cycle_id,first,now],
     )?;
+    }
     remove_excluded(&tx, &cycle_id)?;
     if Instant::now() >= until {
         return Ok(None);
@@ -287,6 +310,41 @@ fn apply(
     tx.commit()?;
     Ok(Some(counters))
 }
+// The old index fallback used the cycle start as a synthetic version. Preserve
+// actual updates at that exact millisecond and all completed work.
+fn retire_placeholders(db: &Connection, first: i64, confirmed: &[i64]) -> Result<usize> {
+    Ok(db.execute(
+        "UPDATE seasonal_profile_sync_queue SET status='superseded',http_status=NULL,error=NULL
+         WHERE cycle_id=?1 AND feed_updated_at=?2 AND status IN ('pending','error')
+         AND aid NOT IN (SELECT value FROM json_each(?3))",
+        params![UNTAR, first, serde_json::to_string(confirmed)?],
+    )?)
+}
+
+#[test]
+fn untar_retires_only_unconfirmed_index_jobs() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE seasonal_profile_sync_queue(cycle_id,aid,feed_updated_at,status,http_status,error);
+        INSERT INTO seasonal_profile_sync_queue VALUES
+        ('untar-control-s2',1,100,'pending',NULL,NULL),
+        ('untar-control-s2',2,100,'error',502,'invalid'),
+        ('untar-control-s2',3,100,'pending',NULL,NULL),
+        ('untar-control-s2',4,101,'error',502,'fetch'),
+        ('untar-control-s2',5,100,'completed',200,NULL),
+        ('kord-breach-s1',6,100,'pending',NULL,NULL);").unwrap();
+    assert_ne!(policy(UNTAR), POLICY);
+    assert_eq!(retire_placeholders(&db, 100, &[3]).unwrap(), 2);
+    assert_eq!(retire_placeholders(&db, 100, &[3]).unwrap(), 0);
+    let ids: i64 = db
+        .query_row(
+            "SELECT SUM(aid) FROM seasonal_profile_sync_queue WHERE status='superseded'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, 3);
+}
+
 fn remove_excluded(db: &Connection, cycle: &str) -> rusqlite::Result<usize> {
     db.execute(
         "DELETE FROM seasonal_profile_sync_queue WHERE cycle_id=?1 AND EXISTS(
