@@ -163,4 +163,3 @@ test("Seasonal HTTP distinguishes a missing requested cycle from real gateway fa
   assert.equal(uncertain.status, 503, JSON.stringify(uncertain.body));
   await verifyEvent(uncertain, "seasonal_storage_read", "storage");
 });
-
