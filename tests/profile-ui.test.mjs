@@ -362,6 +362,7 @@ test("all empty profiles keep navigation and present one relevant recovery actio
   }
   assert.match(empty, /<ProfileModeSwitch current=\{mode\}/);
   assert.match(empty, /missing && !error/);
+  assert.match(empty, /mode === "seasonal" \? \(\s*<RefreshButton[^>]* missing onCheck=\{onCheck\}/);
   assert.match(empty, /direct=\{!unavailable\} retry=\{!unavailable\} missing=\{unavailable\}/);
   assert.match(empty, /role=\{unavailable \? "status" : "alert"\}/);
   assert.doesNotMatch(empty, /StatCard|ProfileMetrics|FavoriteButton|CheaterReportButton|ProfileCompareButton/);
@@ -751,10 +752,10 @@ test("profile mode switch stays below profile actions and is available before pr
   assert.match(header, /profile-header__actions[\s\S]*profile-header__mode[\s\S]*<ProfileModeSwitch/);
   assert.match(shell, /seasonalCycleId=\{mode === "seasonal" \? cycleId : undefined\}/);
   assert.match(header, /seasonalCycleId=\{seasonalCycleId\}/);
-  assert.match(modes, /const activeSeasonalCycleId = seasonalCycleForNavigation\(current, seasonalCycleId, null, null\)/);
-  assert.match(modes, /if \(activeSeasonalCycleId\) latestSeasonalCycleId = activeSeasonalCycleId/);
+  assert.match(modes, /const activeSeasonalCycleId = seasonalCycleForNavigation\(current, seasonalCycleId, searchParams\.get\("cycle"\)\)/);
+  assert.doesNotMatch(modes, /latestSeasonalCycleId/);
   assert.match(modes, /if \(mode === "seasonal"\) \{\s*params\.delete\("cycle"\)/);
-  assert.match(modes, /seasonalCycleForNavigation\([\s\S]*latestSeasonalCycleId,[\s\S]*searchParams\.get\("cycle"\)/);
+  assert.match(modes, /if \(activeSeasonalCycleId\) params\.set\("cycle", activeSeasonalCycleId\)/);
   assert.doesNotMatch(shell, /seasonalCycleId=\{cycleId\}/);
   assert.match(shell, /ProfileShellLoading[\s\S]*<ProfileModeSwitch current=\{mode\}/);
   assert.match(modes, /prefetch/);
@@ -1203,7 +1204,7 @@ test("profile refresh checks automatically after returning without requiring F5"
   assert.match(button, /if \(!onCheck\) return/);
   assert.match(button, /if \(!onCheck \|\| checking\.current\) return/);
   assert.match(button, /player\.refreshCheckAgain/);
-  assert.match(button, /onCheck && status !== "idle"/);
+  assert.match(button, /onCheck && \(status !== "idle" \|\| seasonalCache\)/);
   assert.match(button, /aria-live="polite"/);
   // The button's own check carries wait=1: it must return the real post-refresh
   // profile, because its result decides «Данные профиля обновлены» vs

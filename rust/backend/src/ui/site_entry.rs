@@ -17,6 +17,10 @@ pub(crate) async fn brand_asset(request: Request<Body>) -> Response {
             "image/svg+xml",
             include_bytes!("../../../../public/tarkovstats-logo.svg"),
         ),
+        "/untar-perks-v1.webp" => (
+            "image/webp",
+            include_bytes!("../../../../public/untar-perks-v1.webp"),
+        ),
         "/header-icons.svg" => (
             "image/svg+xml",
             include_bytes!("../../../../public/header-icons.svg"),

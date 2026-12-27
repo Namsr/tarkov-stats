@@ -127,7 +127,7 @@ def probe(port, files):
                 if name.startswith(f"public/_rust/{directory}/") and name.endswith((".css", ".js")):
                     check(name.removeprefix("public").encode() in body, f"{page} missing {name}")
     check(get("/average/arena?a=1&a=2", 308)[0]["Location"] == "/population/arena?a=1&a=2", "alias")
-    for path in ("/favicon.ico", "/icon.svg", "/tarkovstats-logo.svg", "/header-icons.svg"):
+    for path in ("/favicon.ico", "/icon.svg", "/tarkovstats-logo.svg", "/header-icons.svg", "/untar-perks-v1.webp"):
         directory = "app" if path in ("/favicon.ico", "/icon.svg") else "public"
         check(get(path)[1] == read(directory + path), path)
     sh, _ = get("/_rust/client/header-search.js",307)

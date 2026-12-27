@@ -183,7 +183,10 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
       assert.equal(absent.data.code,"mode_profile_unavailable");
       assert.equal((await request(pilot,coldAid,query+"&refresh=1")).data.profile.nickname,name);
       mode="error";assert.equal((await request(pilot,9404,query)).status,502);
-      assert.equal((await request(pilot,coldAid,query+"&refresh=1")).data.profile.nickname,name);
+      const fallback=await request(pilot,coldAid,query+"&refresh=1&wait=1");
+      assert.equal(fallback.data.profile.nickname,name);
+      assert.equal(fallback.data.refreshFailed,true);
+      assert.equal(refreshed.data.refreshFailed,undefined);
     }finally{source.closeAllConnections();source.close();}
   });
 });

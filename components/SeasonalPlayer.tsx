@@ -30,6 +30,7 @@ import {
 
 interface SeasonalProfileResponse {
   archived?: boolean;
+  refreshFailed?: boolean;
   retryAfter?: number;
   code?: string;
   noRaids?: boolean;
@@ -352,6 +353,7 @@ export default function SeasonalPlayer({
         ) {
           throw new Error(t("player.loadError"));
         }
+        if (body.refreshFailed) throw new Error(t("player.refreshStatus.error"));
         const nextProfile = body.profile;
         const changed = !previousProfile || previousProfile.profileUpdatedAt !== nextProfile.profileUpdatedAt || JSON.stringify(previousProfile) !== JSON.stringify(nextProfile);
         const nickname = nextProfile.nickname.trim();

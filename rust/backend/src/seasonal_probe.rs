@@ -76,6 +76,7 @@ fn promoted_web(end: i64) -> std::process::Command {
     let mut command = std::process::Command::new("/proc/self/exe");
     command
         .env("SEASONAL_CYCLE_ID", "untar-control-s2")
+        .env("TARKOVSTATS_UNTAR_RANGES", "true")
         .env("SEASONAL_STARTS_AT", UNTAR_START.to_string())
         .env("SEASONAL_ENDS_AT", end.to_string());
     command
@@ -96,6 +97,15 @@ fn promoted_web_restarts_with_exact_bounds() {
         );
         assert_eq!(std::env::var("SEASONAL_ENDS_AT").unwrap(), end.to_string());
         assert_eq!(std::env::var("SEASONAL_ENABLED").unwrap(), "true");
+        assert!(crate::night_ranges::untar(
+            "https://players.tarkov.dev/pvp-season/1744652.json"
+        ));
+        assert!(!crate::night_ranges::untar(
+            "https://players.tarkov.dev/profile/1744652.json"
+        ));
+        assert!(!crate::night_ranges::untar(
+            "https://json.tarkov.dev/pvp-season/season"
+        ));
         return;
     }
     let result = promoted_web(end)

@@ -4,6 +4,7 @@ import { createContext, useContext, useState, type ReactNode } from "react";
 import { useI18n } from "@/lib/i18n/context";
 // Season definitions and localizations from json.tarkov.dev/pvp-season/season{,_ru,_en}.
 import catalog from "@/lib/seasonal/perks.json";
+import icons from "@/lib/seasonal/untar-icons.json";
 import "./profile-panels.css";
 
 const ProfileContext = createContext(false);
@@ -15,15 +16,13 @@ export function ProfilePanels({ children, perkIds, cycle, definitions, personalO
   perkIds?: readonly string[];
   cycle?: string; definitions?: Definitions; personalOnly?: boolean;
 }) {
-  const ru=useI18n().lang === "ru";
+  const { t } = useI18n();
   return (
     <ProfileContext.Provider value>
       <div className="profile-panels">
         {cycle && (perkIds?.length ? <Perks ids={perkIds} cycle={cycle} definitions={definitions} /> :
-          <section id="perks" className="panel-perks p-3"><strong>{ru ? "Модификаторы сезона" : "Season modifiers"}</strong>
-            <p>{!perkIds ? (ru ? "В этом снимке нет данных о модификаторах." : "This snapshot has no modifier data.") :
-              personalOnly ? (ru ? "Личные модификаторы не выбраны." : "No personal modifiers selected.") :
-              (ru ? "Модификаторы не выбраны." : "No modifiers selected.")}</p></section>)}
+          <section id="perks" className="panel-perks"><p><strong>{t("player.perks")}</strong>{" "}
+            {t(!perkIds ? "player.perksMissing" : personalOnly ? "player.perksNoPersonal" : "player.perksNone")}</p></section>)}
         {children}
       </div>
     </ProfileContext.Provider>
@@ -43,7 +42,7 @@ function beneficial(perk: Perk) {
   return (perk.points ?? 0) < 0 || seasonBenefits.has(perk.id);
 }
 function Perks({ ids, cycle, definitions }: { ids: readonly string[]; cycle: string; definitions?: Definitions }) {
-  const ru = useI18n().lang === "ru";
+  const { t, lang } = useI18n();
   const [open, setOpen] = useState(false);
   const list: Perk[] = [];
   const unknown: string[] = [];
@@ -53,24 +52,29 @@ function Perks({ ids, cycle, definitions }: { ids: readonly string[]; cycle: str
     const entry = definitions?.[id] ?? (cycle === "kord-breach-s1" && Object.hasOwn(catalog,id)
       ? catalog[id as keyof typeof catalog] : undefined);
     if (!entry) { unknown.push(id); continue; }
-    list.push({ id, points: entry.points, ...(ru ? entry.ru : entry.en) });
+    list.push({ id, points: entry.points, ...entry[lang] });
   }
   const personal = list.filter(x => x.points !== null);
-  if (unknown.length || !personal.length || cycle !== "kord-breach-s1") return <details id="perks" className="panel-perks p-3">
-    <summary>{ru ? "Модификаторы сезона" : "Season modifiers"} · {ids.length}</summary>
-    {list.map(x => <p key={x.id}><strong>{x.name}</strong> {x.points !== null && <small>{x.points > 0 ? "+" : ""}{x.points}</small>} {x.description}</p>)}
-    {unknown.map(id => <p key={id}>{ru ? "Модификатор без описания" : "Modifier without a catalog description"}: <code>{id}</code></p>)}
-  </details>;
   const season = list.filter(x => x.points === null);
   const columns = (items: Perk[]) => [
-    { title: ru ? "Бонусы" : "Benefits", items: items.filter(beneficial) },
-    { title: ru ? "Ограничения" : "Restrictions", items: items.filter(x => !beneficial(x)) },
+    { title: t("player.perkBenefits"), items: items.filter(beneficial) },
+    { title: t("player.perkRestrictions"), items: items.filter(x => !beneficial(x)) },
   ];
-  const icon = (x: Perk) => <i aria-hidden="true" style={{backgroundImage:`url(https://assets.tarkov.dev/${x.id}.webp)`}} />;
-  function descriptions(items: Perk[]) {
+  function icon(x: Perk) {
+    const index = icons.indexOf(x.id);
+    if (index >= 0) {
+      return <i aria-hidden="true" style={{
+        backgroundImage: "url(/untar-perks-v1.webp)",
+        backgroundSize: "800% 800%",
+        backgroundPosition: `${(index % 8) * 100 / 7}% ${Math.floor(index / 8) * 100 / 7}%`,
+      }} />;
+    }
+    return <i aria-hidden="true" style={{ backgroundImage: `url(https://assets.tarkov.dev/${x.id}.webp)` }} />;
+  }
+  function descriptions(items: Perk[], rules = false) {
     return <div className="perk-columns">
-      {columns(items).map(group => <section key={group.title}>
-        <h3>{group.title}</h3>
+      {(rules && cycle !== "kord-breach-s1" ? [{title: t("player.perkRules"), items}] : columns(items)).map(group => <section key={group.title}>
+        {(!rules || cycle === "kord-breach-s1") && <h3>{group.title}</h3>}
         {group.items.map(x => <article key={x.id}>
           {icon(x)}
           <div><h4>{x.name}{x.points !== null && <small>{x.points > 0 ? "+" : "−"}{Math.abs(x.points)}</small>}</h4>
@@ -80,6 +84,12 @@ function Perks({ ids, cycle, definitions }: { ids: readonly string[]; cycle: str
       </section>)}
     </div>;
   }
+  const unidentified = unknown.map(id => <p key={id}>{t("player.perkUnknown")} <code>{id}</code></p>);
+  if (!personal.length) return <section id="perks" className="panel-perks">
+    <p><strong>{t("player.perks")} · {ids.length}</strong></p>
+    {!!season.length && descriptions(season, true)}
+    {unidentified}
+  </section>;
   return <section id="perks" className="panel-perks perk-group">
     <button className="perk-trigger" type="button" aria-expanded={open} aria-controls="personal-perks" onClick={()=>setOpen(!open)}>
       {columns(personal).map(({title,items},index) => {
@@ -95,14 +105,15 @@ function Perks({ ids, cycle, definitions }: { ids: readonly string[]; cycle: str
         </span>;
       })}
       <span className="perk-chevron" aria-hidden="true" />
-      <span className="sr-only">{ru?"Личные модификаторы":"Personal modifiers"}</span>
+      <span className="sr-only">{t("player.perks")} · {ids.length}</span>
     </button>
     <div id="personal-perks" className="perk-drawer" inert={!open}>
       <div>
         {descriptions(personal)}
+        {unidentified}
         {!!season.length && <details className="season-rules">
-          <summary>{ru?"Общие условия сезона":"Season rules"}</summary>
-          {descriptions(season)}
+          <summary>{t("player.perkRules")} · {season.length}</summary>
+          {descriptions(season, true)}
         </details>}
       </div>
     </div>
