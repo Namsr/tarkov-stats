@@ -18,7 +18,7 @@ case "$suite" in
     export RUST_BACKEND_BIN="$runtime/rust/backend/target/release/tarkov-backend"
     export RUST_COHORT_BIN="$runtime/rust/cohort-worker/target/release/tarkov-cohort-worker"
     export RUST_UI_ASSETS="$runtime/public/_rust/arena"
-    export ARENA_BENCH_IMAGE=runtime.tgz ARENA_BENCH_IMAGE_ID="$RUNTIME_DIGEST"
+    export ARENA_BENCH_IMAGE=runtime.tar.zst ARENA_BENCH_IMAGE_ID="$RUNTIME_DIGEST"
     export ARENA_BENCH_IMAGE_NODE="$(node --version)" ARENA_BROWSER_OUTPUT="$output/evidence"
     printf '{"runtimeDigest":"%s","sourceRevision":"%s","execution":"native"}\n' \
       "$RUNTIME_DIGEST" "$GITHUB_SHA" > "$output/image-provenance.json"
