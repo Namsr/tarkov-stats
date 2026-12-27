@@ -1033,6 +1033,9 @@ jobs:
           mkdir comparison
           tar -I zstd -xf runtime.tar.zst -C comparison
           test "$(cat comparison/REVISION)" = "$GITHUB_SHA"
+          test "$(cat comparison/SOURCE_TREE)" = "$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')"
+          [[ $(cat comparison/BUILT_REVISION) =~ ^[a-f0-9]{40}$ ]]
+          echo "Runtime built revision $(cat comparison/BUILT_REVISION); source tree $(cat comparison/SOURCE_TREE); current revision $GITHUB_SHA"
           echo "RUNTIME_DIGEST=sha256:$DIGEST" >> "$GITHUB_ENV"
       - name: Benchmark isolated TypeScript and Rust API workloads
         if: matrix.suite == 'cohort'
@@ -1105,6 +1108,9 @@ jobs:
           mkdir comparison
           tar -I zstd -xf runtime.tar.zst -C comparison
           test "$(cat comparison/REVISION)" = "$GITHUB_SHA"
+          test "$(cat comparison/SOURCE_TREE)" = "$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')"
+          [[ $(cat comparison/BUILT_REVISION) =~ ^[a-f0-9]{40}$ ]]
+          echo "Runtime built revision $(cat comparison/BUILT_REVISION); source tree $(cat comparison/SOURCE_TREE); current revision $GITHUB_SHA"
           echo "RUNTIME_DIGEST=sha256:$DIGEST" >> "$GITHUB_ENV"
       - name: Benchmark isolated TypeScript and Rust API workloads
         if: matrix.suite == 'cohort'
