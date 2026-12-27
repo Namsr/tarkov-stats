@@ -203,6 +203,50 @@ fn outside_untar(cycle: &str, raw: &str, aid: i64, target: i64, now: i64) -> boo
 }
 
 #[test]
+fn outside_untar_preserves_queue_skip_but_http_rejects_malformed_profiles() {
+    use crate::seasonal_wire::{Contract, Options, parse, parse_for_account};
+    use serde_json::{Value, json};
+
+    let cycle = "untar-control-s2";
+    let start = crate::seasonal_probe::UNTAR_START;
+    let opt = Options::collector(cycle.into(), start, None, Contract::DirectProfile);
+    let mut raw: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/seasonal-direct-profile.json"
+    ))
+    .unwrap();
+    let aid = raw["aid"].as_i64().unwrap();
+    // Fresh feed version, but only pre-UNTAR activity in the profile.
+    raw["updated"] = json!(start + 1000);
+    for missing_name in [true, false] {
+        let mut bad = raw.clone();
+        if missing_name {
+            bad["info"].as_object_mut().unwrap().remove("nickname");
+        } else {
+            bad["pmcStats"]["eft"]["totalInGameTime"] = json!("broken");
+        }
+        assert_eq!(parse(&bad, &opt).unwrap_err().0, "outside_season");
+        assert!(outside_untar(
+            cycle,
+            &bad.to_string(),
+            aid,
+            start + 1000,
+            start + 2000
+        ));
+        assert_eq!(
+            parse_for_account(&bad, &opt, aid).unwrap_err().0,
+            "invalid_payload"
+        );
+        assert_eq!(
+            parse_for_account(&bad, &opt, aid + 1).unwrap_err().0,
+            "account_mismatch"
+        );
+        bad["skills"]["Common"] = json!([]);
+        bad["achievements"] = json!({});
+        assert_eq!(parse(&bad, &opt).unwrap_err().0, "invalid_payload");
+    }
+}
+
+#[test]
 fn outside_untar_requires_the_requested_account_and_version() {
     let raw = r#"{"aid":12,"updated":1798328387491}"#;
     let id = "untar-control-s2";

@@ -194,6 +194,12 @@ jobs:
           RUST_BACKEND_TEST_BINARY: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
           PVE_SYNC_HTTP_FIXTURE: '1'
         run: node --experimental-strip-types --experimental-sqlite --test --test-name-pattern='native Seasonal' tests/seasonal-profile-sync.test.mjs
+      - name: Verify Seasonal HTTP absence and dependency errors with a local upstream
+        if: needs.scope.outputs.full == 'true'
+        env:
+          RUST_BACKEND_BIN: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
+          PVE_SYNC_HTTP_FIXTURE: '1'
+        run: node --experimental-strip-types --experimental-sqlite --test tests/rust-seasonal-profile-errors.test.mjs
       - name: Verify live UNTAR publication with the host coordinator and loopback-only upstream
         if: needs.scope.outputs.full == 'true'
         run: |
