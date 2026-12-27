@@ -1,11 +1,12 @@
+pub(crate) mod scoped;
 use crate::{config, storage::Storage};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 pub const FILE_LIMIT: usize = 2 * 1024 * 1024;
-const TASK_LIMIT: usize = 16 * 1024 * 1024;
-const TRANSLATION_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const TASK_LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const TRANSLATION_LIMIT: usize = 4 * 1024 * 1024;
 const TTL: f64 = 21_600_000.0;
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
@@ -54,6 +55,7 @@ pub struct Reference {
     client: reqwest::Client,
     storage: Storage,
     entries: Arc<[Mutex<Entry>; 2]>,
+    scoped: Arc<Mutex<scoped::Memo>>,
     #[cfg(test)]
     loader: Option<Loader>,
     #[cfg(test)]
@@ -79,10 +81,16 @@ pub fn image(value: Option<&Value>) -> Value {
     }
     json!(url.as_str())
 }
-fn rarity(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .filter(|value| ["common", "rare", "legendary", "seasonal"].contains(value))
+fn rarity(mode: Mode, value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|value| {
+        ["common", "rare", "legendary", "seasonal"].contains(value)
+            || (matches!(mode, Mode::Seasonal)
+                && value.len() <= 64
+                && !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+    })
 }
 fn text(value: Option<&Value>) -> Value {
     value
@@ -139,7 +147,7 @@ fn parse(mode: Mode, tasks: &Value, english: &Value, russian: &Value) -> Option<
                     .map(String::from)
             })
             .unwrap_or_else(|| id.clone());
-        let value = json!({"id":id,"name":name,"nameEn":name,"nameRu":translated(russian,"name"),"descriptionEn":translated(english,"description"),"descriptionRu":translated(russian,"description"),"imageUrl":image(row.get("imageLink")),"side":row.get("side").and_then(Value::as_str).unwrap_or(""),"rarity":rarity(row.get("normalizedRarity"))?,"playersCompletedPercent":completion(row.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(row.get("adjustedPlayersCompletedPercent"),mode)?});
+        let value = json!({"id":id,"name":name,"nameEn":name,"nameRu":translated(russian,"name"),"descriptionEn":translated(english,"description"),"descriptionRu":translated(russian,"description"),"imageUrl":image(row.get("imageLink")),"side":row.get("side").and_then(Value::as_str).unwrap_or(""),"rarity":rarity(mode,row.get("normalizedRarity"))?,"playersCompletedPercent":completion(row.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(row.get("adjustedPlayersCompletedPercent"),mode)?});
         let pair = json!([id, value]);
         bytes = bytes.saturating_add(serde_json::to_vec(&pair).ok()?.len() + 1);
         if bytes > FILE_LIMIT {
@@ -159,7 +167,7 @@ fn persisted_entry(mode: Mode, row: &Value) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"id":id,"name":name,"nameEn":name_en,"nameRu":name_ru,"descriptionEn":text(value.get("descriptionEn")),"descriptionRu":text(value.get("descriptionRu")),"imageUrl":image(value.get("imageUrl")),"side":value.get("side")?.as_str()?,"rarity":rarity(value.get("rarity"))?,"playersCompletedPercent":completion(value.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(value.get("adjustedPlayersCompletedPercent"),mode)?}),
+        json!({"id":id,"name":name,"nameEn":name_en,"nameRu":name_ru,"descriptionEn":text(value.get("descriptionEn")),"descriptionRu":text(value.get("descriptionRu")),"imageUrl":image(value.get("imageUrl")),"side":value.get("side")?.as_str()?,"rarity":rarity(mode,value.get("rarity"))?,"playersCompletedPercent":completion(value.get("playersCompletedPercent"),mode)?,"adjustedPlayersCompletedPercent":completion(value.get("adjustedPlayersCompletedPercent"),mode)?}),
     )
 }
 pub fn parse_persisted(root: &Value, mode: Mode) -> Option<(Value, f64)> {
@@ -257,6 +265,7 @@ impl Reference {
         Ok(Self {
             client,
             storage,
+            scoped: Default::default(),
             entries: Arc::new([Mutex::new(Entry::default()), Mutex::new(Entry::default())]),
             #[cfg(test)]
             loader: None,

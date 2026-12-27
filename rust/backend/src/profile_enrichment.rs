@@ -24,11 +24,13 @@ fn bounded(path: &Path) -> Option<Value> {
     }
     serde_json::from_slice(&bytes).ok()
 }
-fn metadata_file(dir: &Path) -> Value {
+fn metadata_file(dir: &Path, db: &Connection, cycle: &str) -> Value {
+    if cycle == reference::scoped::ACTIVE {
+        return reference::scoped::read(db).map(|p| p.0).unwrap_or_default();
+    }
     bounded(&dir.join("achievements-seasonal.json"))
         .as_ref()
-        .and_then(|v| reference::parse_persisted(v, reference::Mode::Seasonal))
-        .map(|(entries, _)| entries)
+        .and_then(|v| reference::scoped::legacy(v, cycle))
         .unwrap_or(Value::Null)
 }
 fn from(meta: &Value, keys: &[&str]) -> Value {
@@ -79,7 +81,10 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
                 achievement[key] = metadata[field].clone();
             }
         }
-        if achievement["rarity"].is_null() {
+        if view["cycleId"] == reference::scoped::ACTIVE {
+            achievement["side"] = metadata["side"].clone();
+            achievement["rarity"] = metadata["rarity"].clone();
+        } else if achievement["rarity"].is_null() {
             achievement["rarity"] = json!("common");
         }
         achievement["imageUrl"] = reference::image(
@@ -190,7 +195,7 @@ pub(crate) async fn seasonal(
 ) {
     let (baseline, metadata) = tokio::join!(
         storage.seasonal_achievement_baseline(cycle.into(), crate::now_ms()),
-        reference.get_shared(reference::Mode::Seasonal)
+        reference.seasonal(cycle)
     );
     let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
     let master = if view["mastering"]["items"]
@@ -204,7 +209,7 @@ pub(crate) async fn seasonal(
     } else {
         Vec::new()
     };
-    enrich(view, &baseline, &metadata, &master);
+    enrich(view, &baseline, &metadata.0, &master);
 }
 fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     let db = Connection::open_with_flags(
@@ -217,7 +222,7 @@ fn job(path: &Path, references: &Path, cycle: &str, aid: i64) -> Result<Value> {
     };
     let baseline = progression::read_achievement_baseline_from(&db, cycle, crate::now_ms())
         .unwrap_or(Value::Null);
-    let metadata = metadata_file(references);
+    let metadata = metadata_file(references, &db, cycle);
     let master = mastery_reference::local(references);
     let mut result = seasonal_portrait::project(&profile);
     enrich(&mut result["viewModel"], &baseline, &metadata, &master);

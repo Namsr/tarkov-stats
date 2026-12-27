@@ -103,7 +103,7 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
   await new Promise((resolve, reject) => { proxy.once("error", reject); proxy.listen(0, "127.0.0.1", resolve); });
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
   const referenceDir = join(fixture.directory, "reference"); mkdirSync(referenceDir);
-  writeFileSync(join(referenceDir, "achievements-seasonal.json"), JSON.stringify({ version: 2, mode: "seasonal", savedAt: Date.now(), entries: meta }));
+  writeFileSync(join(referenceDir, "achievements-seasonal.json"), JSON.stringify({ version: 2, mode: "seasonal", cycleId: CYCLE, savedAt: Date.now(), entries: meta }));
   const environment = { NODE_ENV: "test", LOCAL_FAKE_AVERAGE: "0", AVERAGE_PUBLICATIONS_ENABLED: "false", SQLITE_PATH: process.env.SQLITE_PATH,
     PROGRESSION_SQLITE_PATH: process.env.PROGRESSION_SQLITE_PATH, BANS_SQLITE_PATH: process.env.BANS_SQLITE_PATH,
     ADMIN_ANALYTICS_SQLITE_PATH: fixture.directory, AVERAGE_PUBLICATION_SQLITE_PATH: process.env.AVERAGE_PUBLICATION_SQLITE_PATH,
@@ -177,6 +177,7 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
     const stale = await compare(PATHS[2], seasonal, 200); assert.deepEqual(stale.body, staleBody); assert.equal(stale.headers.get("x-average-stale"), "1");
   });
   await t.test("TS and Rust restore each other's durable wrappers with the current publication generation", async () => {
+    publishProgression(Date.now(),3); // preceding test explicitly aged the publication.
     for (const direction of ["ts-native", "native-ts"]) {
       const path = join(fixture.directory, `${direction}-durable.db`), original = process.env.AVERAGE_PUBLICATION_SQLITE_PATH;
       pub.resetAveragePublicationForTests();
@@ -212,7 +213,11 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
       const restore = direction === "ts-native" ? await native({ ...extra, PROGRESSION_SQLITE_PATH: fixture.directory, ACHIEVEMENTS_CACHE_DIR: fixture.directory }) : await ts({ ...extra, PROGRESSION_SQLITE_PATH: fixture.directory });
       for (let i = 0; i < queries.length; i++) {
         const [endpoint, query] = queries[i]; const recovered = await get(restore, endpoint, query);
-        parity(recovered, results[i], `${direction} restore ${endpoint}`);
+        if (endpoint === PATHS[3] && direction === "ts-native") {
+          // A legacy durable answer remains available, but a missing DB cannot establish freshness.
+          assert.equal(recovered.status,200); assert.deepEqual(recovered.body,results[i].body);
+          assert.equal(recovered.headers.get("x-statistics-stale"),"1"); assert.equal(recovered.headers.get("retry-after"),"5");
+        } else parity(recovered, results[i], `${direction} restore ${endpoint}`);
         assert.equal(recovered.headers.get("x-statistics-generated-at"), results[i].headers.get("x-statistics-generated-at"));
       }
       if (direction === "ts-native") {
@@ -245,6 +250,33 @@ test("Seasonal GET contracts match actual TS handlers and publication state", { 
     const result = await compare(PATHS[2], seasonal, 200, a, b);
     assert.deepEqual(result.body, value); assert.equal(result.headers.get("x-average-stale"), "1");
     assert.equal(result.headers.get("x-statistics-generated-at"), String(generatedAt));
+  });
+  await t.test("Kord archive ignores a previously primed mixed-season metadata wrapper", async () => {
+    const archive = "kord-breach-s1", now = Date.now(), frozenDir = join(fixture.directory, "frozen-kord");
+    mkdirSync(frozenDir);
+    writeFileSync(join(frozenDir, "achievements-seasonal.json"), JSON.stringify({
+      version: 2, mode: "seasonal", savedAt: now - 86400000, entries: [meta[0]],
+    }));
+    db.prepare("INSERT INTO season_cycles(mode,cycle_id,starts_at,ends_at,enabled,upstream_contract) VALUES('seasonal',?,?,?,1,'direct_profile')")
+      .run(archive, 1500000000000, 1577836800000);
+    const payload = JSON.stringify({ metrics: {}, riskBaselines: [], achievementBaseline: { eligibleN: 40,
+      achievements: [{ id: "zero", owners: 20, samplePct: 50 }] } });
+    db.prepare("INSERT INTO progression_population_generations VALUES('seasonal',?,1,?,?)").run(archive, now, payload);
+    db.prepare("INSERT INTO progression_population_current VALUES('seasonal',?,1,?)").run(archive, now);
+    const key = "achievement-metadata:seasonal:" + archive, cachePath = join(fixture.directory,"mixed-old-wrapper.db");
+    const cache = new DatabaseSync(cachePath);
+    try {
+      cache.exec("CREATE TABLE statistics_response_cache(cache_key TEXT PRIMARY KEY,payload_json TEXT,generated_at INTEGER,payload_bytes INTEGER)");
+      const wrong = { ...meta[0], name: "Wrong current season label", nameEn: "Wrong current season label" };
+      const wrapped = JSON.stringify({ key, value: [["zero",wrong]], generatedAt: now, expiresAt: now + 21600000 });
+      cache.prepare("INSERT INTO statistics_response_cache VALUES(?,?,?,?)").run("statistics-v1:"+key,wrapped,now,Buffer.byteLength(wrapped));
+    } finally { cache.close(); }
+    const server = await native({ NODE_ENV: "production", AVERAGE_PUBLICATION_SQLITE_PATH: cachePath, ACHIEVEMENTS_CACHE_DIR: frozenDir });
+    for (let i=0;i<2;i++) {
+      const result = await get(server, PATHS[3], "mode=seasonal&cycle="+archive);
+      assert.equal(result.status,200);assert.equal(result.body.achievements[0].name,"Zero");
+      assert.equal(result.body.achievements[0].nameRu,"Ноль");
+    }
   });
   await t.test("standard published averages return warming or exact current generation and staleness", async () => {
     const a = await native({ AVERAGE_PUBLICATIONS_ENABLED: "true" }), b = await ts({ AVERAGE_PUBLICATIONS_ENABLED: "true" });

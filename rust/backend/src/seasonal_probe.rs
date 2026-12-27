@@ -12,7 +12,7 @@ use std::{io::Read, time::Duration};
 pub(crate) const UNTAR_START: i64 = 1_798_232_400_000;
 pub(crate) const UNTAR_CATALOG: &str = "6ae4930d8814ccf1cd045e5b";
 
-fn untar_catalog(id: &str, start: i64, end: i64, now: i64) -> bool {
+pub(crate) fn untar_catalog(id: &str, start: i64, end: i64, now: i64) -> bool {
     id == UNTAR_CATALOG && (1..=UNTAR_START).contains(&start) && (UNTAR_START..end).contains(&now)
 }
 

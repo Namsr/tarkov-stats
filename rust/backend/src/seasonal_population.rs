@@ -273,6 +273,20 @@ fn valid_body(body: &Value, input: &Value, metrics: bool) -> bool {
             .is_some_and(|v| finite(v.get("min")) && finite(v.get("max")))
         && buckets(body.get("buckets"))
 }
+// A committed standard publication must satisfy exactly the same schema the HTTP reader serves.
+pub(super) fn valid_standard_body(
+    body: &Value,
+    cycle: &str,
+    statistic: &str,
+    period: &str,
+) -> bool {
+    valid_body(
+        body,
+        &json!({"cycleId":cycle, "statistic":statistic, "period":period,
+        "dimension":"hours", "metric":"players"}),
+        false,
+    )
+}
 pub fn valid_worker(value: &Value, job: &Value, metrics: bool) -> bool {
     let Some(input) = input(job) else {
         return false;

@@ -56,7 +56,7 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
   const label={id:"first_raid",name:"First raid",nameEn:"First raid",nameRu:"Первый рейд",rarity:"common",side:"pmc",
     playersCompletedPercent:0,adjustedPlayersCompletedPercent:0,descriptionEn:null,descriptionRu:null,imageUrl:null};
   await writeFile(join(f.directory,"achievements-seasonal.json"),JSON.stringify({
-    version:2,mode:"seasonal",savedAt:now,entries:[label],
+    version:2,mode:"seasonal",cycleId:cycle,savedAt:now,entries:[label],
   }));
   async function start(extra={}) {
     const app=await startRustBackend({...environment,PATH:"",RUST_SEASONAL_PROFILE_API_ENABLED:"true",

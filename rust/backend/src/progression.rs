@@ -1,3 +1,4 @@
+pub(crate) mod ownership;
 use crate::{arena::number_key, config::Config, storage::Storage};
 use axum::{
     Json,
@@ -34,7 +35,7 @@ fn valid(value: &Value, mode: &str, cycle: &str) -> bool {
 
 // Called only by the existing bounded storage thread; no unbounded blocking
 // tasks, persistent history handles, migrations, or writes are introduced.
-fn open() -> Option<Connection> {
+pub(crate) fn open() -> Option<Connection> {
     let path = ["PROGRESSION_SQLITE_PATH", "PROGRESSION_DB_PATH"]
         .into_iter()
         .find_map(|key| env::var(key).ok().filter(|value| !value.is_empty()))
@@ -51,7 +52,7 @@ pub fn read(mode: &str, cycle: &str, now: i64) -> Option<Published> {
     read_from(&open()?, mode, cycle, now)
 }
 
-fn read_from(db: &Connection, mode: &str, cycle: &str, now: i64) -> Option<Published> {
+pub(crate) fn read_from(db: &Connection, mode: &str, cycle: &str, now: i64) -> Option<Published> {
     let row: Option<(f64, String)> = db
         .prepare_cached(
             "SELECT g.generated_at, substr(json_extract(g.payload, '$.average'),1,1048577)
