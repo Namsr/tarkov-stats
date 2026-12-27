@@ -35,8 +35,8 @@ export default function RefreshButton({
   const awaitingReturn = useRef(false);
   const checking = useRef(false);
   const isStale = updatedAt === undefined ? stale : aged;
-  const seasonalCache = mode === "seasonal" && (missing || retry);
-  const prominent = isStale || missing || seasonalCache;
+  const seasonalCache = mode === "seasonal" && missing && !direct;
+  const prominent = isStale || missing;
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -88,7 +88,7 @@ export default function RefreshButton({
 
   return (
     <div className="profile-action">
-      {direct && !seasonalCache ? (
+      {direct ? (
         <button
           type="button"
           title={t("player.refreshDirectHint")}
@@ -128,7 +128,7 @@ export default function RefreshButton({
           {t(statusKey)}
         </p>
       )}
-      {onCheck && (status !== "idle" || seasonalCache) && (!retry || seasonalCache) && (
+      {onCheck && (status !== "idle" || seasonalCache) && !retry && (
         <button
           type="button"
           onClick={() => void check()}

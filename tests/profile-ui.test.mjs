@@ -362,6 +362,7 @@ test("all empty profiles keep navigation and present one relevant recovery actio
   }
   assert.match(empty, /<ProfileModeSwitch current=\{mode\}/);
   assert.match(empty, /missing && !error/);
+  assert.match(empty, /mode === "seasonal" \? \(\s*<RefreshButton[^>]* missing onCheck=\{onCheck\}/);
   assert.match(empty, /direct=\{!unavailable\} retry=\{!unavailable\} missing=\{unavailable\}/);
   assert.match(empty, /role=\{unavailable \? "status" : "alert"\}/);
   assert.doesNotMatch(empty, /StatCard|ProfileMetrics|FavoriteButton|CheaterReportButton|ProfileCompareButton/);
