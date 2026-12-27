@@ -1,4 +1,5 @@
 name: Native night Linux
+# Baseline full CI experiment; no behavior changes.
 on:
   pull_request:
     branches: [main]
