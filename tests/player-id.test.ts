@@ -44,19 +44,19 @@ test("application routes expose only the canonical pvp-season slug", () => {
 });
 
 test("regular profile identity never becomes a Seasonal cycle", () => {
-  assert.equal(seasonalCycleForNavigation("regular", "persistent", null, "persistent"), null);
-  assert.equal(seasonalCycleForNavigation("pve", "persistent", null, null), null);
-  assert.equal(seasonalCycleForNavigation("seasonal", "persistent", null, null), null);
+  assert.equal(seasonalCycleForNavigation("regular", "persistent", "persistent"), null);
+  assert.equal(seasonalCycleForNavigation("pve", "persistent", null), null);
+  assert.equal(seasonalCycleForNavigation("seasonal", "persistent", null), null);
   assert.equal(
-    seasonalCycleForNavigation("seasonal", "kord-breach-s1", null, null),
+    seasonalCycleForNavigation("seasonal", "kord-breach-s1", null),
     "kord-breach-s1",
   );
   assert.equal(
-    seasonalCycleForNavigation("regular", "persistent", "kord-breach-s1", null),
-    "kord-breach-s1",
+    seasonalCycleForNavigation("regular", "persistent", "kord-breach-s1"),
+    null,
   );
   assert.equal(
-    seasonalCycleForNavigation("seasonal", undefined, null, "kord-breach-s1"),
+    seasonalCycleForNavigation("seasonal", undefined, "kord-breach-s1"),
     "kord-breach-s1",
   );
 });

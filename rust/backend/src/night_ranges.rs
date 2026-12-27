@@ -1,4 +1,4 @@
-//! Optional transport for the isolated night job. No proxy or alternate origin.
+//! Bounded transport for the isolated night job and promoted UNTAR profiles.
 use flate2::read::MultiGzDecoder;
 use reqwest::{Client, Response, StatusCode, header::*};
 use std::{fs, io::Read, path::PathBuf, time::Duration};
@@ -13,7 +13,7 @@ pub(crate) fn enabled() -> bool {
         && std::env::var("TARKOVSTATS_NIGHT_SCOPE").as_deref() == Ok("offseason")
 }
 
-// Separate from off-season staging. UNTAR reads its own live cycle only.
+// The standalone collector and promoted web server share the same upstream.
 pub(crate) fn untar(url: &str) -> bool {
     url.starts_with("https://players.tarkov.dev/pvp-season/")
         && std::env::var("TARKOVSTATS_UNTAR_RANGES").as_deref() == Ok("true")

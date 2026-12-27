@@ -131,13 +131,13 @@ test("filter is case-insensitive, substring-based, and non-mutating", () => {
   assert.notEqual(filterRecentPlayers(entries, ""), entries);
 });
 
-test("builds canonical player routes and seasonal cycle query", () => {
+test("recent players open the current season even after viewing an archive", () => {
   assert.equal(getRecentPlayerHref({ aid: "1", nickname: "A", mode: "regular" }), "/player/regular/1");
   assert.equal(getRecentPlayerHref({ aid: "2", nickname: "B", mode: "pve" }), "/player/pve/2");
   assert.equal(getRecentPlayerHref({ aid: "3", nickname: "C", mode: "arena" }), "/player/arena/3");
   assert.equal(
     getRecentPlayerHref({ aid: "4", nickname: "D", mode: "pvp-season", cycle: "wipe-1" }),
-    "/player/pvp-season/4?cycle=wipe-1",
+    "/player/pvp-season/4",
   );
   assert.equal(getRecentPlayerHref({ aid: "5", nickname: "E", mode: "pvp-season" }), "/player/pvp-season/5");
 });
