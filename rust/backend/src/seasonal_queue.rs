@@ -188,6 +188,32 @@ impl Drop for Lease {
         );
     }
 }
+// A freshly serialized account can still have activity only in the previous wipe.
+// Retire that specific version, without swallowing stale responses or wrong accounts.
+fn outside_untar(cycle: &str, raw: &str, aid: i64, target: i64, now: i64) -> bool {
+    if cycle != "untar-control-s2" {
+        return false;
+    }
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    data["aid"] == aid
+        && crate::tarkov_profile_parser::profile_updated_at(&data["updated"])
+            .is_some_and(|at| (target..=now).contains(&at))
+}
+
+#[test]
+fn outside_untar_requires_the_requested_account_and_version() {
+    let raw = r#"{"aid":12,"updated":1798328387491}"#;
+    let id = "untar-control-s2";
+    let at = 1_798_328_387_491;
+    assert!(outside_untar(id, raw, 12, at, at));
+    assert!(!outside_untar(id, raw, 13, at, at));
+    assert!(!outside_untar(id, raw, 12, at + 1, at + 2));
+    assert!(!outside_untar(id, raw, 12, at - 2, at - 1));
+    assert!(!outside_untar("kord-breach-s1", raw, 12, at, at));
+}
+
 struct Outcome {
     kind: &'static str,
     attempts: usize,
@@ -363,6 +389,13 @@ pub(crate) async fn drain(
                                     200,
                                 );
                                 outcome.inserted = inserted;
+                                break;
+                            }
+                            Ok(v)
+                                if v["code"] == "outside_season"
+                                    && outside_untar(&lease.cycle, raw.get(), aid, target, at) =>
+                            {
+                                outcome = Outcome::classified("superseded", attempt, 200);
                                 break;
                             }
                             Ok(v) if v["code"] == "version_mismatch" => {
