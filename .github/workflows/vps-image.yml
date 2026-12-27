@@ -90,6 +90,7 @@ jobs:
     outputs:
       artifact: next-base-${{ github.run_id }}-${{ github.run_attempt }}
       digest: ${{ steps.pack.outputs.digest }}
+      node_version: ${{ steps.inputs_digest.outputs.node_version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -104,6 +105,10 @@ jobs:
           key: ci-five-minute-next-v1-${{ hashFiles('package-lock.json','next.config.ts','tsconfig.json') }}
       - run: npm ci
       - run: bash scripts/ci/compat-runtime.sh prepare
+      - name: Record freshly built Next environment
+        id: inputs_digest
+        run: |
+          echo "node_version=$(node --version)" >> "$GITHUB_OUTPUT"
       - name: Save partial runtime before Rust builds finish
         id: pack
         run: |
@@ -125,6 +130,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       artifact: ui-${{ github.run_id }}-${{ github.run_attempt }}
+      leaderboard_wasm: ${{ steps.inputs_digest.outputs.leaderboard_wasm }}
+      arena_assets: ${{ steps.inputs_digest.outputs.arena_assets }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -158,6 +165,11 @@ jobs:
       - run: npm ci
       - run: npm run rust:leaderboard:wasm
       - run: npm run rust:ui:build
+      - name: Hash actual generated UI assets
+        id: inputs_digest
+        run: |
+          echo "leaderboard_wasm=$(sha256sum rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "arena_assets=$(sha256sum public/_rust/arena/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - run: tar -cf ui.tar public/_rust/arena rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -330,6 +342,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       artifact: backend_release-${{ github.run_id }}-${{ github.run_attempt }}
+      backend: ${{ steps.inputs_digest.outputs.backend }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -345,7 +358,41 @@ jobs:
             rust/backend
           cache-workspace-crates: false
           cache-bin: false
+      - name: Identify exact source tree and release compiler environment
+        id: exact_key
+        run: bash scripts/ci/exact-release-cache.sh key backend
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: exact
+        with:
+          path: |
+            rust/backend/target/release/tarkov-backend
+            rust/backend/target/release/tarkov-backend.d
+            rust/backend/target/release/.fingerprint/tarkov-backend-*
+            rust/backend/target/release/.fingerprint/tarkov-ui-*
+            rust/backend/target/release/.fingerprint/axis-probability-*
+            rust/backend/target/release/deps/tarkov_backend-*
+            rust/backend/target/release/deps/tarkov_ui-*
+            rust/backend/target/release/deps/libtarkov_ui-*
+            rust/backend/target/release/deps/axis_probability-*
+            rust/backend/target/release/deps/libaxis_probability-*
+            rust/backend/target/.rustc_info.json
+            rust/backend/target/ci-release-cache.key
+            rust/backend/target/ci-release-cache.sha256
+          key: ${{ steps.exact_key.outputs.key }}
+      - name: Validate exact-source cache before allowing Cargo to reuse it
+        if: steps.exact.outputs.cache-hit == 'true'
+        env:
+          EXACT_KEY: ${{ steps.exact_key.outputs.key }}
+        run: bash scripts/ci/exact-release-cache.sh restore backend
       - run: cargo build --release --locked --manifest-path rust/backend/Cargo.toml
+      - name: Seal the verified release build for identical-tree retries
+        env:
+          EXACT_KEY: ${{ steps.exact_key.outputs.key }}
+        run: bash scripts/ci/exact-release-cache.sh seal backend
+      - name: Hash actual compiled backend
+        id: inputs_digest
+        run: |
+          echo "backend=$(sha256sum rust/backend/target/release/tarkov-backend | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - run: tar -cf backend_release.tar rust/backend/target/release/tarkov-backend
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -362,6 +409,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       artifact: worker_release-${{ github.run_id }}-${{ github.run_attempt }}
+      worker: ${{ steps.inputs_digest.outputs.worker }}
+      leaderboard: ${{ steps.inputs_digest.outputs.leaderboard }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -378,6 +427,11 @@ jobs:
           cache-workspace-crates: false
           cache-bin: false
       - run: cargo build --release --locked --manifest-path rust/cohort-worker/Cargo.toml
+      - name: Hash actual compiled worker binaries
+        id: inputs_digest
+        run: |
+          echo "worker=$(sha256sum rust/cohort-worker/target/release/tarkov-cohort-worker | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "leaderboard=$(sha256sum rust/cohort-worker/target/release/tarkov-leaderboard | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - run: tar -cf worker_release.tar rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -649,7 +703,37 @@ jobs:
           workspaces: rust/backend
           cache-workspace-crates: false
           cache-bin: false
+      - name: Identify exact source tree and release compiler environment
+        id: exact_key
+        run: bash scripts/ci/exact-release-cache.sh key ocr
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: exact
+        with:
+          path: |
+            rust/backend/target/release/tarkov-backend
+            rust/backend/target/release/tarkov-backend.d
+            rust/backend/target/release/.fingerprint/tarkov-backend-*
+            rust/backend/target/release/.fingerprint/tarkov-ui-*
+            rust/backend/target/release/.fingerprint/axis-probability-*
+            rust/backend/target/release/deps/tarkov_backend-*
+            rust/backend/target/release/deps/tarkov_ui-*
+            rust/backend/target/release/deps/libtarkov_ui-*
+            rust/backend/target/release/deps/axis_probability-*
+            rust/backend/target/release/deps/libaxis_probability-*
+            rust/backend/target/.rustc_info.json
+            rust/backend/target/ci-release-cache.key
+            rust/backend/target/ci-release-cache.sha256
+          key: ${{ steps.exact_key.outputs.key }}
+      - name: Validate exact-source cache before allowing Cargo to reuse it
+        if: steps.exact.outputs.cache-hit == 'true'
+        env:
+          EXACT_KEY: ${{ steps.exact_key.outputs.key }}
+        run: bash scripts/ci/exact-release-cache.sh restore ocr
       - run: bash scripts/build-native-site.sh backend
+      - name: Seal the verified release build for identical-tree retries
+        env:
+          EXACT_KEY: ${{ steps.exact_key.outputs.key }}
+        run: bash scripts/ci/exact-release-cache.sh seal ocr
       - run: tar -cf ocr_backend.tar rust/backend/target/release/tarkov-backend
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -702,16 +786,112 @@ jobs:
       assets_artifact: ${{ needs.ocr_assets.outputs.artifact }}
       worker_artifact: ${{ needs.worker_release.outputs.artifact }}
 
-  image:
-    name: Native runtime and compatibility checks
-    needs: [scope, backend_release, worker_release, ui, next_base]
-    if: needs.scope.outputs.image == 'true' && success()
+  cache_probe:
+    name: Probe exact source-tree comparison cache
+    needs: scope
+    if: needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
+      hit: ${{ steps.restore.outputs.cache-hit == 'true' && 'true' || 'false' }}
+      key: ${{ steps.key.outputs.key }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+      digest: ${{ steps.pack.outputs.digest }}
       suites: ${{ steps.plan.outputs.suites }}
       shards: ${{ steps.plan.outputs.shards }}
-      artifact: ${{ steps.plan.outputs.artifact }}
+      backend: ${{ steps.cached_inputs.outputs.backend }}
+      worker: ${{ steps.cached_inputs.outputs.worker }}
+      leaderboard: ${{ steps.cached_inputs.outputs.leaderboard }}
+      leaderboard_wasm: ${{ steps.cached_inputs.outputs.leaderboard_wasm }}
+      arena_assets: ${{ steps.cached_inputs.outputs.arena_assets }}
+      node_version: ${{ steps.cached_inputs.outputs.node_version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - name: Select independent benchmark runners
+        id: plan
+        env:
+          HTTP: ${{ needs.scope.outputs.benchmarks }}
+          PERSISTENT: ${{ needs.scope.outputs.persistent_benchmark }}
+          ARENA: ${{ needs.scope.outputs.arena_browser }}
+        run: |
+          node -e '
+            const { HTTP, PERSISTENT, ARENA } = process.env;
+            if (![HTTP, PERSISTENT, ARENA].every(v => ["true","false"].includes(v))) process.exit(1);
+            const suites = [];
+            if (HTTP === "true") suites.push("cohort", "http");
+            if (PERSISTENT === "true") suites.push("persistent");
+            if (ARENA === "true") suites.push("arena");
+            console.log("suites=" + JSON.stringify(suites));
+            const shards = [];
+            for (const suite of suites) {
+              const parts = suite === "cohort" ? ["regular","pve","arena","seasonal"] :
+                suite === "arena" ? ["all"] : ["1","2"];
+              for (const part of parts) shards.push({suite, part});
+            }
+            console.log("shards=" + JSON.stringify(shards));
+          ' >> "$GITHUB_OUTPUT"
+          echo "artifact=comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Identify the full source tree and runtime environment
+        id: key
+        run: bash scripts/ci/exact-runtime-cache.sh key
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.plan.outputs.suites != '[]'
+        id: restore
+        with:
+          path: .ci-runtime-cache
+          key: ${{ steps.key.outputs.key }}
+      - name: Verify identical source tree, digest and built revision
+        if: steps.restore.outputs.cache-hit == 'true'
+        env:
+          EXACT_KEY: ${{ steps.key.outputs.key }}
+        run: bash scripts/ci/exact-runtime-cache.sh restore
+      - name: Hash the restored runtime inputs for comparison against current compilation
+        if: steps.restore.outputs.cache-hit == 'true'
+        id: cached_inputs
+        run: |
+          echo "backend=$(sha256sum "$RUNNER_TEMP/comparison/rust/backend/target/release/tarkov-backend" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "worker=$(sha256sum "$RUNNER_TEMP/comparison/rust/cohort-worker/target/release/tarkov-cohort-worker" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "leaderboard=$(sha256sum "$RUNNER_TEMP/comparison/rust/cohort-worker/target/release/tarkov-leaderboard" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "leaderboard_wasm=$(sha256sum "$RUNNER_TEMP/comparison/rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "arena_assets=$(sha256sum "$RUNNER_TEMP/comparison/public/_rust/arena/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "node_version=$(node --version)" >> "$GITHUB_OUTPUT"
+      - name: Check standalone API and one-shot workers
+        if: steps.restore.outputs.cache-hit == 'true'
+        run: bash scripts/ci/smoke-runtime.sh
+      - name: Verify the independently enabled Rust Arena UI runtime
+        if: steps.restore.outputs.cache-hit == 'true' && needs.scope.outputs.runtime_contract == 'true'
+        run: bash scripts/ci/smoke-runtime.sh http
+      - name: Archive the tested comparison runtime
+        if: steps.restore.outputs.cache-hit == 'true'
+        id: pack
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -I 'zstd -1 -T2' -cf runtime.tar.zst -C comparison .
+          echo "digest=$(sha256sum runtime.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.restore.outputs.cache-hit == 'true'
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/runtime.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  image_cold:
+    name: Build fresh comparison runtime
+    needs: [scope, cache_probe, backend_release, worker_release, ui, next_base]
+    if: needs.scope.outputs.image == 'true' && needs.cache_probe.outputs.hit == 'false' && success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      suites: ${{ needs.cache_probe.outputs.suites }}
+      shards: ${{ needs.cache_probe.outputs.shards }}
+      artifact: ${{ needs.cache_probe.outputs.artifact }}
       digest: ${{ steps.pack.outputs.digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -747,61 +927,93 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           tar -xf ui.tar
           bash scripts/ci/compat-runtime.sh attach
+          bash scripts/ci/exact-runtime-cache.sh identify
       - name: Check standalone API and one-shot workers
         run: bash scripts/ci/smoke-runtime.sh
       - name: Verify the independently enabled Rust Arena UI runtime
         if: needs.scope.outputs.runtime_contract == 'true'
         run: bash scripts/ci/smoke-runtime.sh http
-      - name: Select independent benchmark runners
-        id: plan
-        env:
-          HTTP: ${{ needs.scope.outputs.benchmarks }}
-          PERSISTENT: ${{ needs.scope.outputs.persistent_benchmark }}
-          ARENA: ${{ needs.scope.outputs.arena_browser }}
-        run: |
-          node -e '
-            const { HTTP, PERSISTENT, ARENA } = process.env;
-            if (![HTTP, PERSISTENT, ARENA].every(v => ["true","false"].includes(v))) process.exit(1);
-            const suites = [];
-            if (HTTP === "true") suites.push("cohort", "http");
-            if (PERSISTENT === "true") suites.push("persistent");
-            if (ARENA === "true") suites.push("arena");
-            console.log("suites=" + JSON.stringify(suites));
-            const shards = [];
-            for (const suite of suites) {
-              const parts = suite === "cohort" ? ["regular","pve","arena","seasonal"] :
-                suite === "arena" ? ["all"] : ["1","2"];
-              for (const part of parts) shards.push({suite, part});
-            }
-            console.log("shards=" + JSON.stringify(shards));
-          ' >> "$GITHUB_OUTPUT"
-          echo "artifact=comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Archive the tested comparison runtime
-        if: steps.plan.outputs.suites != '[]'
+        if: needs.cache_probe.outputs.suites != '[]'
         id: pack
         run: |
           cd "$RUNNER_TEMP"
           tar -I 'zstd -1 -T2' -cf runtime.tar.zst -C comparison .
           echo "digest=$(sha256sum runtime.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.plan.outputs.suites != '[]'
+        if: needs.cache_probe.outputs.suites != '[]'
         with:
-          name: ${{ steps.plan.outputs.artifact }}
+          name: ${{ needs.cache_probe.outputs.artifact }}
           path: ${{ runner.temp }}/runtime.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
+      - name: Seal the smoke-tested exact source-tree runtime for a later retry
+        if: needs.cache_probe.outputs.suites != '[]'
+        id: cache_seal
+        env:
+          EXACT_KEY: ${{ needs.cache_probe.outputs.key }}
+        run: bash scripts/ci/exact-runtime-cache.sh seal
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.cache_seal.outputs.save == 'true'
+        with:
+          path: .ci-runtime-cache
+          key: ${{ needs.cache_probe.outputs.key }}
+
+  image:
+    name: Native runtime and compatibility checks
+    needs: [scope, cache_probe, image_cold, backend_release, worker_release, ui, next_base]
+    if: always() && !cancelled() && needs.scope.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      suites: ${{ needs.cache_probe.outputs.suites }}
+      shards: ${{ needs.cache_probe.outputs.shards }}
+      artifact: ${{ needs.cache_probe.outputs.artifact }}
+      digest: ${{ needs.cache_probe.outputs.hit == 'true' && needs.cache_probe.outputs.digest || needs.image_cold.outputs.digest }}
+    steps:
+      - name: Require exactly one validated comparison runtime
+        env:
+          HIT: ${{ needs.cache_probe.outputs.hit }}
+          PROBE_RESULT: ${{ needs.cache_probe.result }}
+          BUILD_INPUTS: ${{ needs.backend_release.result }},${{ needs.worker_release.result }},${{ needs.ui.result }},${{ needs.next_base.result }}
+          CACHED_BINARIES: ${{ needs.cache_probe.outputs.backend }},${{ needs.cache_probe.outputs.worker }},${{ needs.cache_probe.outputs.leaderboard }},${{ needs.cache_probe.outputs.leaderboard_wasm }},${{ needs.cache_probe.outputs.arena_assets }}
+          FRESH_BINARIES: ${{ needs.backend_release.outputs.backend }},${{ needs.worker_release.outputs.worker }},${{ needs.worker_release.outputs.leaderboard }},${{ needs.ui.outputs.leaderboard_wasm }},${{ needs.ui.outputs.arena_assets }}
+          CACHED_NODE: ${{ needs.cache_probe.outputs.node_version }}
+          FRESH_NODE: ${{ needs.next_base.outputs.node_version }}
+          COLD_RESULT: ${{ needs.image_cold.result }}
+          SUITES: ${{ needs.cache_probe.outputs.suites }}
+          ARTIFACT: ${{ needs.cache_probe.outputs.artifact }}
+          DIGEST: ${{ needs.cache_probe.outputs.hit == 'true' && needs.cache_probe.outputs.digest || needs.image_cold.outputs.digest }}
+        run: |
+          test "$PROBE_RESULT" = success
+          test "$BUILD_INPUTS" = success,success,success,success
+          if [ "$HIT" = true ]; then
+            test "$COLD_RESULT" = skipped
+            [[ "$CACHED_BINARIES" =~ ^[a-f0-9]{64}(,[a-f0-9]{64}){4}$ ]]
+            test "$CACHED_BINARIES" = "$FRESH_BINARIES"
+            test -n "$CACHED_NODE"
+            test "$CACHED_NODE" = "$FRESH_NODE"
+          else
+            test "$HIT" = false
+            test "$COLD_RESULT" = success
+          fi
+          test -n "$SUITES"
+          if [ "$SUITES" != '[]' ]; then
+            test "$ARTIFACT" = "comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          fi
 
   benchmark_shard:
     name: Benchmark shard (${{ matrix.suite }}, ${{ matrix.part }})
-    needs: image
-    if: needs.image.outputs.suites != '[]'
+    needs: [cache_probe, image_cold]
+    if: needs.cache_probe.outputs.hit == 'false' && needs.image_cold.outputs.suites != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.image.outputs.shards) }}
+        include: ${{ fromJSON(needs.image_cold.outputs.shards) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -810,11 +1022,83 @@ jobs:
           cache: npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.image.outputs.artifact }}
+          name: ${{ needs.image_cold.outputs.artifact }}
           path: ${{ runner.temp }}
       - name: Verify and unpack the same runtime for every suite
         env:
-          DIGEST: ${{ needs.image.outputs.digest }}
+          DIGEST: ${{ needs.image_cold.outputs.digest }}
+        run: |
+          cd "$RUNNER_TEMP"
+          echo "$DIGEST  runtime.tar.zst" | sha256sum --check
+          mkdir comparison
+          tar -I zstd -xf runtime.tar.zst -C comparison
+          test "$(cat comparison/REVISION)" = "$GITHUB_SHA"
+          echo "RUNTIME_DIGEST=sha256:$DIGEST" >> "$GITHUB_ENV"
+      - name: Benchmark isolated TypeScript and Rust API workloads
+        if: matrix.suite == 'cohort'
+        timeout-minutes: 20
+        run: bash scripts/ci/benchmark.sh cohort "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
+      - name: Benchmark production Next and Rust HTTP endpoints
+        if: matrix.suite == 'http'
+        timeout-minutes: 12
+        run: bash scripts/ci/benchmark.sh http "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
+      - name: Compare isolated production Regular and PvE population APIs
+        if: matrix.suite == 'persistent'
+        timeout-minutes: 28
+        run: bash scripts/ci/benchmark.sh persistent "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
+      - name: Compare Arena interfaces on the isolated Linux browser runner
+        if: matrix.suite == 'arena'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ""
+        run: |
+          npm ci
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            --output "$RUNNER_TEMP/arena-caddy.tar.gz" \
+            https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_amd64.tar.gz
+          printf '527fbf917c39189a1e3b31d34fa955601680b2d5c8055d2a87b8b9588dec7bb9  %s\n' "$RUNNER_TEMP/arena-caddy.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/arena-caddy-bin"
+          tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
+          export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
+          bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/ci-benchmark"
+      - name: Retain the raw shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/ci-benchmark/*.json
+            ${{ runner.temp }}/ci-benchmark/*.log
+            ${{ runner.temp }}/ci-benchmark/evidence/*.json
+            ${{ runner.temp }}/ci-benchmark/evidence/*.md
+            ${{ runner.temp }}/ci-benchmark/evidence/*.log
+            ${{ runner.temp }}/ci-benchmark/evidence/*.png
+          if-no-files-found: error
+          retention-days: 2
+
+  fast_benchmark_shard:
+    name: Cached runtime benchmark shard (${{ matrix.suite }}, ${{ matrix.part }})
+    needs: cache_probe
+    if: needs.cache_probe.outputs.hit == 'true' && needs.cache_probe.outputs.suites != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.cache_probe.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.cache_probe.outputs.artifact }}
+          path: ${{ runner.temp }}
+      - name: Verify and unpack the same runtime for every suite
+        env:
+          DIGEST: ${{ needs.cache_probe.outputs.digest }}
         run: |
           cd "$RUNNER_TEMP"
           echo "$DIGEST  runtime.tar.zst" | sha256sum --check
@@ -865,8 +1149,12 @@ jobs:
           retention-days: 2
 
   benchmark:
-    needs: [image, benchmark_shard]
-    if: needs.image.outputs.suites != '[]' && needs.benchmark_shard.result == 'success'
+    needs: [image, benchmark_shard, fast_benchmark_shard]
+    if: >-
+      always() && !cancelled() && needs.image.result == 'success' &&
+      needs.image.outputs.suites != '[]' &&
+      ((needs.benchmark_shard.result == 'success' && needs.fast_benchmark_shard.result == 'skipped') ||
+       (needs.benchmark_shard.result == 'skipped' && needs.fast_benchmark_shard.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -900,7 +1188,7 @@ jobs:
         if: always() && matrix.suite == 'cohort'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-linux-benchmark-${{ github.sha }}
+          name: rust-linux-benchmark-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -911,7 +1199,7 @@ jobs:
         if: always() && matrix.suite == 'http'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-http-benchmark-${{ github.sha }}
+          name: rust-http-benchmark-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -922,7 +1210,7 @@ jobs:
         if: always() && matrix.suite == 'persistent'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-persistent-http-${{ github.sha }}
+          name: rust-persistent-http-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -933,7 +1221,7 @@ jobs:
         if: always() && matrix.suite == 'arena'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-arena-browser-${{ github.sha }}
+          name: rust-arena-browser-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/image-provenance.json
             ${{ runner.temp }}/ci-benchmark/evidence/*.json

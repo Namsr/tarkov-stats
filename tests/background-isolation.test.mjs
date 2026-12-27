@@ -201,15 +201,43 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   const scripts = JSON.parse(await readFile("package.json", "utf8")).scripts;
   const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
     ([, key, body]) => [key, body]));
-  assert.match(jobs.image, /needs: \[scope, backend_release, worker_release, ui, next_base\]/);
+  assert.match(jobs.image_cold, /needs: \[scope, cache_probe, backend_release, worker_release, ui, next_base\]/);
+  assert.match(jobs.image, /needs: \[scope, cache_probe, image_cold, backend_release, worker_release, ui, next_base\]/);
+  assert.match(jobs.cache_probe, /bash scripts\/ci\/exact-runtime-cache.sh restore/);
+  assert.match(jobs.cache_probe, /bash scripts\/ci\/smoke-runtime.sh/);
+  assert.match(jobs.image_cold, /bash scripts\/ci\/smoke-runtime.sh/);
+  assert.match(jobs.image_cold, /bash scripts\/ci\/exact-runtime-cache.sh seal/);
   assert.match(jobs.tests, /needs: \[scope, native, ui, ui_contract, backend_release, worker_release\]/);
-  assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
+  assert.match(jobs.benchmark, /needs: \[image, benchmark_shard, fast_benchmark_shard\]/);
   assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
   assert.ok(jobs.benchmark.includes("if: matrix.suite == 'arena'"));
   assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
   assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
 
-  assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
+  assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image_cold.outputs.shards\)/);
+  assert.match(jobs.fast_benchmark_shard, /include: .*fromJSON\(needs.cache_probe.outputs.shards\)/);
+  assert.match(jobs.benchmark, /needs.fast_benchmark_shard.result == 'success'/);
+  // Both paths must run byte-for-byte identical verification and workload steps.
+  const slowSteps = jobs.benchmark_shard.split("    steps:\n")[1].replaceAll("needs.image_cold.outputs.", "needs.runtime.outputs.");
+  const fastSteps = jobs.fast_benchmark_shard.split("    steps:\n")[1].replaceAll("needs.cache_probe.outputs.", "needs.runtime.outputs.");
+  assert.equal(slowSteps.trim(),fastSteps.trim());
+  const imageGate = jobs.image.split("run: |\n")[1];
+  for (const [hit, probe, cold, suites, digest, ok, inputs="success,success,success,success", match=true] of [
+    ["true","success","skipped",'["persistent"]',"a".repeat(64),true],
+    ["false","success","success",'["persistent"]',"a".repeat(64),true],
+    ["true","success","success",'["persistent"]',"a".repeat(64),false],
+    ["false","success","skipped",'["persistent"]',"a".repeat(64),false],
+    ["garbage","success","success",'["persistent"]',"a".repeat(64),false],
+    ["true","failure","skipped",'["persistent"]',"a".repeat(64),false],
+    ["true","success","skipped",'["persistent"]',"a".repeat(64),false,"failure,success,success,success"],
+    ["true","success","skipped",'["persistent"]',"a".repeat(64),false,"success,success,success,success",false],
+    ["true","success","skipped",'["persistent"]',"bad",false],
+    ["false","success","success","[]","",true],
+  ]) {
+    const result = spawnSync(shell, ["-e", "-c", imageGate], {env:{...process.env,HIT:hit,PROBE_RESULT:probe,BUILD_INPUTS:inputs,CACHED_BINARIES:Array(5).fill("a".repeat(64)).join(","),FRESH_BINARIES:Array(5).fill((match?"a":"b").repeat(64)).join(","),CACHED_NODE:"v22.1.0",FRESH_NODE:"v22.1.0",COLD_RESULT:cold,SUITES:suites,DIGEST:digest,ARTIFACT:"comparison-1-1",GITHUB_RUN_ID:"1",GITHUB_RUN_ATTEMPT:"1"}});
+    assert.ifError(result.error);
+    assert.equal(result.status===0,ok,[hit,probe,cold,digest].join(","));
+  }
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests, app_shard, native_checks, ui_checks\]/);
   const qualityGate = jobs.checks.split("run: |\n")[1];
   for (const [results, full, shards, ok, image = "true", nativeChecks = "success", uiChecks = "success"] of [
@@ -261,8 +289,8 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   for (const [part, job] of [["backend","ocr_backend"],["assets","ocr_assets"],["worker","worker_release"]]) {
     assert.ok(jobs.release.includes(part + "_artifact: ${{ needs." + job + ".outputs.artifact }}"));
   }
-  assert.match(jobs.image, /bash scripts\/ci\/compat-runtime.sh attach/);
-  assert.match(jobs.image, /echo "\$BASE_DIGEST  next-base.tar.zst" \| sha256sum --check/);
+  assert.match(jobs.image_cold, /bash scripts\/ci\/compat-runtime.sh attach/);
+  assert.match(jobs.image_cold, /echo "\$BASE_DIGEST  next-base.tar.zst" \| sha256sum --check/);
   assert.deepEqual(scripts.pretest.split(" && "), ["npm run precheck:native", "npm run precheck:ui", "npm run precheck:node"]);
   const plan = workflow.split("id: plan\n")[1].split("node -e '")[1].split("' >>")[0];
   for (let mask = 0; mask < 8; mask++) {
@@ -358,6 +386,67 @@ test("CI benchmark aggregation rejects missing shard, truncated Arena evidence a
     await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
     await writeFile(join(dir,"image-provenance.json"), JSON.stringify({...provenance,sourceRevision:"c".repeat(40)}));
     assert.notEqual(run("arena").status, 0);
+  } finally { await rm(temp,{recursive:true,force:true}); }
+});
+
+test("exact release workspace cache refuses a changed source tree", {skip: process.platform !== "linux"}, async () => {
+  const temp = await mkdtemp(join(tmpdir(),"exact-release-cache-"));
+  const script = resolve("scripts/ci/exact-release-cache.sh");
+  const env = {...process.env, GITHUB_ACTIONS:"true", GITHUB_OUTPUT:join(temp,"out")};
+  const git = (...args) => execFileSync("git",args,{cwd:temp,encoding:"utf8"}).trim();
+  const run = (mode) => spawnSync("bash",[script,mode,"backend"],{cwd:temp,env,encoding:"utf8"});
+  try {
+    git("init","-q"); git("config","user.name","CI fixture"); git("config","user.email","ci@example.invalid");
+    await writeFile(join(temp,"source.rs"),"fn main() {}\n");
+    git("add","source.rs"); git("commit","-qm","fixture");
+    env.GITHUB_SHA = git("rev-parse","HEAD");
+    assert.equal(run("key").status,0);
+    env.EXACT_KEY=(await readFile(env.GITHUB_OUTPUT,"utf8")).trim().slice(4);
+    await mkdir(join(temp,"rust/backend/target/release"),{recursive:true});
+    await writeFile(join(temp,"rust/backend/target/release/tarkov-backend"),"fixture binary",{mode:0o755});
+    assert.equal(run("seal").status,0);
+    assert.equal(run("restore").status,0);
+    await writeFile(join(temp,"source.rs"),"fn main() { println!(\"changed\"); }\n");
+    git("add","source.rs"); git("commit","-qm","changed source");
+    env.GITHUB_SHA = git("rev-parse","HEAD");
+    assert.notEqual(run("restore").status,0);
+    assert.equal(git("status","--short").startsWith("M"),false);
+  } finally { await rm(temp,{recursive:true,force:true}); }
+});
+
+test("exact runtime cache accepts only a matching tree and verified prior archive", {skip: process.platform !== "linux"}, async () => {
+  const temp=await mkdtemp(join(tmpdir(),"exact-runtime-cache-"));
+  const script=resolve("scripts/ci/exact-runtime-cache.sh");
+  const env={...process.env,GITHUB_ACTIONS:"true",GITHUB_OUTPUT:join(temp,"out"),RUNNER_TEMP:join(temp,"runner")};
+  const git=(...args)=>execFileSync("git",args,{cwd:temp,encoding:"utf8"}).trim();
+  const run=mode=>spawnSync("bash",[script,mode],{cwd:temp,env,encoding:"utf8"});
+  const comparison=join(env.RUNNER_TEMP,"comparison");
+  try {
+    git("init","-q"); git("config","user.name","CI fixture"); git("config","user.email","ci@example.invalid");
+    await writeFile(join(temp,"source"),"exact tree");
+    git("add","source"); git("commit","-qm","fixture");
+    const built=env.GITHUB_SHA=git("rev-parse","HEAD");
+    assert.equal(run("key").status,0);
+    env.EXACT_KEY=(await readFile(env.GITHUB_OUTPUT,"utf8")).trim().slice(4);
+    await mkdir(comparison,{recursive:true});
+    await writeFile(join(comparison,"REVISION"),built+"\n");
+    assert.equal(run("identify").status,0);
+    execFileSync("tar",["-I","zstd","-cf",join(env.RUNNER_TEMP,"runtime.tar.zst"),"-C",comparison,"."]);
+    assert.equal(run("seal").status,0);
+    await rm(comparison,{recursive:true});
+    git("commit","--allow-empty","-qm","identical tree retry");
+    env.GITHUB_SHA=git("rev-parse","HEAD");
+    const restored=run("restore");
+    assert.equal(restored.status,0,restored.stderr);
+    assert.equal((await readFile(join(comparison,"REVISION"),"utf8")).trim(),env.GITHUB_SHA);
+    assert.equal((await readFile(join(comparison,"BUILT_REVISION"),"utf8")).trim(),built);
+    await rm(comparison,{recursive:true});
+    await writeFile(join(temp,".ci-runtime-cache","digest"),"0".repeat(64)+"\n");
+    assert.notEqual(run("restore").status,0);
+    await writeFile(join(temp,"source"),"different tree");
+    git("add","source"); git("commit","-qm","different tree");
+    env.GITHUB_SHA=git("rev-parse","HEAD");
+    assert.notEqual(run("restore").status,0);
   } finally { await rm(temp,{recursive:true,force:true}); }
 });
 
