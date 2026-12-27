@@ -28,8 +28,18 @@ case "$suite" in
   persistent) modes=(persistent); script=persistent-http; summary=persistent-http ;;
   *) exit 2 ;;
 esac
+
+rounds=(1 2)
+part=${3:-}
+if [[ -n "$part" ]]; then
+  if [[ $suite == cohort ]]; then
+    case "$part" in regular|pve|arena|seasonal) modes=("$part");; *) exit 2;; esac
+  else
+    case "$part" in 1|2) rounds=("$part");; *) exit 2;; esac
+  fi
+fi
 for mode in "${modes[@]}"; do
-  for round in 1 2; do
+  for round in "${rounds[@]}"; do
     args=(--repetition "$round")
     if [[ $suite == cohort ]]; then args=(--mode "$mode"); fi
     for ((i=0;i<${#backends[@]};i++)); do
@@ -50,4 +60,4 @@ for mode in "${modes[@]}"; do
     done
   done
 done
-node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"
+if [[ -z "$part" ]]; then node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"; fi

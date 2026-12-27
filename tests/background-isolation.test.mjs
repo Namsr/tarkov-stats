@@ -177,7 +177,7 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
     assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
     assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.match(workflow, /needs: \[scope, checks, image, benchmark, release\]/);
+  assert.match(workflow, /needs: \[scope, checks, native, ui_checks, image, benchmark, release\]/);
   assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
   assert.doesNotMatch(workflow, /docker|web\.tar\.gz|contents: write|gh release/i);
   assert.match(workflow, /echo "\$DIGEST  runtime.tgz" \| sha256sum --check/);
@@ -197,8 +197,11 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   const scripts = JSON.parse(await readFile("package.json", "utf8")).scripts;
   const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
     ([, key, body]) => [key, body]));
-  assert.match(jobs.image, /needs: \[scope, native, ui\]/);
-  assert.match(jobs.tests, /needs: \[scope, native, ui\]/);
+  assert.match(jobs.image, /needs: \[scope, backend_release, worker_release, ui\]/);
+  assert.match(jobs.tests, /needs: \[scope, native, ui, ui_checks, backend_release, worker_release\]/);
+  assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
+  assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
+  assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests\]/);
   const qualityGate = jobs.checks.split("run: ")[1];
   for (const [results, ok] of [
@@ -210,32 +213,51 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, results);
   }
-  for (const key of ["native", "ui"]) {
-    assert.ok(jobs[key].includes("run: npm run precheck:" + key));
+  for (const key of ["native", "ui", "backend_release", "worker_release"]) {
     assert.ok(jobs.tests.includes("name: ${{ needs." + key + ".outputs.artifact }}"));
     assert.ok(jobs.tests.includes("tar -xf " + key + ".tar"));
   }
+  for (const script of ["rust:axis:build", "rust:axis:test", "rust:test", "rust:backend:test"]) {
+    assert.ok(jobs.native.includes("run: npm run " + script), script);
+  }
+  for (const script of ["rust:leaderboard:wasm", "rust:ui:contract:build", "rust:ui:build"]) {
+    assert.ok(jobs.ui.includes("run: npm run " + script), script);
+  }
+  assert.match(jobs.backend_release, /cargo build --release --locked --manifest-path rust\/backend\/Cargo.toml/);
+  assert.match(jobs.worker_release, /cargo build --release --locked --manifest-path rust\/cohort-worker\/Cargo.toml/);
+  assert.match(jobs.ui_checks, /cargo clippy --locked --all-targets --features ssr/);
+  assert.match(jobs.ui_checks, /cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown/);
+  assert.match(jobs.ui_checks, /cargo test --locked --features ssr/);
   assert.deepEqual(scripts.pretest.split(" && "), ["npm run precheck:native", "npm run precheck:ui", "npm run precheck:node"]);
   const plan = workflow.split("id: plan\n")[1].split("node -e '")[1].split("' >>")[0];
   for (let mask = 0; mask < 8; mask++) {
     const result = spawnSync(process.execPath, ["-e", plan], { encoding: "utf8",
       env: { ...process.env, HTTP: String(!!(mask & 1)), PERSISTENT: String(!!(mask & 2)), ARENA: String(!!(mask & 4)) } });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout.trim().slice("suites=".length)), [
+    const [suites, shards] = result.stdout.trim().split("\n");
+    assert.deepEqual(JSON.parse(suites.slice("suites=".length)), [
       ...(mask & 1 ? ["cohort", "http"] : []), ...(mask & 2 ? ["persistent"] : []), ...(mask & 4 ? ["arena"] : []),
+    ]);
+    assert.deepEqual(JSON.parse(shards.slice("shards=".length)), [
+      ...(mask & 1 ? ["regular", "pve", "arena", "seasonal"].map(part => ({suite: "cohort", part})) : []),
+      ...(mask & 1 ? ["1", "2"].map(part => ({suite: "http", part})) : []),
+      ...(mask & 2 ? ["1", "2"].map(part => ({suite: "persistent", part})) : []),
+      ...(mask & 4 ? [{suite: "arena", part: "all"}] : []),
     ]);
   }
   const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
-  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request"] of [
+  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request", native = "success", ui = "success"] of [
     ["[]", "skipped", "success", false, "failure"],
     ["[]", "skipped", "success", false, "skipped"],
     ["[]", "skipped", "success", true, "skipped", "push"],
     ["[]", "skipped", "success", true], ['["arena"]', "success", "success", true],
     ['["http"]', "failure", "success", false], ['["http"]', "skipped", "success", false],
     ["[]", "skipped", "failure", false], ["", "success", "success", false],
+    ["[]", "skipped", "success", false, "success", "pull_request", "failure"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "skipped"],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, UI_CHECKS: ui, SUITES: suites, BENCHMARK: benchmark } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }

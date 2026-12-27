@@ -20,6 +20,19 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
+      - name: Install the Rust pilot toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/backend
+            rust/cohort-worker
+            rust/ui
+          cache-workspace-crates: false
+          cache-bin: false
       - run: bash scripts/build-native-site.sh
       - name: Exercise packaged OCR offline
         run: |

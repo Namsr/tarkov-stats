@@ -99,6 +99,14 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/ui
+            rust/leaderboard-wasm
+          cache-workspace-crates: false
+          cache-bin: false
       - run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
       - name: Install the verified WebAssembly binding CLI
         run: |
@@ -111,11 +119,10 @@ jobs:
           test "$("$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version)" = "wasm-bindgen 0.2.129"
           echo "$RUNNER_TEMP/wasm-bindgen" >> "$GITHUB_PATH"
           echo "WASM_BINDGEN_BIN=$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" >> "$GITHUB_ENV"
-      - run: cargo fmt --manifest-path rust/ui/Cargo.toml -- --check
-      - run: cargo clippy --locked --all-targets --features ssr --manifest-path rust/ui/Cargo.toml -- -D warnings
-      - run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
       - run: npm ci
-      - run: npm run precheck:ui
+      - run: npm run rust:leaderboard:wasm
+      - run: npm run rust:ui:contract:build
+      - run: npm run rust:ui:build
       - run: tar -cf ui.tar rust/ui/target/release/examples/ui-contract public/_rust/arena rust/leaderboard-wasm/target/wasm32-unknown-unknown/release/tarkov_leaderboard_wasm.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -123,6 +130,33 @@ jobs:
           path: ui.tar
           if-no-files-found: error
           retention-days: 7
+
+  ui_checks:
+    name: Rust UI lint and tests
+    needs: scope
+    if: needs.scope.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the Rust pilot toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - run: rustup target add wasm32-unknown-unknown --toolchain 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/ui
+          cache-workspace-crates: false
+          cache-bin: false
+      - run: cargo fmt --manifest-path rust/ui/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --features ssr --manifest-path rust/ui/Cargo.toml -- -D warnings
+      - run: cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown --manifest-path rust/ui/Cargo.toml -- -D warnings
+      - run: cargo test --locked --features ssr --manifest-path rust/ui/Cargo.toml
 
   native:
     name: Rust backend, worker and AXIS
@@ -142,14 +176,26 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/backend
+            rust/axis-probability
+            rust/cohort-worker
+          cache-workspace-crates: false
+          cache-bin: false
       - run: cargo fmt --manifest-path rust/backend/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path rust/backend/Cargo.toml -- -D warnings
       - run: cargo fmt --manifest-path rust/axis-probability/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path rust/axis-probability/Cargo.toml -- -D warnings
       - run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
-      - run: npm run precheck:native
-      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard rust/backend/target/release/tarkov-backend rust/backend/target/debug/tarkov-backend
+      - run: npm run rust:axis:build
+      - run: npm run rust:axis:test
+      - run: npm run rust:test
+      - run: npm run rust:backend:test
+      - run: tar -cf native.tar rust/axis-probability/target/debug/axis-probability rust/backend/target/debug/tarkov-backend
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ github.run_id }}-${{ github.run_attempt }}
@@ -157,13 +203,78 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  backend_release:
+    name: Rust backend release
+    needs: scope
+    if: needs.scope.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: backend_release-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the Rust pilot toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/backend
+          cache-workspace-crates: false
+          cache-bin: false
+      - run: cargo build --release --locked --manifest-path rust/backend/Cargo.toml
+      - run: tar -cf backend_release.tar rust/backend/target/release/tarkov-backend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend_release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: backend_release.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  worker_release:
+    name: Rust worker release
+    needs: scope
+    if: needs.scope.outputs.image == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: worker_release-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the Rust pilot toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/cohort-worker
+          cache-workspace-crates: false
+          cache-bin: false
+      - run: cargo build --release --locked --manifest-path rust/cohort-worker/Cargo.toml
+      - run: tar -cf worker_release.tar rust/cohort-worker/target/release/tarkov-cohort-worker rust/cohort-worker/target/release/tarkov-leaderboard
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker_release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: worker_release.tar
+          if-no-files-found: error
+          retention-days: 7
+
   tests:
     name: Application tests
-    needs: [scope, native, ui]
+    needs: [scope, native, ui, ui_checks, backend_release, worker_release]
     if: >-
       !cancelled() && needs.scope.result == 'success' &&
       (needs.scope.outputs.full == 'false' ||
-       (needs.native.result == 'success' && needs.ui.result == 'success'))
+       (needs.native.result == 'success' && needs.ui.result == 'success' &&
+         needs.ui_checks.result == 'success' && needs.backend_release.result == 'success' && needs.worker_release.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -179,6 +290,18 @@ jobs:
           name: ${{ needs.native.outputs.artifact }}
       - if: needs.scope.outputs.full == 'true'
         run: tar -xf native.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.scope.outputs.full == 'true'
+        with:
+          name: ${{ needs.backend_release.outputs.artifact }}
+      - if: needs.scope.outputs.full == 'true'
+        run: tar -xf backend_release.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.scope.outputs.full == 'true'
+        with:
+          name: ${{ needs.worker_release.outputs.artifact }}
+      - if: needs.scope.outputs.full == 'true'
+        run: tar -xf worker_release.tar
       - name: Verify native backup with disposable SQLite databases
         if: needs.scope.outputs.full == 'true'
         run: python3 tests/native-backup-job.test.py rust/backend/target/release/tarkov-backend
@@ -319,12 +442,13 @@ jobs:
 
   image:
     name: Native runtime and compatibility checks
-    needs: [scope, native, ui]
+    needs: [scope, backend_release, worker_release, ui]
     if: needs.scope.outputs.image == 'true' && success()
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
+      shards: ${{ steps.plan.outputs.shards }}
       artifact: ${{ steps.plan.outputs.artifact }}
       digest: ${{ steps.pack.outputs.digest }}
     steps:
@@ -340,11 +464,15 @@ jobs:
           name: ${{ needs.ui.outputs.artifact }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.native.outputs.artifact }}
+          name: ${{ needs.backend_release.outputs.artifact }}
+      - run: tar -xf backend_release.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.worker_release.outputs.artifact }}
+      - run: tar -xf worker_release.tar
       - name: Prepare the comparison runtime
         run: |
           tar -xf ui.tar
-          tar -xf native.tar
           npm ci
           bash scripts/ci/compat-runtime.sh
       - name: Check standalone API and one-shot workers
@@ -367,6 +495,13 @@ jobs:
             if (PERSISTENT === "true") suites.push("persistent");
             if (ARENA === "true") suites.push("arena");
             console.log("suites=" + JSON.stringify(suites));
+            const shards = [];
+            for (const suite of suites) {
+              const parts = suite === "cohort" ? ["regular","pve","arena","seasonal"] :
+                suite === "arena" ? ["all"] : ["1","2"];
+              for (const part of parts) shards.push({suite, part});
+            }
+            console.log("shards=" + JSON.stringify(shards));
           ' >> "$GITHUB_OUTPUT"
           echo "artifact=comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Archive the tested comparison runtime
@@ -374,7 +509,7 @@ jobs:
         id: pack
         run: |
           cd "$RUNNER_TEMP"
-          tar -czf runtime.tgz -C comparison .
+          tar -I 'gzip -1' -cf runtime.tgz -C comparison .
           echo "digest=$(sha256sum runtime.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.suites != '[]'
@@ -385,7 +520,8 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  benchmark:
+  benchmark_shard:
+    name: Benchmark shard (${{ matrix.suite }}, ${{ matrix.part }})
     needs: image
     if: needs.image.outputs.suites != '[]'
     runs-on: ubuntu-24.04
@@ -393,7 +529,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(needs.image.outputs.suites) }}
+        include: ${{ fromJSON(needs.image.outputs.shards) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -417,48 +553,15 @@ jobs:
       - name: Benchmark isolated TypeScript and Rust API workloads
         if: matrix.suite == 'cohort'
         timeout-minutes: 20
-        run: bash scripts/ci/benchmark.sh cohort "$RUNNER_TEMP/rust-linux-benchmark"
-      - name: Save synthetic Linux benchmark evidence
-        if: always() && matrix.suite == 'cohort'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-linux-benchmark-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-linux-benchmark/*.json
-            ${{ runner.temp }}/rust-linux-benchmark/*.log
-            ${{ runner.temp }}/rust-linux-benchmark/summary.md
-          if-no-files-found: error
-          retention-days: 14
+        run: bash scripts/ci/benchmark.sh cohort "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
       - name: Benchmark production Next and Rust HTTP endpoints
         if: matrix.suite == 'http'
         timeout-minutes: 12
-        run: bash scripts/ci/benchmark.sh http "$RUNNER_TEMP/rust-http-benchmark"
-      - name: Save full HTTP benchmark evidence
-        if: always() && matrix.suite == 'http'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-http-benchmark-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-http-benchmark/*.json
-            ${{ runner.temp }}/rust-http-benchmark/*.log
-            ${{ runner.temp }}/rust-http-benchmark/summary.md
-          if-no-files-found: error
-          retention-days: 14
+        run: bash scripts/ci/benchmark.sh http "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
       - name: Compare isolated production Regular and PvE population APIs
         if: matrix.suite == 'persistent'
         timeout-minutes: 28
-        run: bash scripts/ci/benchmark.sh persistent "$RUNNER_TEMP/rust-persistent-http"
-      - name: Save persistent API comparison evidence
-        if: always() && matrix.suite == 'persistent'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rust-persistent-http-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rust-persistent-http/*.json
-            ${{ runner.temp }}/rust-persistent-http/*.log
-            ${{ runner.temp }}/rust-persistent-http/summary.md
-          if-no-files-found: error
-          retention-days: 14
+        run: bash scripts/ci/benchmark.sh persistent "$RUNNER_TEMP/ci-benchmark" "${{ matrix.part }}"
       - name: Compare Arena interfaces on the isolated Linux browser runner
         if: matrix.suite == 'arena'
         timeout-minutes: 10
@@ -473,24 +576,97 @@ jobs:
           mkdir "$RUNNER_TEMP/arena-caddy-bin"
           tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
           export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
-          bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/rust-arena-browser"
+          bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/ci-benchmark"
+      - name: Retain the raw shard evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/ci-benchmark/*.json
+            ${{ runner.temp }}/ci-benchmark/*.log
+            ${{ runner.temp }}/ci-benchmark/evidence/*.json
+            ${{ runner.temp }}/ci-benchmark/evidence/*.md
+            ${{ runner.temp }}/ci-benchmark/evidence/*.log
+            ${{ runner.temp }}/ci-benchmark/evidence/*.png
+          if-no-files-found: error
+          retention-days: 2
+
+  benchmark:
+    needs: [image, benchmark_shard]
+    if: needs.image.outputs.suites != '[]' && needs.benchmark_shard.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.image.outputs.suites) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-*
+          path: ${{ runner.temp }}/bench-shards
+      - name: Verify every shard and aggregate original evidence
+        env:
+          RUNTIME_DIGEST: sha256:${{ needs.image.outputs.digest }}
+          SUITE: ${{ matrix.suite }}
+        run: bash scripts/ci/aggregate-benchmark.sh "$SUITE" "$RUNNER_TEMP/bench-shards" "$RUNNER_TEMP/ci-benchmark"
+      - name: Save synthetic Linux benchmark evidence
+        if: always() && matrix.suite == 'cohort'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-linux-benchmark-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ci-benchmark/*.json
+            ${{ runner.temp }}/ci-benchmark/*.log
+            ${{ runner.temp }}/ci-benchmark/summary.md
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save full HTTP benchmark evidence
+        if: always() && matrix.suite == 'http'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-http-benchmark-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ci-benchmark/*.json
+            ${{ runner.temp }}/ci-benchmark/*.log
+            ${{ runner.temp }}/ci-benchmark/summary.md
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save persistent API comparison evidence
+        if: always() && matrix.suite == 'persistent'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-persistent-http-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ci-benchmark/*.json
+            ${{ runner.temp }}/ci-benchmark/*.log
+            ${{ runner.temp }}/ci-benchmark/summary.md
+          if-no-files-found: error
+          retention-days: 14
       - name: Save Arena browser correctness and measurement evidence
         if: always() && matrix.suite == 'arena'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-arena-browser-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/rust-arena-browser/image-provenance.json
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.json
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.md
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.log
-            ${{ runner.temp }}/rust-arena-browser/evidence/*.png
+            ${{ runner.temp }}/ci-benchmark/image-provenance.json
+            ${{ runner.temp }}/ci-benchmark/evidence/*.json
+            ${{ runner.temp }}/ci-benchmark/evidence/*.md
+            ${{ runner.temp }}/ci-benchmark/evidence/*.log
+            ${{ runner.temp }}/ci-benchmark/evidence/*.png
           if-no-files-found: error
           retention-days: 14
 
   # Preserve the build gate even when the selector requested no benchmarks.
   build:
-    needs: [scope, checks, image, benchmark, release]
+    needs: [scope, checks, native, ui_checks, image, benchmark, release]
     if: always() && !cancelled() && needs.scope.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -499,12 +675,16 @@ jobs:
         env:
           RELEASE: ${{ needs.release.result }}
           CHECKS: ${{ needs.checks.result }}
+          NATIVE: ${{ needs.native.result }}
+          UI_CHECKS: ${{ needs.ui_checks.result }}
           IMAGE: ${{ needs.image.result }}
           SUITES: ${{ needs.image.outputs.suites }}
           BENCHMARK: ${{ needs.benchmark.result }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then test "$RELEASE" = skipped; else test "$RELEASE" = success; fi
           test "$CHECKS" = success
+          test "$NATIVE" = success
+          test "$UI_CHECKS" = success
           test "$IMAGE" = success
           test -n "$SUITES"
           if [ "$SUITES" = '[]' ]; then
