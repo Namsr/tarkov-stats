@@ -308,3 +308,66 @@ test("aborting a bounded 503 wait prevents further requests", async (t) => {
     t.mock.timers.tick(60_000); await nextTurn(); assert.equal(calls, 1);
   } finally { browser.setTimeout = previousTimer; }
 });
+
+const pveCohort = "/api/average/cohort?aid=42&mode=pve&cycle=persistent&statistic=median&period=90d";
+
+test("PvE cohort cold load stops after two retries, never shortens Retry-After, and manual demand can recover", async t => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now });
+  const previous = browser.setTimeout;
+  browser.setTimeout = globalThis.setTimeout;
+  let calls = 0;
+  globalThis.fetch = async () => ++calls === 4 ? Response.json({ n: 4 }) :
+    new Response("unavailable", { status: 503, headers: {
+      "Retry-After": calls === 1 ? "32" : new Date(Date.now() + 25_000).toUTCString(),
+    } });
+  try {
+    const stopped = assert.rejects(requests.loadAverageJson(pveCohort, { retryUnavailable: true }), /503/);
+    await nextTurn();
+    for (const [before, milliseconds] of [[1, 32_000], [2, 25_000]]) {
+      t.mock.timers.tick(milliseconds - 1); await nextTurn(); assert.equal(calls, before);
+      t.mock.timers.tick(1); await nextTurn(); assert.equal(calls, before + 1);
+    }
+    await stopped;
+    t.mock.timers.tick(3_600_000); await nextTurn(); assert.equal(calls, 3);
+    assert.deepEqual(await requests.loadAverageJson(pveCohort, { forceRefresh: true, retryUnavailable: true }), { n: 4 });
+  } finally { browser.setTimeout = previous; }
+});
+
+test("shared PvE cohort observer keeps last data, resets failure streak on recovery and stops on sustained 503", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  globalThis.fetch = async () => [1, 4, 8, 9].includes(++calls)
+    ? Response.json({ n: calls }, { headers: { "X-Statistics-Stale": calls === 8 ? "0" : "1", "Retry-After": "1" } })
+    : new Response(null, { status: 503, headers: { "Retry-After": "30" } });
+  const a = new AbortController(), b = new AbortController();
+  const updates = [], errors = [];
+  const options = (id, signal) => ({ signal, onUpdate: body => updates.push([id, body.n]), onUnavailable: () => errors.push(id) });
+  await requests.loadAverageJson(pveCohort, options("A", a.signal));
+  await requests.loadAverageJson(pveCohort, options("B", b.signal));
+  a.abort();
+  for (const ms of [1000, 30_000, 30_000, 1000, 30_000, 30_000]) {
+    const before = calls;
+    t.mock.timers.tick(ms - 1); await nextTurn(); assert.equal(calls, before);
+    t.mock.timers.tick(1); await nextTurn(); assert.equal(calls, before + 1);
+  }
+  assert.deepEqual(updates, [["B", 4]]);
+  assert.deepEqual(errors, ["B"]);
+  t.mock.timers.tick(3_600_000); await nextTurn(); assert.equal(calls, 7);
+  assert.deepEqual(await requests.loadAverageJson(pveCohort), { n: 4 });
+  b.abort();
+  const c = new AbortController();
+  await requests.loadAverageJson(pveCohort, { ...options("C", c.signal), forceRefresh: true });
+  t.mock.timers.tick(59_999); await nextTurn(); assert.equal(calls, 8);
+  t.mock.timers.tick(1); await nextTurn(); assert.deepEqual(updates.at(-1), ["C", 9]);
+  c.abort(); t.mock.timers.tick(3_600_000); await nextTurn(); assert.equal(calls, 9);
+});
+
+test("unrepresentable Retry-After does not wrap to a near-zero browser timeout", async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    assert.equal(++calls, 1);
+    return new Response(null, { status: 503, headers: { "Retry-After": "2147484" } });
+  };
+  await assert.rejects(requests.loadAverageJson(pveCohort, { retryUnavailable: true }), /503/);
+});

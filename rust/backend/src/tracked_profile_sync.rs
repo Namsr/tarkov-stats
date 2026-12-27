@@ -103,21 +103,47 @@ fn fresh_nonce() -> i64 {
         .expect("an unconditional cache version update succeeds");
     next(before)
 }
+// Keep the existing diagnostic strings for existing readers. Only temporary
+// transport/status failures qualify for the PvE comparison retry window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadError {
+    Temporary(&'static str),
+    Other(&'static str),
+}
+impl ReadError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Temporary(message) | Self::Other(message) => message,
+        }
+    }
+}
+
 pub(crate) async fn fetch(client: &reqwest::Client, source: &str) -> Result<Profile, &'static str> {
-    fetch_inner(client, source, true).await
+    fetch_inner(client, source, true)
+        .await
+        .map_err(ReadError::message)
 }
 pub(crate) async fn fetch_cached(
     client: &reqwest::Client,
     source: &str,
 ) -> Result<Profile, &'static str> {
+    fetch_cached_classified(client, source)
+        .await
+        .map_err(ReadError::message)
+}
+pub(crate) async fn fetch_cached_classified(
+    client: &reqwest::Client,
+    source: &str,
+) -> Result<Profile, ReadError> {
     fetch_inner(client, source, false).await
 }
 async fn fetch_inner(
     client: &reqwest::Client,
     source: &str,
     force: bool,
-) -> Result<Profile, &'static str> {
-    let mut url = url::Url::parse(source).map_err(|_| "invalid public profile source")?;
+) -> Result<Profile, ReadError> {
+    let mut url =
+        url::Url::parse(source).map_err(|_| ReadError::Other("invalid public profile source"))?;
     if force {
         url.query_pairs_mut()
             .append_pair("v", &fresh_nonce().to_string());
@@ -132,39 +158,55 @@ async fn fetch_inner(
         );
     }
     if crate::night_ranges::enabled() || crate::night_ranges::untar(source) {
-        return body(Ok(crate::night_ranges::download(request, true).await?)).await;
+        return body_classified(Ok(crate::night_ranges::download(request, true)
+            .await
+            .map_err(ReadError::Other)?))
+        .await;
     }
-    body(request.send().await).await
+    body_classified(request.send().await).await
 }
 pub(crate) async fn body(
     result: Result<reqwest::Response, reqwest::Error>,
 ) -> Result<Profile, &'static str> {
-    let mut response = result.map_err(|_| "public profile request failed")?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    body_classified(result).await.map_err(ReadError::message)
+}
+async fn body_classified(
+    result: Result<reqwest::Response, reqwest::Error>,
+) -> Result<Profile, ReadError> {
+    let mut response = result.map_err(|_| ReadError::Temporary("public profile request failed"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(Profile::Missing);
     }
-    if !response.status().is_success() {
-        return Err("public profile request returned an unsuccessful status");
+    if !status.is_success() {
+        let message = "public profile request returned an unsuccessful status";
+        return Err(
+            if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+                ReadError::Temporary(message)
+            } else {
+                ReadError::Other(message)
+            },
+        );
     }
     if response
         .content_length()
         .is_some_and(|size| size > MAX_JSON as u64)
     {
-        return Err("public profile response is too large");
+        return Err(ReadError::Other("public profile response is too large"));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "public profile response interrupted")?
+        .map_err(|_| ReadError::Temporary("public profile response interrupted"))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_JSON {
-            return Err("public profile response is too large");
+            return Err(ReadError::Other("public profile response is too large"));
         }
         bytes.extend_from_slice(&chunk);
     }
     let raw = serde_json::from_slice::<Box<RawValue>>(&bytes)
-        .map_err(|_| "public profile returned invalid JSON")?;
+        .map_err(|_| ReadError::Other("public profile returned invalid JSON"))?;
     Ok(Profile::Found(raw))
 }
 fn mark_dirty(path: &Path, scope: &str, now: i64) -> rusqlite::Result<()> {
@@ -537,6 +579,37 @@ mod tests {
             );
         }
         stub.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_only_transient_profile_read_failures() {
+        let response = |status, body| {
+            Ok(axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into())
+        };
+        for status in [408, 429, 500, 503] {
+            assert!(matches!(
+                body_classified(response(status, "")).await,
+                Err(ReadError::Temporary(_))
+            ));
+        }
+        for status in [301, 400, 401, 403, 410] {
+            assert!(matches!(
+                body_classified(response(status, "")).await,
+                Err(ReadError::Other(_))
+            ));
+        }
+        assert!(matches!(
+            body_classified(response(404, "")).await,
+            Ok(Profile::Missing)
+        ));
+        assert!(matches!(
+            body_classified(response(200, "{")).await,
+            Err(ReadError::Other("public profile returned invalid JSON"))
+        ));
     }
 
     #[tokio::test]

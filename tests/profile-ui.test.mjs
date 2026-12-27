@@ -452,8 +452,8 @@ test("a language switch does not re-request the profile or discard a refresh", a
   // PlayerRadarComparison mounts on both profile pages, so the same defect there
   // was the remaining half of the report: every EN/RU toggle re-ran a fetch that
   // the route answers with `max-age=60`, so it was a cached re-parse at best.
-  assert.doesNotMatch(radar, /\}, \[aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic, t\]\);/);
-  assert.match(radar, /\}, \[aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic\]\);/);
+  assert.doesNotMatch(radar, /\}, \[aid, cohortAttempt, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic, t\]\);/);
+  assert.match(radar, /\}, \[aid, cohortAttempt, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic\]\);/);
   // The favorite effect answered from the 5-minute response cache, so no request
   // went out — but it blanks the loaded favorite and flips favoriteLoading on
   // first, which is what made the comparison card flash "loading" on a toggle.

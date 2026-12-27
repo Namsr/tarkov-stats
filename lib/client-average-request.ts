@@ -38,20 +38,39 @@ let activePrefetches = 0;
 let idleScheduled = false;
 let idleHandle: number | ReturnType<typeof setTimeout> | null = null;
 
+// A PvE cohort can fail before the worker starts, waiting on the profile source.
+// Bound this one route in both the first load and the post-success observer;
+// statistics publications and other endpoints keep their existing policies.
+const COHORT_RETRIES = 2;
+const MAX_TIMER_SECONDS = Math.floor(2_147_483_647 / 1000);
+function isPveCohort(url: string): boolean {
+  const prefix = "/api/average/cohort?";
+  return url.startsWith(prefix) && new URLSearchParams(url.slice(prefix.length)).get("mode") === "pve";
+}
+
+function unavailableDelay(header: string | null): number {
+  if (!header) return 5;
+  if (/^\d+$/.test(header)) return Math.max(1, Number(header));
+  const when = /[a-z]/i.test(header) ? Date.parse(header) : NaN;
+  return Number.isFinite(when) ? Math.max(1, Math.ceil((when - Date.now()) / 1000)) : 5;
+}
+
 function fetchJson(url: string, signal?: AbortSignal, refresh = false): Promise<CachedJson> {
   return fetch(url, { cache: refresh ? "no-store" : "default", ...(signal ? { signal } : {}) }).then(async (response) => {
+    const cohortUnavailable = response.status === 503 && isPveCohort(url);
     let body: unknown;
     try {
       body = await response.json() as unknown;
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
-      throw new Error(`Average request failed (${response.status})`);
+      // Proxies may send HTML or an empty 503. The status and backoff still apply.
+      if (!cohortUnavailable) throw new Error(`Average request failed (${response.status})`);
     }
     const generatedAt = Number(response.headers.get("x-statistics-generated-at") ?? response.headers.get("x-average-generated-at"));
     const result = {
       body,
       status: response.status,
-      retryAfter: Math.max(1, Math.min(15, Number(response.headers.get("retry-after")) || 5)),
+      retryAfter: cohortUnavailable ? unavailableDelay(response.headers.get("retry-after")) : Math.max(1, Math.min(15, Number(response.headers.get("retry-after")) || 5)),
       // An aged daily publication does not imply an HTTP-triggered refresh.
       // Only active response revalidation needs the short polling interval.
       stale: response.headers.get("x-statistics-stale") === "1",
@@ -61,22 +80,22 @@ function fetchJson(url: string, signal?: AbortSignal, refresh = false): Promise<
   });
 }
 
-type Observer = { callback: (body: unknown) => void; signal: AbortSignal };
-type Refresh = { observers: Set<Observer>; timer?: ReturnType<typeof setTimeout>; controller?: AbortController };
+type Observer = { detach: () => void; onUnavailable?: () => void; callback: (body: unknown) => void; signal: AbortSignal };
+type Refresh = { failures: number; observers: Set<Observer>; timer?: ReturnType<typeof setTimeout>; controller?: AbortController };
 const refreshes = new Map<string, Refresh>();
 
 function observeResponse<T>(url: string, response: CachedJson,
-  options: { signal?: AbortSignal; onUpdate?: (body: T) => void }): void {
+  options: { signal?: AbortSignal; onUpdate?: (body: T) => void; onUnavailable?: () => void }): void {
   if (!options.onUpdate || !options.signal || options.signal.aborted) return;
+  const bounded = isPveCohort(url);
   let refresh = refreshes.get(url);
   if (!refresh) {
-    refresh = { observers: new Set() };
+    refresh = { observers: new Set(), failures: 0 };
     refreshes.set(url, refresh);
   }
   const target = refresh;
-  const observer: Observer = { callback: options.onUpdate as (body: unknown) => void, signal: options.signal };
-  target.observers.add(observer);
   const detach = () => {
+    observer.signal.removeEventListener("abort", detach);
     target.observers.delete(observer);
     if (target.observers.size === 0) {
       if (target.timer) clearTimeout(target.timer);
@@ -84,9 +103,11 @@ function observeResponse<T>(url: string, response: CachedJson,
       if (refreshes.get(url) === target) refreshes.delete(url);
     }
   };
+  const observer: Observer = { callback: options.onUpdate as (body: unknown) => void, signal: options.signal, onUnavailable: options.onUnavailable, detach };
+  target.observers.add(observer);
   options.signal.addEventListener("abort", detach, { once: true });
   const schedule = (result: CachedJson) => {
-    if (!target.observers.size || target.timer) return;
+    if (!target.observers.size || target.timer || target.controller) return;
     target.timer = setTimeout(async () => {
       target.timer = undefined;
       if (!target.observers.size) return;
@@ -98,22 +119,40 @@ function observeResponse<T>(url: string, response: CachedJson,
       const controller = new AbortController();
       target.controller = controller;
       let next = result;
+      let failed = false;
       try {
         const fetched = await fetchJson(url, controller.signal, true);
         if (fetched.status >= 200 && fetched.status < 300 && !controller.signal.aborted) {
+          target.failures = 0;
           next = await rememberSuccessfulResponse(url, fetched);
           for (const listener of target.observers) {
             if (listener.signal.aborted) continue;
             try { listener.callback(next.body); } catch { /* The view validates its own response. */ }
           }
         } else {
+          failed = true;
           next = { ...result, stale: true, retryAfter: fetched.retryAfter };
         }
       } catch {
+        failed = true;
         next = { ...result, stale: true };
       } finally {
         if (target.controller === controller) target.controller = undefined;
-        if (refreshes.get(url) === target) schedule(next);
+        if (refreshes.get(url) === target) {
+          if (bounded && failed && (++target.failures > COHORT_RETRIES || next.retryAfter > MAX_TIMER_SECONDS)) {
+            // Keep the last good data. A new demand (e.g. a manual retry) can
+            // subscribe again without inheriting an exhausted observer loop.
+            refreshes.delete(url);
+            for (const listener of target.observers) {
+              listener.detach();
+              if (!listener.signal.aborted) {
+                try { listener.onUnavailable?.(); } catch { /* Other observers still need notification. */ }
+              }
+            }
+          } else {
+            schedule(next);
+          }
+        }
       }
     }, result.stale ? result.retryAfter * 1000 : 60_000);
   };
@@ -225,11 +264,11 @@ function throwForStatus(response: CachedJson): never {
 
 export async function loadAverageJson<T>(
   url: string,
-  options: { signal?: AbortSignal; retryUnavailable?: boolean; maxUnavailableRetries?: number; onUpdate?: (body: T) => void; forceRefresh?: boolean } = {},
+  options: { signal?: AbortSignal; retryUnavailable?: boolean; maxUnavailableRetries?: number; onUpdate?: (body: T) => void; onUnavailable?: () => void; forceRefresh?: boolean } = {},
 ): Promise<T> {
   const signal = options.signal;
   let unavailableRetries = 0;
-  const maxUnavailableRetries = options.maxUnavailableRetries ?? Infinity;
+  const maxUnavailableRetries = Math.min(options.maxUnavailableRetries ?? Infinity, isPveCohort(url) ? COHORT_RETRIES : Infinity);
   for (;;) {
     aborted(signal);
     const settled = options.forceRefresh ? undefined : responses.get(url);
@@ -247,7 +286,7 @@ export async function loadAverageJson<T>(
         observeResponse(url, response, options);
         return response.body as T;
       }
-      if (response.status === 503 && options.retryUnavailable && unavailableRetries++ < maxUnavailableRetries) {
+      if (response.status === 503 && options.retryUnavailable && response.retryAfter <= MAX_TIMER_SECONDS && unavailableRetries++ < maxUnavailableRetries) {
         await wait(response.retryAfter * 1_000, signal);
         continue;
       }
@@ -297,7 +336,7 @@ export async function loadAverageJson<T>(
       observeResponse(url, response, options);
       return response.body as T;
     }
-    if (response.status === 503 && options.retryUnavailable && unavailableRetries++ < maxUnavailableRetries) {
+    if (response.status === 503 && options.retryUnavailable && response.retryAfter <= MAX_TIMER_SECONDS && unavailableRetries++ < maxUnavailableRetries) {
       await wait(response.retryAfter * 1_000, signal);
       continue;
     }

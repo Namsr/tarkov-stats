@@ -226,6 +226,8 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
   // switch, so a stored message would keep rendering in the language it was
   // created in. Translated at render instead, as the panel does for its series.
   const [cohortError, setCohortError] = useState(false);
+  const [cohortAttempt, setCohortAttempt] = useState(0);
+  const manualCohort = useRef<string | null>(null);
   const [showFavorite, setShowFavorite] = useState(demo);
   const [selectedAid, setSelectedAid] = useState<number | null>(null);
   const [favoriteProfile, setFavoriteProfile] = useState<{
@@ -296,13 +298,16 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
           setRemoteCohort(normalized); setCohortError(false); setCohortLoading(false);
         }
     };
+    const forceRefresh = manualCohort.current === cohortRequestId;
+    manualCohort.current = null;
     loadAverageJson<CohortResponse>(`${endpoint}?${params.toString()}`, {
-      signal: controller.signal, retryUnavailable: true, onUpdate: apply,
+      signal: controller.signal, retryUnavailable: true, onUpdate: apply, forceRefresh,
+      onUnavailable: () => { if (!controller.signal.aborted) setCohortError(true); },
     })
       .then(apply)
       .catch(() => {
         if (controller.signal.aborted) return;
-        setRemoteCohort(null);
+        if (!forceRefresh) setRemoteCohort(null);
         // Browser fetch errors are implementation details (for example,
         // "Failed to fetch"). Keep them behind the localized app message, which
         // the render body resolves against the current language.
@@ -314,7 +319,7 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
     return () => controller.abort();
     // `t` is read through `translate` so a language switch cannot re-run this effect
     // and re-request the cohort with unchanged parameters.
-  }, [aid, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic]);
+  }, [aid, cohortAttempt, cohortRequestId, cycleId, demo, hoursCenter, mode, period, raidsCenter, statistic]);
 
   function changeStatistic(next: AverageStatistic) {
     if (next === statistic) return;
@@ -478,6 +483,9 @@ export default function PlayerRadarComparison({ aid, stats, mode = "regular", cy
       : useFavorite && favoriteError
         ? favoriteError.message ?? t(favoriteError.key)
         : t("common.loading")}</p>}
+    {mode === "pve" && cohortError && <button type="button" className="home-text-link" onClick={() => {
+      manualCohort.current = cohortRequestId; setCohortAttempt(value => value + 1);
+    }}>{t("leaderboard.retry")}</button>}
     {!playerStatsKnown && <p className="profile-chart-notice" role="status">{t("radar.incompletePvp.player")}</p>}
     {useFavorite && favoriteStats && !favoriteStatsKnown && <p className="profile-chart-notice" role="status">{t("radar.incompletePvp.favorite")}</p>}
     <ProfileRadar key={`${aid}:${mode}:${cycleId}:${statistic}:${period}:${useFavorite}:${effectiveFavoriteAid}`} metrics={isProfile ? rows : rows.filter((row) => row.key !== "killed_pmc_per_raid")} playerName={nickname || ("nickname" in stats ? stats.nickname : t("radar.series.player"))} otherName={otherName} />

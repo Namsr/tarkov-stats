@@ -1,4 +1,5 @@
 mod persistent;
+mod pve_reads;
 
 use crate::{
     arena::{MODES, PARSER_VERSION, normalize_zero, number},

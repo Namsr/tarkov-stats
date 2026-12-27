@@ -55,6 +55,7 @@ interface ShowcaseSnapshot {
   arena: { profile: ArenaProfile; risk: ArenaProfileRisk | null; rating: ArenaTsRating | null } | null;
   timeline: HomeProgressionTimeline | null | undefined;
   cohort: HomeCohort | null | undefined;
+  retryCohort?: () => void;
 }
 
 type ShowcaseProfileResponse = HomeProfile | {
@@ -130,6 +131,7 @@ export default function HomePage() {
     let profileSettled = false;
     let refreshedTimeline: ShowcaseSnapshot["timeline"] = cycle == null ? null : undefined;
     let refreshedCohort: ShowcaseSnapshot["cohort"] = cohortUrl == null ? null : undefined;
+    let retryCohort: (() => void) | undefined;
     function publishTimeline(timeline: ShowcaseSnapshot["timeline"]) {
       refreshedTimeline = timeline;
       if (!cancelled && profileSettled) setSnapshot((current) => !cancelled && current?.mode === mode && current.profile?.identity.aid === aid
@@ -138,7 +140,7 @@ export default function HomePage() {
     function publishCohort(cohort: ShowcaseSnapshot["cohort"]) {
       refreshedCohort = cohort;
       if (!cancelled && profileSettled) setSnapshot((current) => !cancelled && current?.mode === mode && current.profile?.identity.aid === aid
-        ? { ...current, cohort } : current);
+        ? { ...current, cohort, retryCohort } : current);
     }
     const loadProfile = async (): Promise<Pick<ShowcaseSnapshot, "profile" | "arena"> | null> => {
       try {
@@ -157,17 +159,20 @@ export default function HomePage() {
         return "viewModel" in body && body.viewModel && hasShowcaseRaids(body.viewModel) ? { profile: body, arena: null } : null;
       } catch { return null; }
     };
-    async function load<T>(url: string, validate: (body: unknown) => T | null, onUpdate: (body: T) => void): Promise<T | null> {
+    async function load<T>(url: string, validate: (body: unknown) => T | null, onUpdate: (body: T) => void, forceRefresh = forceSecondary, onUnavailable?: () => void): Promise<T | null> {
       try {
         const body = await loadAverageJson<unknown>(url, {
-          signal: controller.signal, forceRefresh: forceSecondary, retryUnavailable: true, maxUnavailableRetries: 2,
+          signal: controller.signal, forceRefresh, retryUnavailable: true, maxUnavailableRetries: 2, onUnavailable,
           onUpdate: (payload) => {
             const next = validate(payload);
             if (!cancelled && next !== null) onUpdate(next);
           },
         });
         return validate(body);
-      } catch { return null; }
+      } catch {
+        if (!cancelled) onUnavailable?.();
+        return null;
+      }
     }
     // Profile availability is independent of the optional history and cohort.
     // Keep the previous mode until its replacement arrives, then fill each chart
@@ -176,15 +181,27 @@ export default function HomePage() {
       if (cancelled) return;
       profileSettled = true;
       setSnapshot({ mode, profile: profileData?.profile ?? null, arena: profileData?.arena ?? null,
-        timeline: profileData ? refreshedTimeline : null, cohort: profileData ? refreshedCohort : null });
+        timeline: profileData ? refreshedTimeline : null, cohort: profileData ? refreshedCohort : null, retryCohort });
     });
     void (cycle == null ? Promise.resolve(null)
       : load(`/api/progression/timeline?${new URLSearchParams({ mode, cycle, aid: String(aid), view: "home" })}`,
         (body) => validHomeProgressionTimeline(body, identity) ? body : null,
         publishTimeline)).then((timeline) => publishTimeline(refreshedTimeline ?? timeline));
-    void (cohortUrl == null ? Promise.resolve(null)
-      : load(cohortUrl, (body) => homeCohort(body, identity), publishCohort))
-      .then((cohort) => publishCohort(refreshedCohort ?? cohort));
+    function requestCohort(manual = false) {
+      void (cohortUrl == null ? Promise.resolve(null)
+        : load(cohortUrl, (body) => homeCohort(body, identity), publishCohort, manual || forceSecondary, () => {
+          if (cancelled || mode !== "pve") return;
+          retryCohort = () => {
+            if (cancelled || !retryCohort) return;
+            retryCohort = undefined;
+            publishCohort(refreshedCohort);
+            requestCohort(true);
+          };
+          publishCohort(refreshedCohort ?? null);
+        }))
+        .then((cohort) => publishCohort(manual ? cohort ?? refreshedCohort : refreshedCohort ?? cohort));
+    }
+    requestCohort();
     return () => { cancelled = true; controller.abort(); };
   }, [aid, mode, attempt, profileUrl, seasonalCycleId]);
 
@@ -363,7 +380,7 @@ export default function HomePage() {
         {heading("profile.section.comparison", showingArena ? "arena-comparison" : "comparison", "home.openCompare")}
         {showingArena ? arena ? <HomeArenaComparison key={displayAid} profile={arena} scope={arenaScope} statistic={arenaStatistic} onStatisticChange={setArenaStatistic} />
           : <p className="home-empty" role="status">{t(unavailable ? "home.unavailable" : "common.loading")}</p>
-          : <HomeComparison profile={display?.profile} cohort={display?.cohort} gameMode={displayMode} cycleId={display?.profile?.identity.cycleId ?? null} />}
+          : <HomeComparison profile={display?.profile} cohort={display?.cohort} gameMode={displayMode} cycleId={display?.profile?.identity.cycleId ?? null} onRetryCohort={current?.retryCohort} />}
       </section>}
       {showingArena && arena && <div className="home-section home-wrap home-arena-content"><ArenaModeBars profile={arena} selected={arenaScope} onSelect={setArenaScope} aid={displayAid} statistic={arenaStatistic} /></div>}
       <HomeLeaderboard />

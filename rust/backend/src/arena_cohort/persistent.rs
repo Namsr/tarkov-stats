@@ -26,6 +26,7 @@ pub(super) struct Service {
     app: Arc<App>,
     client: reqwest::Client,
     slots: Semaphore,
+    pve_reads: super::pve_reads::PveReads,
     #[cfg(debug_assertions)]
     fixture: Option<url::Url>,
 }
@@ -179,6 +180,7 @@ impl Service {
             app,
             client,
             slots: Semaphore::new(4),
+            pve_reads: Default::default(),
             #[cfg(debug_assertions)]
             fixture,
         })
@@ -194,23 +196,42 @@ impl Service {
         }
         tracked_profile_sync::url(input.mode, input.aid)
     }
-    async fn upstream(&self, input: Input) -> Result<Value, Failure> {
+    async fn read_profile(
+        &self,
+        input: Input,
+    ) -> Result<tracked_profile_sync::Profile, tracked_profile_sync::ReadError> {
         let url = self.upstream_url(input);
-        let read = self.app.profile_reads.fetch(input.mode, &self.client, url);
-        #[cfg(debug_assertions)]
         let read = async {
-            if self.fixture.is_some() {
-                tokio::time::timeout(Duration::from_secs(2), read)
+            match input.mode {
+                Mode::Pve => {
+                    tracked_profile_sync::fetch_cached_classified(&self.client, &url).await
+                }
+                Mode::Regular => self
+                    .app
+                    .profile_reads
+                    .fetch(input.mode, &self.client, url)
                     .await
-                    .unwrap_or(Err("public profile request timed out"))
-            } else {
-                read.await
+                    .map_err(tracked_profile_sync::ReadError::Other),
             }
         };
-        let source = read
-            .await
-            .map_err(|_| failure("profile_upstream", "Public comparison profile unavailable"))?;
-        let tracked_profile_sync::Profile::Found(raw) = source else {
+        #[cfg(debug_assertions)]
+        if self.fixture.is_some() {
+            return tokio::time::timeout(Duration::from_secs(2), read)
+                .await
+                .unwrap_or(Err(tracked_profile_sync::ReadError::Temporary(
+                    "public profile request timed out",
+                )));
+        }
+        read.await
+    }
+    async fn upstream(&self, input: Input) -> Result<Value, Failure> {
+        let read = self.read_profile(input);
+        let source = match input.mode {
+            Mode::Pve => self.pve_reads.fetch(input.aid, read).await,
+            Mode::Regular => read.await.map(Arc::new).map_err(|_| "profile_upstream"),
+        }
+        .map_err(|reason| failure(reason, "Public comparison profile unavailable"))?;
+        let tracked_profile_sync::Profile::Found(raw) = source.as_ref() else {
             return Err(failure(
                 "profile_unavailable",
                 "Profile is not available for comparison",

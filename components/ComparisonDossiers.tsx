@@ -13,7 +13,7 @@ import type { ComparisonCohort, ComparisonMetricKey, ComparisonScope } from "@/t
 import "@/components/comparison-dossiers.css";
 import "@/components/arena-profile.css";
 
-interface CohortState { data: ComparisonCohort | null; loading: boolean; error: string }
+interface CohortState { data: ComparisonCohort | null; loading: boolean; error: string; onRetry?: () => void }
 interface Metric { field: string; label: string; digits?: number; suffix?: string; benchmark?: ComparisonMetricKey; neutral?: boolean }
 const persistentMetrics: Metric[] = [
   { field: "kdRatio", label: "metric.kd_ratio", digits: 2, benchmark: "kd_ratio" },
@@ -196,6 +196,7 @@ export default function ComparisonDossiers({ scope, primaryAid, secondaryAid, pr
       <div className="dossier-pair dossier-cohorts">{players.map((player, index) => <article className="dossier-cell" key={index}>
         <h3>{name(index)}</h3>{cohorts[index].loading && <p role="status">{t("compare.cohortLoading")}</p>}
         {cohorts[index].error && <p role="alert">{cohorts[index].error}</p>}
+        {scope.mode === "pve" && cohorts[index].error && cohorts[index].onRetry && <button type="button" className="home-text-link" onClick={cohorts[index].onRetry}>{t("leaderboard.retry")}</button>}
         {cohorts[index].data?.quality === "sufficient" ? player && radar(player, index)
           : !cohorts[index].loading && !cohorts[index].error && <p role="status">{t("compare.cohortUnavailable")}</p>}
       </article>)}</div>

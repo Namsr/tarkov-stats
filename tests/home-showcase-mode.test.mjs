@@ -64,7 +64,7 @@ test("home showcase fetches per-mode data and degrades unsupported sections", as
   // (arena metrics, error bodies) degrades instead of crashing the block.
   assert.match(component, /load\(cohortUrl, \(body\) => homeCohort\(body, identity\)/);
   assert.match(component, /loadAverageJson<unknown>\(url, \{/);
-  assert.match(component, /signal: controller\.signal, forceRefresh: forceSecondary, retryUnavailable: true/);
+  assert.match(component, /signal: controller\.signal, forceRefresh, retryUnavailable: true/);
   assert.match(component, /validHomeProgressionTimeline\(body, identity\)/);
 });
 
@@ -376,6 +376,27 @@ test("home history retry bypasses cached invalid secondary data without forcing 
   assert.equal(h.pending.get("/profile").options.force, false);
   assert.equal(timelineRequest(h).options.forceRefresh, true);
   assert.equal(timelineRequest(h).options.maxUnavailableRetries, 2);
+  h.cleanup();
+});
+
+test("PvE home retries only the exhausted cohort and keeps the last chart until it recovers", async () => {
+  const h = await showcaseHarness("pve");
+  const original = { quality: "sufficient", n: 1 }, updated = { quality: "sufficient", n: 2 };
+  h.pending.get("/profile").resolve({ ok: true, body: h.profile });
+  h.pending.get("/cohort").resolve(original);
+  await flushShowcase();
+  const profile = h.pending.get("/profile"), timeline = timelineRequest(h);
+  h.pending.get("/cohort").options.onUnavailable();
+  await flushShowcase();
+  h.current.retryCohort();
+  assert.equal(h.current.cohort, original);
+  assert.equal(h.current.retryCohort, undefined);
+  assert.equal(h.pending.get("/profile"), profile);
+  assert.equal(timelineRequest(h), timeline);
+  assert.equal(h.pending.get("/cohort").options.forceRefresh, true);
+  h.pending.get("/cohort").resolve(updated);
+  await flushShowcase();
+  assert.equal(h.current.cohort, updated);
   h.cleanup();
 });
 

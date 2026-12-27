@@ -9,9 +9,10 @@ import { useFavorites } from "@/lib/favorites/context";
 import type { GameMode } from "@/types/seasonal";
 import { useChartWidth } from "./useChartWidth";
 
-export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
+export default function HomeComparison({ profile, cohort, gameMode, cycleId, onRetryCohort }: {
   profile: HomeProfile | null | undefined;
   cohort: HomeCohort | null | undefined;
+  onRetryCohort?: () => void;
   /** Game mode of the displayed snapshot: the block never mixes modes. */
   gameMode: GameMode;
   /** Cycle of the displayed snapshot, carried by the seasonal favorite request. */
@@ -119,6 +120,7 @@ export default function HomeComparison({ profile, cohort, gameMode, cycleId }: {
         {favorites.map((favorite) => <option key={favorite.aid} value={favorite.aid}>{favorite.nickname ?? `AID ${favorite.aid}`}</option>)}
       </select>
     </label>}
+    {mode === "average" && onRetryCohort && <button type="button" className="home-text-link" onClick={onRetryCohort}>{t("leaderboard.retry")}</button>}
     {mode === "favorite" && canCompareFavorite && favProfile === null && <button type="button" className="home-text-link" onClick={() => { retryKey.current = favoriteKey; setAttempt((value) => value + 1); }}>{t("leaderboard.retry")}</button>}
     {ready && mode === "favorite" && <p className="home-risk-note">{t("home.favoriteScale")}</p>}
     {ready && <div className="home-radar-legend"><span><i aria-hidden="true" />{name}</span><span><i className="home-other-key" aria-hidden="true" />{otherName}</span></div>}
