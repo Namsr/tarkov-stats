@@ -1254,6 +1254,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/icon.svg", get(ui::site_entry::brand_asset))
                 .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset))
                 .route("/header-icons.svg", get(ui::site_entry::brand_asset))
+                .route("/untar-perks-v1.webp", get(ui::site_entry::brand_asset))
                 .route("/average", any(ui::site_entry::average_alias))
                 .route("/average/", any(http::trailing))
                 .route("/average/{mode}", any(ui::site_entry::average_alias))

@@ -219,7 +219,11 @@
     .perk-chevron{transition:transform 240ms ease}
   }
   .perk-columns{border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
-  .perk-columns section{padding:14px var(--pad)}
+  .perk-columns section{padding:14px var(--pad);min-width:0;overflow-wrap:anywhere}
+  .perk-columns section:only-child{grid-column:1/-1}
+  .perk-drawer>div>p{padding:10px var(--pad);overflow-wrap:anywhere}
+  .panel-perks code{overflow-wrap:anywhere}
+  .perk-trigger:focus-visible,.season-rules summary:focus-visible{outline:2px solid var(--ink);outline-offset:-3px}
   .perk-columns section+section{border-left:1px solid var(--line)}
   .perk-columns article{display:flex;gap:12px;padding:12px 0}
   .perk-columns article+article{border-top:1px solid var(--line)}

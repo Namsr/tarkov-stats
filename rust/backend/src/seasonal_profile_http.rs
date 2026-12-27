@@ -202,10 +202,19 @@ impl Service {
             return Upstream::Unavailable;
         };
         let url = source.seasonal_profile_url(url);
-        let upstream = if force {
-            tracked_profile_sync::fetch(&source.client, &url).await
-        } else {
-            tracked_profile_sync::fetch_cached(&source.client, &url).await
+        // A multipart request must not keep a shared web fetch permit indefinitely.
+        let Ok(upstream) = tokio::time::timeout(Duration::from_secs(8), async {
+            // A cold UNTAR read has no usable snapshot. Request a fresh version
+            // just like a manual refresh, without changing archive/cache hits.
+            if force || crate::night_ranges::untar(&url) {
+                tracked_profile_sync::fetch(&source.client, &url).await
+            } else {
+                tracked_profile_sync::fetch_cached(&source.client, &url).await
+            }
+        })
+        .await
+        else {
+            return Upstream::Failed;
         };
         match upstream {
             Ok(Profile::Missing) => Upstream::Missing,
@@ -611,7 +620,12 @@ impl Service {
             ),
         };
         if let Some(saved) = saved {
-            self.saved(cycle, aid, saved, force, allow_stale).await
+            let mut reply = self.saved(cycle, aid, saved, force, allow_stale).await;
+            // Keep the last good profile visible without reporting a successful refresh.
+            if force && reply.status == StatusCode::OK {
+                reply.data["refreshFailed"] = json!(true);
+            }
+            reply
         } else {
             error(cycle, aid, failure, message)
         }

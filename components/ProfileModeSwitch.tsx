@@ -16,7 +16,6 @@ import {
 } from "@/types/seasonal";
 
 const PENDING_TIMEOUT_MS = 10_000;
-let latestSeasonalCycleId: string | null = null;
 
 export default function ProfileModeSwitch({
   current,
@@ -43,7 +42,7 @@ export default function ProfileModeSwitch({
     fromMode: GameMode;
     pathname: string;
   } | null>(null);
-  const activeSeasonalCycleId = seasonalCycleForNavigation(current, seasonalCycleId, null, null);
+  const activeSeasonalCycleId = seasonalCycleForNavigation(current, seasonalCycleId, searchParams.get("cycle"));
   // Per-instance warm controllers: aborting here never touches another mounted
   // switch (e.g. average header vs player header) and is cleaned up on unmount.
   const warmProfileRef = useRef<AbortController | null>(null);
@@ -55,10 +54,6 @@ export default function ProfileModeSwitch({
     warmTimelineRef.current?.abort();
     warmTimelineRef.current = null;
   }, []);
-
-  useEffect(() => {
-    if (activeSeasonalCycleId) latestSeasonalCycleId = activeSeasonalCycleId;
-  }, [activeSeasonalCycleId]);
 
   useEffect(() => {
     const syncHash = () => setCurrentHash(window.location.hash);
@@ -81,13 +76,7 @@ export default function ProfileModeSwitch({
     const params = new URLSearchParams(searchParams.toString());
     if (mode === "seasonal") {
       params.delete("cycle");
-      const cycleId = seasonalCycleForNavigation(
-        current,
-        seasonalCycleId,
-        latestSeasonalCycleId,
-        searchParams.get("cycle"),
-      );
-      if (cycleId) params.set("cycle", cycleId);
+      if (activeSeasonalCycleId) params.set("cycle", activeSeasonalCycleId);
     } else {
       params.delete("cycle");
     }
@@ -101,14 +90,8 @@ export default function ProfileModeSwitch({
     if (page !== "player" || aid == null) return;
     const params = new URLSearchParams({ aid: String(aid), mode });
     if (mode === "seasonal") {
-      const cycleId = seasonalCycleForNavigation(
-        current,
-        seasonalCycleId,
-        latestSeasonalCycleId,
-        searchParams.get("cycle"),
-      );
-      if (!cycleId) return;
-      params.set("cycle", cycleId);
+      if (!activeSeasonalCycleId) return;
+      params.set("cycle", activeSeasonalCycleId);
     }
     warmProfileRef.current?.abort();
     const controller = new AbortController();

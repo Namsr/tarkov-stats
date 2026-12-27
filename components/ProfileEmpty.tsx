@@ -68,12 +68,14 @@ export default function ProfileEmpty({ archived, aid, mode, cycleId, nickname, m
           <p>{archived ? t("seasonal.profileUnavailable") : unavailable ? t(noRaids ? "player.noRaidsHint" : "player.cacheInstructions")
             : error === t("player.rateLimited") ? error : t("player.retryHint")}</p>
         </div>
-        {!archived && !(unavailable && noRaids) && (
+        {!archived && (mode === "seasonal" || !(unavailable && noRaids)) && (
           seconds > 0 ? <div className="profile-action">
             <button type="button" className="ghost-button profile-refresh-button profile-action__button" disabled>
               {t("player.retryCountdown", { n: seconds })}
             </button>
-          </div> : <RefreshButton key={unavailable ? "cache" : "retry"} aid={aid} mode={mode}
+          </div> : mode === "seasonal" ? (
+            <RefreshButton key={`${cycleId}:${aid}`} aid={aid} mode={mode} missing onCheck={onCheck} />
+          ) : <RefreshButton key={unavailable ? "cache" : "retry"} aid={aid} mode={mode}
             direct={!unavailable} retry={!unavailable} missing={unavailable} onCheck={onCheck} />
         )}
         {!archived && unavailable && !noRaids && <small>{t("player.cacheReturn")}</small>}

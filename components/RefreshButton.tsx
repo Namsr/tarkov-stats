@@ -35,6 +35,7 @@ export default function RefreshButton({
   const awaitingReturn = useRef(false);
   const checking = useRef(false);
   const isStale = updatedAt === undefined ? stale : aged;
+  const seasonalCache = mode === "seasonal" && missing && !direct;
   const prominent = isStale || missing;
 
   useEffect(() => {
@@ -82,7 +83,8 @@ export default function RefreshButton({
   const statusKey = status === "idle" ? null : `player.refreshStatus.${status}`;
 
   const buttonClassName = `ghost-button profile-refresh-button ${prominent ? "is-stale" : ""} profile-action__button !text-sm !normal-case !tracking-normal ${className}`;
-  const label = t(retry ? "leaderboard.retry" : missing ? "player.refreshCache" : "player.refresh");
+  const label = seasonalCache ? t("player.openTarkovDev")
+    : t(retry ? "leaderboard.retry" : missing ? "player.refreshCache" : "player.refresh");
 
   return (
     <div className="profile-action">
@@ -126,7 +128,7 @@ export default function RefreshButton({
           {t(statusKey)}
         </p>
       )}
-      {onCheck && status !== "idle" && !retry && (
+      {onCheck && (status !== "idle" || seasonalCache) && !retry && (
         <button
           type="button"
           onClick={() => void check()}

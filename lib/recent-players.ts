@@ -138,8 +138,6 @@ export function filterRecentPlayers(entries: RecentPlayerEntry[], query: string)
 }
 
 export function getRecentPlayerHref(entry: RecentPlayerEntry): string {
-  const href = `/player/${entry.mode}/${encodeURIComponent(entry.aid)}`;
-  return entry.mode === "pvp-season" && entry.cycle
-    ? `${href}?cycle=${encodeURIComponent(entry.cycle)}`
-    : href;
+  // A recent player is a shortcut to the account, not an archive bookmark.
+  return `/player/${entry.mode}/${encodeURIComponent(entry.aid)}`;
 }

@@ -434,12 +434,8 @@ function normalizeSeasonalNavigationCycle(value: unknown): CycleId | null {
 export function seasonalCycleForNavigation(
   current: GameMode,
   suppliedCycleId: unknown,
-  rememberedCycleId: unknown,
   urlCycleId: unknown,
 ): CycleId | null {
-  const supplied = current === "seasonal"
-    ? normalizeSeasonalNavigationCycle(suppliedCycleId)
-    : null;
-  return supplied ?? normalizeSeasonalNavigationCycle(rememberedCycleId) ??
-    (current === "seasonal" ? normalizeSeasonalNavigationCycle(urlCycleId) : null);
+  if (current !== "seasonal") return null;
+  return normalizeSeasonalNavigationCycle(suppliedCycleId) ?? normalizeSeasonalNavigationCycle(urlCycleId);
 }
