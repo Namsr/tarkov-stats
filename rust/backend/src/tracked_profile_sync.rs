@@ -582,6 +582,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_regular_failure_is_shared_but_a_later_read_retries() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::oneshot;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/profile/91.json", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut entered = Some(entered_tx);
+            let mut release = Some(release_rx);
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() <= 4096);
+                }
+                assert!(request.starts_with(b"GET /profile/91.json HTTP/1.1\r\n"));
+                observed.fetch_add(1, Ordering::SeqCst);
+                if let Some(entered) = entered.take() {
+                    entered.send(()).unwrap();
+                    release.take().unwrap().await.unwrap();
+                }
+                stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let reads = Arc::new(PublicReads::default());
+        let first = tokio::spawn({
+            let reads = reads.clone();
+            let client = client.clone();
+            let source = source.clone();
+            async move { reads.fetch(Mode::Regular, &client, source).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first canonical request reached its held origin")
+            .unwrap();
+        let mut second = Box::pin(reads.fetch(Mode::Regular, &client, source.clone()));
+        // Force actual overlap, independent of scheduler delays or sleeps.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(second.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        let error = "public profile request returned an unsuccessful status";
+        assert!(matches!(first.unwrap(), Err(message) if message == error));
+        assert!(matches!(second, Err(message) if message == error));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(reads.fetch(Mode::Regular, &client, source).await, Err(message) if message == error)
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn retry_only_transient_profile_read_failures() {
         let response = |status, body| {
             Ok(axum::http::Response::builder()
