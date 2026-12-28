@@ -140,6 +140,7 @@ use std::{
 
 mod pageview;
 
+/// Wall-clock time in milliseconds since the Unix epoch (zero before the epoch).
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
