@@ -33,7 +33,7 @@ assert.equal(p.sourceRevision, process.env.GITHUB_SHA);
 assert.equal(p.execution, "native");
 const r = JSON.parse(readFileSync(root + "/evidence/raw.json"));
 assert.equal(r.failure, null);
-assert.equal(r.samples.length, 20);
+assert.equal(r.samples.length, process.env.GITHUB_EVENT_NAME === "pull_request" ? 8 : 20);
 assert.equal(r.functional.length, 2);
 assert.equal(r.warmups.length, 2);
 assert.equal(r.versions.imageId, process.env.RUNTIME_DIGEST);

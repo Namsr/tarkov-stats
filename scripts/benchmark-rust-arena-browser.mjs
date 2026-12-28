@@ -17,11 +17,12 @@ assert.equal(typeof WebSocket, "function");
 const output = resolve(process.env.ARENA_BROWSER_OUTPUT || "arena-browser-evidence");
 await mkdir(output, { recursive: true });
 const chrome = process.env.CHROME_BIN || ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/chrome"].find(existsSync);
+const parity = process.env.GITHUB_EVENT_NAME === "pull_request";
 const conditions = {
   viewport: { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, locale: "ru-RU", cookie: "lang=ru", cpuSlowdown: 4,
   network: { name: "DevTools Fast 4G", offline: false, latency: 60 * 2.75,
     downloadThroughput: 9 * 1000 * 1000 / 8 * 0.9, uploadThroughput: 1.5 * 1000 * 1000 / 8 * 0.9, connectionType: "cellular4g" },
-  warmPairs: 6, coldPairs: 4, backendCache: "warm selected + unfiltered context, independent production caches",
+  warmPairs: parity ? 2 : 6, coldPairs: parity ? 2 : 4, backendCache: "warm selected + unfiltered context, independent production caches",
   coldMeaning: "fresh Chrome process/profile and empty browser HTTP cache; OS and all compilation caches are not guaranteed reset",
   warmMeaning: "retained Chrome process/profile, enabled HTTP cache, normal reload; one uncounted warmup per frontend",
   observation: "useful DOM is 300 scanned + 300 sampled + five numeric metric cards; controls require two enabled ranges; DOM time is not paint or INP",
@@ -287,7 +288,7 @@ async function checkHistory(tab,backend) {
 }
 const quantile=(values,q)=>[...values].sort((a,b)=>a-b)[Math.max(0,Math.ceil(values.length*q)-1)];
 async function summary() {
-  const rows=["# Arena browser comparison", "", "Synthetic Linux CI evidence only. No local gaming-PC timings are included. No speed threshold gates the build.","", "Both backends are warm and independent. Browser-cold uses a fresh process/profile; this does not claim cold OS/all compilation caches. Warm reloads retain browser cache after one uncounted warmup. CPU 4×; explicit DevTools Fast 4G parameters are in raw.json. DOM-ready is separate from paint and is not INP.","", "The Next baseline is this image's production Next compatibility artifact, including the enabled migration ingress boolean. It is not an earlier pre-port release. Host execution makes no global CPU/RAM/container-budget claim.","", "| Regime | Backend | n | useful DOM median / p95 ms | controls median / p95 ms | FCP median ms | LCP median ms | CLS median | transfer median bytes |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"];
+  const rows=[parity ? "# Arena PR correctness check (no performance claims)" : "# Arena browser comparison", "", "Synthetic Linux CI evidence only. No local gaming-PC timings are included. No speed threshold gates the build.","", "Both backends are warm and independent. Browser-cold uses a fresh process/profile; this does not claim cold OS/all compilation caches. Warm reloads retain browser cache after one uncounted warmup. CPU 4×; explicit DevTools Fast 4G parameters are in raw.json. DOM-ready is separate from paint and is not INP.","", "The Next baseline is this image's production Next compatibility artifact, including the enabled migration ingress boolean. It is not an earlier pre-port release. Host execution makes no global CPU/RAM/container-budget claim.","", "| Regime | Backend | n | useful DOM median / p95 ms | controls median / p95 ms | FCP median ms | LCP median ms | CLS median | transfer median bytes |", "|---|---|---:|---:|---:|---:|---:|---:|---:|"];
   for(const regime of ["browser-cold","browser-warm-reload"])for(const backend of ["next","rust"]){const samples=results.samples.filter(value=>value.backend===backend&&value.regime===regime);if(!samples.length)continue;const get=(key,q=.5)=>quantile(samples.map(value=>value.timings[key]),q).toFixed(2);rows.push(`|${regime}|${backend}|${samples.length}|${get("usefulDomMs")} / ${get("usefulDomMs",.95)}|${get("controlsReadyMs")} / ${get("controlsReadyMs",.95)}|${get("fcpMs")}|${get("lcpMs")}|${get("cls")}|${quantile(samples.map(value=>value.network.transferBytes),.5)}|`);}
   rows.push("", "| Regime | Backend | requests median | JS bytes median | WASM bytes median | CSS bytes median |", "|---|---|---:|---:|---:|---:|");
   for(const regime of ["browser-cold","browser-warm-reload"])for(const backend of ["next","rust"]){const samples=results.samples.filter(value=>value.backend===backend&&value.regime===regime);if(!samples.length)continue;const bytes=kind=>quantile(samples.map(value=>value.network.categories[kind].bytes),.5);rows.push(`|${regime}|${backend}|${quantile(samples.map(value=>value.network.requests),.5)}|${bytes("js")}|${bytes("wasm")}|${bytes("css")}|`);}
@@ -325,7 +326,7 @@ try {
     // Functional only: performed after every timing sample and screenshot.
     for(const backend of ["next","rust"])await checkHistory(tabs[backend],backend);
   } finally {await instance.close();}
-  assert.equal(results.samples.length,20);
+  assert.equal(results.samples.length,parity ? 8 : 20);
 } catch(error) {results.failure=error.stack||String(error);process.exitCode=1;}
 finally {
   try { await save(); await summary(); }

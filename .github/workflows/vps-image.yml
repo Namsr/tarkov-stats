@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
+      web_styles: ${{ steps.scope.outputs.web_styles }}
       home_counter: ${{ steps.scope.outputs.home_counter }}
       axis_seasons: ${{ steps.scope.outputs.axis_seasons }}
       seasonal_profile: ${{ steps.scope.outputs.seasonal_profile }}
@@ -404,7 +405,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build affected Next routes and components
-        if: needs.scope.outputs.image == 'false' && (needs.scope.outputs.home_counter == 'true' || needs.scope.outputs.seasonal_profile == 'true' || needs.scope.outputs.navigation == 'true')
+        if: needs.scope.outputs.image == 'false' && (needs.scope.outputs.web_styles == 'true' || needs.scope.outputs.home_counter == 'true' || needs.scope.outputs.seasonal_profile == 'true' || needs.scope.outputs.navigation == 'true')
         run: npm run build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.scope.outputs.full == 'true'
@@ -488,6 +489,9 @@ jobs:
         run: |
           node --experimental-strip-types --test tests/active-link-pending.test.ts tests/client-axis-league.test.mjs tests/leaderboard-ui.test.mjs
           node --experimental-strip-types --test --test-name-pattern='FAQ dialog|active navigation links|global navigation points|header dot clears' tests/profile-ui.test.mjs tests/compare-ui.test.mjs tests/support-content-ui.test.mjs
+      - name: Check the profile and home layouts and standalone home client
+        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.web_styles == 'true'
+        run: node --experimental-strip-types --experimental-sqlite --test tests/profile-ui.test.mjs tests/home-leaderboard.test.mjs tests/home-showcase-mode.test.mjs tests/rust-home-client.test.mjs
       - name: Run the affected homepage counter tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.home_counter == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/public-index-coverage.test.ts tests/home-showcase-mode.test.mjs
@@ -931,7 +935,7 @@ jobs:
         if: always() && matrix.suite == 'arena'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-arena-browser-${{ github.sha }}
+          name: ${{ github.event_name == 'pull_request' && 'pr-parity-' || '' }}rust-arena-browser-${{ github.sha }}
           path: |
             ${{ runner.temp }}/ci-benchmark/image-provenance.json
             ${{ runner.temp }}/ci-benchmark/evidence/*.json

@@ -7,6 +7,9 @@ const home = new Set([
   "components/home/HomeScanRail.tsx", "app/api/home/coverage/route.ts",
   "tests/public-index-coverage.test.ts", "tests/home-showcase-mode.test.mjs",
 ]);
+const webStyles = new Set([
+  "components/profile-panels.css", "components/home/home.css", "tests/rust-home-client.test.mjs",
+]);
 const runtime = new Set([
   "Dockerfile", ".dockerignore", "ops/docker-compose.vps.yml", "scripts/start-web.mjs",
   "scripts/supervise-worker.mjs", "ops/materialize-publications.sh",
@@ -45,7 +48,7 @@ const proxy = new Set([
 /** Unknown/shared changes fail closed to the full gate. Groups compose, so a
  * mixed PR runs the union of its checks rather than qualifying as one exception. */
 export function selectCiScope(paths, eventName) {
-  const scope = { full: false, home_counter: false, axis_seasons: false, seasonal_profile: false, ops: false, proxy: false,
+  const scope = { full: false, web_styles: false, home_counter: false, axis_seasons: false, seasonal_profile: false, ops: false, proxy: false,
     navigation: false, arena_browser: false, benchmarks: false, runtime_contract: false,
     persistent_benchmark: false, cohort_worker: false, risk_test: false, progression_timeline: false,
     image: eventName !== "pull_request" };
@@ -53,7 +56,9 @@ export function selectCiScope(paths, eventName) {
   for (const path of paths ?? []) {
     if (/^(docs\/.*|README\.md|rust\/backend\/README\.md|PERFORMANCE\.md)$/.test(path)) continue;
 
+    if (path === "ops/night/README.md") continue;
     if (home.has(path)) scope.home_counter = true;
+    else if (webStyles.has(path)) scope.web_styles = true;
     else if (axisSeasons.has(path)) scope.axis_seasons = true;
     else if (seasonalProfile.has(path)) scope.seasonal_profile = true;
     else if (progressionTimeline.has(path)) scope.progression_timeline = true;
@@ -81,7 +86,7 @@ export function selectCiScope(paths, eventName) {
       scope.persistent_benchmark = true;
       scope.runtime_contract = true;
       scope.arena_browser = true;
-    } else if (path === "tests/risk-latency.test.mjs") {
+    } else if (path === "tests/risk-latency.test.mjs" || path === "tests/fixtures/risk-latency-cases.mjs") {
       scope.risk_test = true;
     } else scope.full = true;
   }

@@ -32,9 +32,13 @@ test("CI selects the union of affected groups and keeps unknown changes on the f
 });
 
 test("only mapped web and fixture PRs bypass native builds", () => {
-  const web = ["lib/home-counter.ts", "components/SiteHeader.tsx", "tests/risk-latency.test.mjs",
+  const web = ["components/profile-panels.css", "components/home/home.css",
+    "tests/rust-home-client.test.mjs", "tests/fixtures/risk-latency-cases.mjs", "lib/home-counter.ts", "components/SiteHeader.tsx", "tests/risk-latency.test.mjs",
     "lib/seasonal-upstream.ts", "tests/rust-arena-browser-lifecycle.test.mjs"];
-  assert.equal(selectCiScope(web, "pull_request").image, false);
+  const scope = selectCiScope(web, "pull_request");
+  assert.equal(scope.image, false);
+  for (const key of ["web_styles", "risk_test", "home_counter", "seasonal_profile", "navigation"]) assert.equal(scope[key], true);
+  assert.equal(selectCiScope(["ops/night/README.md"], "pull_request").image, false);
   assert.equal(selectCiScope(web, "push").image, true);
   for (const path of ["ops/Caddyfile", "scripts/start-web.mjs", "lib/axis-seasons.ts",
     "app/api/progression/timeline/route.ts", "rust/cohort-worker/src/population.rs", "unknown"]) {
@@ -46,7 +50,7 @@ test("comparison workloads use small PR fixtures and full push/manual samples", 
   const script = await readFile("scripts/ci/benchmark.sh", "utf8");
   const config = script.slice(script.indexOf("rows=30000"), script.indexOf("rounds=(1 2)"));
   for (const event of ["pull_request", "push", "workflow_dispatch", ""]) {
-    const result = execFileSync(shell, ["-ec", config + 'echo "$rows $iterations"'], {
+    const result = execFileSync(process.platform === "win32" ? shell : "bash", ["-ec", config + 'echo "$rows $iterations"'], {
       env: {...process.env, GITHUB_EVENT_NAME: event}, encoding: "utf8",
     });
     assert.equal(result.trim(), event === "pull_request" ? "5000 4" : "30000 20");
@@ -381,7 +385,7 @@ test("CI benchmark aggregation rejects missing shard, truncated Arena evidence a
   const sha = "a".repeat(40), digest = "sha256:" + "b".repeat(64);
   const input = join(temp, "inputs"), dir = join(input, `bench-shard-1-${digest.slice(7)}-arena-all`), evidence = join(dir, "evidence");
   const script = resolve("scripts/ci/aggregate-benchmark.sh");
-  const env = {...process.env, GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, RUNTIME_DIGEST: digest};
+  const env = {...process.env, GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, RUNTIME_DIGEST: digest};
   let index = 0;
   const run = (suite) => spawnSync("bash", [script, suite, input, join(temp, String(++index))], {env, encoding:"utf8"});
   try {
@@ -397,6 +401,12 @@ test("CI benchmark aggregation rejects missing shard, truncated Arena evidence a
     env.GITHUB_RUN_ATTEMPT = "2";
     const positive = run("arena");
     assert.equal(positive.status, 0, positive.stderr);
+    env.GITHUB_EVENT_NAME = "pull_request";
+    assert.notEqual(run("arena").status, 0);
+    await writeFile(join(evidence,"raw.json"), JSON.stringify({...report, samples:report.samples.slice(0,8)}));
+    assert.equal(run("arena").status, 0);
+    env.GITHUB_EVENT_NAME = "push";
+    assert.notEqual(run("arena").status, 0);
     await writeFile(join(evidence,"raw.json"), JSON.stringify({...report, samples:report.samples.slice(1)}));
     assert.notEqual(run("arena").status, 0);
     await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
