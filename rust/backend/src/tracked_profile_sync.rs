@@ -643,6 +643,7 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
+        // Both readers must see the held first response before a new read is allowed.
         release_tx.send(()).unwrap();
         let (first, second) = tokio::join!(first, second);
         let error = "public profile request returned an unsuccessful status";
