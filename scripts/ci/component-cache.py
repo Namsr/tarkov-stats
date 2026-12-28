@@ -1,4 +1,4 @@
-"""Conservative CI-only cache of a backend binary's path/dependency crates.
+"""Conservative CI-only cache of the backend's compiled local library crates.
 
 The full tracked tree except the backend's own src is part of the key. The
 backend executable, fingerprints, build output and dep artifacts are never
@@ -17,7 +17,7 @@ import tarfile
 import tomllib
 
 EXCLUDED = b"rust/backend/src/"
-MAX_CACHE_BYTES = 350 * 1024**2
+MAX_CACHE_BYTES = 64 * 1024**2
 
 
 def command(*args, cwd=None):
@@ -46,11 +46,20 @@ def backend_artifact(path: str) -> bool:
                for part in PurePosixPath(path).parts)
 
 
+def component_artifact(path: str) -> bool:
+    return path.startswith(("libtarkov_ui", "tarkov_ui", "tarkov-ui",
+                            "libaxis_probability", "axis_probability", "axis-probability"))
+
+
 def safe_archive_path(path: str) -> bool:
     p = PurePosixPath(path)
-    return (not p.is_absolute() and ".." not in p.parts and bool(p.parts)
-            and (p.parts[0] == "release" or p.parts == (".rustc_info.json",))
-            and not backend_artifact(path))
+    if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] != "release" or backend_artifact(path):
+        return False
+    if p.parts in (("release",), ("release", "deps"), ("release", ".fingerprint")):
+        return True
+    if len(p.parts) == 2:
+        return component_artifact(p.parts[1])
+    return p.parts[1] in ("deps", ".fingerprint") and component_artifact(p.parts[2])
 
 
 def validate_archive(archive: Path):
@@ -73,7 +82,7 @@ def validate_archive(archive: Path):
         assert stream.wait() == 0, "bad cached archive"
 
 
-def verify_cargo_json(path: Path) -> dict:
+def cargo_artifacts(path: Path) -> list:
     artifacts = []
     for line in path.read_text(encoding="utf-8").splitlines():
         try:
@@ -82,6 +91,11 @@ def verify_cargo_json(path: Path) -> dict:
             continue
         if event.get("reason") == "compiler-artifact":
             artifacts.append(event)
+    return artifacts
+
+
+def verify_cargo_json(path: Path) -> dict:
+    artifacts = cargo_artifacts(path)
     backend = [a for a in artifacts if a["target"]["name"] == "tarkov-backend"
                and "bin" in a["target"]["kind"]]
     assert len(backend) == 1 and backend[0]["fresh"] is False, "the current backend must compile"
@@ -92,6 +106,29 @@ def verify_cargo_json(path: Path) -> dict:
         assert matches, f"dependency {name} not reported by Cargo"
         report[name + "_fresh"] = all(a["fresh"] is True for a in matches)
     return report
+
+
+def component_members(release: Path, cargo_log: Path) -> list[str]:
+    # Cargo reports libtarkov_ui.so and libtarkov_ui.rlib without hash suffixes.
+    # Use its actual emitted filenames rather than a guessed lib*-HASH glob.
+    artifacts = cargo_artifacts(cargo_log)
+    paths = set()
+    for name, package in (("tarkov_ui", "tarkov-ui"), ("axis_probability", "axis-probability")):
+        matches = [a for a in artifacts if a["target"]["name"] == name]
+        assert matches
+        files = [Path(file) for a in matches for file in a["filenames"]]
+        assert files and all(p.is_file() and p.resolve().is_relative_to(release) for p in files)
+        if name == "tarkov_ui":
+            assert {"libtarkov_ui.rlib", "libtarkov_ui.so"}.issubset({p.name for p in files})
+        paths.update(files)
+        depinfo = list((release / "deps").glob(name + "*.d"))
+        fingerprints = list((release / ".fingerprint").glob(package + "-*"))
+        assert depinfo and fingerprints, f"incomplete local crate artifacts for {name}"
+        paths.update(depinfo)
+        paths.update(fingerprints)
+    members = sorted(str(p.relative_to(release.parent).as_posix()) for p in paths)
+    assert all(safe_archive_path(member) for member in members)
+    return members
 
 
 def no_excluded_dependency_inputs(release: Path) -> bool:
@@ -167,6 +204,19 @@ def clean_backend_artifacts(release: Path):
                     path.unlink()
 
 
+def clean_component_artifacts(release: Path):
+    for base in (release, release / "deps", release / ".fingerprint"):
+        if not base.exists():
+            continue
+        assert not base.is_symlink()
+        for path in base.iterdir():
+            if component_artifact(path.name):
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+
+
 def main(mode: str):
     repo = Path.cwd().resolve()
     assert os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform == "linux"
@@ -176,7 +226,7 @@ def main(mode: str):
     subprocess.run(["git", "diff", "--quiet"], check=True)
     subprocess.run(["git", "diff", "--cached", "--quiet"], check=True)
     projection = projected_tree(repo)
-    key = f"ci-backend-dependencies-v1-{compiler_hash()}-{projection}"
+    key = f"ci-backend-components-v1-{compiler_hash()}-{projection}"
     cache = Path(os.environ["RUNNER_TEMP"]) / "ci-component-cache"
     release = repo / "rust/backend/target/release"
     assert release.resolve() == release and not release.is_symlink()
@@ -199,9 +249,10 @@ def main(mode: str):
             assert (cache / "key").read_text().strip() == key
             assert sha256(archive) == (cache / "sha256").read_text().strip()
             validate_archive(archive)
-            # Replace rather than layer dependency artifacts from different runs.
-            if release.exists():
-                shutil.rmtree(release)
+            # Exact matching ordinary dependency artifacts are restored first.
+            # Overlay only the local crate outputs, never a backend executable.
+            assert os.environ.get("ORDINARY_CACHE_HIT") == "true"
+            clean_component_artifacts(release)
             target.mkdir(parents=True, exist_ok=True)
             subprocess.run(["tar", "-I", "zstd", "-xf", str(archive), "-C", str(target)], check=True)
             # Cargo uses mtimes for path crates. Normalize ONLY tracked files whose
@@ -222,11 +273,9 @@ def main(mode: str):
         verify_cargo_json(Path(os.environ["RUNNER_TEMP"]) / "backend-cargo.jsonl")
         cache.mkdir(parents=True, exist_ok=True)
         assert not any(cache.iterdir()), "unexpected preexisting cache files after cache miss"
-        members = ["release"]
-        if (target / ".rustc_info.json").exists():
-            members.append(".rustc_info.json")
+        members = component_members(release, Path(os.environ["RUNNER_TEMP"]) / "backend-cargo.jsonl")
+        print("Sealing actual local crate members: " + ", ".join(members))
         subprocess.run(["tar", "-I", "zstd -1 -T2", "-cf", str(archive),
-                        "--exclude=*tarkov-backend*", "--exclude=*tarkov_backend*",
                         "-C", str(target), *members], check=True)
         try:
             validate_archive(archive)
@@ -236,7 +285,7 @@ def main(mode: str):
             out("save", "false")
             return
         size = archive.stat().st_size
-        print(f"Dependency archive {size} bytes (backend output excluded)")
+        print(f"Compact dependency archive {size} bytes (backend and registry outputs excluded)")
         if size > MAX_CACHE_BYTES:
             print("Archive over bounded free-cache allocation; no cache saved.")
             archive.unlink()

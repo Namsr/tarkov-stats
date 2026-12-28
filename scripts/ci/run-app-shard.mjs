@@ -5,7 +5,11 @@ import { pathToFileURL } from "node:url";
 import { resolve, delimiter } from "node:path";
 
 // Derive all files and precheck script names from npm test, never a second registry.
-export const PARTS = ["pre-ops", "pre-leaderboard", "pre-other", "main-0", "main-1", "main-2", "main-3"];
+export const PARTS = ["pre-ops", "pre-leaderboard", "pre-other", "main-auth", "main-regular-profile", "main-0", "main-1", "main-2", "main-3"];
+// The two existing concurrent HTTP fixtures have timing-sensitive assertions.
+// Keep each on its own runner instead of competing with unrelated file tests.
+// Neither the original registry, test flags, sample sizes nor assertions change.
+const ISOLATED_HTTP = {"main-auth": "tests/auth-session.test.mjs", "main-regular-profile": "tests/rust-regular-profile-http.test.mjs"};
 const MAIN_SHARDS = 4;
 const filePattern = /^(tests|lib)\/[\w./-]+\.test\.(mjs|ts)$/;
 export function plan(scripts) {
@@ -28,7 +32,12 @@ export function plan(scripts) {
     "pre-leaderboard": {npm: ["test:leaderboard"]},
     "pre-other": {npm: names.filter(name => !["test:ops", "test:leaderboard"].includes(name))},
   };
-  for (let i=0; i<MAIN_SHARDS; i++) result[`main-${i}`] = {args, files: files.filter((_, n) => n % MAIN_SHARDS === i)};
+  const isolated = new Set(Object.values(ISOLATED_HTTP));
+  for (const [part, file] of Object.entries(ISOLATED_HTTP)) {
+    assert.ok(files.includes(file), `missing isolated HTTP test: ${file}`);
+    result[part] = {args, files: [file]};
+  }
+  for (let i=0; i<MAIN_SHARDS; i++) result[`main-${i}`] = {args, files: files.filter((file, n) => n % MAIN_SHARDS === i && !isolated.has(file))};
   assert.deepEqual(Object.keys(result), PARTS);
   return result;
 }

@@ -44,10 +44,10 @@ class DependencyCacheTests(unittest.TestCase):
             self.assertNotEqual(fourth, fifth)
 
     def test_no_backend_or_unsafe_paths_in_dependency_cache(self):
-        for path in ("release", "release/deps/libtarkov_ui-abc.rlib", "release/deps/libtarkov_ui.so", ".rustc_info.json"):
+        for path in ("release", "release/deps/libtarkov_ui.rlib", "release/deps/libtarkov_ui.so", "release/.fingerprint/tarkov-ui-abc/invoked.timestamp"):
             self.assertTrue(cache.safe_archive_path(path), path)
         for path in ("release/tarkov-backend", "release/deps/tarkov_backend-abc", "release/.fingerprint/tarkov-backend-abc/bin-tarkov-backend",
-                     "release/build/tarkov-backend-abc/out", "/release/lib.so", "release/../outside", "../release/lib.so", "source/main.rs"):
+                     "release/build/tarkov-backend-abc/out", "/release/lib.so", "release/../outside", "../release/lib.so", "source/main.rs", "release/deps/libunrelated.rlib", ".rustc_info.json"):
             self.assertFalse(cache.safe_archive_path(path), path)
 
     def test_fresh_backend_is_required_even_with_a_dependency_cache_hit(self):
@@ -78,6 +78,31 @@ class DependencyCacheTests(unittest.TestCase):
             cache.clean_backend_artifacts(release)
             self.assertTrue(all(path.is_file() for path in keep))
             self.assertTrue(all(not path.exists() for path in remove))
+
+    def test_component_members_use_real_cargo_filenames_without_guessed_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / "release"
+            deps = release / "deps"
+            deps.mkdir(parents=True)
+            ui = [deps / "libtarkov_ui.so", deps / "libtarkov_ui.rlib"]
+            axis = [deps / "libaxis_probability-abc.rlib", deps / "libaxis_probability-abc.rmeta"]
+            for path in ui + axis + [deps / "tarkov_ui.d", deps / "axis_probability-abc.d"]:
+                path.write_bytes(b"fixture")
+            for package in ("tarkov-ui-abc", "axis-probability-abc"):
+                fingerprint = release / ".fingerprint" / package
+                fingerprint.mkdir(parents=True)
+                (fingerprint / "invoked.timestamp").write_bytes(b"fixture")
+            log = release.parent / "cargo.jsonl"
+            log.write_text("\n".join(json.dumps({"reason": "compiler-artifact", "target": {"name": name}, "filenames": [str(path) for path in files]})
+                                      for name, files in (("tarkov_ui", ui), ("axis_probability", axis))))
+            members = cache.component_members(release, log)
+            self.assertIn("release/deps/libtarkov_ui.so", members)
+            self.assertIn("release/deps/libtarkov_ui.rlib", members)
+            self.assertIn("release/.fingerprint/tarkov-ui-abc", members)
+            self.assertTrue(all(cache.safe_archive_path(member) for member in members))
+            ui[0].unlink()
+            with self.assertRaises(AssertionError):
+                cache.component_members(release, log)
 
     def test_dependency_manifest_must_not_include_backend_source(self):
         with tempfile.TemporaryDirectory() as directory:

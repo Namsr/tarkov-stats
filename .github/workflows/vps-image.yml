@@ -339,14 +339,13 @@ jobs:
           rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: ordinary_dependencies
         with:
           prefix-key: ci-five-minute-v1
           workspaces: |
             rust/backend
           cache-workspace-crates: false
           cache-bin: false
-          # A PR dependency snapshot replaces this job's duplicate target save.
-          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Verify the dependency-cache contract
         if: github.event_name == 'pull_request'
         run: python3 -B tests/ci-component-cache.test.py
@@ -355,7 +354,7 @@ jobs:
         id: dependency_key
         run: python3 -B scripts/ci/component-cache.py key
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        if: github.event_name == 'pull_request' && steps.dependency_key.outputs.eligible == 'true'
+        if: github.event_name == 'pull_request' && steps.dependency_key.outputs.eligible == 'true' && steps.ordinary_dependencies.outputs.cache-hit == 'true'
         id: dependencies
         with:
           path: ${{ runner.temp }}/ci-component-cache
@@ -365,6 +364,7 @@ jobs:
         env:
           EXACT_KEY: ${{ steps.dependency_key.outputs.key }}
           CACHE_HIT: ${{ steps.dependencies.outputs.cache-hit }}
+          ORDINARY_CACHE_HIT: ${{ steps.ordinary_dependencies.outputs.cache-hit }}
         run: python3 -B scripts/ci/component-cache.py prepare
       - name: Compile the current production-profile backend
         if: github.event_name == 'pull_request'
@@ -451,16 +451,16 @@ jobs:
       - if: needs.scope.outputs.full == 'true'
         run: tar -xf native.tar
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.scope.outputs.full == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'
         with:
           name: ${{ needs.backend_release.outputs.artifact }}
-      - if: needs.scope.outputs.full == 'true'
+      - if: needs.scope.outputs.full == 'true' || needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'
         run: tar -xf backend_release.tar
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.scope.outputs.full == 'true'
+        if: needs.scope.outputs.full == 'true' || needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'
         with:
           name: ${{ needs.worker_release.outputs.artifact }}
-      - if: needs.scope.outputs.full == 'true'
+      - if: needs.scope.outputs.full == 'true' || needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'
         run: tar -xf worker_release.tar
       - name: Verify native backup with disposable SQLite databases
         if: needs.scope.outputs.full == 'true'
@@ -499,15 +499,7 @@ jobs:
               TARKOVSTATS_UNTAR_ISOLATED_E2E=1 "$3" \
               --experimental-strip-types --experimental-sqlite --test tests/untar-active-publications-http.test.mjs
           ' sh "$(id -u)" "$(id -g)" "$(command -v node)"
-      - name: Install the Rust pilot toolchain
-        if: needs.scope.outputs.full != 'true' && (needs.scope.outputs.cohort_worker == 'true' || needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true')
-        run: |
-          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
-          rustup default 1.98.1
-      - if: needs.scope.outputs.full != 'true' && needs.scope.outputs.cohort_worker == 'true'
-        run: cargo fmt --manifest-path rust/cohort-worker/Cargo.toml -- --check
-      - if: needs.scope.outputs.full != 'true' && needs.scope.outputs.cohort_worker == 'true'
-        run: cargo clippy --locked --all-targets --manifest-path rust/cohort-worker/Cargo.toml -- -D warnings
+      # native_checks is required whenever these scoped native routes are selected.
       - name: Install the production Caddy for proxy integration tests
         if: needs.scope.outputs.full == 'true' || needs.scope.outputs.proxy == 'true'
         run: |
@@ -529,9 +521,6 @@ jobs:
       - name: Run the affected homepage counter tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.home_counter == 'true'
         run: node --experimental-strip-types --experimental-sqlite --test tests/public-index-coverage.test.ts tests/home-showcase-mode.test.mjs
-      - name: Build the Rust backend for the affected AXIS tests
-        if: needs.scope.outputs.full != 'true' && needs.scope.outputs.axis_seasons == 'true'
-        run: npm run rust:backend:build
       - name: Run the affected AXIS season and shared store tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.axis_seasons == 'true'
         run: >-
@@ -559,9 +548,6 @@ jobs:
         env:
           SHARED_WORKER_CHANGED: ${{ needs.scope.outputs.benchmarks }}
         run: |
-          npm run rust:build
-          npm run rust:test
-          npm run rust:backend:build
           tests=(tests/rust-population.test.mjs tests/rust-persistent-http.test.mjs)
           if [[ "$SHARED_WORKER_CHANGED" == true ]]; then
             tests+=(tests/native-compute-worker.test.mjs tests/rust-cohort.test.mjs
@@ -571,8 +557,6 @@ jobs:
       - name: Run the affected progression timeline tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.progression_timeline == 'true'
         run: |
-          npm run rust:build
-          npm run rust:backend:build
           node --experimental-strip-types --experimental-sqlite --test tests/compressed-json-response.test.ts tests/progression-timeline.test.ts tests/rust-progression-timeline-http.test.mjs
       - name: Run the Regular risk worker tests
         if: needs.scope.outputs.full != 'true' && needs.scope.outputs.risk_test == 'true'
@@ -592,7 +576,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [pre-ops, pre-leaderboard, pre-other, main-0, main-1, main-2, main-3]
+        part: [pre-ops, pre-leaderboard, pre-other, main-auth, main-regular-profile, main-0, main-1, main-2, main-3]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -923,11 +907,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
           export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
           bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/ci-benchmark"
+      # A partial rerun reuses successful siblings from the same runtime.
       - name: Retain the raw shard evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.part }}
+          overwrite: true
+          name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-${{ matrix.part }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -957,14 +943,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.suite != 'arena'
         with:
-          pattern: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-*
+          pattern: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-*
           path: ${{ runner.temp }}/bench-shards
       # A single matching artifact extracts directly into path, unlike multi-artifact download.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.suite == 'arena'
         with:
-          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all
-          path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all
+          name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all
+          path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all
       - name: Verify every shard and aggregate original evidence
         env:
           RUNTIME_DIGEST: sha256:${{ needs.image.outputs.digest }}
@@ -974,7 +960,7 @@ jobs:
         if: always() && matrix.suite == 'cohort'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-linux-benchmark-${{ github.sha }}
+          name: rust-linux-benchmark-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -985,7 +971,7 @@ jobs:
         if: always() && matrix.suite == 'http'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-http-benchmark-${{ github.sha }}
+          name: rust-http-benchmark-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -996,7 +982,7 @@ jobs:
         if: always() && matrix.suite == 'persistent'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-persistent-http-${{ github.sha }}
+          name: rust-persistent-http-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -1007,7 +993,7 @@ jobs:
         if: always() && matrix.suite == 'arena'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-arena-browser-${{ github.sha }}
+          name: rust-arena-browser-${{ github.sha }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/ci-benchmark/image-provenance.json
             ${{ runner.temp }}/ci-benchmark/evidence/*.json

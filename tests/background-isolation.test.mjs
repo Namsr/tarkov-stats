@@ -161,7 +161,12 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(timelineStep);
   assert.match(timelineStep[1], /full != 'true' && needs\.scope\.outputs\.progression_timeline == 'true'/);
-  assert.match(timelineStep[1], /npm run rust:build[\s\S]*?npm run rust:backend:build/);
+  assert.doesNotMatch(timelineStep[1], /npm run rust:/);
+  for (const artifact of ["backend_release", "worker_release"]) {
+    assert.ok(workflow.includes("needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'" +
+      "\n        run: tar -xf " + artifact + ".tar"));
+  }
+  assert.match(workflow, /name: Rust backend, worker and AXIS[\s\S]*?npm run rust:test/);
   assert.match(timelineStep[1], /tests\/compressed-json-response\.test\.ts tests\/progression-timeline\.test\.ts tests\/rust-progression-timeline-http\.test\.mjs/);
   const axisStep = workflow.match(/- name: Run the affected AXIS season and shared store tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(axisStep);
@@ -187,7 +192,10 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
   assert.match(workflow, /echo "\$DIGEST  runtime.tar.zst" \| sha256sum --check/);
   assert.match(workflow, /uses: \.\/\.github\/workflows\/native-ocr-staging.yml/);
   assert.match(workflow, /bash scripts\/ci\/compat-runtime.sh/);
-  assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
+  const workerStep = workflow.match(/- name: Run the affected Rust worker and HTTP tests\n([\s\S]*?)(?=\n      - )/);
+  assert.ok(workerStep);
+  assert.doesNotMatch(workerStep[1], /npm run rust:/);
+  assert.match(workerStep[1], /tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
 
 });
@@ -217,8 +225,11 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
   assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
   assert.ok(jobs.benchmark.includes("if: matrix.suite == 'arena'"));
-  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
-  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
+  assert.ok(jobs.benchmark_shard.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-${{ matrix.part }}"));
+  assert.match(jobs.benchmark_shard, /overwrite: true/);
+  assert.ok(jobs.benchmark.includes("pattern: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-*"));
+  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
+  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
 
   assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests, app_shard, native_checks, ui_checks\]/);
@@ -315,6 +326,15 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   }
 });
 
+test("full CI retains original comparison sample sizes on PRs", async () => {
+  const runner = await readFile("scripts/ci/benchmark.sh", "utf8");
+  const browser = await readFile("scripts/benchmark-rust-arena-browser.mjs", "utf8");
+  assert.match(runner, /--rows 30000 --iterations 20/);
+  assert.doesNotMatch(runner, /rows=5000|iterations=4/);
+  assert.match(browser, /warmPairs: 6, coldPairs: 4/);
+  assert.match(browser, /assert\.equal\(results\.samples\.length,20\)/);
+});
+
 test("CI shards preserve the exact npm test registry, arguments and all prechecks", async () => {
   const {scripts} = JSON.parse(await readFile("package.json", "utf8"));
   const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
@@ -323,6 +343,13 @@ test("CI shards preserve the exact npm test registry, arguments and all precheck
   const files = Object.values(parts).flatMap(part => part.files ?? []);
   const expectedFiles = scripts.test.split(/\s+/).filter(v => /\.test\.(mjs|ts)$/.test(v));
   assert.deepEqual(files.sort(), expectedFiles.sort());
+  assert.deepEqual(parts["main-auth"].files, ["tests/auth-session.test.mjs"]);
+  assert.deepEqual(parts["main-regular-profile"].files, ["tests/rust-regular-profile-http.test.mjs"]);
+  for (const [part, item] of Object.entries(parts)) {
+    if (item.files && !part.startsWith("main-auth") && !part.startsWith("main-regular-profile")) {
+      assert.ok(!item.files.includes("tests/auth-session.test.mjs") && !item.files.includes("tests/rust-regular-profile-http.test.mjs"));
+    }
+  }
   for (const part of Object.values(parts).filter(part => part.files)) assert.deepEqual(part.args, ["--experimental-strip-types", "--test", "--test-concurrency=8"]);
   const names = Object.values(parts).flatMap(part => part.npm ?? []);
   assert.deepEqual(names.sort(), scripts["precheck:node"].split(" && ").map(v => v.slice("npm run ".length)).sort());
@@ -351,7 +378,7 @@ test("CI packages the same checked native release with all three inputs, without
 test("CI benchmark aggregation rejects missing shard, truncated Arena evidence and wrong revision", {skip: process.platform !== "linux"}, async () => {
   const temp = await mkdtemp(join(tmpdir(), "ci-bench-shards-"));
   const sha = "a".repeat(40), digest = "sha256:" + "b".repeat(64);
-  const input = join(temp, "inputs"), dir = join(input, "bench-shard-1-1-arena-all"), evidence = join(dir, "evidence");
+  const input = join(temp, "inputs"), dir = join(input, `bench-shard-1-${digest.slice(7)}-arena-all`), evidence = join(dir, "evidence");
   const script = resolve("scripts/ci/aggregate-benchmark.sh");
   const env = {...process.env, GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, RUNTIME_DIGEST: digest};
   let index = 0;
@@ -366,8 +393,12 @@ test("CI benchmark aggregation rejects missing shard, truncated Arena evidence a
     await writeFile(join(dir,"image-provenance.json"), JSON.stringify(provenance));
     await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
     for (const name of ["summary.md","next.png","rust.png"]) await writeFile(join(evidence,name), "synthetic gate fixture");
+    env.GITHUB_RUN_ATTEMPT = "2";
     const positive = run("arena");
     assert.equal(positive.status, 0, positive.stderr);
+    env.RUNTIME_DIGEST = "sha256:" + "c".repeat(64);
+    assert.notEqual(run("arena").status, 0, "a sibling from a different runtime must not satisfy the gate");
+    env.RUNTIME_DIGEST = digest;
     await writeFile(join(evidence,"raw.json"), JSON.stringify({...report, samples:report.samples.slice(1)}));
     assert.notEqual(run("arena").status, 0);
     await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
