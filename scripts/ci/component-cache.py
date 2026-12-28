@@ -1,6 +1,6 @@
 """Conservative CI-only cache of the backend's compiled local library crates.
 
-The full tracked tree except the backend's own src is part of the key. The
+Only backend source and standalone Node test files may vary. The
 backend executable, fingerprints, build output and dep artifacts are never
 restored. Cargo must compile the real current backend on every PR revision.
 """
@@ -16,12 +16,19 @@ import sys
 import tarfile
 import tomllib
 
-EXCLUDED = b"rust/backend/src/"
+BACKEND_SRC = b"rust/backend/src/"
 MAX_CACHE_BYTES = 64 * 1024**2
 
 
 def command(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd)
+
+
+def node_test(path: bytes) -> bool:
+    # Keep fixtures, configuration and nested packages in the key. A Node test
+    # referenced by rustc also makes the entire compact cache ineligible.
+    return (path.startswith(b"tests/") and path.count(b"/") == 1
+            and path.endswith((b".test.mjs", b".test.ts")))
 
 
 def projected_tree(repo: Path, rev: str = "HEAD") -> str:
@@ -32,7 +39,9 @@ def projected_tree(repo: Path, rev: str = "HEAD") -> str:
         if not entry:
             continue
         _, path = entry.split(b"\t", 1)
-        if path.startswith(EXCLUDED):
+        if node_test(path):
+            continue
+        if path.startswith(BACKEND_SRC):
             excluded += 1
             continue
         digest.update(entry + b"\0")
@@ -141,7 +150,7 @@ def no_excluded_dependency_inputs(release: Path) -> bool:
             return False
         for file in files:
             text = file.read_text(encoding="utf-8").replace("\\", "/")
-            if "backend/src/" in text:
+            if any(marker in text for marker in ("backend/src/", ".test.mjs", ".test.ts")):
                 return False
     return True
 
@@ -226,7 +235,7 @@ def main(mode: str):
     subprocess.run(["git", "diff", "--quiet"], check=True)
     subprocess.run(["git", "diff", "--cached", "--quiet"], check=True)
     projection = projected_tree(repo)
-    key = f"ci-backend-components-v1-{compiler_hash()}-{projection}"
+    key = f"ci-backend-components-v2-{compiler_hash()}-{projection}"
     cache = Path(os.environ["RUNNER_TEMP"]) / "ci-component-cache"
     release = repo / "rust/backend/target/release"
     assert release.resolve() == release and not release.is_symlink()
@@ -235,7 +244,7 @@ def main(mode: str):
     if mode == "key":
         out("key", key)
         out("eligible", "true" if eligible(repo) else "false")
-        print(f"Dependency projection {projection}; excluded only rust/backend/src; revision {revision}")
+        print(f"Dependency projection {projection}; excluded backend source and top-level Node tests; revision {revision}")
         return
     if mode == "verify":
         report = verify_cargo_json(Path(os.environ["RUNNER_TEMP"]) / "backend-cargo.jsonl")
@@ -258,7 +267,7 @@ def main(mode: str):
             # Cargo uses mtimes for path crates. Normalize ONLY tracked files whose
             # exact blob/mode/path identity was proven by the projection key.
             for raw in command("git", "ls-files", "-z").split(b"\0"):
-                if raw and not raw.startswith(EXCLUDED):
+                if raw and not raw.startswith(BACKEND_SRC) and not node_test(raw):
                     path = repo / os.fsdecode(raw)
                     os.utime(path, (946684800, 946684800), follow_symlinks=False)
             print("Exact dependency projection restored; backend source mtimes unchanged.")

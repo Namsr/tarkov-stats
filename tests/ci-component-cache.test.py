@@ -34,6 +34,12 @@ class DependencyCacheTests(unittest.TestCase):
             first = commit("rust/ui/src/lib.rs", "pub fn value() -> u8 { 1 }\n")
             self.assertEqual(first, commit("rust/backend/src/main.rs", "fn main() { println!(\"new backend\"); }\n"))
             self.assertEqual(first, commit("rust/backend/src/new_module.rs", "pub fn new() {}\n"))
+            for path in ("tests/profile.test.mjs", "tests/profile.test.ts"):
+                self.assertEqual(first, commit(path, "export const test = true;\n"))
+            for path in ("tests/fixtures/profile.test.ts", "tests/fixture.mjs", "lib/project-links.json"):
+                updated = commit(path, "{}\n")
+                self.assertNotEqual(first, updated)
+                first = updated
             second = commit("rust/ui/src/new_module.rs", "pub fn new() {}\n")
             self.assertNotEqual(first, second)
             third = commit("lib/i18n/messages.json", '{"en":"new"}\n')
@@ -104,7 +110,7 @@ class DependencyCacheTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 cache.component_members(release, log)
 
-    def test_dependency_manifest_must_not_include_backend_source(self):
+    def test_dependency_manifest_must_not_include_excluded_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory)
             deps = release / "deps"
@@ -113,6 +119,9 @@ class DependencyCacheTests(unittest.TestCase):
             (deps / "axis_probability-abc.d").write_text("lib.rlib: /repo/rust/axis-probability/src/lib.rs\n")
             (deps / "tarkov_ui-abc.d").write_text("lib.rlib: /repo/rust/ui/src/lib.rs /repo/lib/i18n/messages.json\n")
             self.assertTrue(cache.no_excluded_dependency_inputs(release))
+            for path in ("tests/profile.test.mjs", "tests/profile.test.ts"):
+                (deps / "tarkov_ui-abc.d").write_text(f"lib.rlib: /repo/rust/ui/src/lib.rs /repo/{path}\n")
+                self.assertFalse(cache.no_excluded_dependency_inputs(release))
             (deps / "tarkov_ui-abc.d").write_text("lib.rlib: /repo/rust/ui/src/lib.rs /repo/rust/backend/src/main.rs\n")
             self.assertFalse(cache.no_excluded_dependency_inputs(release))
 
