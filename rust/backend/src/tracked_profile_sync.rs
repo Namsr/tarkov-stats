@@ -599,7 +599,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut entered = Some(entered_tx);
             let mut release = Some(release_rx);
-            for _ in 0..2 {
+            for attempt in 1..=3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
@@ -614,10 +614,12 @@ mod tests {
                     entered.send(()).unwrap();
                     release.take().unwrap().await.unwrap();
                 }
-                stream
-                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
+                let response = if attempt < 3 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"aid\":91}"
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
         let client = reqwest::Client::builder()
@@ -650,9 +652,12 @@ mod tests {
         assert!(matches!(second, Err(message) if message == error));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         assert!(
-            matches!(reads.fetch(Mode::Regular, &client, source).await, Err(message) if message == error)
+            matches!(reads.fetch(Mode::Regular, &client, source.clone()).await, Err(message) if message == error)
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let recovered = reads.fetch(Mode::Regular, &client, source).await.unwrap();
+        assert!(matches!(recovered, Profile::Found(raw) if raw.get() == "{\"aid\":91}"));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
         server.await.unwrap();
     }
 
