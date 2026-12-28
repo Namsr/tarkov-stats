@@ -181,7 +181,7 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
     assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
     assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.match(workflow, /needs: \[scope, checks, native, native_checks, ui_checks, ui_contract, image, benchmark, release\]/);
+  assert.match(workflow, /needs: \[scope, checks, native, native_checks, ui_checks, ui_contract, image, runtime_checks, benchmark, release\]/);
   assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
   assert.doesNotMatch(workflow, /docker|web\.tar\.gz|contents: write|gh release/i);
   assert.match(workflow, /echo "\$DIGEST  runtime.tar.zst" \| sha256sum --check/);
@@ -202,6 +202,17 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
     ([, key, body]) => [key, body]));
   assert.match(jobs.image, /needs: \[scope, backend_release, worker_release, ui, next_base\]/);
+  assert.match(jobs.runtime_checks, /needs: \[scope, image\]/);
+  assert.match(jobs.runtime_checks, /echo "\$DIGEST  runtime.tar.zst" \| sha256sum --check/);
+  assert.match(jobs.runtime_checks, /test "\$\(cat comparison\/REVISION\)" = "\$GITHUB_SHA"/);
+  for (const job of [jobs.image, jobs.runtime_checks]) {
+    assert.match(job, /bash scripts\/ci\/smoke-runtime.sh\n/);
+    assert.match(job, /bash scripts\/ci\/smoke-runtime.sh http/);
+  }
+  assert.match(jobs.backend_release, /python3 -B tests\/ci-component-cache.test.py/);
+  assert.match(jobs.backend_release, /python3 -B scripts\/ci\/component-cache.py prepare/);
+  assert.match(jobs.backend_release, /python3 -B scripts\/ci\/component-cache.py verify/);
+
   assert.match(jobs.tests, /needs: \[scope, native, ui, ui_contract, backend_release, worker_release\]/);
   assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
   assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
@@ -281,7 +292,7 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ]);
   }
   const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
-  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request", native = "success", ui = "success", contract = "success", nativeChecks = "success"] of [
+  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request", native = "success", ui = "success", contract = "success", nativeChecks = "success", runtime = (event === "pull_request" && suites !== "[]" ? "success" : "skipped")] of [
     ["[]", "skipped", "success", false, "failure"],
     ["[]", "skipped", "success", false, "skipped"],
     ["[]", "skipped", "success", true, "skipped", "push"],
@@ -292,9 +303,13 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ["[]", "skipped", "success", false, "success", "pull_request", "success", "skipped"],
     ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "failure"],
     ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "success", "failure"],
+    ['["http"]', "success", "success", false, "success", "pull_request", "success", "success", "success", "success", "skipped"],
+    ['["http"]', "success", "success", false, "success", "pull_request", "success", "success", "success", "success", "failure"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "success", "success", "success"],
+    ['["http"]', "success", "success", true, "skipped", "push", "success", "success", "success", "success", "skipped"],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, NATIVE_CHECKS: nativeChecks, UI_CHECKS: ui, UI_CONTRACT: contract, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, NATIVE_CHECKS: nativeChecks, UI_CHECKS: ui, UI_CONTRACT: contract, SUITES: suites, BENCHMARK: benchmark, RUNTIME_CHECKS: runtime } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }
