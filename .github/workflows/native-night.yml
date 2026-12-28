@@ -22,6 +22,14 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+      - run: rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/backend
+          cache-workspace-crates: false
+          cache-bin: false
       - name: Test the operator and Linux backend
         run: |
           set -euo pipefail

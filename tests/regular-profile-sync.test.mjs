@@ -873,6 +873,9 @@ test("regular rate-limit wait is clamped to the run budget", async () => {
 
   try {
     const { stdout } = await execFileAsync(process.execPath, [
+      // Start the queue budget in the child. Waiting for the OS to schedule
+      // Node under CI load must not consume the collector's 1.2 second budget.
+      "--import", "data:text/javascript,process.env.PROFILE_QUEUE_DEADLINE_MS=String(Date.now()+1_200)",
       "--experimental-sqlite",
       "scripts/sync-regular-profiles.mjs",
     ], {
@@ -887,7 +890,6 @@ test("regular rate-limit wait is clamped to the run budget", async () => {
         REGULAR_PROFILE_SYNC_BASE_URL: `http://127.0.0.1:${port}`,
         REGULAR_PROFILE_SYNC_RPS: "0.1",
         REGULAR_PROFILE_SYNC_MAX_RUN_MS: "3000000",
-        PROFILE_QUEUE_DEADLINE_MS: String(Date.now() + 1_200),
       },
     });
     assert.deepEqual(syncCalls, [2], "the newest profile is saved before the older profile's spacing no longer fits");

@@ -1,6 +1,16 @@
 name: Native package and OCR
 on:
   workflow_call:
+    inputs:
+      backend_artifact:
+        required: true
+        type: string
+      assets_artifact:
+        required: true
+        type: string
+      worker_artifact:
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
@@ -20,7 +30,43 @@ jobs:
         with:
           node-version: 24.24.0
           package-manager-cache: false
-      - run: bash scripts/build-native-site.sh
+      - name: Install the Rust pilot toolchain
+        if: inputs.backend_artifact == ''
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.backend_artifact == ''
+        with:
+          prefix-key: ci-five-minute-v1
+          workspaces: |
+            rust/backend
+            rust/cohort-worker
+            rust/ui
+          cache-workspace-crates: false
+          cache-bin: false
+      - if: inputs.backend_artifact == ''
+        run: bash scripts/build-native-site.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.backend_artifact != ''
+        with:
+          name: ${{ inputs.backend_artifact }}
+      - if: inputs.backend_artifact != ''
+        run: tar -xf ocr_backend.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.backend_artifact != ''
+        with:
+          name: ${{ inputs.assets_artifact }}
+      - if: inputs.backend_artifact != ''
+        run: tar -xf ocr_assets.tar
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.backend_artifact != ''
+        with:
+          name: ${{ inputs.worker_artifact }}
+      - if: inputs.backend_artifact != ''
+        run: tar -xf worker_release.tar
+      - if: inputs.backend_artifact != ''
+        run: bash scripts/build-native-site.sh package
       - name: Exercise packaged OCR offline
         run: |
           site=$(mktemp -d)

@@ -18,7 +18,7 @@ case "$suite" in
     export RUST_BACKEND_BIN="$runtime/rust/backend/target/release/tarkov-backend"
     export RUST_COHORT_BIN="$runtime/rust/cohort-worker/target/release/tarkov-cohort-worker"
     export RUST_UI_ASSETS="$runtime/public/_rust/arena"
-    export ARENA_BENCH_IMAGE=runtime.tgz ARENA_BENCH_IMAGE_ID="$RUNTIME_DIGEST"
+    export ARENA_BENCH_IMAGE=runtime.tar.zst ARENA_BENCH_IMAGE_ID="$RUNTIME_DIGEST"
     export ARENA_BENCH_IMAGE_NODE="$(node --version)" ARENA_BROWSER_OUTPUT="$output/evidence"
     printf '{"runtimeDigest":"%s","sourceRevision":"%s","execution":"native"}\n' \
       "$RUNTIME_DIGEST" "$GITHUB_SHA" > "$output/image-provenance.json"
@@ -28,8 +28,18 @@ case "$suite" in
   persistent) modes=(persistent); script=persistent-http; summary=persistent-http ;;
   *) exit 2 ;;
 esac
+
+rounds=(1 2)
+part=${3:-}
+if [[ -n "$part" ]]; then
+  if [[ $suite == cohort ]]; then
+    case "$part" in regular|pve|arena|seasonal) modes=("$part");; *) exit 2;; esac
+  else
+    case "$part" in 1|2) rounds=("$part");; *) exit 2;; esac
+  fi
+fi
 for mode in "${modes[@]}"; do
-  for round in 1 2; do
+  for round in "${rounds[@]}"; do
     args=(--repetition "$round")
     if [[ $suite == cohort ]]; then args=(--mode "$mode"); fi
     for ((i=0;i<${#backends[@]};i++)); do
@@ -50,4 +60,4 @@ for mode in "${modes[@]}"; do
     done
   done
 done
-node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"
+if [[ -z "$part" ]]; then node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"; fi

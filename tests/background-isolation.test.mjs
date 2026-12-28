@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { trackRuntime, validateNativeEvidence } from "../scripts/ci/native-evidence.mjs";
 import { selectCiScope } from "../scripts/ci-scope.mjs";
+import { plan as planApplicationShards, PARTS as APP_PARTS } from "../scripts/ci/run-app-shard.mjs";
 
 test("CI selects the union of affected groups and keeps unknown changes on the full gate", () => {
   const counter = selectCiScope(["lib/home-counter-sampler.ts", "tests/public-index-coverage.test.ts"], "pull_request");
@@ -151,13 +152,21 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
   assert.doesNotMatch(workflow, /ui_proxy_only/);
   assert.match(workflow, /node scripts\/ci-scope\.mjs "\$RUNNER_TEMP\/check-paths"/);
   assert.match(workflow, /else\s+node scripts\/ci-scope\.mjs/);
-  assert.match(workflow, /if: needs\.scope\.outputs\.full == 'true'\s+env:\s+RUST_PROGRESSION_POPULATION_PARITY: "1"\s+run: \|\s+npm run precheck:node\s+npm --ignore-scripts test/);
+  assert.match(workflow, /  app_shard:\s+name: Application suite/);
+  assert.match(workflow, /RUST_PROGRESSION_POPULATION_PARITY: "1"\s+PART: .*matrix.part.*\s+run: node scripts\/ci\/run-app-shard.mjs "\$PART"/);
+  assert.match(workflow, /APP_SHARDS: .*needs.app_shard.result/);
+  assert.match(workflow, /test "\$APP_SHARDS" = success/);
   assert.match(workflow, /home_counter == 'true'\s+run: node .*tests\/public-index-coverage\.test\.ts tests\/home-showcase-mode\.test\.mjs/);
   assert.match(workflow, /ops == 'true'\s+run: node .*tests\/background-isolation\.test\.mjs tests\/deploy-wrapper\.test\.mjs/);
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(timelineStep);
   assert.match(timelineStep[1], /full != 'true' && needs\.scope\.outputs\.progression_timeline == 'true'/);
-  assert.match(timelineStep[1], /npm run rust:build[\s\S]*?npm run rust:backend:build/);
+  assert.doesNotMatch(timelineStep[1], /npm run rust:/);
+  for (const artifact of ["backend_release", "worker_release"]) {
+    assert.ok(workflow.includes("needs.scope.outputs.progression_timeline == 'true' || needs.scope.outputs.axis_seasons == 'true'" +
+      "\n        run: tar -xf " + artifact + ".tar"));
+  }
+  assert.match(workflow, /name: Rust backend, worker and AXIS[\s\S]*?npm run rust:test/);
   assert.match(timelineStep[1], /tests\/compressed-json-response\.test\.ts tests\/progression-timeline\.test\.ts tests\/rust-progression-timeline-http\.test\.mjs/);
   const axisStep = workflow.match(/- name: Run the affected AXIS season and shared store tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(axisStep);
@@ -177,13 +186,16 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
     assert.ok(workflow.includes(`name: ${name}\n        if: matrix.suite == '${suite}'`));
     assert.ok(workflow.includes(`if: always() && matrix.suite == '${suite}'`));
   }
-  assert.match(workflow, /needs: \[scope, checks, image, benchmark, release\]/);
+  assert.match(workflow, /needs: \[scope, checks, native, native_checks, ui_checks, ui_contract, image, runtime_checks, benchmark, release\]/);
   assert.match(workflow, /fail-fast: false\s+matrix:\s+suite: .*fromJSON\(needs.image.outputs.suites\)/);
   assert.doesNotMatch(workflow, /docker|web\.tar\.gz|contents: write|gh release/i);
-  assert.match(workflow, /echo "\$DIGEST  runtime.tgz" \| sha256sum --check/);
+  assert.match(workflow, /echo "\$DIGEST  runtime.tar.zst" \| sha256sum --check/);
   assert.match(workflow, /uses: \.\/\.github\/workflows\/native-ocr-staging.yml/);
   assert.match(workflow, /bash scripts\/ci\/compat-runtime.sh/);
-  assert.match(workflow, /name: Run the affected Rust worker and HTTP tests[\s\S]*?npm run rust:test[\s\S]*?tests\/rust-persistent-http\.test\.mjs/);
+  const workerStep = workflow.match(/- name: Run the affected Rust worker and HTTP tests\n([\s\S]*?)(?=\n      - )/);
+  assert.ok(workerStep);
+  assert.doesNotMatch(workerStep[1], /npm run rust:/);
+  assert.match(workerStep[1], /tests\/rust-persistent-http\.test\.mjs/);
   assert.match(workflow, /risk_test == 'true'\s+run: node .*tests\/risk-latency\.test\.mjs/);
 
 });
@@ -197,48 +209,219 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   const scripts = JSON.parse(await readFile("package.json", "utf8")).scripts;
   const jobs = Object.fromEntries(Array.from(workflow.matchAll(/^  (\w+):\n((?:    .*\n)+)/gm),
     ([, key, body]) => [key, body]));
-  assert.match(jobs.image, /needs: \[scope, native, ui\]/);
-  assert.match(jobs.tests, /needs: \[scope, native, ui\]/);
-  assert.match(jobs.checks, /needs: \[scope, static, audit, tests\]/);
-  const qualityGate = jobs.checks.split("run: ")[1];
-  for (const [results, ok] of [
-    ["success,success,success,success", true],
-    ["success,failure,success,success", false],
-    ["success,success,success,skipped", false],
+  assert.match(jobs.image, /needs: \[scope, backend_release, worker_release, ui, next_base\]/);
+  assert.match(jobs.runtime_checks, /needs: \[scope, image\]/);
+  assert.match(jobs.runtime_checks, /echo "\$DIGEST  runtime.tar.zst" \| sha256sum --check/);
+  assert.match(jobs.runtime_checks, /test "\$\(cat comparison\/REVISION\)" = "\$GITHUB_SHA"/);
+  for (const job of [jobs.image, jobs.runtime_checks]) {
+    assert.match(job, /bash scripts\/ci\/smoke-runtime.sh\n/);
+    assert.match(job, /bash scripts\/ci\/smoke-runtime.sh http/);
+  }
+  assert.match(jobs.backend_release, /python3 -B tests\/ci-component-cache.test.py/);
+  assert.match(jobs.backend_release, /python3 -B scripts\/ci\/component-cache.py prepare/);
+  assert.match(jobs.backend_release, /python3 -B scripts\/ci\/component-cache.py verify/);
+
+  assert.match(jobs.tests, /needs: \[scope, native, ui, ui_contract, backend_release, worker_release\]/);
+  assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
+  assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
+  assert.ok(jobs.benchmark.includes("if: matrix.suite == 'arena'"));
+  assert.ok(jobs.benchmark_shard.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-${{ matrix.part }}"));
+  assert.match(jobs.benchmark_shard, /overwrite: true/);
+  assert.ok(jobs.benchmark.includes("pattern: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-*"));
+  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
+  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
+
+  assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
+  assert.match(jobs.checks, /needs: \[scope, static, audit, tests, app_shard, native_checks, ui_checks\]/);
+  const qualityGate = jobs.checks.split("run: |\n")[1];
+  for (const [results, full, shards, ok, image = "true", nativeChecks = "success", uiChecks = "success"] of [
+    ["success,success,success,success", "true", "success", true],
+    ["success,success,success,success", "true", "skipped", false],
+    ["success,success,success,success", "true", "failure", false],
+    ["success,success,success,success", "false", "skipped", true],
+    ["success,success,success,success", "", "skipped", false],
+    ["success,success,success,success", "false", "skipped", true, "false", "skipped", "skipped"],
+    ["success,success,success,success", "true", "success", false, "true", "failure", "success"],
+    ["success,success,success,success", "true", "success", false, "true", "success", "skipped"],
+    ["success,success,success,success", "false", "skipped", false, "false", "success", "skipped"],
+    ["success,success,success,success", "false", "success", false],
+    ["success,failure,success,success", "true", "success", false],
+    ["success,success,success,skipped", "true", "success", false],
   ]) {
-    const result = spawnSync(shell, ["-e", "-c", qualityGate], { env: { ...process.env, RESULTS: results } });
+    const result = spawnSync(shell, ["-e", "-c", qualityGate], { env: { ...process.env, RESULTS: results, FULL: full, APP_SHARDS: shards, IMAGE: image, NATIVE_CHECKS: nativeChecks, UI_CHECKS: uiChecks } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, results);
   }
-  for (const key of ["native", "ui"]) {
-    assert.ok(jobs[key].includes("run: npm run precheck:" + key));
+  for (const key of ["native", "ui", "ui_contract", "backend_release", "worker_release"]) {
     assert.ok(jobs.tests.includes("name: ${{ needs." + key + ".outputs.artifact }}"));
     assert.ok(jobs.tests.includes("tar -xf " + key + ".tar"));
   }
+  assert.ok(jobs.native.includes("run: npm run rust:axis:build"));
+  assert.match(jobs.native, /cargo build --locked --manifest-path rust\/backend\/Cargo.toml/);
+  for (const script of ["rust:axis:test", "rust:test"]) assert.ok(jobs.native_checks.includes("run: npm run " + script), script);
+  assert.match(jobs.native_checks, /cargo test --locked --manifest-path rust\/backend\/Cargo.toml/);
+  for (const key of ["native", "native_checks", "ui_checks"]) {
+    for (const field of ["DEV", "TEST"]) {
+      assert.ok(jobs[key].includes("CARGO_PROFILE_" + field + "_DEBUG: line-tables-only"));
+      assert.ok(jobs[key].includes("CARGO_PROFILE_" + field + '_DEBUG_ASSERTIONS: "true"'));
+      assert.ok(jobs[key].includes("CARGO_PROFILE_" + field + '_OVERFLOW_CHECKS: "true"'));
+    }
+  }
+  for (const script of ["rust:leaderboard:wasm", "rust:ui:build"]) {
+    assert.ok(jobs.ui.includes("run: npm run " + script), script);
+  }
+  assert.match(jobs.backend_release, /cargo build --release --locked --manifest-path rust\/backend\/Cargo.toml/);
+  assert.match(jobs.worker_release, /cargo build --release --locked --manifest-path rust\/cohort-worker\/Cargo.toml/);
+  assert.match(jobs.ui_checks, /cargo clippy --locked --all-targets --features ssr/);
+  assert.match(jobs.ui_checks, /cargo clippy --locked --lib --features hydrate --target wasm32-unknown-unknown/);
+  assert.match(jobs.ui_checks, /cargo test --locked --features ssr/);
+  assert.match(jobs.ui_contract, /cargo build --locked --release --example ui-contract/);
+  assert.match(jobs.next_base, /bash scripts\/ci\/compat-runtime.sh prepare/);
+  assert.match(jobs.ocr_backend, /bash scripts\/build-native-site.sh backend/);
+  assert.match(jobs.ocr_assets, /bash scripts\/build-native-site.sh assets/);
+  assert.match(jobs.release, /needs: \[scope, ocr_backend, ocr_assets, worker_release\]/);
+  for (const [part, job] of [["backend","ocr_backend"],["assets","ocr_assets"],["worker","worker_release"]]) {
+    assert.ok(jobs.release.includes(part + "_artifact: ${{ needs." + job + ".outputs.artifact }}"));
+  }
+  assert.match(jobs.image, /bash scripts\/ci\/compat-runtime.sh attach/);
+  assert.match(jobs.image, /echo "\$BASE_DIGEST  next-base.tar.zst" \| sha256sum --check/);
   assert.deepEqual(scripts.pretest.split(" && "), ["npm run precheck:native", "npm run precheck:ui", "npm run precheck:node"]);
   const plan = workflow.split("id: plan\n")[1].split("node -e '")[1].split("' >>")[0];
   for (let mask = 0; mask < 8; mask++) {
     const result = spawnSync(process.execPath, ["-e", plan], { encoding: "utf8",
       env: { ...process.env, HTTP: String(!!(mask & 1)), PERSISTENT: String(!!(mask & 2)), ARENA: String(!!(mask & 4)) } });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout.trim().slice("suites=".length)), [
+    const [suites, shards] = result.stdout.trim().split("\n");
+    assert.deepEqual(JSON.parse(suites.slice("suites=".length)), [
       ...(mask & 1 ? ["cohort", "http"] : []), ...(mask & 2 ? ["persistent"] : []), ...(mask & 4 ? ["arena"] : []),
+    ]);
+    assert.deepEqual(JSON.parse(shards.slice("shards=".length)), [
+      ...(mask & 1 ? ["regular", "pve", "arena", "seasonal"].map(part => ({suite: "cohort", part})) : []),
+      ...(mask & 1 ? ["1", "2"].map(part => ({suite: "http", part})) : []),
+      ...(mask & 2 ? ["1", "2"].map(part => ({suite: "persistent", part})) : []),
+      ...(mask & 4 ? [{suite: "arena", part: "all"}] : []),
     ]);
   }
   const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
-  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request"] of [
+  for (const [suites, benchmark, image, ok, release = "success", event = "pull_request", native = "success", ui = "success", contract = "success", nativeChecks = "success", runtime = (event === "pull_request" && suites !== "[]" ? "success" : "skipped")] of [
     ["[]", "skipped", "success", false, "failure"],
     ["[]", "skipped", "success", false, "skipped"],
     ["[]", "skipped", "success", true, "skipped", "push"],
     ["[]", "skipped", "success", true], ['["arena"]', "success", "success", true],
     ['["http"]', "failure", "success", false], ['["http"]', "skipped", "success", false],
     ["[]", "skipped", "failure", false], ["", "success", "success", false],
+    ["[]", "skipped", "success", false, "success", "pull_request", "failure"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "skipped"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "failure"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "success", "failure"],
+    ['["http"]', "success", "success", false, "success", "pull_request", "success", "success", "success", "success", "skipped"],
+    ['["http"]', "success", "success", false, "success", "pull_request", "success", "success", "success", "success", "failure"],
+    ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "success", "success", "success"],
+    ['["http"]', "success", "success", true, "skipped", "push", "success", "success", "success", "success", "skipped"],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, NATIVE_CHECKS: nativeChecks, UI_CHECKS: ui, UI_CONTRACT: contract, SUITES: suites, BENCHMARK: benchmark, RUNTIME_CHECKS: runtime } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }
+});
+
+test("trusted cache seeds never restore compact artifacts into a main build", async () => {
+  const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
+  const backend = workflow.split("  backend_release:\n")[1].split("\n  worker_release:")[0];
+  assert.match(workflow, /push:\n    branches: \[main\]/);
+  assert.ok(backend.includes("SEED_COMPONENT_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"));
+  assert.match(workflow, /pull_request:\n    branches: \[main\]/);
+  assert.match(backend, /actions\/cache\/restore@[^\n]*\n        if: github.event_name == 'pull_request'/);
+  assert.match(backend, /name: Look up a trusted dependency seed without restoring it[\s\S]*?lookup-only: true/);
+  assert.match(backend, /name: Validate cached dependencies and require a fresh backend\n        if: github.event_name == 'pull_request'/);
+  const seed = backend.split("- name: Independently compile the trusted seed source without compact cache restoration")[1].split("\n      - ")[0];
+  assert.match(seed, /cargo build --release --locked --manifest-path rust\/backend\/Cargo.toml/);
+  assert.doesNotMatch(seed, /component-cache.py prepare|cache\/restore|continue-on-error/);
+  assert.ok(backend.indexOf("name: Seal a trusted dependency seed only after the actual build succeeds") > backend.indexOf("run: tar -cf backend_release.tar"));
+  assert.match(backend, /name: Seal a trusted dependency seed only after the actual build succeeds[\s\S]*?continue-on-error: true/);
+  assert.match(backend, /name: Save the trusted seed without affecting the build gate[\s\S]*?continue-on-error: true/);
+});
+
+test("full CI retains original comparison sample sizes on PRs", async () => {
+  const runner = await readFile("scripts/ci/benchmark.sh", "utf8");
+  const browser = await readFile("scripts/benchmark-rust-arena-browser.mjs", "utf8");
+  assert.match(runner, /--rows 30000 --iterations 20/);
+  assert.doesNotMatch(runner, /rows=5000|iterations=4/);
+  assert.match(browser, /warmPairs: 6, coldPairs: 4/);
+  assert.match(browser, /assert\.equal\(results\.samples\.length,20\)/);
+});
+
+test("CI shards preserve the exact npm test registry, arguments and all prechecks", async () => {
+  const {scripts} = JSON.parse(await readFile("package.json", "utf8"));
+  const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
+  assert.ok(workflow.includes("part: [" + APP_PARTS.join(", ") + "]"));
+  const parts = planApplicationShards(scripts);
+  const files = Object.values(parts).flatMap(part => part.files ?? []);
+  const expectedFiles = scripts.test.split(/\s+/).filter(v => /\.test\.(mjs|ts)$/.test(v));
+  assert.deepEqual(files.sort(), expectedFiles.sort());
+  assert.deepEqual(parts["main-auth"].files, ["tests/auth-session.test.mjs"]);
+  assert.deepEqual(parts["main-regular-profile"].files, ["tests/rust-regular-profile-http.test.mjs"]);
+  for (const [part, item] of Object.entries(parts)) {
+    if (item.files && !part.startsWith("main-auth") && !part.startsWith("main-regular-profile")) {
+      assert.ok(!item.files.includes("tests/auth-session.test.mjs") && !item.files.includes("tests/rust-regular-profile-http.test.mjs"));
+    }
+  }
+  for (const part of Object.values(parts).filter(part => part.files)) assert.deepEqual(part.args, ["--experimental-strip-types", "--test", "--test-concurrency=8"]);
+  const names = Object.values(parts).flatMap(part => part.npm ?? []);
+  assert.deepEqual(names.sort(), scripts["precheck:node"].split(" && ").map(v => v.slice("npm run ".length)).sort());
+  assert.throws(() => planApplicationShards({...scripts, test: scripts.test+" tests/achievement-tempo.test.mjs"}));
+  assert.throws(() => planApplicationShards({...scripts, test: scripts.test+" && echo success"}));
+});
+
+test("CI packages the same checked native release with all three inputs, without changing direct standalone builds", async () => {
+  const script = await readFile("scripts/build-native-site.sh", "utf8");
+  const workflow = await readFile(".github/workflows/native-ocr-staging.yml", "utf8");
+  assert.match(script, /phase="\$\{1:-all\}"/);
+  assert.match(script, /\$phase == all \|\| \$phase == backend/);
+  assert.match(script, /--features axis-ocr-onnx,axis-ocr-vips --bin tarkov-backend/);
+  assert.match(script, /--bin tarkov-cohort-worker --bin tarkov-leaderboard/);
+  assert.match(script, /npm run rust:ui:build/);
+  assert.match(script, /python3 scripts\/package-rust-site.py/);
+  for (const name of ["backend", "assets", "worker"]) {
+    assert.ok(workflow.includes("name: ${{ inputs." + name + "_artifact }}"));
+  }
+  assert.match(workflow, /if: inputs.backend_artifact == ''\s+run: bash scripts\/build-native-site.sh\s/);
+  assert.match(workflow, /if: inputs.backend_artifact != ''\s+run: bash scripts\/build-native-site.sh package/);
+  assert.match(workflow, /sha256sum --quiet --strict --check SHA256SUMS/);
+  assert.match(workflow, /node scripts\/smoke-native-ocr.mjs/);
+});
+
+test("CI benchmark aggregation rejects missing shard, truncated Arena evidence and wrong revision", {skip: process.platform !== "linux"}, async () => {
+  const temp = await mkdtemp(join(tmpdir(), "ci-bench-shards-"));
+  const sha = "a".repeat(40), digest = "sha256:" + "b".repeat(64);
+  const input = join(temp, "inputs"), dir = join(input, `bench-shard-1-${digest.slice(7)}-arena-all`), evidence = join(dir, "evidence");
+  const script = resolve("scripts/ci/aggregate-benchmark.sh");
+  const env = {...process.env, GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, RUNTIME_DIGEST: digest};
+  let index = 0;
+  const run = (suite) => spawnSync("bash", [script, suite, input, join(temp, String(++index))], {env, encoding:"utf8"});
+  try {
+    await mkdir(input);
+    assert.notEqual(run("arena").status, 0);
+    assert.notEqual(run("cohort").status, 0);
+    await mkdir(evidence, {recursive:true});
+    const provenance = {runtimeDigest:digest, sourceRevision:sha, execution:"native"};
+    const report = {failure:null, samples:Array(20).fill({}), functional:[{},{}], warmups:[{},{}], versions:{imageId:digest,head:sha}};
+    await writeFile(join(dir,"image-provenance.json"), JSON.stringify(provenance));
+    await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
+    for (const name of ["summary.md","next.png","rust.png"]) await writeFile(join(evidence,name), "synthetic gate fixture");
+    env.GITHUB_RUN_ATTEMPT = "2";
+    const positive = run("arena");
+    assert.equal(positive.status, 0, positive.stderr);
+    env.RUNTIME_DIGEST = "sha256:" + "c".repeat(64);
+    assert.notEqual(run("arena").status, 0, "a sibling from a different runtime must not satisfy the gate");
+    env.RUNTIME_DIGEST = digest;
+    await writeFile(join(evidence,"raw.json"), JSON.stringify({...report, samples:report.samples.slice(1)}));
+    assert.notEqual(run("arena").status, 0);
+    await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
+    await writeFile(join(dir,"image-provenance.json"), JSON.stringify({...provenance,sourceRevision:"c".repeat(40)}));
+    assert.notEqual(run("arena").status, 0);
+  } finally { await rm(temp,{recursive:true,force:true}); }
 });
 
 test("VPS containers leave host headroom and all offline jobs use the shared budget", async () => {
