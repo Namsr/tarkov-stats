@@ -92,15 +92,9 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
     try { rmSync(f.directory, { recursive: true, force: true }); } catch { /* Windows TS handles */ }
   });
   const native = await start();
-  const off = await start({ RUST_REGULAR_PROFILE_API_ENABLED: "false" });
-  assert.equal((await fetch(off.base + route + "?aid=2100")).status, 404);
-  assert.equal((await request(native, "x")).status, 400);
-  assert.equal((await request(native, 2100, "&cycle=x")).status, 400);
-  assert.equal((await request(native, 2100, "&mode=arena")).status, 503);
-  assert.equal((await request(native, 2100, "&mode=pve")).status, 503);
-  const deadWorker = await start({ RUST_COHORT_BIN: join(f.directory, "missing-worker") });
-  assert.equal((await request(deadWorker, 2100)).status, 503);
-
+  // Read the same seeded risk before other requests can enqueue analytics
+  // writes in the shared admin database. A missing risk schedules a refresh.
+  assert.equal(moderation.riskFor({ aid: 2100, mode: "regular", cycleId: "persistent" }).score, 12);
   const actual = await request(native, 2100);
   assert.equal(actual.status, 200, native.logs());
   assert.equal(actual.headers.get("cache-control"), "public, max-age=60, stale-while-revalidate=300");
@@ -120,6 +114,17 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.deepEqual(actual.data, expected.data);
   assert.equal(actual.data.risk.score, 12);
   assert.equal(actual.data.capture.status, "stored");
+
+  const off = await start({ RUST_REGULAR_PROFILE_API_ENABLED: "false" });
+  assert.equal((await fetch(off.base + route + "?aid=2100")).status, 404);
+  assert.equal((await request(native, "x")).status, 400);
+  assert.equal((await request(native, 2100, "&cycle=x")).status, 400);
+  assert.equal((await request(native, 2100, "&mode=arena")).status, 503);
+  assert.equal((await request(native, 2100, "&mode=pve")).status, 503);
+  await off.stop();
+  const deadWorker = await start({ RUST_COHORT_BIN: join(f.directory, "missing-worker") });
+  assert.equal((await request(deadWorker, 2100)).status, 503);
+  await deadWorker.stop();
 
   await t.test("large valid stored worker response preserves the profile", async () => {
     const stored = progress.prepare("SELECT stats_json FROM progression_snapshots WHERE aid=2100 AND mode='regular'").get().stats_json;
