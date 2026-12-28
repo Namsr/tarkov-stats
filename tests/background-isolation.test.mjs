@@ -326,6 +326,23 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   }
 });
 
+test("trusted cache seeds never restore compact artifacts into a main build", async () => {
+  const workflow = (await readFile(".github/workflows/vps-image.yml", "utf8")).replaceAll("\r\n", "\n");
+  const backend = workflow.split("  backend_release:\n")[1].split("\n  worker_release:")[0];
+  assert.match(workflow, /push:\n    branches: \[main\]/);
+  assert.ok(backend.includes("(github.event_name == 'push' && github.ref == 'refs/heads/main')"));
+  assert.ok(backend.includes("(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/experiment/ci-cache-seed-base-dec28')"));
+  assert.match(backend, /actions\/cache\/restore@[^\n]*\n        if: github.event_name == 'pull_request'/);
+  assert.match(backend, /name: Look up a trusted dependency seed without restoring it[\s\S]*?lookup-only: true/);
+  assert.match(backend, /name: Validate cached dependencies and require a fresh backend\n        if: github.event_name == 'pull_request'/);
+  const seed = backend.split("- name: Independently compile the trusted seed source without compact cache restoration")[1].split("\n      - ")[0];
+  assert.match(seed, /cargo build --release --locked --manifest-path rust\/backend\/Cargo.toml/);
+  assert.doesNotMatch(seed, /component-cache.py prepare|cache\/restore|continue-on-error/);
+  assert.ok(backend.indexOf("name: Seal a trusted dependency seed only after the actual build succeeds") > backend.indexOf("run: tar -cf backend_release.tar"));
+  assert.match(backend, /name: Seal a trusted dependency seed only after the actual build succeeds[\s\S]*?continue-on-error: true/);
+  assert.match(backend, /name: Save the trusted seed without affecting the build gate[\s\S]*?continue-on-error: true/);
+});
+
 test("full CI retains original comparison sample sizes on PRs", async () => {
   const runner = await readFile("scripts/ci/benchmark.sh", "utf8");
   const browser = await readFile("scripts/benchmark-rust-arena-browser.mjs", "utf8");

@@ -1,7 +1,8 @@
 name: Native night Linux
 on:
   pull_request:
-    branches: [main]
+    # The second branch is the isolated A6 cache inheritance proof stand.
+    branches: [main, experiment/ci-cache-seed-base-dec28]
     paths:
       - 'rust/backend/**'
       - 'rust/cohort-worker/**'
