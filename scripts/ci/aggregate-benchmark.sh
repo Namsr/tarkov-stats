@@ -5,7 +5,7 @@ suite=$1 inputs=$2 output=$3
 [[ $GITHUB_ACTIONS == true && $(uname -s) == Linux && $RUNTIME_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
 [[ ! -e $output && ! -L $output ]]
 mkdir "$output"
-prefix=bench-shard-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$suite-
+prefix=bench-shard-$GITHUB_RUN_ID-${RUNTIME_DIGEST#sha256:}-$suite-
 case "$suite" in
   cohort) parts=(regular pve arena seasonal); backends=(typescript rust); summary=container;;
   persistent) parts=(1 2); backends=(typescript rust); summary=persistent-http;;

@@ -206,8 +206,11 @@ test("parallel CI selects independent suites and refuses incomplete release chec
   assert.match(jobs.benchmark, /needs: \[image, benchmark_shard\]/);
   assert.match(jobs.benchmark, /needs.benchmark_shard.result == 'success'/);
   assert.ok(jobs.benchmark.includes("if: matrix.suite == 'arena'"));
-  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
-  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all"));
+  assert.ok(jobs.benchmark_shard.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-${{ matrix.part }}"));
+  assert.match(jobs.benchmark_shard, /overwrite: true/);
+  assert.ok(jobs.benchmark.includes("pattern: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-*"));
+  assert.ok(jobs.benchmark.includes("name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
+  assert.ok(jobs.benchmark.includes("path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all"));
 
   assert.match(jobs.benchmark_shard, /include: .*fromJSON\(needs.image.outputs.shards\)/);
   assert.match(jobs.checks, /needs: \[scope, static, audit, tests, app_shard, native_checks, ui_checks\]/);
@@ -336,7 +339,7 @@ test("CI packages the same checked native release with all three inputs, without
 test("CI benchmark aggregation rejects missing shard, truncated Arena evidence and wrong revision", {skip: process.platform !== "linux"}, async () => {
   const temp = await mkdtemp(join(tmpdir(), "ci-bench-shards-"));
   const sha = "a".repeat(40), digest = "sha256:" + "b".repeat(64);
-  const input = join(temp, "inputs"), dir = join(input, "bench-shard-1-1-arena-all"), evidence = join(dir, "evidence");
+  const input = join(temp, "inputs"), dir = join(input, `bench-shard-1-${digest.slice(7)}-arena-all`), evidence = join(dir, "evidence");
   const script = resolve("scripts/ci/aggregate-benchmark.sh");
   const env = {...process.env, GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, RUNTIME_DIGEST: digest};
   let index = 0;
@@ -351,6 +354,7 @@ test("CI benchmark aggregation rejects missing shard, truncated Arena evidence a
     await writeFile(join(dir,"image-provenance.json"), JSON.stringify(provenance));
     await writeFile(join(evidence,"raw.json"), JSON.stringify(report));
     for (const name of ["summary.md","next.png","rust.png"]) await writeFile(join(evidence,name), "synthetic gate fixture");
+    env.GITHUB_RUN_ATTEMPT = "2";
     const positive = run("arena");
     assert.equal(positive.status, 0, positive.stderr);
     await writeFile(join(evidence,"raw.json"), JSON.stringify({...report, samples:report.samples.slice(1)}));

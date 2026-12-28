@@ -849,11 +849,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/arena-caddy.tar.gz" -C "$RUNNER_TEMP/arena-caddy-bin" caddy
           export CADDY_BIN="$RUNNER_TEMP/arena-caddy-bin/caddy"
           bash scripts/ci/benchmark.sh arena "$RUNNER_TEMP/ci-benchmark"
+      # A partial rerun reuses successful siblings from the same runtime.
       - name: Retain the raw shard evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-${{ matrix.part }}
+          overwrite: true
+          name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-${{ matrix.part }}
           path: |
             ${{ runner.temp }}/ci-benchmark/*.json
             ${{ runner.temp }}/ci-benchmark/*.log
@@ -883,14 +885,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.suite != 'arena'
         with:
-          pattern: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}-*
+          pattern: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-${{ matrix.suite }}-*
           path: ${{ runner.temp }}/bench-shards
       # A single matching artifact extracts directly into path, unlike multi-artifact download.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.suite == 'arena'
         with:
-          name: bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all
-          path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ github.run_attempt }}-arena-all
+          name: bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all
+          path: ${{ runner.temp }}/bench-shards/bench-shard-${{ github.run_id }}-${{ needs.image.outputs.digest }}-arena-all
       - name: Verify every shard and aggregate original evidence
         env:
           RUNTIME_DIGEST: sha256:${{ needs.image.outputs.digest }}
