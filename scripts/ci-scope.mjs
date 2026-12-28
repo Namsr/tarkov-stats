@@ -52,7 +52,7 @@ export function selectCiScope(paths, eventName) {
   if (!["pull_request", "push"].includes(eventName) || !paths?.length) scope.full = true;
   for (const path of paths ?? []) {
     if (/^(docs\/.*|README\.md|rust\/backend\/README\.md|PERFORMANCE\.md)$/.test(path)) continue;
-    scope.image = true;
+
     if (home.has(path)) scope.home_counter = true;
     else if (axisSeasons.has(path)) scope.axis_seasons = true;
     else if (seasonalProfile.has(path)) scope.seasonal_profile = true;
@@ -85,6 +85,9 @@ export function selectCiScope(paths, eventName) {
       scope.risk_test = true;
     } else scope.full = true;
   }
+  // Only mapped web and fixture checks can run without native artifacts.
+  scope.image ||= scope.ops || scope.axis_seasons || scope.progression_timeline ||
+    scope.cohort_worker || scope.arena_browser;
   if (scope.full) {
     for (const key of ["image", "benchmarks", "persistent_benchmark", "runtime_contract", "arena_browser"]) scope[key] = true;
   }

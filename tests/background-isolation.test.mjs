@@ -31,6 +31,28 @@ test("CI selects the union of affected groups and keeps unknown changes on the f
   }
 });
 
+test("only mapped web and fixture PRs bypass native builds", () => {
+  const web = ["lib/home-counter.ts", "components/SiteHeader.tsx", "tests/risk-latency.test.mjs",
+    "lib/seasonal-upstream.ts", "tests/rust-arena-browser-lifecycle.test.mjs"];
+  assert.equal(selectCiScope(web, "pull_request").image, false);
+  assert.equal(selectCiScope(web, "push").image, true);
+  for (const path of ["ops/Caddyfile", "scripts/start-web.mjs", "lib/axis-seasons.ts",
+    "app/api/progression/timeline/route.ts", "rust/cohort-worker/src/population.rs", "unknown"]) {
+    assert.equal(selectCiScope([...web, path], "pull_request").image, true, path);
+  }
+});
+
+test("comparison workloads use small PR fixtures and full push/manual samples", async () => {
+  const script = await readFile("scripts/ci/benchmark.sh", "utf8");
+  const config = script.slice(script.indexOf("rows=30000"), script.indexOf("rounds=(1 2)"));
+  for (const event of ["pull_request", "push", "workflow_dispatch", ""]) {
+    const result = execFileSync(shell, ["-ec", config + 'echo "$rows $iterations"'], {
+      env: {...process.env, GITHUB_EVENT_NAME: event}, encoding: "utf8",
+    });
+    assert.equal(result.trim(), event === "pull_request" ? "5000 4" : "30000 20");
+  }
+});
+
 test("CI scopes AXIS seasons with shared store callers and composes mixed changes", () => {
   const axisPaths = ["lib/axis-seasons.ts", "lib/admin/axis-league-db.ts", "tests/axis-league.test.mjs"];
   for (const event of ["pull_request", "push"]) {
@@ -55,13 +77,13 @@ test("CI scopes AXIS seasons with shared store callers and composes mixed change
   }
 });
 
-test("CI scopes Seasonal parser changes without skipping the runtime image", () => {
+test("CI builds Seasonal web changes without unrelated native artifacts on PRs", () => {
   const paths = ["lib/seasonal-upstream.ts", "tests/seasonal-profile-service.test.ts", "tests/seasonal-upstream.test.mjs"];
   for (const event of ["pull_request", "push"]) {
     for (const changed of [...paths.map(path => [path]), paths]) {
       const scope = selectCiScope(changed, event);
       assert.equal(scope.seasonal_profile, true);
-      assert.equal(scope.image, true);
+      assert.equal(scope.image, event === "push");
       for (const key of ["full", "benchmarks", "arena_browser", "persistent_benchmark", "runtime_contract"]) {
         assert.equal(scope[key], false, key);
       }
@@ -161,7 +183,13 @@ test("workflow keeps scoped tests, full fallback and native runtime validation w
   const timelineStep = workflow.match(/- name: Run the affected progression timeline tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(timelineStep);
   assert.match(timelineStep[1], /full != 'true' && needs\.scope\.outputs\.progression_timeline == 'true'/);
-  assert.match(timelineStep[1], /npm run rust:build[\s\S]*?npm run rust:backend:build/);
+  assert.doesNotMatch(timelineStep[1], /npm run rust:/);
+  for (const artifact of ["backend_release", "worker_release"]) {
+    assert.ok(workflow.includes("needs.scope.outputs.progression_timeline == 'true'" +
+      (artifact === "backend_release" ? " || needs.scope.outputs.axis_seasons == 'true'" : "") +
+      "\n        run: tar -xf " + artifact + ".tar"));
+  }
+  assert.match(workflow, /Build affected Next routes and components\s+if: .*image == 'false'.*home_counter.*seasonal_profile.*navigation == 'true'\)\s+run: npm run build/);
   assert.match(timelineStep[1], /tests\/compressed-json-response\.test\.ts tests\/progression-timeline\.test\.ts tests\/rust-progression-timeline-http\.test\.mjs/);
   const axisStep = workflow.match(/- name: Run the affected AXIS season and shared store tests\n([\s\S]*?)(?=\n      - )/);
   assert.ok(axisStep);
@@ -284,6 +312,18 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ]);
   }
   const gate = workflow.split("Require every selected check before releasing")[1].split("run: |\n")[1].split("\n      - uses:")[0];
+  for (const [event, checks, image, ok] of [
+    ["pull_request", "success", "skipped", true],
+    ["pull_request", "failure", "skipped", false],
+    ["push", "success", "skipped", false],
+    ["pull_request", "success", "failure", false],
+  ]) {
+    const result = spawnSync(shell, ["-e", "-c", gate], {env: {...process.env,
+      GITHUB_EVENT_NAME: event, NEED_IMAGE: "false", RELEASE: "skipped",
+      CHECKS: checks, IMAGE: image, BENCHMARK: "skipped"}});
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, ok);
+  }
   for (const [suites, benchmark, image, ok, release = "success", event = "pull_request", native = "success", ui = "success", contract = "success", nativeChecks = "success"] of [
     ["[]", "skipped", "success", false, "failure"],
     ["[]", "skipped", "success", false, "skipped"],
@@ -297,7 +337,7 @@ test("parallel CI selects independent suites and refuses incomplete release chec
     ["[]", "skipped", "success", false, "success", "pull_request", "success", "success", "success", "failure"],
   ]) {
     const result = spawnSync(shell, ["-e", "-c", gate], { encoding: "utf8",
-      env: { ...process.env, GITHUB_EVENT_NAME: event, RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, NATIVE_CHECKS: nativeChecks, UI_CHECKS: ui, UI_CONTRACT: contract, SUITES: suites, BENCHMARK: benchmark } });
+      env: { ...process.env, GITHUB_EVENT_NAME: event, NEED_IMAGE: "true", RELEASE: release, CHECKS: "success", IMAGE: image, NATIVE: native, NATIVE_CHECKS: nativeChecks, UI_CHECKS: ui, UI_CONTRACT: contract, SUITES: suites, BENCHMARK: benchmark } });
     assert.ifError(result.error);
     assert.equal(result.status === 0, ok, result.stderr);
   }

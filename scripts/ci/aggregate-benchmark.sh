@@ -66,11 +66,12 @@ if [[ $suite != arena ]]; then
 const assert = require("node:assert/strict");
 const {readFileSync,readdirSync} = require("node:fs");
 const [suite,root] = process.argv.slice(2);
+const parity = process.env.GITHUB_EVENT_NAME === "pull_request";
 const pairs = new Map();
 for (const name of readdirSync(root).filter(v => v.endsWith(".json") && !v.endsWith(".inspect.json"))) {
   const r = JSON.parse(readFileSync(root + "/" + name));
-  assert.equal(suite === "persistent" ? r.rows : r.fixture.peerAccounts, 30000);
-  assert.equal(suite === "persistent" ? r.iterations : r.methodology.iterations, 20);
+  assert.equal(suite === "persistent" ? r.rows : r.fixture.peerAccounts, parity ? 5000 : 30000);
+  assert.equal(suite === "persistent" ? r.iterations : r.methodology.iterations, parity ? 4 : 20);
   const pair = name.replace(/-(typescript|next-rust|rust)\.json$/, "");
   assert.equal(typeof r.environment.cpu, "string");
   const environment = [r.environment.cpu, r.environment.node, r.environment.release];
@@ -79,4 +80,7 @@ for (const name of readdirSync(root).filter(v => v.endsWith(".json") && !v.endsW
 }
 NODE
   node "scripts/summarize-rust-$summary-benchmark.mjs" "$output"
+  if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+    sed -i '1i> PR correctness check only. Do not use these samples for performance comparisons.\n' "$output/summary.md"
+  fi
 fi

@@ -29,6 +29,11 @@ case "$suite" in
   *) exit 2 ;;
 esac
 
+# PRs check correctness at both concurrency levels. Only full runs measure latency.
+rows=30000 iterations=20
+if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+  rows=5000 iterations=4
+fi
 rounds=(1 2)
 part=${3:-}
 if [[ -n "$part" ]]; then
@@ -50,7 +55,7 @@ for mode in "${modes[@]}"; do
       echo "Starting $mode round $round ($backend)"
       if ! bash scripts/ci/isolated.sh "$runtime" "$suite" "$(command -v node)" \
         --experimental-strip-types --experimental-sqlite --import ./scripts/inspect.mjs \
-        "scripts/benchmark-rust-$script.mjs" --backend "$backend" --rows 30000 --iterations 20 \
+        "scripts/benchmark-rust-$script.mjs" --backend "$backend" --rows "$rows" --iterations "$iterations" \
         "${args[@]}" > "$stem.json" 2> "$stem.log"; then
         tail -n 40 "$stem.log" >&2
         exit 1
