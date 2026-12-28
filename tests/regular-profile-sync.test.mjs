@@ -40,6 +40,8 @@ test("shared queue deadline preserves a tighter mode budget and rejects invalid 
   assert.equal(remainingRunBudget(100, "1050", 1000), 50);
   assert.equal(remainingRunBudget(100, "2000", 1000), 100);
   assert.equal(remainingRunBudget(100, "900", 1000), 0);
+  assert.equal(remainingRunBudget(100, "1000", 1000), 0);
+  assert.equal(remainingRunBudget(100, "1001", 1000), 1);
   assert.throws(() => remainingRunBudget(100, "invalid", 1000), /positive timestamp/);
 });
 
