@@ -227,7 +227,8 @@ fn free_space(p: &Path) -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     let v = unsafe { v.assume_init() };
-    Ok((v.f_bavail as u64).saturating_mul(v.f_frsize as u64))
+    let bytes = u128::from(v.f_bavail).saturating_mul(u128::from(v.f_frsize));
+    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 #[cfg(windows)]
 fn free_space(p: &Path) -> std::io::Result<u64> {
@@ -308,13 +309,12 @@ fn verify(db: &Connection, c: Credential, allow_revoked: bool) -> R<()> {
         )
         .optional()
         .map_err(unavailable)?;
-    if let Some((hash, revoked)) = found {
-        if hash.len() == 32
-            && ring::constant_time::verify_slices_are_equal(&c.hash, &hash).is_ok()
-            && (revoked == 0 || allow_revoked)
-        {
-            return Ok(());
-        }
+    if let Some((hash, revoked)) = found
+        && hash.len() == 32
+        && ring::constant_time::verify_slices_are_equal(&c.hash, &hash).is_ok()
+        && (revoked == 0 || allow_revoked)
+    {
+        return Ok(());
     }
     Err(StatusCode::UNAUTHORIZED)
 }
