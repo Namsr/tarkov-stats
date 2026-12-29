@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
 };
 use url::Url;
@@ -139,15 +140,81 @@ struct Pending {
     challenge: String,
     expires: i64,
     user: Option<User>,
+    last_poll: Option<i64>,
 }
 struct Session {
     expires: i64,
     user: User,
 }
 #[derive(Default)]
+struct Rate {
+    window: i64,
+    total: usize,
+    sources: HashMap<String, usize>,
+}
+impl Rate {
+    fn allow(&mut self, source: String, now: i64, global: usize, per_source: usize) -> bool {
+        let window = now / 60;
+        if self.window != window {
+            self.window = window;
+            self.total = 0;
+            self.sources.clear();
+        }
+        if self.total >= global {
+            return false;
+        }
+        if !self.sources.contains_key(&source) && self.sources.len() >= 4096 {
+            return false;
+        }
+        let count = self.sources.entry(source).or_default();
+        if *count >= per_source {
+            return false;
+        }
+        *count += 1;
+        self.total += 1;
+        true
+    }
+}
+// The only accepted source is the reverse-proxy-overwritten trusted header
+// (default X-Real-IP). Untrusted X-Forwarded-For and arbitrary identifiers
+// are ignored; missing, multiple, or malformed IP values share one bucket.
+fn source(headers: &HeaderMap, trusted: &str) -> String {
+    let Some(header) = headers.get_all(trusted).iter().next() else {
+        return "unknown".into();
+    };
+    if headers.get_all(trusted).iter().count() != 1 {
+        return "unknown".into();
+    }
+    let Some(ip) = header.to_str().ok().and_then(|s| s.parse::<IpAddr>().ok()) else {
+        return "unknown".into();
+    };
+    match ip {
+        IpAddr::V4(v) => v.to_string(),
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let segments = v.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            )
+        }
+    }
+}
+fn throttled(wait: u64) -> Response {
+    let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
+        r.headers_mut().insert("retry-after", value);
+    }
+    r
+}
+#[derive(Default)]
 struct Store {
     pending: HashMap<String, Pending>,
     sessions: HashMap<String, Session>,
+    start_rate: Rate,
+    poll_rate: Rate,
 }
 impl Store {
     fn prune(&mut self, now: i64) {
@@ -166,6 +233,7 @@ impl Store {
                 challenge,
                 expires: now + REQUEST_TTL,
                 user: None,
+                last_poll: None,
             },
         );
         Some(id)
@@ -187,10 +255,14 @@ impl Store {
         now: i64,
     ) -> Result<(String, String), StatusCode> {
         self.prune(now);
-        let entry = self.pending.get(id).ok_or(StatusCode::GONE)?;
+        let entry = self.pending.get_mut(id).ok_or(StatusCode::GONE)?;
         if hash(verifier) != entry.challenge {
             return Err(StatusCode::NOT_FOUND);
         }
+        if entry.last_poll.is_some_and(|last| now <= last) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        entry.last_poll = Some(now);
         let user = entry.user.clone().ok_or(StatusCode::ACCEPTED)?;
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -212,6 +284,7 @@ struct AppAuth {
     config: EntryAuth,
     key: Option<hmac::Key>,
     store: Mutex<Store>,
+    trusted: String,
 }
 fn now() -> i64 {
     crate::now_ms() / 1000
@@ -256,8 +329,14 @@ async fn start(
     let Ok(mut store) = state.store.lock() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
     };
+    if !store
+        .start_rate
+        .allow(source(&headers, &state.trusted), now(), 240, 8)
+    {
+        return throttled(60);
+    }
     let Some(id) = store.begin(input.challenge, now()) else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "busy");
+        return throttled(60);
     };
     let Some(url) = request_url(&base, &id) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
@@ -372,19 +451,30 @@ struct Poll {
     request_id: String,
     verifier: String,
 }
-async fn poll(State(state): State<Arc<AppAuth>>, Json(input): Json<Poll>) -> Response {
+async fn poll(
+    State(state): State<Arc<AppAuth>>,
+    headers: HeaderMap,
+    Json(input): Json<Poll>,
+) -> Response {
     if input.version != 2 || !valid_id(&input.request_id) || !verifier_valid(&input.verifier) {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     let Ok(mut store) = state.store.lock() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable");
     };
+    if !store
+        .poll_rate
+        .allow(source(&headers, &state.trusted), now(), 12000, 180)
+    {
+        return throttled(60);
+    }
     match store.exchange(&input.request_id, &input.verifier, now()) {
         Ok((token, name)) => reply(
             StatusCode::OK,
             json!({"access_token":token,"expires_in":SESSION_TTL,"scope":SCOPE,"user":{"name":name}}),
         ),
         Err(StatusCode::ACCEPTED) => reply(StatusCode::ACCEPTED, json!({"status":"pending"})),
+        Err(StatusCode::TOO_MANY_REQUESTS) => throttled(2),
         Err(status) => error(status, "not_available"),
     }
 }
@@ -435,6 +525,9 @@ pub(super) fn router(config: EntryAuth) -> Router {
             config,
             key,
             store: Mutex::new(Store::default()),
+            trusted: crate::config::trusted_ip_header(
+                std::env::var("TRUSTED_IP_HEADER").ok().as_deref(),
+            ),
         }))
 }
 
@@ -459,6 +552,10 @@ mod tests {
             Err(StatusCode::NOT_FOUND)
         );
         assert_eq!(store.exchange(&id, &verifier, 2), Err(StatusCode::ACCEPTED));
+        assert_eq!(
+            store.exchange(&id, &verifier, 2),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
         assert!(store.approve(&id, user(), 3));
         assert!(!store.approve(&id, user(), 4));
         let (token, name) = store.exchange(&id, &verifier, 4).unwrap();
@@ -469,6 +566,23 @@ mod tests {
         assert_eq!(store.exchange(&id, &verifier, 5), Err(StatusCode::GONE));
         store.prune(SESSION_TTL + 4);
         assert!(store.sessions.is_empty());
+    }
+    #[test]
+    fn rate_bounds_and_trusted_source() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(source(&h, "x-real-ip"), "unknown");
+        h.insert("x-real-ip", HeaderValue::from_static("2001:db8::1"));
+        assert_eq!(source(&h, "x-real-ip"), "2001:db8:0:0::/64");
+        h.append("x-real-ip", HeaderValue::from_static("5.6.7.8"));
+        assert_eq!(source(&h, "x-real-ip"), "unknown");
+        let mut rate = Rate::default();
+        assert!(rate.allow("a".into(), 0, 3, 1));
+        assert!(!rate.allow("a".into(), 0, 3, 1));
+        assert!(rate.allow("b".into(), 0, 3, 1));
+        assert!(rate.allow("c".into(), 0, 3, 1));
+        assert!(!rate.allow("d".into(), 0, 3, 1));
+        assert!(rate.allow("a".into(), 60, 3, 1));
     }
     #[test]
     fn expired_request_cannot_approve() {
