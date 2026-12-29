@@ -34,6 +34,25 @@ const MAPS: &[&str] = &[
     "labyrinth",
     "terminal",
     "icebreaker",
+    "end-of-the-line",
+];
+const XP_FIELDS: &[&str] = &[
+    "combat",
+    "eliminations",
+    "headshots",
+    "streak",
+    "heavy_damage",
+    "exploration",
+    "exit",
+    "healing",
+    "treatment",
+    "food",
+    "drink",
+    "looting",
+    "search",
+    "items",
+    "base",
+    "bonus_pct",
 ];
 const MODES: &[&str] = &["regular", "pve", "seasonal"];
 const OUTCOMES: &[&str] = &["survived", "killed", "runner", "left", "missing", "unknown"];
@@ -429,6 +448,8 @@ struct Raid {
     role: Option<String>,
     screen_seconds: Option<u32>,
     preparation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_party: Option<bool>,
     stats: Option<Stats>,
 }
 #[derive(Deserialize, Serialize)]
@@ -444,6 +465,8 @@ struct Stats {
     // Omit absent levels so retries keep their pre-extension fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pmc_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    xp_parts: std::collections::BTreeMap<String, u32>,
     headshots: Option<u32>,
     health_centi: Option<u32>,
     fractures: Option<u32>,
@@ -522,7 +545,11 @@ fn compact(r: &Raid) -> Vec<u8> {
                     d.distance_dm
                 ]))
                 .collect::<Vec<_>>(),
-            s.pmc_level
+            s.pmc_level,
+            s.xp_parts
+                .iter()
+                .map(|(key, value)| json!([pos(XP_FIELDS, key), value]))
+                .collect::<Vec<_>>()
         ])
     });
     json!([
@@ -536,7 +563,8 @@ fn compact(r: &Raid) -> Vec<u8> {
         r.role.as_deref().and_then(|v| pos(ROLES, v)),
         r.screen_seconds,
         r.preparation,
-        stats
+        stats,
+        r.in_party
     ])
     .to_string()
     .into_bytes()
@@ -556,7 +584,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     let v: serde_json::Value = serde_json::from_slice(&raw).map_err(invalid)?;
     let v = v
         .as_array()
-        .filter(|v| v.len() == 11 && v[0] == 1)
+        .filter(|v| matches!(v.len(), 11 | 12) && v[0] == 1)
         .ok_or(StatusCode::BAD_REQUEST)?;
     fn label(v: &serde_json::Value, codes: &[&str]) -> R<serde_json::Value> {
         if v.is_null() {
@@ -574,7 +602,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     } else {
         let st = v[10]
             .as_array()
-            .filter(|v| matches!(v.len(), 18 | 19))
+            .filter(|v| (18..=20).contains(&v.len()))
             .ok_or(StatusCode::BAD_REQUEST)?;
         let mut obj = serde_json::Map::new();
         for (i, key) in [
@@ -601,6 +629,21 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
         }
         // Original v2 records ended at details. Missing levels stay unknown.
         obj.insert("pmc_level".into(), st.get(18).cloned().unwrap_or_default());
+        if let Some(parts) = st.get(19) {
+            let mut fields = serde_json::Map::new();
+            for entry in parts.as_array().ok_or(StatusCode::BAD_REQUEST)? {
+                let pair = entry
+                    .as_array()
+                    .filter(|v| v.len() == 2)
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                let key = label(&pair[0], XP_FIELDS)?;
+                let key = key.as_str().ok_or(StatusCode::BAD_REQUEST)?;
+                if fields.insert(key.into(), pair[1].clone()).is_some() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            }
+            obj.insert("xp_parts".into(), serde_json::Value::Object(fields));
+        }
         obj.insert("fatal_hit".into(), label(&st[15], ZONES)?);
         let mut victims = Vec::new();
         for x in st[16].as_array().ok_or(StatusCode::BAD_REQUEST)? {
@@ -631,7 +674,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     serde_json::from_value(json!({"id":id,"revision":revision,"map":MAPS.get(map.wrapping_sub(1)).ok_or(StatusCode::BAD_REQUEST)?,
          "mode":if mode==0{None}else{Some(*MODES.get(mode-1).ok_or(StatusCode::BAD_REQUEST)?)},
          "started_at":v[1],"ended_at":v[2],"estimated_end":v[3],"reconnects":v[4],"fast_reconnects":v[5],
-         "outcome":label(&v[6],OUTCOMES)?,"role":label(&v[7],ROLES)?,"screen_seconds":v[8],"preparation":v[9],"stats":stats})).map_err(invalid)
+         "outcome":label(&v[6],OUTCOMES)?,"role":label(&v[7],ROLES)?,"screen_seconds":v[8],"preparation":v[9],"stats":stats,"in_party":v.get(11)})).map_err(invalid)
 }
 fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
     let id = hex(&r.id).ok_or(StatusCode::BAD_REQUEST)?;
@@ -668,6 +711,10 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
         let mut indexes = HashSet::new();
         if s.pmc_level
             .is_some_and(|level| !(1..=99).contains(&level) || r.role.as_deref() != Some("pmc"))
+            || s.xp_parts.iter().any(|(key, value)| {
+                !XP_FIELDS.contains(&key.as_str())
+                    || *value > if key == "bonus_pct" { 1000 } else { 999999 }
+            })
             || s.victims.len() > FACTIONS.len()
             || s.details.len() > 100
             || !permitted(&s.fatal_hit, ZONES)
@@ -1016,6 +1063,7 @@ mod tests {
             role: None,
             screen_seconds: None,
             preparation: None,
+            in_party: None,
             stats: None,
         }
     }
@@ -1140,6 +1188,7 @@ mod tests {
     fn archive_roundtrip_preserves_structured_fields_and_unknown() {
         let (a, mut db, c) = setup();
         let mut record = raid(1, 1, Some("regular"), Some("killed"));
+        record.in_party = Some(true);
         record.role = Some("pmc".into());
         record.stats = Some(Stats {
             kills: Some(1),
@@ -1150,6 +1199,9 @@ mod tests {
             seconds: Some(30),
             xp: Some(20),
             pmc_level: Some(52),
+            xp_parts: [("combat".to_owned(), 2782), ("headshots".to_owned(), 962)]
+                .into_iter()
+                .collect(),
             headshots: Some(1),
             health_centi: Some(50),
             fractures: Some(0),
@@ -1174,6 +1226,8 @@ mod tests {
         let expected = serde_json::to_value(&record).unwrap();
         use std::io::Write;
         let mut legacy: serde_json::Value = serde_json::from_slice(&compact(&record)).unwrap();
+        assert_eq!(legacy.as_array_mut().unwrap().pop(), Some(json!(true)));
+        legacy[10].as_array_mut().unwrap().pop().unwrap();
         assert_eq!(legacy[10].as_array_mut().unwrap().pop(), Some(json!(52)));
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(legacy.to_string().as_bytes()).unwrap();
@@ -1184,6 +1238,9 @@ mod tests {
         assert_eq!((old.xp, old.pmc_level), (Some(20), None));
         let mut input = expected.clone();
         input["stats"].as_object_mut().unwrap().remove("pmc_level");
+        input["stats"]["xp_parts"]["nickname"] = json!(123);
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_err());
+        input["stats"].as_object_mut().unwrap().remove("xp_parts");
         let previous: Raid = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(serde_json::to_value(&previous).unwrap(), input);
         assert!(validate(&previous, NOW).is_ok());
@@ -1354,6 +1411,8 @@ mod tests {
         let mut r: serde_json::Value = serde_json::from_str(r#"{"ended_at":null,"estimated_end":null,"fast_reconnects":0,"id":"285a7ffd0d44d228993295798c898d7ef3ba4f5432fd123f40279cc27e2fc880","map":"woods","mode":null,"outcome":null,"preparation":null,"reconnects":0,"revision":1,"role":"pmc","screen_seconds":54,"started_at":1798521000000,"stats":{"bodies":null,"damage":null,"details":[],"fatal_hit":null,"fractures":null,"gear":null,"headshots":null,"health_centi":null,"hits":null,"kills":null,"meters":null,"mods":null,"pmc_level":52,"safes":null,"seconds":null,"shots":null,"victims":[],"weapons":null,"xp":168}}"#).unwrap();
         r["started_at"] = json!(crate::now_ms() - 60_000);
         r["mode"] = json!("pve");
+        r["map"] = json!("end-of-the-line");
+        r["stats"]["xp_parts"] = json!({"combat":100,"eliminations":80,"headshots":20});
         let batch = json!({"version":2,"raids":[r]}).to_string();
         status(
             &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
