@@ -110,6 +110,13 @@ fn secure_state() -> Option<String> {
     Some(out)
 }
 async fn google(State(config): State<EntryAuth>, headers: HeaderMap) -> Response {
+    google_response(config, headers, None)
+}
+pub(super) fn google_response(
+    config: EntryAuth,
+    headers: HeaderMap,
+    app_request: Option<&str>,
+) -> Response {
     let Some(base) = config.base(&headers) else {
         return unavailable();
     };
@@ -140,6 +147,12 @@ async fn google(State(config): State<EntryAuth>, headers: HeaderMap) -> Response
         return unavailable();
     };
     response.headers_mut().insert("set-cookie", cookie);
+    if let Some(request) = app_request {
+        let Some(cookie) = app_auth::oauth_cookie(config.production, request, &state) else {
+            return unavailable();
+        };
+        response.headers_mut().append("set-cookie", cookie);
+    }
     response
 }
 pub(crate) fn session_cookie(
@@ -187,6 +200,10 @@ pub(crate) fn router(
         )
         .route("/api/auth/logout/", any(http::trailing))
         .with_state(config.clone())
+        .merge(app_auth::router(config.clone()))
         .merge(crate::auth_callback::router(config)?)
         .merge(crate::favorites::router(favorites_capture, favorites_write)))
 }
+
+#[path = "app_auth.rs"]
+pub(crate) mod app_auth;

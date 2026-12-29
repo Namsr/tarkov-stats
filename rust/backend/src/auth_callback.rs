@@ -363,13 +363,22 @@ async fn callback(
     }
     let cookie =
         auth_entry::session_cookie("session", &jwt, MONTH_SECONDS, state.config.production);
-    let (Some(mut response), Some(cookie)) = (auth_entry::make_redirect(home), cookie) else {
+    let cookie_value_present = crate::auth_callback::cookie(&headers, "app_oauth").is_some();
+    let target =
+        auth_entry::app_auth::callback_target(&headers, key, returned, &base).unwrap_or(home);
+    let (Some(mut response), Some(cookie)) = (auth_entry::make_redirect(target), cookie) else {
         return auth_entry::unavailable();
     };
     let telemetry = state.telemetry.clone();
     let record = tokio::task::spawn_blocking(move || telemetry.record(&user, true, now));
     let _ = tokio::time::timeout(Duration::from_millis(180), record).await;
     response.headers_mut().append("set-cookie", cookie);
+    if cookie_value_present {
+        response.headers_mut().append(
+            "set-cookie",
+            HeaderValue::from_static(auth_entry::app_auth::CLEAR_COOKIE),
+        );
+    }
     response
         .headers_mut()
         .append("set-cookie", HeaderValue::from_static(CLEAR_STATE));
