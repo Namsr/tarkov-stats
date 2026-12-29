@@ -441,6 +441,7 @@ struct Stats {
     meters: Option<u32>,
     seconds: Option<u32>,
     xp: Option<u32>,
+    pmc_level: Option<u8>,
     headshots: Option<u32>,
     health_centi: Option<u32>,
     fractures: Option<u32>,
@@ -518,7 +519,8 @@ fn compact(r: &Raid) -> Vec<u8> {
                     d.hit.as_deref().and_then(|v| pos(ZONES, v)),
                     d.distance_dm
                 ]))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            s.pmc_level
         ])
     });
     json!([
@@ -570,7 +572,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     } else {
         let st = v[10]
             .as_array()
-            .filter(|v| v.len() == 18)
+            .filter(|v| matches!(v.len(), 18 | 19))
             .ok_or(StatusCode::BAD_REQUEST)?;
         let mut obj = serde_json::Map::new();
         for (i, key) in [
@@ -595,6 +597,8 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
         {
             obj.insert(key.into(), st[i].clone());
         }
+        // Original v2 records ended at details. Missing levels stay unknown.
+        obj.insert("pmc_level".into(), st.get(18).cloned().unwrap_or_default());
         obj.insert("fatal_hit".into(), label(&st[15], ZONES)?);
         let mut victims = Vec::new();
         for x in st[16].as_array().ok_or(StatusCode::BAD_REQUEST)? {
@@ -660,7 +664,9 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
     if let Some(s) = &r.stats {
         let mut factions = HashSet::new();
         let mut indexes = HashSet::new();
-        if s.victims.len() > FACTIONS.len()
+        if s.pmc_level
+            .is_some_and(|level| !(1..=99).contains(&level) || r.role.as_deref() != Some("pmc"))
+            || s.victims.len() > FACTIONS.len()
             || s.details.len() > 100
             || !permitted(&s.fatal_hit, ZONES)
             || s.victims.iter().any(|v| {
@@ -1132,6 +1138,7 @@ mod tests {
     fn archive_roundtrip_preserves_structured_fields_and_unknown() {
         let (a, mut db, c) = setup();
         let mut record = raid(1, 1, Some("regular"), Some("killed"));
+        record.role = Some("pmc".into());
         record.stats = Some(Stats {
             kills: Some(1),
             shots: Some(3),
@@ -1140,6 +1147,7 @@ mod tests {
             meters: Some(42),
             seconds: Some(30),
             xp: Some(20),
+            pmc_level: Some(52),
             headshots: Some(1),
             health_centi: Some(50),
             fractures: Some(0),
@@ -1162,6 +1170,26 @@ mod tests {
             }],
         });
         let expected = serde_json::to_value(&record).unwrap();
+        use std::io::Write;
+        let mut legacy: serde_json::Value = serde_json::from_slice(&compact(&record)).unwrap();
+        assert_eq!(legacy[10].as_array_mut().unwrap().pop(), Some(json!(52)));
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(legacy.to_string().as_bytes()).unwrap();
+        let old = decode_fact([1; 32], 1, 1, 1, &encoder.finish().unwrap())
+            .unwrap()
+            .stats
+            .unwrap();
+        assert_eq!((old.xp, old.pmc_level), (Some(20), None));
+        let mut input = expected.clone();
+        input["stats"].as_object_mut().unwrap().remove("pmc_level");
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_ok());
+        for level in [0, 100] {
+            input["stats"]["pmc_level"] = json!(level);
+            assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_err());
+        }
+        input["stats"]["pmc_level"] = json!(52);
+        input["role"] = json!("scav");
+        assert!(validate(&serde_json::from_value(input).unwrap(), NOW).is_err());
         ingest(&a, &mut db, c, batch(vec![record]), NOW).unwrap();
         let bytes: Vec<u8> = db
             .query_row("SELECT data FROM raids", [], |row| row.get(0))
