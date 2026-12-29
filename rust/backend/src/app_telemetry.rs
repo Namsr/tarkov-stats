@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+// Storage format 1 codebooks use one-based ordinals. Never reorder or remove
+// existing entries (including telemetry_weapons_v1.txt). Append compatible
+// additions only, or introduce a new archive version and decoder.
 const MAPS: &[&str] = &[
     "streets",
     "customs",
