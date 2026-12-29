@@ -94,6 +94,7 @@ const DAY: i64 = 86_400_000;
 const DB_ID: i64 = 0x54415032;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS installations(id BLOB PRIMARY KEY,hash BLOB NOT NULL, revoked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS registration_daily(day INTEGER PRIMARY KEY, registrations INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS raids(
  install BLOB NOT NULL REFERENCES installations(id), id BLOB NOT NULL,
  revision INTEGER NOT NULL, day INTEGER NOT NULL, map INTEGER NOT NULL, mode INTEGER NOT NULL, cycle TEXT NOT NULL,
@@ -350,17 +351,44 @@ where
 struct Version {
     version: u32,
 }
+fn register_installation(db: &mut Connection, c: Credential, now: i64) -> R<()> {
+    let tx = db.transaction().map_err(unavailable)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1)",
+            [c.id.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    if exists {
+        verify(&tx, c, false)?;
+        return Ok(());
+    }
+    let day = now.div_euclid(DAY);
+    let registered: i64 = tx
+        .query_row(
+            "SELECT coalesce((SELECT registrations FROM registration_daily WHERE day=?1),0)",
+            [day],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    if registered >= 20_000 {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    tx.execute(
+        "INSERT INTO installations(id,hash) VALUES(?1,?2)",
+        params![c.id.as_slice(), c.hash.as_slice()],
+    )
+    .map_err(unavailable)?;
+    tx.execute("INSERT INTO registration_daily VALUES(?1,1) ON CONFLICT(day) DO UPDATE SET registrations=registrations+1",[day]).map_err(unavailable)?;
+    tx.commit().map_err(unavailable)
+}
 async fn register(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> Response {
     if v.version != 2 {
         return StatusCode::BAD_REQUEST.into_response();
     }
     job(a, h, true, true, |_, db, c| {
-        db.execute(
-            "INSERT OR IGNORE INTO installations(id,hash) VALUES(?1,?2)",
-            params![c.id.as_slice(), c.hash.as_slice()],
-        )
-        .map_err(unavailable)?;
-        verify(db, c, false)?;
+        register_installation(db, c, crate::now_ms())?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
@@ -785,6 +813,21 @@ async fn raids(State(a): State<App>, h: HeaderMap, Json(b): Json<Batch>) -> Resp
     })
     .await
 }
+// A revoked credential is retained as a tombstone so it cannot re-register.
+fn revoke_installation(db: &mut Connection, c: Credential) -> R<()> {
+    verify(db, c, true)?;
+    let tx = db.transaction().map_err(unavailable)?;
+    tx.execute("DELETE FROM counts WHERE install=?1", [c.id.as_slice()])
+        .map_err(unavailable)?;
+    tx.execute("DELETE FROM raids WHERE install=?1", [c.id.as_slice()])
+        .map_err(unavailable)?;
+    tx.execute(
+        "UPDATE installations SET revoked=1 WHERE id=?1",
+        [c.id.as_slice()],
+    )
+    .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)
+}
 async fn delete(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> Response {
     if v.version != 2 {
         return StatusCode::BAD_REQUEST.into_response();
@@ -797,17 +840,7 @@ async fn delete(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> R
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let tx = db.transaction().map_err(unavailable)?;
-        tx.execute("DELETE FROM counts WHERE install=?1", [c.id.as_slice()])
-            .map_err(unavailable)?;
-        tx.execute("DELETE FROM raids WHERE install=?1", [c.id.as_slice()])
-            .map_err(unavailable)?;
-        tx.execute(
-            "UPDATE installations SET revoked=1 WHERE id=?1",
-            [c.id.as_slice()],
-        )
-        .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
+        revoke_installation(db, c)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
@@ -1141,5 +1174,55 @@ mod tests {
         assert_eq!(v["community"]["raids"], 5);
         assert_eq!(v["rank"]["position"], 1);
         assert_eq!(v["today"][0]["raids"], 5);
+    }
+    #[test]
+    fn registration_and_own_revocation_are_idempotent() {
+        let (a, mut db, c) = setup();
+        let other = Credential {
+            id: [3; 16],
+            hash: [4; 32],
+        };
+        register_installation(&mut db, other, NOW).unwrap();
+        register_installation(&mut db, other, NOW).unwrap();
+        let n: i64 = db
+            .query_row(
+                "SELECT sum(registrations) FROM registration_daily",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        ingest(&a, &mut db, c, batch(vec![raid(1, 1, None, None)]), NOW).unwrap();
+        ingest(&a, &mut db, other, batch(vec![raid(1, 1, None, None)]), NOW).unwrap();
+        revoke_installation(&mut db, c).unwrap();
+        revoke_installation(&mut db, c).unwrap();
+        assert_eq!(
+            register_installation(&mut db, c, NOW),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(counts(&db), (1, 0, 0));
+        let n: i64 = db
+            .query_row("SELECT sum(raids) FROM global_daily", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(verify(&db, other, false).is_ok());
+    }
+    #[test]
+    fn distinct_raid_quota_cannot_be_bypassed_by_batch() {
+        let (a, mut db, c) = setup();
+        let day = (NOW - 3600000).div_euclid(DAY);
+        db.execute(
+            "INSERT INTO counts VALUES(?1,?2,2,0,'',512,0,0,0,0,0)",
+            params![c.id.as_slice(), day],
+        )
+        .unwrap();
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![raid(1, 1, None, None)]), NOW),
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM raids", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
