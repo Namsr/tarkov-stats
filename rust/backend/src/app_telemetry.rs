@@ -459,6 +459,12 @@ struct Stats {
     shots: Option<u32>,
     hits: Option<u32>,
     damage: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    armor_damage: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fatal_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accuracy_bp: Option<u32>,
     meters: Option<u32>,
     seconds: Option<u32>,
     xp: Option<u32>,
@@ -549,7 +555,10 @@ fn compact(r: &Raid) -> Vec<u8> {
             s.xp_parts
                 .iter()
                 .map(|(key, value)| json!([pos(XP_FIELDS, key), value]))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            s.armor_damage,
+            s.fatal_hits,
+            s.accuracy_bp
         ])
     });
     json!([
@@ -602,7 +611,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     } else {
         let st = v[10]
             .as_array()
-            .filter(|v| (18..=20).contains(&v.len()))
+            .filter(|v| matches!(v.len(), 18..=20 | 23))
             .ok_or(StatusCode::BAD_REQUEST)?;
         let mut obj = serde_json::Map::new();
         for (i, key) in [
@@ -643,6 +652,14 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
                 }
             }
             obj.insert("xp_parts".into(), serde_json::Value::Object(fields));
+        }
+        if st.len() == 23 {
+            for (key, value) in ["armor_damage", "fatal_hits", "accuracy_bp"]
+                .into_iter()
+                .zip(&st[20..])
+            {
+                obj.insert(key.to_owned(), value.clone());
+            }
         }
         obj.insert("fatal_hit".into(), label(&st[15], ZONES)?);
         let mut victims = Vec::new();
@@ -711,6 +728,9 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
         let mut indexes = HashSet::new();
         if s.pmc_level
             .is_some_and(|level| !(1..=99).contains(&level) || r.role.as_deref() != Some("pmc"))
+            || s.accuracy_bp.is_some_and(|v| v > 10000)
+            || s.fatal_hits.is_some_and(|v| v > 1000)
+            || s.armor_damage.is_some_and(|v| v > 100000)
             || s.xp_parts.iter().any(|(key, value)| {
                 !XP_FIELDS.contains(&key.as_str())
                     || *value > if key == "bonus_pct" { 1000 } else { 999999 }
@@ -1195,6 +1215,9 @@ mod tests {
             shots: Some(3),
             hits: Some(0),
             damage: None,
+            armor_damage: Some(226),
+            fatal_hits: Some(3),
+            accuracy_bp: Some(900),
             meters: Some(42),
             seconds: Some(30),
             xp: Some(20),
@@ -1227,7 +1250,8 @@ mod tests {
         use std::io::Write;
         let mut legacy: serde_json::Value = serde_json::from_slice(&compact(&record)).unwrap();
         assert_eq!(legacy.as_array_mut().unwrap().pop(), Some(json!(true)));
-        legacy[10].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(legacy[10][22], 900);
+        legacy[10].as_array_mut().unwrap().truncate(19);
         assert_eq!(legacy[10].as_array_mut().unwrap().pop(), Some(json!(52)));
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(legacy.to_string().as_bytes()).unwrap();
@@ -1237,6 +1261,11 @@ mod tests {
             .unwrap();
         assert_eq!((old.xp, old.pmc_level), (Some(20), None));
         let mut input = expected.clone();
+        for key in ["armor_damage", "fatal_hits", "accuracy_bp"] {
+            input["stats"][key] = json!(100001);
+            assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_err());
+            input["stats"].as_object_mut().unwrap().remove(key);
+        }
         input["stats"].as_object_mut().unwrap().remove("pmc_level");
         input["stats"]["xp_parts"]["nickname"] = json!(123);
         assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_err());
