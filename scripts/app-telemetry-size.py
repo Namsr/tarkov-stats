@@ -41,6 +41,9 @@ def measure(raids, installs, details, seed):
                    survived=survived+excluded.survived,killed=killed+excluded.killed,
                    kills=kills+excluded.kills,known_kills=known_kills+1""",
                    (install, day, map_code, mode, cycle, 1, 1, 1-killed, killed, details, 1))
+    db.execute("INSERT INTO received_daily SELECT install,day,sum(raids) FROM counts GROUP BY install,day")
+    db.execute("INSERT INTO received_global SELECT day,sum(accepted) FROM received_daily GROUP BY day")
+    db.execute("INSERT INTO registration_daily VALUES(?,?)",(20700,installs))
     db.commit()
     allocated = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
     return allocated, allocated / raids
@@ -53,7 +56,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=301)
     args = p.parse_args()
     if args.raids < 1 or args.installs < 1 or any(n<0 or n>100 for n in args.detail_counts):
-        p.error("positive ra id/installation counts and 0..100 details required")
+        p.error("positive raid/installation counts and 0..100 details required")
     for n in args.detail_counts:
         size, per = measure(args.raids, args.installs, n, args.seed)
         print(f"{n} details: {size:,} bytes allocated (including all counters, indexes, installations), {per:.1f} B/raid; at 50k/day {per*50_000*365/2**30:.2f} GiB/year; excludes WAL and backups", flush=True)

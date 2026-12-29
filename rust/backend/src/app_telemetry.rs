@@ -95,6 +95,8 @@ const DB_ID: i64 = 0x54415032;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS installations(id BLOB PRIMARY KEY,hash BLOB NOT NULL, revoked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS registration_daily(day INTEGER PRIMARY KEY, registrations INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS received_daily(install BLOB, day INTEGER, accepted INTEGER NOT NULL, PRIMARY KEY(install,day)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS received_global(day INTEGER PRIMARY KEY, accepted INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS raids(
  install BLOB NOT NULL REFERENCES installations(id), id BLOB NOT NULL,
  revision INTEGER NOT NULL, day INTEGER NOT NULL, map INTEGER NOT NULL, mode INTEGER NOT NULL, cycle TEXT NOT NULL,
@@ -337,6 +339,14 @@ where
     .await;
     let mut response = match result {
         Ok(Ok(r)) => r,
+        Ok(Err(e)) if e == StatusCode::TOO_MANY_REQUESTS => (
+            e,
+            [(
+                "retry-after",
+                ((DAY - crate::now_ms().rem_euclid(DAY)) / 1000 + 1).to_string(),
+            )],
+        )
+            .into_response(),
         Ok(Err(e)) => e.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -729,6 +739,7 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
     }
     let mut seen = HashSet::new();
     let tx = db.transaction().map_err(unavailable)?;
+    let mut changed = 0i64;
     for r in b.raids {
         let (id, map, mode) = validate(&r, now)?;
         if !seen.insert(id) {
@@ -803,6 +814,24 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
         )
         .map_err(unavailable)?;
         adjust(&tx, &c.id, &cy, counts, 1)?;
+        changed += 1;
+    }
+    // Real receive-day budgets cannot be bypassed by claiming old raid dates.
+    if changed > 0 {
+        let day = now.div_euclid(DAY);
+        let previous:i64=tx.query_row("SELECT coalesce((SELECT accepted FROM received_daily WHERE install=?1 AND day=?2),0)",params![c.id.as_slice(),day],|r|r.get(0)).map_err(unavailable)?;
+        let global: i64 = tx
+            .query_row(
+                "SELECT coalesce((SELECT accepted FROM received_global WHERE day=?1),0)",
+                [day],
+                |r| r.get(0),
+            )
+            .map_err(unavailable)?;
+        if previous + changed > 5000 || global + changed > 1_000_000 {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        tx.execute("INSERT INTO received_daily VALUES(?1,?2,?3) ON CONFLICT(install,day) DO UPDATE SET accepted=accepted+excluded.accepted",params![c.id.as_slice(),day,changed]).map_err(unavailable)?;
+        tx.execute("INSERT INTO received_global VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted",params![day,changed]).map_err(unavailable)?;
     }
     tx.commit().map_err(unavailable)
 }
@@ -823,6 +852,11 @@ fn revoke_installation(db: &mut Connection, c: Credential) -> R<()> {
         .map_err(unavailable)?;
     tx.execute(
         "UPDATE installations SET revoked=1 WHERE id=?1",
+        [c.id.as_slice()],
+    )
+    .map_err(unavailable)?;
+    tx.execute(
+        "DELETE FROM received_daily WHERE install=?1",
         [c.id.as_slice()],
     )
     .map_err(unavailable)?;
@@ -1327,5 +1361,21 @@ mod tests {
             path.push(suffix);
             let _ = std::fs::remove_file(path);
         }
+    }
+    #[test]
+    fn received_day_budget_bounds_backdated_data() {
+        let (a, mut db, c) = setup();
+        db.execute(
+            "INSERT INTO received_daily VALUES(?1,?2,5000)",
+            params![c.id.as_slice(), NOW.div_euclid(DAY)],
+        )
+        .unwrap();
+        let mut r = raid(1, 1, None, None);
+        r.started_at -= 100 * DAY;
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![r]), NOW),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(counts(&db), (0, 0, 0));
     }
 }
