@@ -783,14 +783,7 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
                 |row| row.get(0),
             )
             .map_err(unavailable)?;
-        let global: i64 = tx
-            .query_row(
-                "SELECT coalesce(sum(raids),0) FROM global_daily WHERE day=?1",
-                [counts.day],
-                |row| row.get(0),
-            )
-            .map_err(unavailable)?;
-        if individual >= 512 || global >= 500_000 {
+        if individual >= 512 {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
         tx.execute(
