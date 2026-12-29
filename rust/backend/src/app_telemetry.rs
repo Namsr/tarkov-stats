@@ -295,6 +295,7 @@ fn open(a: &App) -> R<Connection> {
         .map_err(unavailable)?;
     Ok(db)
 }
+#[allow(deprecated)] // ring 0.17 pinned constant-time digest equality
 fn verify(db: &Connection, c: Credential, allow_revoked: bool) -> R<()> {
     let found: Option<(Vec<u8>, i64)> = db
         .query_row(
@@ -918,10 +919,10 @@ fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) 
         let mut s=db.prepare("SELECT map,sum(raids) AS n FROM counts WHERE day=?1 AND (?2=0 OR mode=?2) AND (?3='' OR cycle=?3) GROUP BY map HAVING count(DISTINCT install)>=5 ORDER BY n DESC,map LIMIT 3").map_err(unavailable)?;
         let rows = s
             .query_map(params![day, mode, cy], |r| {
-                Ok((r.get::<_, usize>(0)?, r.get::<_, i64>(1)?))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(unavailable)?;
-        rows.map(|r|{let(m,n)=r.map_err(unavailable)?;Ok(json!({"map":MAPS.get(m.wrapping_sub(1)).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,"raids":n}))}).collect()
+        rows.map(|r|{let(m,n)=r.map_err(unavailable)?;Ok(json!({"map":MAPS.get(usize::try_from(m).map_err(unavailable)?.wrapping_sub(1)).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,"raids":n}))}).collect()
     };
     let own = total(true)?;
     let community = total(false)?;
