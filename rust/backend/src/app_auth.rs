@@ -512,7 +512,15 @@ async fn logout(State(state): State<Arc<AppAuth>>, headers: HeaderMap) -> Respon
     store.sessions.remove(&hash(token));
     common(StatusCode::NO_CONTENT.into_response())
 }
+fn desktop_enabled(flag: Option<&str>) -> bool {
+    flag == Some("1")
+}
+
 pub(super) fn router(config: EntryAuth) -> Router {
+    // Independent rollout gate: never alter existing browser Google login when disabled.
+    if !desktop_enabled(std::env::var("APP_DESKTOP_AUTH_ENABLED").ok().as_deref()) {
+        return Router::new();
+    }
     let key = signing_key(config.production);
     Router::new()
         .route("/api/app/v2/auth/start", post(start))
@@ -583,6 +591,14 @@ mod tests {
         assert!(rate.allow("c".into(), 0, 3, 1));
         assert!(!rate.allow("d".into(), 0, 3, 1));
         assert!(rate.allow("a".into(), 60, 3, 1));
+    }
+    #[test]
+    fn desktop_auth_gate_is_explicit() {
+        assert!(!desktop_enabled(None));
+        assert!(!desktop_enabled(Some("0")));
+        assert!(!desktop_enabled(Some("true")));
+        assert!(!desktop_enabled(Some("")));
+        assert!(desktop_enabled(Some("1")));
     }
     #[test]
     fn expired_request_cannot_approve() {
