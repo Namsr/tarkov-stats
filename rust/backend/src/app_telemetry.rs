@@ -437,6 +437,64 @@ fn weapons(v: &str) -> bool {
         .lines()
         .any(|code| code == v)
 }
+// Storage format 1: positional numeric/null arrays with static ordinal codes,
+// zlib compressed. Keys and indexed dimensions live in the enclosing row.
+fn compact(r: &Raid) -> Vec<u8> {
+    let stats = r.stats.as_ref().map(|s| {
+        json!([
+            s.kills,
+            s.shots,
+            s.hits,
+            s.damage,
+            s.meters,
+            s.seconds,
+            s.xp,
+            s.headshots,
+            s.health_centi,
+            s.fractures,
+            s.bodies,
+            s.safes,
+            s.weapons,
+            s.mods,
+            s.gear,
+            s.fatal_hit.as_deref().and_then(|v| pos(ZONES, v)),
+            s.victims
+                .iter()
+                .map(|v| json!([pos(FACTIONS, &v.faction), v.count]))
+                .collect::<Vec<_>>(),
+            s.details
+                .iter()
+                .map(|d| json!([
+                    d.index,
+                    d.weapon
+                        .as_deref()
+                        .and_then(|w| include_str!("telemetry_weapons_v1.txt")
+                            .lines()
+                            .position(|v| v == w))
+                        .map(|p| p + 1),
+                    d.elapsed,
+                    d.hit.as_deref().and_then(|v| pos(ZONES, v)),
+                    d.distance_dm
+                ]))
+                .collect::<Vec<_>>()
+        ])
+    });
+    json!([
+        1,
+        r.started_at,
+        r.ended_at,
+        r.estimated_end,
+        r.reconnects,
+        r.fast_reconnects,
+        r.outcome.as_deref().and_then(|v| pos(OUTCOMES, v)),
+        r.role.as_deref().and_then(|v| pos(ROLES, v)),
+        r.screen_seconds,
+        r.preparation,
+        stats
+    ])
+    .to_string()
+    .into_bytes()
+}
 fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
     let id = hex(&r.id).ok_or(StatusCode::BAD_REQUEST)?;
     let map = pos(MAPS, &r.map).ok_or(StatusCode::BAD_REQUEST)?;
@@ -575,7 +633,7 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
         }
         use std::io::Write;
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&packed).map_err(unavailable)?;
+        encoder.write_all(&compact(&r)).map_err(unavailable)?;
         let data = encoder.finish().map_err(unavailable)?;
         let cy = cycle(a, mode, r.started_at, now);
         let kills = r.stats.as_ref().and_then(|s| s.kills);
@@ -589,6 +647,23 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
             kills: kills.unwrap_or(0) as i64,
             known_kills: i64::from(kills.is_some()),
         };
+        let individual: i64 = tx
+            .query_row(
+                "SELECT coalesce(sum(raids),0) FROM counts WHERE install=?1 AND day=?2",
+                params![c.id.as_slice(), counts.day],
+                |row| row.get(0),
+            )
+            .map_err(unavailable)?;
+        let global: i64 = tx
+            .query_row(
+                "SELECT coalesce(sum(raids),0) FROM global_daily WHERE day=?1",
+                [counts.day],
+                |row| row.get(0),
+            )
+            .map_err(unavailable)?;
+        if individual >= 512 || global >= 500_000 {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         tx.execute(
             "INSERT OR REPLACE INTO raids VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -624,8 +699,14 @@ async fn delete(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> R
     if v.version != 2 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    job(a, h, false, true, |_, db, c| {
+    job(a, h, false, false, |a, db, c| {
         verify(db, c, true)?;
+        // Keep explicit deletion available below the normal ingest reserve.
+        if free_space(a.db.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).map_err(unavailable)?
+            < 32 * 1024 * 1024
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let tx = db.transaction().map_err(unavailable)?;
         tx.execute("DELETE FROM counts WHERE install=?1", [c.id.as_slice()])
             .map_err(unavailable)?;
@@ -684,7 +765,7 @@ fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) 
         db.query_row("SELECT coalesce(sum(raids),0),coalesce(sum(known_outcome),0),coalesce(sum(survived),0),coalesce(sum(killed),0),coalesce(sum(kills),0),coalesce(sum(known_kills),0) FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) AND (?4=0 OR install=?5)",params![mode,map,cy,own,c.id.as_slice()],|r|Ok(Totals{raids:r.get(0)?,known_outcome:r.get(1)?,survived:r.get(2)?,killed:r.get(3)?,kills:r.get(4)?,known_kills:r.get(5)?})).map_err(unavailable)
     };
     let top = |day: i64| -> R<Vec<serde_json::Value>> {
-        let mut s=db.prepare("SELECT map,sum(raids) AS n FROM global_daily WHERE day=?1 AND (?2=0 OR mode=?2) AND (?3='' OR cycle=?3) GROUP BY map ORDER BY n DESC,map LIMIT 3").map_err(unavailable)?;
+        let mut s=db.prepare("SELECT map,sum(raids) AS n FROM counts WHERE day=?1 AND (?2=0 OR mode=?2) AND (?3='' OR cycle=?3) GROUP BY map HAVING count(DISTINCT install)>=5 ORDER BY n DESC,map LIMIT 3").map_err(unavailable)?;
         let rows = s
             .query_map(params![day, mode, cy], |r| {
                 Ok((r.get::<_, usize>(0)?, r.get::<_, i64>(1)?))
@@ -695,7 +776,7 @@ fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) 
     let own = total(true)?;
     let community = total(false)?;
     let (participants,higher):(i64,i64)=db.query_row("SELECT count(*),coalesce(sum(n>?4),0) FROM (SELECT sum(raids) AS n FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) GROUP BY install)",params![mode,map,cy,own.raids],|r|Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
-    Ok(Json(json!({"version":2,"today":top(now.div_euclid(DAY))?,"yesterday":top(now.div_euclid(DAY)-1)?,"own":own,"community":community,"rank":{"position":(own.raids>0).then_some(higher+1),"participants":participants}})).into_response())
+    Ok(Json(json!({"version":2,"today":top(now.div_euclid(DAY))?,"yesterday":top(now.div_euclid(DAY)-1)?,"own":own,"community":(participants>=5).then_some(community),"rank":{"position":(participants>=5&&own.raids>0).then_some(higher+1),"participants":(participants>=5).then_some(participants)}})).into_response())
 }
 async fn stats(State(a): State<App>, h: HeaderMap, Query(q): Query<StatsQuery>) -> Response {
     job(a, h, false, false, move |a, db, c| {
@@ -885,8 +966,9 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["own"]["raids"], 1);
         assert_eq!(v["own"]["known_outcome"], 1);
-        assert_eq!(v["rank"]["position"], 1);
-        assert_eq!(v["today"][0]["map"], "customs");
+        assert!(v["rank"]["position"].is_null());
+        assert_eq!(v["today"].as_array().unwrap().len(), 0);
+        assert!(v["community"].is_null());
         assert!(!String::from_utf8_lossy(&raw).contains(&"01".repeat(16)));
     }
 }
