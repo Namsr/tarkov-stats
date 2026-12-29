@@ -441,6 +441,8 @@ struct Stats {
     meters: Option<u32>,
     seconds: Option<u32>,
     xp: Option<u32>,
+    // Omit absent levels so retries keep their pre-extension fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pmc_level: Option<u8>,
     headshots: Option<u32>,
     health_centi: Option<u32>,
@@ -1182,7 +1184,9 @@ mod tests {
         assert_eq!((old.xp, old.pmc_level), (Some(20), None));
         let mut input = expected.clone();
         input["stats"].as_object_mut().unwrap().remove("pmc_level");
-        assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_ok());
+        let previous: Raid = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&previous).unwrap(), input);
+        assert!(validate(&previous, NOW).is_ok());
         for level in [0, 100] {
             input["stats"]["pmc_level"] = json!(level);
             assert!(validate(&serde_json::from_value(input.clone()).unwrap(), NOW).is_err());
@@ -1346,8 +1350,10 @@ mod tests {
             &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
             204,
         );
-        let mut r = raid(1, 1, Some("pve"), Some("survived"));
-        r.started_at = crate::now_ms() - 60_000;
+        // Synthetic client outbox packet, with a fresh timestamp for the HTTP test.
+        let mut r: serde_json::Value = serde_json::from_str(r#"{"ended_at":null,"estimated_end":null,"fast_reconnects":0,"id":"285a7ffd0d44d228993295798c898d7ef3ba4f5432fd123f40279cc27e2fc880","map":"woods","mode":null,"outcome":null,"preparation":null,"reconnects":0,"revision":1,"role":"pmc","screen_seconds":54,"started_at":1798521000000,"stats":{"bodies":null,"damage":null,"details":[],"fatal_hit":null,"fractures":null,"gear":null,"headshots":null,"health_centi":null,"hits":null,"kills":null,"meters":null,"mods":null,"pmc_level":52,"safes":null,"seconds":null,"shots":null,"victims":[],"weapons":null,"xp":168}}"#).unwrap();
+        r["started_at"] = json!(crate::now_ms() - 60_000);
+        r["mode"] = json!("pve");
         let batch = json!({"version":2,"raids":[r]}).to_string();
         status(
             &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
