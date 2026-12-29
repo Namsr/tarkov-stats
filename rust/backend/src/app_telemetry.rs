@@ -925,6 +925,9 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
         gate: Arc::new(Semaphore::new(1)),
         limits: Arc::new(Mutex::new(Limits::new())),
     };
+    routes(a)
+}
+fn routes(a: App) -> Router {
     Router::new()
         .route("/api/app/v2/register", post(register))
         .route("/api/app/v2/raids", post(raids))
@@ -1224,5 +1227,105 @@ mod tests {
             .query_row("SELECT count(*) FROM raids", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+    #[tokio::test]
+    async fn http_entrypoint_register_retry_reopen_stats_and_delete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn start(a: App) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, routes(a)).await.unwrap() });
+            (addr, task)
+        }
+        async fn call(
+            addr: std::net::SocketAddr,
+            method: &str,
+            path: &str,
+            token: Option<&str>,
+            body: &str,
+        ) -> String {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let auth = token
+                .map(|v| format!("Authorization: Bearer {v}\r\n"))
+                .unwrap_or_default();
+            socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            let mut wire = String::new();
+            tokio::time::timeout(Duration::from_secs(15), socket.read_to_string(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            wire
+        }
+        fn status(wire: &str, n: u16) {
+            assert!(wire.starts_with(&format!("HTTP/1.1 {n}")), "{wire}")
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "tarkov-app-synthetic-{}-{nonce}.sqlite",
+            std::process::id()
+        ));
+        assert!(!db.exists());
+        let a = App {
+            db: db.clone(),
+            config: crate::config::Config::from_map(&HashMap::new()),
+            reserve: 0,
+            gate: Arc::new(Semaphore::new(1)),
+            limits: Arc::new(Mutex::new(Limits::new())),
+        };
+        let token = format!("{}.{}", "01".repeat(16), "02".repeat(32));
+        let reg = r#"{"version":2}"#;
+        let (addr, task) = start(a.clone()).await;
+        status(&call(addr, "GET", "/api/app/v2/stats", None, "").await, 401);
+        status(
+            &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
+            204,
+        );
+        status(
+            &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
+            204,
+        );
+        let mut r = raid(1, 1, Some("pve"), Some("survived"));
+        r.started_at = crate::now_ms() - 60_000;
+        let batch = json!({"version":2,"raids":[r]}).to_string();
+        status(
+            &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
+            204,
+        );
+        status(
+            &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
+            204,
+        );
+        task.abort();
+        let _ = task.await;
+        let (addr, task) = start(a).await;
+        let body = call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await;
+        status(&body, 200);
+        assert!(body.contains("cache-control: no-store"));
+        let value: serde_json::Value =
+            serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(value["own"]["raids"], 1);
+        assert!(value["community"].is_null());
+        status(
+            &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
+            204,
+        );
+        status(
+            &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
+            204,
+        );
+        status(
+            &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
+            401,
+        );
+        task.abort();
+        let _ = task.await;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db.as_os_str().to_os_string();
+            path.push(suffix);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
