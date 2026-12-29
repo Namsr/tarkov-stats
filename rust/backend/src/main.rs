@@ -1,5 +1,6 @@
 mod achievement_tempo;
 pub mod achievements;
+mod app_telemetry;
 pub mod arena;
 mod arena_batch;
 mod arena_capture;
@@ -1036,6 +1037,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(donation_payment::router());
+    let app = app.merge(app_telemetry::router(config.clone()));
     let favorites_capture = favorites::capture_drain();
     let favorites_write = seasonal_capture_drain::Drain::new();
     let app = app.merge(auth_entry::router(
