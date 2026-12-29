@@ -495,6 +495,96 @@ fn compact(r: &Raid) -> Vec<u8> {
     .to_string()
     .into_bytes()
 }
+// Reader for archived storage format 1. Never silently interpret unknown layouts.
+#[allow(dead_code)]
+fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed: &[u8]) -> R<Raid> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .take(MAX_BODY as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(invalid)?;
+    if raw.len() > MAX_BODY {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(invalid)?;
+    let v = v
+        .as_array()
+        .filter(|v| v.len() == 11 && v[0] == 1)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    fn label(v: &serde_json::Value, codes: &[&str]) -> R<serde_json::Value> {
+        if v.is_null() {
+            return Ok(serde_json::Value::Null);
+        }
+        let i = v
+            .as_u64()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        Ok(json!(codes.get(i).ok_or(StatusCode::BAD_REQUEST)?))
+    }
+    let stats = if v[10].is_null() {
+        serde_json::Value::Null
+    } else {
+        let st = v[10]
+            .as_array()
+            .filter(|v| v.len() == 18)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let mut obj = serde_json::Map::new();
+        for (i, key) in [
+            "kills",
+            "shots",
+            "hits",
+            "damage",
+            "meters",
+            "seconds",
+            "xp",
+            "headshots",
+            "health_centi",
+            "fractures",
+            "bodies",
+            "safes",
+            "weapons",
+            "mods",
+            "gear",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            obj.insert(key.into(), st[i].clone());
+        }
+        obj.insert("fatal_hit".into(), label(&st[15], ZONES)?);
+        let mut victims = Vec::new();
+        for x in st[16].as_array().ok_or(StatusCode::BAD_REQUEST)? {
+            let x = x
+                .as_array()
+                .filter(|v| v.len() == 2)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            victims.push(json!({"faction":label(&x[0],FACTIONS)?,"count":x[1]}))
+        }
+        let weapon_codes: Vec<_> = include_str!("telemetry_weapons_v1.txt").lines().collect();
+        let mut details = Vec::new();
+        for x in st[17].as_array().ok_or(StatusCode::BAD_REQUEST)? {
+            let x = x
+                .as_array()
+                .filter(|v| v.len() == 5)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            details.push(json!({"index":x[0],"weapon":label(&x[1],&weapon_codes)?,"elapsed":x[2],"hit":label(&x[3],ZONES)?,"distance_dm":x[4]}))
+        }
+        obj.insert("victims".into(), json!(victims));
+        obj.insert("details".into(), json!(details));
+        serde_json::Value::Object(obj)
+    };
+    let id = id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    serde_json::from_value(json!({"id":id,"revision":revision,"map":MAPS.get(map.wrapping_sub(1)).ok_or(StatusCode::BAD_REQUEST)?,
+         "mode":if mode==0{None}else{Some(*MODES.get(mode-1).ok_or(StatusCode::BAD_REQUEST)?)},
+         "started_at":v[1],"ended_at":v[2],"estimated_end":v[3],"reconnects":v[4],"fast_reconnects":v[5],
+         "outcome":label(&v[6],OUTCOMES)?,"role":label(&v[7],ROLES)?,"screen_seconds":v[8],"preparation":v[9],"stats":stats})).map_err(invalid)
+}
 fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
     let id = hex(&r.id).ok_or(StatusCode::BAD_REQUEST)?;
     let map = pos(MAPS, &r.map).ok_or(StatusCode::BAD_REQUEST)?;
@@ -970,5 +1060,86 @@ mod tests {
         assert_eq!(v["today"].as_array().unwrap().len(), 0);
         assert!(v["community"].is_null());
         assert!(!String::from_utf8_lossy(&raw).contains(&"01".repeat(16)));
+    }
+    #[test]
+    fn archive_roundtrip_preserves_structured_fields_and_unknown() {
+        let (a, mut db, c) = setup();
+        let mut record = raid(1, 1, Some("regular"), Some("killed"));
+        record.stats = Some(Stats {
+            kills: Some(1),
+            shots: Some(3),
+            hits: Some(0),
+            damage: None,
+            meters: Some(42),
+            seconds: Some(30),
+            xp: Some(20),
+            headshots: Some(1),
+            health_centi: Some(50),
+            fractures: Some(0),
+            bodies: Some(2),
+            safes: None,
+            weapons: Some(3),
+            mods: Some(0),
+            gear: Some(4),
+            fatal_hit: Some("head_neck".into()),
+            victims: vec![Victim {
+                faction: "USEC".into(),
+                count: 1,
+            }],
+            details: vec![Detail {
+                index: 1,
+                weapon: Some("AK-74M".into()),
+                elapsed: Some(30),
+                hit: None,
+                distance_dm: Some(100),
+            }],
+        });
+        let expected = serde_json::to_value(&record).unwrap();
+        ingest(&a, &mut db, c, batch(vec![record]), NOW).unwrap();
+        let bytes: Vec<u8> = db
+            .query_row("SELECT data FROM raids", [], |row| row.get(0))
+            .unwrap();
+        let decoded = decode_fact([1; 32], 1, 2, 1, &bytes).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+    }
+    #[tokio::test]
+    async fn privacy_threshold_releases_at_five_distinct_installations() {
+        let (a, mut db, c) = setup();
+        for i in 1..=5u8 {
+            let idc = Credential {
+                id: [i; 16],
+                hash: [2; 32],
+            };
+            db.execute(
+                "INSERT OR IGNORE INTO installations(id,hash) VALUES(?1,?2)",
+                params![idc.id.as_slice(), idc.hash.as_slice()],
+            )
+            .unwrap();
+            ingest(
+                &a,
+                &mut db,
+                idc,
+                batch(vec![raid(1, 1, Some("pve"), Some("survived"))]),
+                NOW,
+            )
+            .unwrap();
+        }
+        let r = stats_data(
+            &a,
+            &db,
+            c,
+            StatsQuery {
+                mode: Some("pve".into()),
+                map: None,
+                cycle: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        let raw = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["community"]["raids"], 5);
+        assert_eq!(v["rank"]["position"], 1);
+        assert_eq!(v["today"][0]["raids"], 5);
     }
 }
