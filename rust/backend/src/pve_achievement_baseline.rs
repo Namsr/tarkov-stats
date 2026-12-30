@@ -267,7 +267,11 @@ fn serving_tokens(db: &Connection, mode: Mode) -> rusqlite::Result<ServingTokens
     } else {
         None
     };
-    Ok(ServingTokens { baseline, owners, regular_schema })
+    Ok(ServingTokens {
+        baseline,
+        owners,
+        regular_schema,
+    })
 }
 fn pin_tokens(expected: &mut Option<ServingTokens>, current: ServingTokens) -> Result<(), Failure> {
     if expected.is_some_and(|prior| prior != current) {
@@ -374,10 +378,13 @@ fn retry_refuses_owner_rebuild_with_identical_timestamp_and_population() {
     // timestamp to simulate a same-millisecond rebuild/clock rollback.
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();
-    db.execute_batch("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT);
+    db.execute_batch(
+        "CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT);
         CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
         INSERT INTO players VALUES(1,10,'[\"old\"]');
-        INSERT INTO achievement_baseline_publications VALUES('regular',1,1,1,'[]');").unwrap();
+        INSERT INTO achievement_baseline_publications VALUES('regular',1,1,1,'[]');",
+    )
+    .unwrap();
     {
         let tx = db.transaction().unwrap();
         crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
@@ -385,7 +392,11 @@ fn retry_refuses_owner_rebuild_with_identical_timestamp_and_population() {
     }
     let prior = serving_tokens(&db, Mode::Regular).unwrap();
     let tx = db.transaction().unwrap();
-    tx.execute("UPDATE players SET achievements='[\"winner\"]' WHERE aid=1", []).unwrap();
+    tx.execute(
+        "UPDATE players SET achievements='[\"winner\"]' WHERE aid=1",
+        [],
+    )
+    .unwrap();
     crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
     tx.commit().unwrap();
     let winner = serving_tokens(&db, Mode::Regular).unwrap();
@@ -395,8 +406,15 @@ fn retry_refuses_owner_rebuild_with_identical_timestamp_and_population() {
     let mut pinned = Some(prior);
     let rejection = pin_tokens(&mut pinned, winner).unwrap_err();
     assert_eq!(failure_reason(rejection.as_ref()), "pointer_changed");
-    assert_eq!(db.query_row("SELECT ach_id FROM regular_risk_achievement_owners", [],
-        |row| row.get::<_, String>(0)).unwrap(), "winner");
+    assert_eq!(
+        db.query_row(
+            "SELECT ach_id FROM regular_risk_achievement_owners",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "winner"
+    );
 }
 fn publish_inner(
     path: &Path,
