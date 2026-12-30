@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -51,7 +52,12 @@ test("native baseline pass repairs stale risk references but only publishes due 
     assert.deepEqual(read("regular"),previous);
     db.prepare("UPDATE achievement_baseline_publications SET generated_at=? WHERE mode='pve'").run(Date.now()-7*60*60_000);
     const priorPve=read("pve");
-    await assert.rejects(cycle(missing),err=>err.code===1&&JSON.parse(err.stdout).modes[1].status==="failed");
+    await assert.rejects(cycle(missing),err=>{
+      assert.equal(err.code,1);
+      assert.deepEqual(JSON.parse(err.stdout).modes[1],
+        {mode:"pve",status:"failed",step:"worker",reason:"missing_input"});
+      return true;
+    });
     assert.deepEqual(read("pve"),priorPve);
     assert.equal((await cycle()).modes[1].status,"published");
     db.exec("UPDATE achievement_baseline_publications SET achievements_json='broken' WHERE mode='regular'");
@@ -59,6 +65,46 @@ test("native baseline pass repairs stale risk references but only publishes due 
     assert.deepEqual(repaired.modes.map(row=>[row.mode,row.status]),[["regular","published"],["pve","skipped"]]);
     assert.equal(repaired.regularRiskBackfill.status,"not_available");
     assert.equal(existsSync(join(dir,"not-created.db")),false);
+    await t.test("concurrent Regular source change reports the guard rejection without replacing either pointer",
+      {skip:process.platform==="win32"},async()=>{
+        db.prepare("UPDATE achievement_baseline_publications SET generated_at=? WHERE mode='regular'").run(Date.now()-7*60*60_000);
+        const old=read("regular");
+        const oldOwners=db.prepare("SELECT * FROM regular_risk_reference_state").get();
+        const marker=join(dir,"started"),release=join(dir,"release"),mock=join(dir,"test-worker");
+        writeFileSync(mock,`#!/bin/sh
+IFS= read -r request || exit 1
+: > "${marker}"
+remaining=500
+while [ ! -f "${release}" ]; do
+  [ "$remaining" -gt 0 ] || exit 1
+  remaining=$((remaining - 1))
+  /bin/sleep 0.02
+done
+printf '%s\\n' '{"id":1,"result":{"mode":"regular","total":2,"achievements":[{"ach_id":"one","owners":2,"meanHours":87.5,"stdHours":7.5,"earlyHours":80,"unlockHours":80}]}}'
+`,{mode:0o700});
+        const pending=cycle(mock);
+        const rejected=assert.rejects(pending,err=>{
+          assert.equal(err.code,1);
+          assert.deepEqual(JSON.parse(err.stdout).modes,[
+            {mode:"regular",status:"failed",step:"commit",reason:"source_changed"},
+            {mode:"pve",status:"skipped"}]);
+          return true;
+        });
+        // Attach a handler even if the setup fails before reaching the assertion.
+        rejected.catch(()=>{});
+        try {
+          for(let i=0;i<200&&!existsSync(marker);i++)await sleep(5);
+          assert.ok(existsSync(marker),"worker started before source was changed");
+          db.exec("UPDATE players SET achievements='[]' WHERE aid=1");
+          writeFileSync(release,"");
+          await rejected;
+          assert.deepEqual(read("regular"),old);
+          assert.deepEqual(db.prepare("SELECT * FROM regular_risk_reference_state").get(),oldOwners);
+        } finally {
+          writeFileSync(release,"");
+          await pending.catch(()=>{});
+        }
+      });
   } finally {
     try { source?.close(); } finally {
       try { db?.close(); } finally {

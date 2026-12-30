@@ -125,6 +125,7 @@ test("native daily job publishes all three families and isolates an average-work
       await assert.rejects(pinned(),error=>{
         const phase=JSON.parse(error.stdout).phases[1];
         return error.code===1 && phase.status==="failed" && phase.report.regularRiskBackfill.status==="failed" &&
+          phase.report.regularRiskBackfill.reason==="database_error" && !error.stdout.includes("fixture rejects risk update") &&
           phase.report.modes.every(row=>row.status==="skipped");
       });
       db.exec("DROP TRIGGER reject_backfill");
@@ -136,7 +137,9 @@ test("native daily job publishes all three families and isolates an average-work
         const partial=JSON.parse(error.stdout);
         return error.code===1 && !partial.ok && partial.reason==="partial_failure" &&
           partial.phases[0].status==="completed" && partial.phases[1].status==="failed" &&
-          partial.phases[1].report.modes[1].status==="failed" && partial.phases[2].status==="completed";
+          partial.phases[1].report.modes[1].status==="failed" &&
+          partial.phases[1].report.modes[1].step==="worker" && partial.phases[1].report.modes[1].reason==="missing_input" &&
+          partial.phases[2].status==="completed";
       });
       assert.notEqual(current().generated_at,old);
       assert.deepEqual(read(),previous);
