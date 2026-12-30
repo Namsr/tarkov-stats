@@ -72,9 +72,9 @@ fn run_job(players: &Path, progression: &Path, worker: &Path) -> Result<(Value, 
     let backfill = if progression.is_file() {
         match regular_risk_reference_backfill::backfill(players, progression) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
                 failed = true;
-                json!({"status":"failed"})
+                json!({"status":"failed","reason":baseline::failure_reason(e.as_ref())})
             }
         }
     } else {
@@ -82,14 +82,23 @@ fn run_job(players: &Path, progression: &Path, worker: &Path) -> Result<(Value, 
     };
     let mut outcomes = Vec::new();
     for mode in [Mode::Regular, Mode::Pve] {
-        let (due, owner_ready) = status(players, mode, crate::now_ms())?;
         let label = mode.name();
+        let (due, owner_ready) = match status(players, mode, crate::now_ms()) {
+            Ok(value) => value,
+            Err(e) => {
+                // Still abort before the next mode, just retain the failed step.
+                outcomes.push(json!({"mode":label,"status":"failed","step":"status","reason":baseline::failure_reason(e.as_ref())}));
+                return Ok((json!({"modes":outcomes,"regularRiskBackfill":backfill}), 1));
+            }
+        };
         if due {
             match baseline::publish(players, worker, mode) {
                 Ok(v) => outcomes.push(json!({"mode":label,"status":"published","publication":v})),
-                Err(_) => {
+                Err(e) => {
                     failed = true;
-                    outcomes.push(json!({"mode":label,"status":"failed"}));
+                    outcomes.push(
+                        json!({"mode":label,"status":"failed","step":e.step,"reason":e.reason}),
+                    );
                 }
             }
         } else if !owner_ready {
@@ -97,9 +106,9 @@ fn run_job(players: &Path, progression: &Path, worker: &Path) -> Result<(Value, 
                 Ok(v) => {
                     outcomes.push(json!({"mode":label,"status":"owners_rebuilt","publication":v}))
                 }
-                Err(_) => {
+                Err(e) => {
                     failed = true;
-                    outcomes.push(json!({"mode":label,"status":"failed"}));
+                    outcomes.push(json!({"mode":label,"status":"failed","step":"owners","reason":baseline::failure_reason(e.as_ref())}));
                 }
             }
         } else {

@@ -13,6 +13,84 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS achievement_baseline_publicatio
     total INTEGER NOT NULL, achievements_json TEXT NOT NULL)";
 type Failure = Box<dyn std::error::Error>;
 
+// Night exposes only these bounded codes, never SQLite/worker error text.
+// Preserve the original error for the separately invoked operator CLI.
+pub(super) fn failure_reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if let Some(error) = error.downcast_ref::<rusqlite::Error>() {
+        return match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                "database_busy"
+            }
+            Some(rusqlite::ErrorCode::DiskFull) => "database_full",
+            Some(rusqlite::ErrorCode::CannotOpen) => "database_open",
+            Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied) => {
+                "permission_denied"
+            }
+            _ => "database_error",
+        };
+    }
+    if let Some(error) = error.downcast_ref::<std::io::Error>() {
+        return match error.kind() {
+            std::io::ErrorKind::NotFound => "missing_input",
+            std::io::ErrorKind::PermissionDenied => "permission_denied",
+            _ => "io_error",
+        };
+    }
+    // Exact local messages emitted by the publication and worker boundary.
+    // Unknown messages deliberately fall back to a fixed code.
+    match error.to_string().as_str() {
+        "Regular achievement source changed during calculation" => "source_changed",
+        "achievement baseline changed during calculation" => "pointer_changed",
+        "Regular achievement and risk references observed different populations" => {
+            "population_changed"
+        }
+        "achievement baseline generation limit reached" => "generation_limit",
+        "achievement publication requires an existing SQLite file"
+        | "native calculation requires existing worker and source files" => "missing_input",
+        "native worker timed out" => "worker_timeout",
+        "native worker exited unsuccessfully"
+        | "native worker did not produce the requested scope" => "worker_failed",
+        "native worker reply was truncated"
+        | "invalid native worker reply"
+        | "native worker reply did not contain a result"
+        | "native worker response exceeded its output limit" => "worker_invalid_reply",
+        _ => "unknown",
+    }
+}
+
+#[test]
+fn failure_codes_do_not_forward_sqlite_or_unknown_messages() {
+    for (code, expected) in [
+        (rusqlite::ffi::SQLITE_BUSY, "database_busy"),
+        (rusqlite::ffi::SQLITE_LOCKED, "database_busy"),
+        (rusqlite::ffi::SQLITE_FULL, "database_full"),
+        (rusqlite::ffi::SQLITE_CANTOPEN, "database_open"),
+        (rusqlite::ffi::SQLITE_READONLY, "permission_denied"),
+        (rusqlite::ffi::SQLITE_CONSTRAINT, "database_error"),
+    ] {
+        let failure = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            Some("private payload".into()),
+        );
+        assert_eq!(failure_reason(&failure), expected);
+    }
+    let unknown: Failure = "private payload".into();
+    assert_eq!(failure_reason(unknown.as_ref()), "unknown");
+    let conflict: Failure = "Regular achievement source changed during calculation".into();
+    assert_eq!(failure_reason(conflict.as_ref()), "source_changed");
+}
+
+pub(super) struct PublishFailure {
+    pub(super) step: &'static str,
+    pub(super) reason: &'static str,
+    detail: Failure,
+}
+impl std::fmt::Display for PublishFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.detail, out)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Pve,
@@ -140,7 +218,24 @@ fn token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, i64)>> {
     )
     .optional()
 }
-pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, Failure> {
+pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, PublishFailure> {
+    let mut step = "prepare";
+    publish_inner(path, worker, mode, &mut step).map_err(|detail| PublishFailure {
+        step,
+        reason: if step == "validate" {
+            "invalid_estimate"
+        } else {
+            failure_reason(detail.as_ref())
+        },
+        detail,
+    })
+}
+fn publish_inner(
+    path: &Path,
+    worker: &Path,
+    mode: Mode,
+    step: &mut &'static str,
+) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("achievement publication requires an existing SQLite file".into());
     }
@@ -157,6 +252,7 @@ pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, F
     } else {
         None
     };
+    *step = "worker";
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -170,6 +266,7 @@ pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, F
     ))?;
     let legacy = value.is_null();
     let value = if legacy {
+        *step = "legacy_estimate";
         let read = db.transaction()?;
         let estimate = legacy_value(&read, mode)?;
         read.commit()?;
@@ -177,7 +274,9 @@ pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, F
     } else {
         value
     };
+    *step = "validate";
     let (total, achievements, count) = check(value, mode)?;
+    *step = "commit";
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(version) = source_version
         && tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? != version
@@ -195,6 +294,7 @@ pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, F
         return Err("achievement baseline generation limit reached".into());
     }
     if mode == Mode::Regular {
+        *step = "owners";
         let owners = crate::regular_risk_owner_publish::stage(&tx, at)?;
         if owners["total"].as_i64() != Some(total) {
             return Err(
@@ -202,6 +302,7 @@ pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, F
             );
         }
     }
+    *step = "commit";
     tx.execute("INSERT INTO achievement_baseline_publications(mode,generation,generated_at,total,achievements_json)
         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(mode) DO UPDATE SET generation=excluded.generation,
         generated_at=excluded.generated_at,total=excluded.total,achievements_json=excluded.achievements_json",

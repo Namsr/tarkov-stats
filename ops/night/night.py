@@ -151,6 +151,65 @@ PUBLICATION_TIMEOUT = {"seasonal-progress": 360, "seasonal-average": 160,
                        "seasonal-verify-progress": 25, "seasonal-verify-average": 25}
 
 
+def publication_diagnostics(result):
+    # Only the off-season role's vocabulary is journaled. In particular, never
+    # forward a worker report, free-form error, pathname or profile field.
+    phases = result.get("phases")
+    reasons = ("unknown", "database_busy", "database_full", "database_open", "database_error",
+               "missing_input", "permission_denied", "io_error", "source_changed",
+               "pointer_changed", "population_changed", "generation_limit",
+               "worker_timeout", "worker_failed", "worker_invalid_reply", "invalid_estimate")
+    steps = ("status", "prepare", "worker", "legacy_estimate", "validate", "commit",
+             "owners", "normalization", "aggregates", "publication")
+    statuses = ("published", "skipped", "failed", "owners_rebuilt",
+                "normalization_pending", "aggregates_superseded", "population_superseded")
+    summary = {}
+    if result.get("reason") in ("partial_failure", "deferred", "deadline", "signal", "complete"):
+        summary["reason"] = result["reason"]
+    if not isinstance(phases, list):
+        return summary
+    rows = []
+    for phase in phases[:3]:
+        if not isinstance(phase, dict):
+            continue
+        name, status = phase.get("phase"), phase.get("status")
+        if name not in ("averages", "achievementBaselines", "progression") or status not in (
+                "completed", "failed", "deferred", "deadline", "stopped"):
+            continue
+        entry = {"phase": name, "status": status}
+        rows.append(entry)
+        report = phase.get("report")
+        if not isinstance(report, dict):
+            continue
+        if name == "achievementBaselines":
+            backfill = report.get("regularRiskBackfill")
+            if isinstance(backfill, dict) and backfill.get("status") in ("failed", "not_available"):
+                entry["backfill"] = {"status": backfill["status"]}
+                if backfill.get("reason") in reasons:
+                    entry["backfill"]["reason"] = backfill["reason"]
+        scopes = report.get("modes" if name == "achievementBaselines" else "scopes")
+        if not isinstance(scopes, list):
+            continue
+        entry["modes"] = []
+        for scope in scopes[:3]:
+            if not isinstance(scope, dict):
+                continue
+            mode = scope.get("scope" if name == "averages" else "mode")
+            allowed = MODES if name == "averages" else MODES[:2]
+            if mode not in allowed or scope.get("status") not in statuses:
+                continue
+            row = {"mode": mode, "status": scope["status"]}
+            if scope.get("status") == "failed":
+                step = scope.get("phase" if name == "progression" else "step")
+                if step in steps:
+                    row["step"] = step
+                if scope.get("reason") in reasons:
+                    row["reason"] = scope["reason"]
+            entry["modes"].append(row)
+    summary["phases"] = rows
+    return summary
+
+
 def execute(name, args, env, ids, frozen, writable=None):
     checked_guard(ids, frozen, writable)
     budget = PUBLICATION_TIMEOUT.get(name)
@@ -198,6 +257,8 @@ def execute(name, args, env, ids, frozen, writable=None):
                     diagnostics["stalled_modes"] = [mode for mode in MODES
                         if isinstance(modes.get(mode), dict) and type(modes[mode].get("stalledSingleRounds")) is int
                         and modes[mode]["stalledSingleRounds"] >= 3]
+        if name == "publications" and isinstance(result, dict):
+            diagnostics["publication_result"] = publication_diagnostics(result)
         event(name, state="failure", exit=p.returncode, tags=tags, **diagnostics)
         raise PhaseFailure("native phase failed: " + name)
     checked_guard(ids, frozen, writable)
