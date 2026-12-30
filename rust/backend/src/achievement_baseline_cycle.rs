@@ -92,13 +92,21 @@ fn run_job(players: &Path, progression: &Path, worker: &Path) -> Result<(Value, 
             }
         };
         if due {
-            match baseline::publish(players, worker, mode) {
+            let result = if mode == Mode::Regular {
+                baseline::publish_regular_with_retry(players, worker)
+            } else {
+                baseline::publish(players, worker, mode)
+            };
+            match result {
                 Ok(v) => outcomes.push(json!({"mode":label,"status":"published","publication":v})),
                 Err(e) => {
                     failed = true;
-                    outcomes.push(
-                        json!({"mode":label,"status":"failed","step":e.step,"reason":e.reason}),
-                    );
+                    let mut row =
+                        json!({"mode":label,"status":"failed","step":e.step,"reason":e.reason});
+                    if mode == Mode::Regular {
+                        row["attempts"] = json!(e.attempts);
+                    }
+                    outcomes.push(row);
                 }
             }
         } else if !owner_ready {
