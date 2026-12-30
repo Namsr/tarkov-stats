@@ -98,11 +98,12 @@ impl Report {
             .get_ref(11)?
             .as_blob()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if encoded.len() % 2 != 0 {
+        let (pairs, rest) = encoded.as_chunks::<2>();
+        if !rest.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        for pair in encoded.chunks_exact(2) {
-            let id = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+        for &pair in pairs {
+            let id = u16::from_le_bytes(pair) as usize;
             let name = *codes()
                 .get(id.wrapping_sub(1))
                 .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -117,7 +118,7 @@ impl Report {
         let xp = self.xp.result().map(|mut v| {
             let n = self.xp_values.len();
             let (left, mid, _) = self.xp_values.select_nth_unstable(n / 2);
-            let low = if n % 2 == 0 {
+            let low = if n.is_multiple_of(2) {
                 left.iter().copied().max().unwrap_or(*mid)
             } else {
                 *mid

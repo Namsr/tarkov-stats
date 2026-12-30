@@ -908,8 +908,8 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
         .map(|m| pos(MODES, m))
         .unwrap_or(Some(0))
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if let Some(q) = &r.quality {
-        if q.schema != 1
+    if let Some(q) = &r.quality
+        && (q.schema != 1
             || q.duration_source > 4
             || (q.duration_source == 0) != q.duration_seconds.is_none()
             || q.duration_seconds.is_some_and(|n| n > 86400)
@@ -919,10 +919,9 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
                     || c.rows > 100
                     || c.expected.is_some_and(|n| n > 1000)
                     || c.rows as usize != r.stats.as_ref().map_or(0, |s| s.details.len())
-            })
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+            }))
+    {
+        return Err(StatusCode::BAD_REQUEST);
     }
     if r.revision == 0
         || r.revision > i64::MAX as u64
