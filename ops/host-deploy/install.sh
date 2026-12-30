@@ -13,11 +13,17 @@ test -e /run/lock/tarkovstats-deploy.lock
 exec 8</run/lock/tarkovstats-deploy.lock
 flock -xn 8 || { echo "Night or another deployment is active; installation deferred" >&2; exit 75; }
 # Refuse to overwrite unknown existing bind mounts. Preserve original mount/users, never touch /data.
+web_rw=/var/lib/tarkovstats/players:/data:rbind
+app_dropin=/etc/systemd/system/tarkovstats-host-web.service.d/90-app-storage.conf
+if [ -f "$app_dropin" ]; then
+  # The later drop-in re-applies only this optional bind after the 82 reset.
+  web_rw="$web_rw -/srv/tarkov-app/live:/app-telemetry:rbind"
+fi
 for unit in tarkovstats-host-web.service tarkovstats-host-admission.service; do
   mounts=$(systemctl show -p BindReadOnlyPaths --value "$unit")
   case "$mounts" in /opt/tarkovstats-host/app:/app:rbind|/opt/tarkovstats-host/web-releases/current:/app:rbind) ;; *) echo "Unexpected mount: $unit"; exit 1;; esac
   rw=$(systemctl show -p BindPaths --value "$unit")
-  if [ "$unit" = tarkovstats-host-web.service ]; then test "$rw" = /var/lib/tarkovstats/players:/data:rbind; else test -z "$rw"; fi
+  if [ "$unit" = tarkovstats-host-web.service ]; then test "$rw" = "$web_rw"; else test -z "$rw"; fi
   systemctl is-active --quiet "$unit"
 done
 test "$(stat -c '%u:%a' /opt/tarkovstats-host)" = '0:755'
@@ -42,7 +48,7 @@ done
 install -m 644 "$src/tarkovstats-host-web-deploy.service" /etc/systemd/system/
 install -m 644 "$src/tarkovstats-host-web-deploy.timer" /etc/systemd/system/
 systemctl daemon-reload
-test "$(systemctl show -p BindPaths --value tarkovstats-host-web.service)" = /var/lib/tarkovstats/players:/data:rbind
+test "$(systemctl show -p BindPaths --value tarkovstats-host-web.service)" = "$web_rw"
 if [ "${1:-}" = --prepare-only ]; then
   systemctl disable --now tarkovstats-host-web-deploy.timer
   echo "Prepared only: web-deploy timer is intentionally inactive."

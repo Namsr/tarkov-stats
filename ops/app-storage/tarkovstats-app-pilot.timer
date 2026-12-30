@@ -1,0 +1,7 @@
+[Unit]
+Description=Prepare a daily APP snapshot for the PC
+[Timer]
+OnCalendar=*-*-* 06:40:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

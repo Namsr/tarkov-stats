@@ -1,0 +1,26 @@
+[Unit]
+Description=TarkovStats APP verified SQLite snapshot to private backup mount
+RequiresMountsFor=/srv/tarkov-app /srv/tarkov-app-work /srv/tarkov-app-vault
+AssertPathIsMountPoint=/srv/tarkov-app
+AssertPathIsMountPoint=/srv/tarkov-app-work
+AssertPathIsMountPoint=/srv/tarkov-app-vault
+After=network-online.target
+StartLimitIntervalSec=24h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=tarkov-web
+UMask=0077
+Environment=SQLITE_TMPDIR=/srv/tarkov-app-work/stage
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkov-app/storage.py backup --db /srv/tarkov-app/live/raids.db --work /srv/tarkov-app-work/stage --vault /srv/tarkov-app-vault/archive
+ReadWritePaths=/srv/tarkov-app/live /srv/tarkov-app-work/stage /srv/tarkov-app-vault/archive
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+TimeoutStartSec=3h
+Nice=19
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=1h

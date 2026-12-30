@@ -178,7 +178,7 @@ impl Rate {
 // The only accepted source is the reverse-proxy-overwritten trusted header
 // (default X-Real-IP). Untrusted X-Forwarded-For and arbitrary identifiers
 // are ignored; missing, multiple, or malformed IP values share one bucket.
-fn source(headers: &HeaderMap, trusted: &str) -> String {
+pub(crate) fn source(headers: &HeaderMap, trusted: &str) -> String {
     let Some(header) = headers.get_all(trusted).iter().next() else {
         return "unknown".into();
     };

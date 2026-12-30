@@ -160,3 +160,9 @@ next-env.d.ts
 !/docs/rust-standalone-api.md
 !/ops/host-deploy/
 !/ops/host-deploy/**
+!/ops/app-storage/
+!/ops/app-storage/*.py
+!/ops/app-storage/*.example
+!/ops/app-storage/*.timer
+!/ops/app-storage/*.service
+!/ops/app-storage/*.md

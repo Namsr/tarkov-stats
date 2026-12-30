@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily separate APP backup
+
+[Timer]
+OnCalendar=*-*-* 06:40:00 UTC
+Persistent=true
+Unit=tarkovstats-app-backup.service
+
+[Install]
+WantedBy=timers.target

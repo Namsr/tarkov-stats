@@ -1,0 +1,11 @@
+# TEMPLATE ONLY. Use after storage preflight, pilot approval and backup rehearsal.
+# Apply to the single native host web unit after its 82-native-web-release.conf.
+[Service]
+# launch.py builds its own environment. Configure these keys in public-web.json
+# only after the new web release, DB initialization and PC restore drill.
+# APP_TELEMETRY_DB=/app-telemetry/raids.db
+# APP_TELEMETRY_MONITOR=1
+# APP_TELEMETRY_RESERVE_BYTES=5368709120
+# APP_TELEMETRY_SHARED_DISK=1 for the bounded shared-disk pilot
+BindPaths=-/srv/tarkov-app/live:/app-telemetry
+ReadWritePaths=-/app-telemetry

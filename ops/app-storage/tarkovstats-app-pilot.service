@@ -1,0 +1,17 @@
+[Unit]
+Description=Tarkov Stats APP pilot backup for verified PC transfer
+After=local-fs.target
+[Service]
+Type=oneshot
+User=tarkov-web
+UMask=0077
+Environment=SQLITE_TMPDIR=/srv/tarkov-app/stage
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkov-app/pilot.py backup
+ReadWritePaths=/srv/tarkov-app/live /srv/tarkov-app/stage /srv/tarkov-app/pending
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+TimeoutStartSec=40min
+Nice=19
+IOSchedulingClass=idle

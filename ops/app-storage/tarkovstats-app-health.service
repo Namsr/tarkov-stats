@@ -1,0 +1,19 @@
+[Unit]
+Description=TarkovStats APP storage and telemetry health probe
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tarkov-web
+UMask=0077
+RuntimeDirectory=tarkov-app-health
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+EnvironmentFile=/etc/tarkovstats-host/app-storage.env
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkov-app/storage.py check --db /srv/tarkov-app/live/raids.db --work /srv/tarkov-app-work/stage --vault /srv/tarkov-app-vault/archive --metrics /run/tarkov-app-health/app-storage.prom
+ReadWritePaths=-/srv/tarkov-app/live
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=25s

@@ -1,0 +1,16 @@
+groups:
+  - name: tarkovstats-app
+    rules:
+      - alert: TarkovAppProbeMissing
+        expr: absent(tarkov_app_checked_at) or (time() - tarkov_app_checked_at > 180)
+        for: 1m
+        labels: {severity: critical}
+      - alert: TarkovAppHealthFailure
+        expr: tarkov_app_ok == 0
+        labels: {severity: warning}
+      - alert: TarkovAppStorageReserve
+        expr: tarkov_app_ingest_headroom_bytes < 2147483648
+        labels: {severity: critical}
+      - alert: TarkovAppBackupTooOld
+        expr: absent(tarkov_app_backup_age_seconds) or (tarkov_app_backup_age_seconds > 108000)
+        labels: {severity: critical}

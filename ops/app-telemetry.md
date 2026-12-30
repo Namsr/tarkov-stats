@@ -9,32 +9,17 @@ unverified, client-reported sample.
 ## Before first public ingestion
 
 - Verify an isolated Rust APP compatibility/loopback test and Windows APP
-  consent, offline, retry, revision, delete, and account-handoff tests. No real
+  consent, offline, retry, revision, withdrawal of future sharing, and account-handoff tests. No real
   player journals should be used for testing. Do not release v2 until the
   backend and the APP wire contracts match.
-- Set APP_TELEMETRY_DB to an absolute, dedicated database path on a local mount,
-  writable only by the native web service user. The existing production sandbox
-  binds the players data directory to /data; provision a distinct file such as
-  /data/app-telemetry.db (never substitute a profile database). The default
-  without this environment variable is disabled.
-- Set APP_TELEMETRY_RESERVE_BYTES after measuring the current site/Night/backup
-  peak. The default ingest reserve is 5 GiB. Never disable the reserve merely to
-  admit a backlog. Maintain separate operator alerting on available filesystem
-  space, SQLite/WAL size, rejected requests and write backlog. Do not publish
-  request bodies, authorization headers, secrets, installation identifiers or
-  individual reports in logs.
-- The APP stores normalized facts indefinitely, with no automatic age expiry.
-  The actual capacity is finite. At the reserve limit ingest returns a temporary
-  failure and the client's unconfirmed revisions stay locally queued. Plan the
-  next storage expansion from measured cardinality and bytes per raid on the
-  actual schema, including counter/index overhead, WAL, backup workspace and
-  existing service reserve. At 50,000 raids/day the year contains 18.25 million
-  new raids; do not assume the previous compact illustrative simulation is a
-  guarantee of physical deployed size. A reproducible model from the implemented
-  DDL (50k synthetic raids / 5k installations) measured 371.8 / 425.4 / 582.3
-  bytes per raid with zero, five and twenty detail rows respectively; about
-  6.32 / 7.23 / 9.90 GiB/year before WAL and backups. Run
-  python -B scripts/app-telemetry-size.py --raids 50000 independently.
+- Follow the [dedicated storage and recovery runbook](app-storage/README.md).
+  The default without APP_TELEMETRY_DB is disabled. Pre-provision a separate
+  file with the explicit initializer. Never point it at site profile data.
+  Allow 12 GiB per year at 50,000 raids/day plus WAL, headroom and backups.
+  Track actual growth and expand in advance. Keep the 5 GiB default reserve.
+- Sharing requires explicit disclosure of indefinite retention. Turning sharing
+  off stops future uploads. Accepted facts and aggregates remain on the server.
+  Keep tokens, identifiers, private payloads and backup sets out of public logs.
 - Treat installation counts/ranks as a non-verified, self-selected sample; one
   participant can have several installations and attacker-controlled clients can
   send false reports. Do not expose/report any individual except the requesting
@@ -46,7 +31,7 @@ unverified, client-reported sample.
 - Keep the APP ingress and SQLite writer limits independent of Night and the
   profile database. Run realistic 50k/day, burst and offline-backlog synthetic
   trials, check site time budgets and nightly runtime, and validate the low-space
-  failure and emergency deletion path. Start with a small voluntary pilot.
+  failure and offline recovery path. Start with a small voluntary pilot.
 - The server-side weapon codes are a pinned, deliberately closed dictionary.
   Unknown OCR values remain unknown; they never become arbitrary strings from the
   client. The catalog does not claim support for every current/future weapon.
@@ -55,38 +40,54 @@ unverified, client-reported sample.
   remove v1 entries; use an explicit new storage/codebook version when changing
   semantics. Older compressed facts must remain decodable.
 
+## Local release checks for APP telemetry
+
+These are functional guardrails for unverified desktop reports. A valid
+installation credential establishes continuity for one installation. It cannot
+establish unique players, actual game outcomes or correct OCR within range.
+Keep this sample separate from official profile statistics and risk scoring.
+
+- The registration handler shares the APP auth source parser. Require the
+  trusted reverse proxy to overwrite TRUSTED_IP_HEADER (default X-Real-IP)
+  and restrict direct backend access. Verify this in staging before rollout.
+  The per-process window allows eight registration requests per IPv4 address
+  or IPv6 /64 per minute, including retries. Missing or invalid sources share
+  one bucket. Large shared networks may see delays. Source keys stay in the
+  in-memory limiter until the next window reset. Watch 429s during the pilot.
+- The per-minute ceilings are 600 registration requests, 120 requests per
+  installation and 30,000 overall per process. Daily SQLite quotas cover
+  20,000 new registrations, 5,000 changed reports per installation and
+  1,000,000 across all installations per UTC receive day. These are safety
+  ceilings, not measured throughput. There is also a 512 raid limit per
+  installation per raid day. No quotas certify a real player.
+- Concurrent admission covers body reading, decoding and SQLite work.
+  At most 32 slots, 512 KiB per POST, 25 seconds to read the body and
+  two seconds waiting for the database gate. Confirm proxy limits and
+  response codes with the native web sandbox before pilot traffic.
+- Exact retries do not consume daily revision quota. A stale revision
+  cannot replace a newer one. A conflicting equal revision rejects the
+  whole transaction. Quota errors also roll back the entire batch.
+  Desktop handles HTTP 413 through single-record isolation and respects
+  daily 429 Retry-After with jitter while the process remains running.
+- New and updated reports use the original fingerprint for retry checks.
+  Implausible OCR counts within the accepted wire format become unknown
+  before archival and projection. This includes kill totals below an
+  observed row index. Multiple hits per shot remain valid. Invalid schema,
+  private fields and out-of-contract values still reject the packet.
+  Existing archives are unchanged. Recheck normalization and backups when
+  expanding OCR limits or codebooks.
+
+Run cargo test --locked --offline app_ in rust/backend, the APP storage
+tests in the recovery runbook, and cargo test --locked --offline sync::
+in the companion desktop checkout. These checks use synthetic data.
+
 ## Backups and recovery
 
-The native site backup set has a fixed inventory and does not discover this new
-database automatically. Before enabling APP ingestion, extend the verified
-off-host backup workflow (PC/independent storage) or add a separately verified
-APP backup. Do not change the existing production backup job or retention
-without separate authorization.
-
-For a separate APP snapshot, the existing Linux Rust backend exposes the
-single-database online archive command; substitute the actual authorized
-absolute paths (fresh destination). It snapshots SQLite coherently rather than
-copying a live main file without its WAL:
-
-    tarkov-backend archive-sqlite-backup /absolute/app-telemetry.db /private/new-app.db.gz RESERVE_BYTES
-
-Check the archive, transfer using the already-authorized secure backup transport,
-validate hashes, restore to a fresh private scratch destination, and run
-verify-sqlite-backup on the restored SQLite file. Before treating it as restorable
-also verify the APP schema marker, aggregate equality and the absence of
-superseded/revoked installations. Keep deletion tombstones/revocation replay
-independent of an old database snapshot: restore must not resurrect previously
-deleted contributions or credentials. If the tombstone source is missing, keep
-ingestion disabled and do not serve historical private statistics until repaired.
-A snapshot stored only on the same VPS is not a disaster recovery backup.
-Retain approved backup versions independently of the indefinite live telemetry
-retention; no automatic deletion of live stats.
-
-Backups include pseudonymous data and verification hashes and are private.
-Never publish them, private logs, or raw input. A user-requested deletion must
-remove that installation's contributions and corresponding aggregates, revoke its
-token, and prevent later recovery from resurrecting them. Retain the minimum
-revocation metadata required to prevent replay, never the secret.
+The native site backup has a fixed inventory. Use the separate
+[APP snapshot, monitoring and restore procedure](app-storage/README.md).
+Require a successful off-host restore drill before public ingestion.
+Blocking a credential preserves historical statistics. Before any restore
+reopens, reconcile credential blocks independently of the snapshot.
 
 ## Auth
 

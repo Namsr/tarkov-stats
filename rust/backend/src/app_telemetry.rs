@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+mod daily;
+mod runtime;
 
 // Storage format 1 codebooks use one-based ordinals. Never reorder or remove
 // existing entries (including telemetry_weapons_v1.txt). Append compatible
@@ -73,6 +75,8 @@ const FACTIONS: &[&str] = &[
     "INFECTED",
     "GOON",
     "UNKNOWN",
+    "RUAF",
+    "SMUGGLER",
 ];
 const ZONES: &[&str] = &[
     "eyes",
@@ -125,6 +129,11 @@ CREATE TABLE IF NOT EXISTS raids(
  known_outcome INTEGER NOT NULL, survived INTEGER NOT NULL, killed INTEGER NOT NULL, kills INTEGER NOT NULL, known_kills INTEGER NOT NULL,
  fingerprint BLOB NOT NULL, data BLOB NOT NULL,
  PRIMARY KEY(install,id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS daily_facts(
+ day INTEGER NOT NULL,mode INTEGER NOT NULL,map INTEGER NOT NULL,install BLOB NOT NULL,id BLOB NOT NULL,
+ cycle TEXT NOT NULL,role INTEGER NOT NULL,party INTEGER,outcome INTEGER,xp INTEGER,level INTEGER,
+ damage INTEGER,kills INTEGER,shots INTEGER,hits INTEGER,heads INTEGER NOT NULL,zones INTEGER NOT NULL,weapons BLOB NOT NULL,
+ PRIMARY KEY(day,mode,map,install,id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS counts(
  install BLOB NOT NULL, day INTEGER NOT NULL, map INTEGER NOT NULL,mode INTEGER NOT NULL,cycle TEXT NOT NULL,
  raids INTEGER NOT NULL, known_outcome INTEGER NOT NULL,survived INTEGER NOT NULL,killed INTEGER NOT NULL,kills INTEGER NOT NULL,known_kills INTEGER NOT NULL,
@@ -158,13 +167,16 @@ struct App {
     db: PathBuf,
     config: crate::config::Config,
     reserve: u64,
+    pilot: bool,
     gate: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
     limits: Arc<Mutex<Limits>>,
 }
 struct Limits {
     start: Instant,
     total: u32,
     registrations: u32,
+    sources: HashMap<String, u32>,
     clients: HashMap<[u8; 16], u32>,
 }
 impl Limits {
@@ -173,6 +185,7 @@ impl Limits {
             start: Instant::now(),
             total: 0,
             registrations: 0,
+            sources: HashMap::new(),
             clients: HashMap::new(),
         }
     }
@@ -205,6 +218,9 @@ struct Credential {
     hash: [u8; 32],
 }
 fn credential(h: &HeaderMap) -> R<Credential> {
+    if h.get_all("authorization").iter().count() != 1 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let value = h
         .get("authorization")
         .and_then(|h| h.to_str().ok())
@@ -218,24 +234,69 @@ fn credential(h: &HeaderMap) -> R<Credential> {
         hash: Sha256::digest(secret).into(),
     })
 }
-fn allow(a: &App, c: Credential, registration: bool) -> R<()> {
+fn allow(a: &App, c: Credential, registration_source: Option<String>) -> R<()> {
     let mut l = a.limits.lock().map_err(unavailable)?;
     if l.start.elapsed() >= Duration::from_secs(60) {
         *l = Limits::new();
     }
-    if l.total >= 30_000 || registration && l.registrations >= 600 {
+    if l.total >= 30_000 || l.clients.get(&c.id).copied().unwrap_or(0) >= 120 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    l.total += 1;
-    if registration {
+    if let Some(source) = registration_source {
+        if l.registrations >= 600 || l.sources.get(&source).copied().unwrap_or(0) >= 8 {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        *l.sources.entry(source).or_default() += 1;
         l.registrations += 1;
     }
-    let n = l.clients.entry(c.id).or_default();
-    if *n >= 120 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    *n += 1;
+    l.total += 1;
+    *l.clients.entry(c.id).or_default() += 1;
     Ok(())
+}
+
+// Cover JSON extraction as well as work waiting for SQLite.
+async fn admit(
+    State((a, trusted)): State<(App, Arc<String>)>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let c = match credential(req.headers()) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let source = req
+        .uri()
+        .path()
+        .ends_with("/register")
+        .then(|| crate::auth_entry::app_auth::source(req.headers(), &trusted));
+    if let Err(e) = allow(&a, c, source) {
+        return (e, [("retry-after", "60")]).into_response();
+    }
+    let Ok(_slot) = a.admission.try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "2")]).into_response();
+    };
+    // Bound the body read only. A timeout must not cancel an in-flight commit.
+    if req.method() == axum::http::Method::POST {
+        let body = std::mem::take(req.body_mut());
+        let bytes = match tokio::time::timeout(
+            Duration::from_secs(25),
+            axum::body::to_bytes(body, MAX_BODY),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e))
+                if std::error::Error::source(&e)
+                    .is_some_and(|err| err.is::<http_body_util::LengthLimitError>()) =>
+            {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            _ => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        };
+        *req.body_mut() = axum::body::Body::from(bytes);
+    }
+    req.extensions_mut().insert(c);
+    next.run(req).await
 }
 #[cfg(unix)]
 fn free_space(p: &Path) -> std::io::Result<u64> {
@@ -276,7 +337,48 @@ fn free_space(p: &Path) -> std::io::Result<u64> {
     }
     Ok(avail)
 }
+const PILOT_MAX_BYTES: i64 = 512 * 1024 * 1024;
+fn pilot_limit(db: &Connection, bytes: i64) -> R<()> {
+    let size: i64 = db
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .map_err(unavailable)?;
+    let limit = bytes
+        .checked_div(size)
+        .filter(|n| *n > 0)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let actual: i64 = db
+        .query_row(&format!("PRAGMA max_page_count={limit}"), [], |r| r.get(0))
+        .map_err(unavailable)?;
+    if actual != limit {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
 fn disk(a: &App) -> R<()> {
+    if a.pilot {
+        let receipt = a.db.with_file_name("pc-verified");
+        let age = std::fs::symlink_metadata(receipt)
+            .and_then(|m| {
+                if m.is_file() {
+                    m.modified()
+                } else {
+                    Err(std::io::ErrorKind::InvalidData.into())
+                }
+            })
+            .map_err(unavailable)?
+            .elapsed()
+            .map_err(unavailable)?;
+        if age > Duration::from_secs(48 * 3600) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut wal = a.db.as_os_str().to_os_string();
+        wal.push("-wal");
+        match std::fs::metadata(wal) {
+            Ok(m) if m.len() < 128 * 1024 * 1024 => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
     let free =
         free_space(a.db.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).map_err(unavailable)?;
     if free < a.reserve.saturating_add(32 * 1024 * 1024) {
@@ -284,32 +386,72 @@ fn disk(a: &App) -> R<()> {
     }
     Ok(())
 }
+// Provisioning is explicit. Never silently replace a lost database on the root disk.
+fn create_db(path: &Path) -> R<()> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::symlink_metadata(sidecar) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    drop(opts.open(path).map_err(unavailable)?);
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(unavailable)?;
+    let t = db.transaction().map_err(unavailable)?;
+    t.execute_batch(SCHEMA).map_err(unavailable)?;
+    t.pragma_update(None, "user_version", 1)
+        .map_err(unavailable)?;
+    t.pragma_update(None, "application_id", DB_ID)
+        .map_err(unavailable)?;
+    t.commit().map_err(unavailable)
+}
+pub(crate) fn initialize() -> i32 {
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    if args.len() != 1 {
+        eprintln!("init-app-telemetry-db ABSOLUTE_NEW_DB");
+        return 2;
+    }
+    match create_db(Path::new(&args[0])) {
+        Ok(()) => {
+            println!("APP_TELEMETRY_DB_INITIALIZED");
+            0
+        }
+        Err(_) => {
+            eprintln!("APP_TELEMETRY_INIT_FAILED check directory, free space and existing files");
+            1
+        }
+    }
+}
 fn open(a: &App) -> R<Connection> {
-    let mut db = Connection::open(&a.db).map_err(unavailable)?;
+    let mut db = Connection::open_with_flags(
+        &a.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(unavailable)?;
     db.busy_timeout(Duration::from_millis(500))
         .map_err(unavailable)?;
     let id: i64 = db
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .map_err(unavailable)?;
-    if id == 0 {
-        let n: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(unavailable)?;
-        if n != 0 {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let t = db.transaction().map_err(unavailable)?;
-        t.execute_batch(SCHEMA).map_err(unavailable)?;
-        t.pragma_update(None, "application_id", DB_ID)
-            .map_err(unavailable)?;
-        t.commit().map_err(unavailable)?;
-    } else if id != DB_ID {
+    if id != DB_ID {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if a.pilot {
+        pilot_limit(&db, PILOT_MAX_BYTES)?;
+    }
+    daily::migrate(&mut db)?;
     db.pragma_update(None, "journal_mode", "WAL")
         .map_err(unavailable)?;
     db.pragma_update(None, "synchronous", "FULL")
@@ -319,7 +461,7 @@ fn open(a: &App) -> R<Connection> {
     Ok(db)
 }
 #[allow(deprecated)] // ring 0.17 pinned constant-time digest equality
-fn verify(db: &Connection, c: Credential, allow_revoked: bool) -> R<()> {
+fn verify(db: &Connection, c: Credential) -> R<()> {
     let found: Option<(Vec<u8>, i64)> = db
         .query_row(
             "SELECT hash,revoked FROM installations WHERE id=?1",
@@ -331,24 +473,19 @@ fn verify(db: &Connection, c: Credential, allow_revoked: bool) -> R<()> {
     if let Some((hash, revoked)) = found
         && hash.len() == 32
         && ring::constant_time::verify_slices_are_equal(&c.hash, &hash).is_ok()
-        && (revoked == 0 || allow_revoked)
+        && revoked == 0
     {
         return Ok(());
     }
     Err(StatusCode::UNAUTHORIZED)
 }
-async fn job<F>(a: App, h: HeaderMap, reg: bool, write: bool, f: F) -> Response
+async fn job<F>(a: App, c: Credential, write: bool, f: F) -> Response
 where
     F: FnOnce(&App, &mut Connection, Credential) -> R<Response> + Send + 'static,
 {
-    let c = match credential(&h) {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = allow(&a, c, reg) {
-        return (e, [("retry-after", "60")]).into_response();
-    }
-    let Ok(permit) = a.gate.clone().try_acquire_owned() else {
+    let Ok(Ok(permit)) =
+        tokio::time::timeout(Duration::from_secs(2), a.gate.clone().acquire_owned()).await
+    else {
         return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "2")]).into_response();
     };
     let result = tokio::task::spawn_blocking(move || {
@@ -394,7 +531,7 @@ fn register_installation(db: &mut Connection, c: Credential, now: i64) -> R<()> 
         )
         .map_err(unavailable)?;
     if exists {
-        verify(&tx, c, false)?;
+        verify(&tx, c)?;
         return Ok(());
     }
     let day = now.div_euclid(DAY);
@@ -416,11 +553,15 @@ fn register_installation(db: &mut Connection, c: Credential, now: i64) -> R<()> 
     tx.execute("INSERT INTO registration_daily VALUES(?1,1) ON CONFLICT(day) DO UPDATE SET registrations=registrations+1",[day]).map_err(unavailable)?;
     tx.commit().map_err(unavailable)
 }
-async fn register(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> Response {
+async fn register(
+    State(a): State<App>,
+    Extension(c): Extension<Credential>,
+    Json(v): Json<Version>,
+) -> Response {
     if v.version != 2 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    job(a, h, true, true, |_, db, c| {
+    job(a, c, true, |_, db, c| {
         register_installation(db, c, crate::now_ms())?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
@@ -442,7 +583,9 @@ struct Raid {
     started_at: i64,
     ended_at: Option<i64>,
     estimated_end: Option<i64>,
+    #[serde(default)]
     reconnects: u32,
+    #[serde(default)]
     fast_reconnects: u32,
     outcome: Option<String>,
     role: Option<String>,
@@ -451,6 +594,29 @@ struct Raid {
     #[serde(skip_serializing_if = "Option::is_none")]
     in_party: Option<bool>,
     stats: Option<Stats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<Quality>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Quality {
+    schema: u8,
+    app: [u16; 3],
+    // 0 unknown, 1 outcome screen, 2 combat screen, 3 log, 4 network estimate.
+    duration_source: u8,
+    duration_seconds: Option<u32>,
+    capture: Option<Capture>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    ocr: u16,
+    // Outcome, kills, combat, XP. 0 unseen, 1 identified, 2 partial, 3 core fields present.
+    pages: [u8; 4],
+    unclassified: u16,
+    dropped: u16,
+    rows: u16,
+    expected: Option<u16>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -499,6 +665,8 @@ struct Detail {
     elapsed: Option<u32>,
     hit: Option<String>,
     distance_dm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    faction: Option<String>,
 }
 fn pos(list: &[&str], v: &str) -> Option<i64> {
     list.iter().position(|x| *x == v).map(|p| p as i64 + 1)
@@ -548,7 +716,8 @@ fn compact(r: &Raid) -> Vec<u8> {
                         .map(|p| p + 1),
                     d.elapsed,
                     d.hit.as_deref().and_then(|v| pos(ZONES, v)),
-                    d.distance_dm
+                    d.distance_dm,
+                    d.faction.as_deref().and_then(|v| pos(FACTIONS, v))
                 ]))
                 .collect::<Vec<_>>(),
             s.pmc_level,
@@ -573,7 +742,21 @@ fn compact(r: &Raid) -> Vec<u8> {
         r.screen_seconds,
         r.preparation,
         stats,
-        r.in_party
+        r.in_party,
+        r.quality.as_ref().map(|q| json!([
+            q.schema,
+            q.app,
+            q.duration_source,
+            q.duration_seconds,
+            q.capture.as_ref().map(|c| json!([
+                c.ocr,
+                c.pages,
+                c.unclassified,
+                c.dropped,
+                c.rows,
+                c.expected
+            ]))
+        ]))
     ])
     .to_string()
     .into_bytes()
@@ -593,7 +776,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     let v: serde_json::Value = serde_json::from_slice(&raw).map_err(invalid)?;
     let v = v
         .as_array()
-        .filter(|v| matches!(v.len(), 11 | 12) && v[0] == 1)
+        .filter(|v| matches!(v.len(), 11..=13) && v[0] == 1)
         .ok_or(StatusCode::BAD_REQUEST)?;
     fn label(v: &serde_json::Value, codes: &[&str]) -> R<serde_json::Value> {
         if v.is_null() {
@@ -675,13 +858,36 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
         for x in st[17].as_array().ok_or(StatusCode::BAD_REQUEST)? {
             let x = x
                 .as_array()
-                .filter(|v| v.len() == 5)
+                .filter(|v| matches!(v.len(), 5 | 6))
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            details.push(json!({"index":x[0],"weapon":label(&x[1],&weapon_codes)?,"elapsed":x[2],"hit":label(&x[3],ZONES)?,"distance_dm":x[4]}))
+            details.push(json!({"index":x[0],"weapon":label(&x[1],&weapon_codes)?,"elapsed":x[2],"hit":label(&x[3],ZONES)?,"distance_dm":x[4],"faction":x.get(5).map(|v|label(v,FACTIONS)).transpose()?}))
         }
         obj.insert("victims".into(), json!(victims));
         obj.insert("details".into(), json!(details));
         serde_json::Value::Object(obj)
+    };
+    let quality = match v.get(12) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(q) => {
+            let q = q
+                .as_array()
+                .filter(|a| a.len() == 5)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let capture = if q[4].is_null() {
+                None
+            } else {
+                let c = q[4]
+                    .as_array()
+                    .filter(|a| a.len() == 6)
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                Some(
+                    json!({"ocr":c[0],"pages":c[1],"unclassified":c[2],"dropped":c[3],"rows":c[4],"expected":c[5]}),
+                )
+            };
+            Some(
+                json!({"schema":q[0],"app":q[1],"duration_source":q[2],"duration_seconds":q[3],"capture":capture}),
+            )
+        }
     };
     let id = id
         .iter()
@@ -691,7 +897,7 @@ fn decode_fact(id: [u8; 32], revision: u64, map: usize, mode: usize, compressed:
     serde_json::from_value(json!({"id":id,"revision":revision,"map":MAPS.get(map.wrapping_sub(1)).ok_or(StatusCode::BAD_REQUEST)?,
          "mode":if mode==0{None}else{Some(*MODES.get(mode-1).ok_or(StatusCode::BAD_REQUEST)?)},
          "started_at":v[1],"ended_at":v[2],"estimated_end":v[3],"reconnects":v[4],"fast_reconnects":v[5],
-         "outcome":label(&v[6],OUTCOMES)?,"role":label(&v[7],ROLES)?,"screen_seconds":v[8],"preparation":v[9],"stats":stats,"in_party":v.get(11)})).map_err(invalid)
+         "outcome":label(&v[6],OUTCOMES)?,"role":label(&v[7],ROLES)?,"screen_seconds":v[8],"preparation":v[9],"stats":stats,"in_party":v.get(11),"quality":quality})).map_err(invalid)
 }
 fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
     let id = hex(&r.id).ok_or(StatusCode::BAD_REQUEST)?;
@@ -702,6 +908,22 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
         .map(|m| pos(MODES, m))
         .unwrap_or(Some(0))
         .ok_or(StatusCode::BAD_REQUEST)?;
+    if let Some(q) = &r.quality {
+        if q.schema != 1
+            || q.duration_source > 4
+            || (q.duration_source == 0) != q.duration_seconds.is_none()
+            || q.duration_seconds.is_some_and(|n| n > 86400)
+            || q.capture.as_ref().is_some_and(|c| {
+                c.ocr == 0
+                    || c.pages.iter().any(|&v| v > 3)
+                    || c.rows > 100
+                    || c.expected.is_some_and(|n| n > 1000)
+                    || c.rows as usize != r.stats.as_ref().map_or(0, |s| s.details.len())
+            })
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     if r.revision == 0
         || r.revision > i64::MAX as u64
         || r.started_at < 1_450_000_000_000
@@ -748,6 +970,7 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
                     || d.index > 100
                     || !indexes.insert(d.index)
                     || d.weapon.as_deref().is_some_and(|w| !weapons(w))
+                    || !permitted(&d.faction, FACTIONS)
                     || !permitted(&d.hit, ZONES)
                     || d.elapsed.is_some_and(|n| n > 86400)
                     || d.distance_dm.is_some_and(|n| n > 100_000)
@@ -791,7 +1014,7 @@ fn cycle(a: &App, mode: i64, time: i64, now: i64) -> String {
         .map(|s| s.cycle_id)
         .unwrap_or_default()
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Counts {
     day: i64,
     map: i64,
@@ -811,15 +1034,50 @@ fn adjust(db: &Connection, install: &[u8], cy: &str, c: Counts, sign: i64) -> R<
     }
     Ok(())
 }
+// Keep the wire fingerprint for idempotent retries. Missing OCR values must
+// stay unknown in both the compact archive and the derived statistics.
+fn filter_ocr(r: &mut Raid) {
+    let Some(s) = &mut r.stats else { return };
+    s.kills = s
+        .kills
+        .filter(|&n| n <= 100 && s.details.iter().all(|d| d.index <= n));
+    s.headshots = s
+        .headshots
+        .filter(|&n| n <= 100 && s.kills.is_none_or(|k| n <= k));
+    s.shots = s.shots.filter(|&n| n < 10000);
+    // One shot can have multiple hits.
+    s.hits = s.hits.filter(|&n| n < 10000);
+    s.damage = s.damage.filter(|&n| n <= 100000);
+    s.meters = s.meters.filter(|&n| n <= 100000);
+    s.seconds = s.seconds.filter(|&n| n <= 86400);
+    s.xp = s.xp.filter(|&n| n <= 999999);
+}
+
 fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<()> {
-    verify(db, c, false)?;
+    verify(db, c)?;
     if b.version != 2 || b.raids.is_empty() || b.raids.len() > 100 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut seen = HashSet::new();
     let tx = db.transaction().map_err(unavailable)?;
+    let day = now.div_euclid(DAY);
+    let previous: i64 = tx
+        .query_row(
+            "SELECT coalesce((SELECT accepted FROM received_daily WHERE install=?1 AND day=?2),0)",
+            params![c.id.as_slice(), day],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    let global: i64 = tx
+        .query_row(
+            "SELECT coalesce((SELECT accepted FROM received_global WHERE day=?1),0)",
+            [day],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    let remaining = (5000 - previous).min(1_000_000 - global);
     let mut changed = 0i64;
-    for r in b.raids {
+    for mut r in b.raids {
         let (id, map, mode) = validate(&r, now)?;
         if !seen.insert(id) {
             return Err(StatusCode::BAD_REQUEST);
@@ -827,18 +1085,25 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
         let packed = serde_json::to_vec(&r).map_err(invalid)?;
         let hash = Sha256::digest(&packed);
         let previous=tx.query_row("SELECT revision, fingerprint,day,map,mode,cycle,known_outcome,survived,killed,kills,known_kills FROM raids WHERE install=?1 AND id=?2",params![c.id.as_slice(),id.as_slice()],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,String>(5)?,Counts{day:row.get(2)?,map:row.get(3)?,mode:row.get(4)?,known:row.get(6)?,survived:row.get(7)?,killed:row.get(8)?,kills:row.get(9)?,known_kills:row.get(10)?}))).optional().map_err(unavailable)?;
-        if let Some((rev, fp, cy, old)) = previous {
-            if rev > r.revision as i64 {
+        if let Some((rev, fp, _, _)) = &previous {
+            if *rev > r.revision as i64 {
                 continue;
             }
-            if rev == r.revision as i64 {
+            if *rev == r.revision as i64 {
                 if fp.as_slice() != hash.as_slice() {
                     return Err(StatusCode::CONFLICT);
                 }
                 continue;
             }
+        }
+        if changed >= remaining {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if let Some((_, _, cy, old)) = previous {
+            tx.execute("DELETE FROM daily_facts WHERE day=?1 AND mode=?2 AND map=?3 AND install=?4 AND id=?5",params![old.day,old.mode,old.map,c.id.as_slice(),id.as_slice()]).map_err(unavailable)?;
             adjust(&tx, &c.id, &cy, old, -1)?;
         }
+        filter_ocr(&mut r);
         use std::io::Write;
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(&compact(&r)).map_err(unavailable)?;
@@ -885,68 +1150,24 @@ fn ingest(a: &App, db: &mut Connection, c: Credential, b: Batch, now: i64) -> R<
             ],
         )
         .map_err(unavailable)?;
+        daily::project(&tx, &c.id, &id, &cy, counts, &r)?;
         adjust(&tx, &c.id, &cy, counts, 1)?;
         changed += 1;
     }
     // Real receive-day budgets cannot be bypassed by claiming old raid dates.
     if changed > 0 {
-        let day = now.div_euclid(DAY);
-        let previous:i64=tx.query_row("SELECT coalesce((SELECT accepted FROM received_daily WHERE install=?1 AND day=?2),0)",params![c.id.as_slice(),day],|r|r.get(0)).map_err(unavailable)?;
-        let global: i64 = tx
-            .query_row(
-                "SELECT coalesce((SELECT accepted FROM received_global WHERE day=?1),0)",
-                [day],
-                |r| r.get(0),
-            )
-            .map_err(unavailable)?;
-        if previous + changed > 5000 || global + changed > 1_000_000 {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
         tx.execute("INSERT INTO received_daily VALUES(?1,?2,?3) ON CONFLICT(install,day) DO UPDATE SET accepted=accepted+excluded.accepted",params![c.id.as_slice(),day,changed]).map_err(unavailable)?;
         tx.execute("INSERT INTO received_global VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted",params![day,changed]).map_err(unavailable)?;
     }
     tx.commit().map_err(unavailable)
 }
-async fn raids(State(a): State<App>, h: HeaderMap, Json(b): Json<Batch>) -> Response {
-    job(a, h, false, true, move |a, db, c| {
+async fn raids(
+    State(a): State<App>,
+    Extension(c): Extension<Credential>,
+    Json(b): Json<Batch>,
+) -> Response {
+    job(a, c, true, move |a, db, c| {
         ingest(a, db, c, b, crate::now_ms())?;
-        Ok(StatusCode::NO_CONTENT.into_response())
-    })
-    .await
-}
-// A revoked credential is retained as a tombstone so it cannot re-register.
-fn revoke_installation(db: &mut Connection, c: Credential) -> R<()> {
-    verify(db, c, true)?;
-    let tx = db.transaction().map_err(unavailable)?;
-    tx.execute("DELETE FROM counts WHERE install=?1", [c.id.as_slice()])
-        .map_err(unavailable)?;
-    tx.execute("DELETE FROM raids WHERE install=?1", [c.id.as_slice()])
-        .map_err(unavailable)?;
-    tx.execute(
-        "UPDATE installations SET revoked=1 WHERE id=?1",
-        [c.id.as_slice()],
-    )
-    .map_err(unavailable)?;
-    tx.execute(
-        "DELETE FROM received_daily WHERE install=?1",
-        [c.id.as_slice()],
-    )
-    .map_err(unavailable)?;
-    tx.commit().map_err(unavailable)
-}
-async fn delete(State(a): State<App>, h: HeaderMap, Json(v): Json<Version>) -> Response {
-    if v.version != 2 {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    job(a, h, false, false, |a, db, c| {
-        verify(db, c, true)?;
-        // Keep explicit deletion available below the normal ingest reserve.
-        if free_space(a.db.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).map_err(unavailable)?
-            < 32 * 1024 * 1024
-        {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        revoke_installation(db, c)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
@@ -968,7 +1189,7 @@ struct Totals {
     known_kills: i64,
 }
 fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) -> R<Response> {
-    verify(db, c, false)?;
+    verify(db, c)?;
     let mode = q.mode.as_deref().unwrap_or("all");
     let mode = if mode == "all" {
         0
@@ -991,7 +1212,7 @@ fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) 
         return Err(StatusCode::BAD_REQUEST);
     }
     let total = |own: bool| -> R<Totals> {
-        db.query_row("SELECT coalesce(sum(raids),0),coalesce(sum(known_outcome),0),coalesce(sum(survived),0),coalesce(sum(killed),0),coalesce(sum(kills),0),coalesce(sum(known_kills),0) FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) AND (?4=0 OR install=?5)",params![mode,map,cy,own,c.id.as_slice()],|r|Ok(Totals{raids:r.get(0)?,known_outcome:r.get(1)?,survived:r.get(2)?,killed:r.get(3)?,kills:r.get(4)?,known_kills:r.get(5)?})).map_err(unavailable)
+        db.query_row("SELECT coalesce(sum(raids),0),coalesce(sum(known_outcome),0),coalesce(sum(survived),0),coalesce(sum(killed),0),coalesce(sum(kills),0),coalesce(sum(known_kills),0) FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) AND ((?4=0 AND install<>?5) OR (?4=1 AND install=?5))",params![mode,map,cy,own,c.id.as_slice()],|r|Ok(Totals{raids:r.get(0)?,known_outcome:r.get(1)?,survived:r.get(2)?,killed:r.get(3)?,kills:r.get(4)?,known_kills:r.get(5)?})).map_err(unavailable)
     };
     let top = |day: i64| -> R<Vec<serde_json::Value>> {
         let mut s=db.prepare("SELECT map,sum(raids) AS n FROM counts WHERE day=?1 AND (?2=0 OR mode=?2) AND (?3='' OR cycle=?3) GROUP BY map HAVING count(DISTINCT install)>=5 ORDER BY n DESC,map LIMIT 3").map_err(unavailable)?;
@@ -1003,12 +1224,28 @@ fn stats_data(a: &App, db: &Connection, c: Credential, q: StatsQuery, now: i64) 
         rows.map(|r|{let(m,n)=r.map_err(unavailable)?;Ok(json!({"map":MAPS.get(usize::try_from(m).map_err(unavailable)?.wrapping_sub(1)).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,"raids":n}))}).collect()
     };
     let own = total(true)?;
-    let community = total(false)?;
+    let mut community = serde_json::to_value(total(false)?).map_err(unavailable)?;
+    let (outcome_users,kill_users):(i64,i64)=db.query_row("SELECT count(DISTINCT CASE WHEN known_outcome>0 THEN install END),count(DISTINCT CASE WHEN known_kills>0 THEN install END) FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) AND install<>?4",params![mode,map,cy,c.id.as_slice()],|r|Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
+    if outcome_users < 5 {
+        for k in ["known_outcome", "survived", "killed"] {
+            community[k] = json!(null);
+        }
+    }
+    if kill_users < 5 {
+        for k in ["known_kills", "kills"] {
+            community[k] = json!(null);
+        }
+    }
+
     let (participants,higher):(i64,i64)=db.query_row("SELECT count(*),coalesce(sum(n>?4),0) FROM (SELECT sum(raids) AS n FROM scope_counts WHERE (?1=0 OR mode=?1) AND (?2=0 OR map=?2) AND (?3='' OR cycle=?3) GROUP BY install)",params![mode,map,cy,own.raids],|r|Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
-    Ok(Json(json!({"version":2,"today":top(now.div_euclid(DAY))?,"yesterday":top(now.div_euclid(DAY)-1)?,"own":own,"community":(participants>=5).then_some(community),"rank":{"position":(participants>=5&&own.raids>0).then_some(higher+1),"participants":(participants>=5).then_some(participants)}})).into_response())
+    Ok(Json(json!({"version":2,"today":top(now.div_euclid(DAY))?,"yesterday":top(now.div_euclid(DAY)-1)?,"own":own,"community":(participants-i64::from(own.raids>0)>=5).then_some(community),"rank":{"position":(participants>=5&&own.raids>0).then_some(higher+1),"participants":(participants>=5).then_some(participants)}})).into_response())
 }
-async fn stats(State(a): State<App>, h: HeaderMap, Query(q): Query<StatsQuery>) -> Response {
-    job(a, h, false, false, move |a, db, c| {
+async fn stats(
+    State(a): State<App>,
+    Extension(c): Extension<Credential>,
+    Query(q): Query<StatsQuery>,
+) -> Response {
+    job(a, c, false, move |a, db, c| {
         stats_data(a, db, c, q, crate::now_ms())
     })
     .await
@@ -1028,18 +1265,33 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
         db,
         config,
         reserve,
+        pilot: std::env::var("APP_TELEMETRY_SHARED_DISK").as_deref() == Ok("1"),
         gate: Arc::new(Semaphore::new(1)),
+        admission: Arc::new(Semaphore::new(32)),
         limits: Arc::new(Mutex::new(Limits::new())),
     };
-    routes(a)
+    if std::env::var("APP_TELEMETRY_MONITOR").as_deref() == Ok("1") {
+        runtime::monitored(a)
+    } else {
+        routes(a)
+    }
 }
 fn routes(a: App) -> Router {
     Router::new()
         .route("/api/app/v2/register", post(register))
         .route("/api/app/v2/raids", post(raids))
-        .route("/api/app/v2/delete", post(delete))
         .route("/api/app/v2/stats", get(stats))
+        .route("/api/app/v2/daily", get(daily::daily))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .route_layer(axum::middleware::from_fn_with_state(
+            (
+                a.clone(),
+                Arc::new(crate::config::trusted_ip_header(
+                    std::env::var("TRUSTED_IP_HEADER").ok().as_deref(),
+                )),
+            ),
+            admit,
+        ))
         .with_state(a)
 }
 
@@ -1053,7 +1305,9 @@ mod tests {
             db: PathBuf::new(),
             config: crate::config::Config::from_map(&HashMap::new()),
             reserve: 0,
+            pilot: false,
             gate: Arc::new(Semaphore::new(1)),
+            admission: Arc::new(Semaphore::new(32)),
             limits: Arc::new(Mutex::new(Limits::new())),
         };
         let c = Credential {
@@ -1084,6 +1338,7 @@ mod tests {
             screen_seconds: None,
             preparation: None,
             in_party: None,
+            quality: None,
             stats: None,
         }
     }
@@ -1144,7 +1399,7 @@ mod tests {
             id: c.id,
             hash: [5; 32],
         };
-        assert_eq!(verify(&db, bad, false), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(verify(&db, bad), Err(StatusCode::UNAUTHORIZED));
         db.execute(
             "UPDATE installations SET revoked=1 WHERE id=?1",
             [c.id.as_slice()],
@@ -1205,10 +1460,50 @@ mod tests {
         assert!(!String::from_utf8_lossy(&raw).contains(&"01".repeat(16)));
     }
     #[test]
+    fn desktop_quality_packet_roundtrip() {
+        // Synthetic pending() payload from the desktop client's minimal packet test.
+        let wire = r#"{"id":"0b8713a7762d2bfeafa62ef1f19e82e5b99d5ab5ca7b6495a2ae8ce63678aa2f","map":"customs","mode":null,"outcome":null,"quality":{"app":[0,5,0],"capture":{"dropped":1,"expected":3,"ocr":1,"pages":[3,2,1,0],"rows":1,"unclassified":2},"duration_seconds":123,"duration_source":1,"schema":1},"revision":1,"role":"pmc","started_at":1798521000000,"stats":{"damage":null,"details":[{"distance_dm":null,"faction":"GUARD","hit":null,"index":3,"weapon":"MOSIN SNIPER"}],"fatal_hit":null,"headshots":null,"hits":null,"kills":null,"meters":null,"pmc_level":22,"shots":null,"victims":[{"count":1,"faction":"GUARD"}],"xp":null,"xp_parts":{"combat":30}}}"#;
+        let (a, mut db, c) = setup();
+        for _ in 0..2 {
+            let r: Raid = serde_json::from_str(wire).unwrap();
+            ingest(&a, &mut db, c, batch(vec![r]), NOW).unwrap();
+        }
+        let (n, bytes): (i64, Vec<u8>) = db
+            .query_row("SELECT count(*),data FROM raids", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        let decoded = decode_fact([1; 32], 1, 2, 0, &bytes).unwrap();
+        let q = decoded.quality.unwrap();
+        assert_eq!(q.duration_seconds, Some(123));
+        assert_eq!(q.capture.unwrap().pages, [3, 2, 1, 0]);
+        let s = decoded.stats.unwrap();
+        assert_eq!(s.pmc_level, Some(22));
+        assert_eq!(s.details[0].faction.as_deref(), Some("GUARD"));
+        assert_eq!(s.details[0].weapon.as_deref(), Some("MOSIN SNIPER"));
+        assert_eq!(s.details[0].elapsed, None);
+    }
+
+    #[test]
     fn archive_roundtrip_preserves_structured_fields_and_unknown() {
         let (a, mut db, c) = setup();
         let mut record = raid(1, 1, Some("regular"), Some("killed"));
         record.in_party = Some(true);
+        record.quality = Some(Quality {
+            schema: 1,
+            app: [0, 5, 0],
+            duration_source: 2,
+            duration_seconds: Some(30),
+            capture: Some(Capture {
+                ocr: 1,
+                pages: [1, 3, 2, 0],
+                unclassified: 1,
+                dropped: 0,
+                rows: 1,
+                expected: Some(1),
+            }),
+        });
         record.role = Some("pmc".into());
         record.stats = Some(Stats {
             kills: Some(1),
@@ -1244,11 +1539,14 @@ mod tests {
                 elapsed: Some(30),
                 hit: None,
                 distance_dm: Some(100),
+                faction: Some("USEC".into()),
             }],
         });
         let expected = serde_json::to_value(&record).unwrap();
         use std::io::Write;
         let mut legacy: serde_json::Value = serde_json::from_slice(&compact(&record)).unwrap();
+        legacy.as_array_mut().unwrap().pop();
+        legacy[10][17][0].as_array_mut().unwrap().truncate(5);
         assert_eq!(legacy.as_array_mut().unwrap().pop(), Some(json!(true)));
         assert_eq!(legacy[10][22], 900);
         legacy[10].as_array_mut().unwrap().truncate(19);
@@ -1260,6 +1558,16 @@ mod tests {
             .stats
             .unwrap();
         assert_eq!((old.xp, old.pmc_level), (Some(20), None));
+        assert!(old.details[0].faction.is_none());
+        for (path, bad) in [
+            ("/quality/capture/pages/0", json!(4)),
+            ("/quality/capture/rows", json!(2)),
+            ("/stats/details/0/faction", json!("private name")),
+        ] {
+            let mut invalid = expected.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(validate(&serde_json::from_value(invalid).unwrap(), NOW).is_err());
+        }
         let mut input = expected.clone();
         for key in ["armor_damage", "fatal_hits", "accuracy_bp"] {
             input["stats"][key] = json!(100001);
@@ -1290,7 +1598,7 @@ mod tests {
     #[tokio::test]
     async fn privacy_threshold_releases_at_five_distinct_installations() {
         let (a, mut db, c) = setup();
-        for i in 1..=5u8 {
+        for i in 1..=6u8 {
             let idc = Credential {
                 id: [i; 16],
                 hash: [2; 32],
@@ -1324,11 +1632,87 @@ mod tests {
         let raw = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["community"]["raids"], 5);
+        assert!(v["community"]["kills"].is_null());
         assert_eq!(v["rank"]["position"], 1);
-        assert_eq!(v["today"][0]["raids"], 5);
+        assert_eq!(v["today"][0]["raids"], 6);
     }
     #[test]
-    fn registration_and_own_revocation_are_idempotent() {
+    fn daily_excludes_self_and_tracks_revisions_and_sparse_fields() {
+        let (a, mut db, c) = setup();
+        let data = |i: u8, rev: u64| {
+            let mut r = raid(1, rev, Some("pve"), Some("survived"));
+            r.role = Some("pmc".into());
+            r.in_party = Some(true);
+            r.stats = Some(
+                serde_json::from_value(
+                    json!({"kills":1,"shots":10,"hits":3,"xp":if rev==2{100}else{10*(i-2)},
+                "pmc_level":25,"damage":(i!=6).then_some(120),
+                "victims":[],"details":[{"index":1,"weapon":"M4A1","hit":"head"}]}),
+                )
+                .unwrap(),
+            );
+            r
+        };
+        let report = |db: &Connection, role: &str| {
+            let q = serde_json::from_value(
+                json!({"day":(NOW-3600000)/DAY,"map":"customs","mode":"pve","role":role}),
+            )
+            .unwrap();
+            daily::summary(&a, db, c, q, NOW).unwrap()["community"].clone()
+        };
+        ingest(&a, &mut db, c, batch(vec![data(2, 1)]), NOW).unwrap();
+        for i in 2..=6 {
+            let other = Credential {
+                id: [i; 16],
+                hash: [i; 32],
+            };
+            register_installation(&mut db, other, NOW).unwrap();
+            ingest(&a, &mut db, other, batch(vec![data(i, 1)]), NOW).unwrap();
+            if i == 5 {
+                assert!(report(&db, "pmc").is_null());
+            }
+        }
+        let v = report(&db, "pmc");
+        assert_eq!(v["raids"], 5);
+        assert_eq!(v["xp"]["median"], 20.0);
+        assert_eq!(v["xp"]["observations"], 5);
+        assert_eq!(v["xp"]["value"], 20.0);
+        assert_eq!(v["levels"][0]["raids"], 5);
+        assert!(v["damage"].is_null());
+        assert_eq!(v["weapons"][0]["kills"], 5);
+        assert_eq!(v["party"]["value"], 1.0);
+        assert_eq!(v["head_kill_share"]["value"], 1.0);
+        assert_eq!(v["hits_per_shot"]["value"], 0.3);
+        assert!(v["kd"]["value"].is_null());
+        assert!(report(&db, "scav").is_null());
+        let other = Credential {
+            id: [2; 16],
+            hash: [2; 32],
+        };
+        ingest(&a, &mut db, other, batch(vec![data(2, 2)]), NOW).unwrap();
+        let revised = report(&db, "pmc");
+        assert_eq!(revised["xp"]["value"], 40.0);
+        // Existing v2 archives must give the same result after a single upgrade.
+        db.execute_batch("DROP TABLE daily_facts; CREATE INDEX raids_slice ON raids(day,mode,map); PRAGMA user_version=0;").unwrap();
+        daily::migrate(&mut db).unwrap();
+        daily::migrate(&mut db).unwrap();
+        assert_eq!(report(&db, "pmc"), revised);
+        let mut extra = data(2, 1);
+        extra.id = "ff".repeat(32);
+        ingest(&a, &mut db, other, batch(vec![extra]), NOW).unwrap();
+        let extra = report(&db, "pmc");
+        assert_eq!(extra["xp"]["median"], 25.0);
+        assert_eq!(extra["xp"]["installations"], 5);
+        assert_eq!(extra["weapons"][0]["installations"], 5);
+        let mut moved = data(2, 3);
+        moved.map = "woods".into();
+        ingest(&a, &mut db, other, batch(vec![moved]), NOW).unwrap();
+        assert_eq!(report(&db, "pmc"), v);
+        let plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT install FROM daily_facts WHERE day=1 AND mode=1 AND map=1 ORDER BY install",[],|row|row.get(3)).unwrap();
+        assert!(plan.contains("PRIMARY KEY"), "{plan}");
+    }
+    #[test]
+    fn registration_is_idempotent_and_blocking_keeps_history() {
         let (a, mut db, c) = setup();
         let other = Credential {
             id: [3; 16],
@@ -1346,18 +1730,21 @@ mod tests {
         assert_eq!(n, 1);
         ingest(&a, &mut db, c, batch(vec![raid(1, 1, None, None)]), NOW).unwrap();
         ingest(&a, &mut db, other, batch(vec![raid(1, 1, None, None)]), NOW).unwrap();
-        revoke_installation(&mut db, c).unwrap();
-        revoke_installation(&mut db, c).unwrap();
+        db.execute(
+            "UPDATE installations SET revoked=1 WHERE id=?1",
+            [c.id.as_slice()],
+        )
+        .unwrap();
         assert_eq!(
             register_installation(&mut db, c, NOW),
             Err(StatusCode::UNAUTHORIZED)
         );
-        assert_eq!(counts(&db), (1, 0, 0));
+        assert_eq!(counts(&db), (2, 0, 0));
         let n: i64 = db
             .query_row("SELECT sum(raids) FROM global_daily", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(n, 1);
-        assert!(verify(&db, other, false).is_ok());
+        assert_eq!(n, 2);
+        assert!(verify(&db, other).is_ok());
     }
     #[test]
     fn distinct_raid_quota_cannot_be_bypassed_by_batch() {
@@ -1378,7 +1765,7 @@ mod tests {
         assert_eq!(n, 0);
     }
     #[tokio::test]
-    async fn http_entrypoint_register_retry_reopen_stats_and_delete() {
+    async fn http_entrypoint_register_retry_reopen_and_retain() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn start(a: App) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1421,11 +1808,21 @@ mod tests {
             db: db.clone(),
             config: crate::config::Config::from_map(&HashMap::new()),
             reserve: 0,
+            pilot: false,
             gate: Arc::new(Semaphore::new(1)),
+            admission: Arc::new(Semaphore::new(32)),
             limits: Arc::new(Mutex::new(Limits::new())),
         };
         let token = format!("{}.{}", "01".repeat(16), "02".repeat(32));
         let reg = r#"{"version":2}"#;
+        assert!(open(&a).is_err());
+        assert!(!db.exists());
+        let stale = db.with_extension("sqlite-wal");
+        std::fs::write(&stale, b"stale").unwrap();
+        assert!(create_db(&db).is_err());
+        std::fs::remove_file(stale).unwrap();
+        create_db(&db).unwrap();
+        assert!(create_db(&db).is_err());
         let (addr, task) = start(a.clone()).await;
         status(&call(addr, "GET", "/api/app/v2/stats", None, "").await, 401);
         status(
@@ -1436,6 +1833,39 @@ mod tests {
             &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
             204,
         );
+        let registration = "/api/app/v2/register";
+        for _ in 2..8 {
+            status(
+                &call(addr, "POST", registration, Some(&token), reg).await,
+                204,
+            );
+        }
+        let busy = call(addr, "POST", registration, Some(&token), reg).await;
+        status(&busy, 429);
+        assert!(busy.to_ascii_lowercase().contains("retry-after: 60"));
+        let held = a.gate.clone().acquire_owned().await.unwrap();
+        let wait = call(addr, "GET", "/api/app/v2/stats", Some(&token), "");
+        let (reply, _) = tokio::join!(wait, async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while a.admission.available_permits() == 32 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(held);
+        });
+        status(&reply, 200);
+        let full = a.admission.clone().acquire_many_owned(32).await.unwrap();
+        status(
+            &call(addr, "GET", "/api/app/v2/stats", Some(&token), "").await,
+            503,
+        );
+        status(
+            &call(addr, "POST", "/api/app/v2/raids", Some(&token), "").await,
+            503,
+        );
+        drop(full);
         // Synthetic client outbox packet, with a fresh timestamp for the HTTP test.
         let mut r: serde_json::Value = serde_json::from_str(r#"{"ended_at":null,"estimated_end":null,"fast_reconnects":0,"id":"285a7ffd0d44d228993295798c898d7ef3ba4f5432fd123f40279cc27e2fc880","map":"woods","mode":null,"outcome":null,"preparation":null,"reconnects":0,"revision":1,"role":"pmc","screen_seconds":54,"started_at":1798521000000,"stats":{"bodies":null,"damage":null,"details":[],"fatal_hit":null,"fractures":null,"gear":null,"headshots":null,"health_centi":null,"hits":null,"kills":null,"meters":null,"mods":null,"pmc_level":52,"safes":null,"seconds":null,"shots":null,"victims":[],"weapons":null,"xp":168}}"#).unwrap();
         r["started_at"] = json!(crate::now_ms() - 60_000);
@@ -1463,16 +1893,19 @@ mod tests {
         assert!(value["community"].is_null());
         status(
             &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
-            204,
+            404,
         );
-        status(
-            &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
-            204,
+        let body = call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await;
+        status(&body, 200);
+        let retained: serde_json::Value =
+            serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(retained["own"]["raids"], 1);
+        let path = format!(
+            "/api/app/v2/daily?mode=pve&map=customs&role=pmc&day={}",
+            crate::now_ms() / DAY
         );
-        status(
-            &call(addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
-            401,
-        );
+        status(&call(addr, "GET", &path, None, "").await, 401);
+        status(&call(addr, "GET", &path, Some(&token), "").await, 200);
         task.abort();
         let _ = task.await;
         for suffix in ["", "-wal", "-shm"] {
@@ -1496,5 +1929,150 @@ mod tests {
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
         assert_eq!(counts(&db), (0, 0, 0));
+    }
+    #[test]
+    fn registration_windows_and_daily_cap() {
+        let (a, mut db, c) = setup();
+        for _ in 0..8 {
+            allow(&a, c, Some("local".into())).unwrap();
+        }
+        assert_eq!(
+            allow(&a, c, Some("local".into())),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        allow(&a, c, None).unwrap();
+        allow(&a, c, Some("other".into())).unwrap();
+        {
+            let mut l = a.limits.lock().unwrap();
+            assert_eq!(l.registrations, 9);
+            l.registrations = 600;
+        }
+        assert_eq!(
+            allow(&a, c, Some("other".into())),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        {
+            let mut l = a.limits.lock().unwrap();
+            l.start -= Duration::from_secs(61);
+        }
+        allow(&a, c, Some("local".into())).unwrap();
+        db.execute(
+            "INSERT INTO registration_daily VALUES(?1,20000)",
+            [NOW / DAY],
+        )
+        .unwrap();
+        register_installation(&mut db, c, NOW).unwrap();
+        let other = Credential {
+            id: [6; 16],
+            hash: [7; 32],
+        };
+        assert_eq!(
+            register_installation(&mut db, other, NOW),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert!(verify(&db, other).is_err());
+        register_installation(&mut db, other, NOW + DAY).unwrap();
+    }
+    #[test]
+    fn ocr_unknowns_do_not_change_retry_identity_or_count_as_zero() {
+        let (a, mut db, c) = setup();
+        let packet = || {
+            let mut r = raid(1, 1, Some("regular"), Some("survived"));
+            r.role = Some("pmc".into());
+            r.stats = Some(
+                serde_json::from_value(json!({"kills":101,"shots":10000,
+            "hits":7,"damage":100001,"xp":1000000,"details":[],"victims":[]}))
+                .unwrap(),
+            );
+            r
+        };
+        ingest(&a, &mut db, c, batch(vec![packet()]), NOW).unwrap();
+        ingest(&a, &mut db, c, batch(vec![packet()]), NOW).unwrap();
+        let valid:i64=db.query_row("SELECT count(*) FROM daily_facts WHERE kills IS NULL AND xp IS NULL AND shots IS NULL AND damage IS NULL AND hits=7",[],|row|row.get(0)).unwrap();
+        assert_eq!(valid, 1);
+        let known: i64 = db
+            .query_row("SELECT sum(known_kills) FROM global_daily", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(known, 0);
+        let mut r = packet();
+        r.stats.as_mut().unwrap().kills = Some(102);
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![r]), NOW),
+            Err(StatusCode::CONFLICT)
+        );
+        let mut r = packet();
+        r.revision = 2;
+        let s = r.stats.as_mut().unwrap();
+        s.kills = Some(0);
+        s.shots = Some(1);
+        s.headshots = Some(1);
+        filter_ocr(&mut r);
+        assert_eq!(r.stats.as_ref().unwrap().headshots, None);
+        ingest(&a, &mut db, c, batch(vec![r]), NOW).unwrap();
+        let valid: i64 = db
+            .query_row(
+                "SELECT count(*) FROM daily_facts WHERE kills=0 AND shots=1 AND hits=7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(valid, 1);
+    }
+    #[test]
+    fn last_daily_slot_is_atomic_and_retries_are_free() {
+        let (a, mut db, c) = setup();
+        db.execute("INSERT INTO received_global VALUES(?1,999999)", [NOW / DAY])
+            .unwrap();
+        let make = |i| raid(i, 1, None, None);
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![make(1), make(2)]), NOW),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(counts(&db), (0, 0, 0));
+        for _ in 0..2 {
+            ingest(&a, &mut db, c, batch(vec![make(1)]), NOW).unwrap();
+        }
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![make(2)]), NOW),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(counts(&db), (1, 0, 0));
+    }
+
+    #[test]
+    fn pilot_hard_cap_and_backup_gate() {
+        let (mut a, db, _) = setup();
+        let pages: i64 = db
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        let size: i64 = db
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        assert!(pilot_limit(&db, size).is_err());
+        pilot_limit(&db, pages * size).unwrap();
+        let err = db
+            .execute(
+                "INSERT INTO installations VALUES(randomblob(1048576),zeroblob(32),0)",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        a.pilot = true;
+        a.db = std::env::temp_dir()
+            .join(format!(
+                "app-cap-{}-{}",
+                std::process::id(),
+                crate::now_ms()
+            ))
+            .join("app.db");
+        std::fs::create_dir(a.db.parent().unwrap()).unwrap();
+        assert_eq!(disk(&a), Err(StatusCode::SERVICE_UNAVAILABLE));
+        let receipt = a.db.with_file_name("pc-verified");
+        std::fs::write(&receipt, b"synthetic").unwrap();
+        disk(&a).unwrap();
+        std::fs::remove_file(receipt).unwrap();
+        std::fs::remove_dir(a.db.parent().unwrap()).unwrap();
     }
 }

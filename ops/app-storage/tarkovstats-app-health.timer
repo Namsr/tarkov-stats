@@ -1,0 +1,11 @@
+[Unit]
+Description=Monitor private APP storage and runtime
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=30s
+AccuracySec=3s
+Unit=tarkovstats-app-health.service
+
+[Install]
+WantedBy=timers.target

@@ -172,6 +172,9 @@ fn main() {
         eprintln!("offseason requires explicitly disabled Seasonal without a cycle ID");
         std::process::exit(2);
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-app-telemetry-db")) {
+        std::process::exit(app_telemetry::initialize());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("init-favorites-schema")) {
         std::process::exit(favorites_schema::run());
     }
