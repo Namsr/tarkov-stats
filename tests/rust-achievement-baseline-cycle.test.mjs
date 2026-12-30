@@ -65,6 +65,27 @@ test("native baseline pass repairs stale risk references but only publishes due 
     assert.deepEqual(repaired.modes.map(row=>[row.mode,row.status]),[["regular","published"],["pve","skipped"]]);
     assert.equal(repaired.regularRiskBackfill.status,"not_available");
     assert.equal(existsSync(join(dir,"not-created.db")),false);
+    await t.test("Regular owner writer failure is distinguished from baseline commit and rolls back both",async()=>{
+      db.prepare("UPDATE achievement_baseline_publications SET generated_at=? WHERE mode='regular'").run(Date.now()-7*60*60_000);
+      const old=read("regular");
+      const oldOwners=db.prepare("SELECT * FROM regular_risk_reference_state").get();
+      const indexed=db.prepare("SELECT * FROM regular_risk_achievement_owners ORDER BY aid,ach_id").all();
+      db.exec("CREATE TRIGGER reject_owner BEFORE INSERT ON regular_risk_achievement_owners "+
+        "BEGIN SELECT RAISE(ABORT,'private fixture owner error'); END");
+      try {
+        await assert.rejects(cycle(),err=>{
+          assert.equal(err.code,1);
+          assert.deepEqual(JSON.parse(err.stdout).modes,[
+            {mode:"regular",status:"failed",step:"owners",reason:"database_error"},
+            {mode:"pve",status:"skipped"}]);
+          assert.ok(!err.stdout.includes("private fixture owner error"));
+          return true;
+        });
+        assert.deepEqual(read("regular"),old);
+        assert.deepEqual(db.prepare("SELECT * FROM regular_risk_reference_state").get(),oldOwners);
+        assert.deepEqual(db.prepare("SELECT * FROM regular_risk_achievement_owners ORDER BY aid,ach_id").all(),indexed);
+      } finally { db.exec("DROP TRIGGER reject_owner"); }
+    });
     await t.test("concurrent Regular source change reports the guard rejection without replacing either pointer",
       {skip:process.platform==="win32"},async()=>{
         db.prepare("UPDATE achievement_baseline_publications SET generated_at=? WHERE mode='regular'").run(Date.now()-7*60*60_000);
@@ -93,7 +114,7 @@ printf '%s\\n' '{"id":1,"result":{"mode":"regular","total":2,"achievements":[{"a
         // Attach a handler even if the setup fails before reaching the assertion.
         rejected.catch(()=>{});
         try {
-          for(let i=0;i<200&&!existsSync(marker);i++)await sleep(5);
+          for(let i=0;i<500&&!existsSync(marker);i++)await sleep(10);
           assert.ok(existsSync(marker),"worker started before source was changed");
           db.exec("UPDATE players SET achievements='[]' WHERE aid=1");
           writeFileSync(release,"");

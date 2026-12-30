@@ -294,6 +294,7 @@ fn publish_inner(
         return Err("achievement baseline generation limit reached".into());
     }
     if mode == Mode::Regular {
+        *step = "owners";
         let owners = crate::regular_risk_owner_publish::stage(&tx, at)?;
         if owners["total"].as_i64() != Some(total) {
             return Err(
@@ -301,6 +302,7 @@ fn publish_inner(
             );
         }
     }
+    *step = "commit";
     tx.execute("INSERT INTO achievement_baseline_publications(mode,generation,generated_at,total,achievements_json)
         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(mode) DO UPDATE SET generation=excluded.generation,
         generated_at=excluded.generated_at,total=excluded.total,achievements_json=excluded.achievements_json",
