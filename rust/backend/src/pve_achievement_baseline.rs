@@ -245,6 +245,7 @@ fn existing_token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, 
 struct ServingTokens {
     baseline: Option<(i64, i64)>,
     owners: Option<(i64, i64)>,
+    regular_schema: Option<i64>,
 }
 fn serving_tokens(db: &Connection, mode: Mode) -> rusqlite::Result<ServingTokens> {
     let baseline = existing_token(db, mode)?;
@@ -257,7 +258,16 @@ fn serving_tokens(db: &Connection, mode: Mode) -> rusqlite::Result<ServingTokens
     } else {
         None
     };
-    Ok(ServingTokens { baseline, owners })
+    // The standalone owners publisher uses wall-clock time, not a monotone
+    // generation. Its mandatory DROP/CREATE of owner invalidation triggers
+    // changes the SQLite schema cookie even if (generated_at,total) repeats.
+    // Treat any concurrent DDL conservatively as a non-retryable conflict.
+    let regular_schema = if mode == Mode::Regular {
+        Some(db.pragma_query_value(None, "schema_version", |r| r.get(0))?)
+    } else {
+        None
+    };
+    Ok(ServingTokens { baseline, owners, regular_schema })
 }
 fn pin_tokens(expected: &mut Option<ServingTokens>, current: ServingTokens) -> Result<(), Failure> {
     if expected.is_some_and(|prior| prior != current) {
@@ -357,6 +367,36 @@ fn retry_keeps_original_pair_when_a_competitor_publishes_during_backoff() {
     let winner = serving_tokens(&db, Mode::Regular).unwrap();
     assert_eq!(winner.baseline, Some((2, 2)));
     assert_eq!(winner.owners, Some((2, 1)));
+}
+#[test]
+fn retry_refuses_owner_rebuild_with_identical_timestamp_and_population() {
+    // Use the real native owner's stage, passing an identical wall-clock
+    // timestamp to simulate a same-millisecond rebuild/clock rollback.
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch("CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT);
+        CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+        INSERT INTO players VALUES(1,10,'[\"old\"]');
+        INSERT INTO achievement_baseline_publications VALUES('regular',1,1,1,'[]');").unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
+        tx.commit().unwrap();
+    }
+    let prior = serving_tokens(&db, Mode::Regular).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute("UPDATE players SET achievements='[\"winner\"]' WHERE aid=1", []).unwrap();
+    crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
+    tx.commit().unwrap();
+    let winner = serving_tokens(&db, Mode::Regular).unwrap();
+    assert_eq!(prior.baseline, winner.baseline);
+    assert_eq!(prior.owners, winner.owners);
+    assert_ne!(prior.regular_schema, winner.regular_schema);
+    let mut pinned = Some(prior);
+    let rejection = pin_tokens(&mut pinned, winner).unwrap_err();
+    assert_eq!(failure_reason(rejection.as_ref()), "pointer_changed");
+    assert_eq!(db.query_row("SELECT ach_id FROM regular_risk_achievement_owners", [],
+        |row| row.get::<_, String>(0)).unwrap(), "winner");
 }
 fn publish_inner(
     path: &Path,
