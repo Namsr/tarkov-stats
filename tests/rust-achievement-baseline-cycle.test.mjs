@@ -207,6 +207,38 @@ test("native baseline pass repairs stale risk references but only publishes due 
         await pending.catch(()=>{});
       }
     });
+    await t.test("the standalone owners writer wins without a second Regular calculation", {skip:process.platform==="win32"},async()=>{
+      staleRegular();
+      const pve=read("pve"), old=read("regular"), oldOwners=owners();
+      const fixture=conflictWorker(dir,"owners-pointer",worker,1),pending=cycle(fixture.mock);
+      const rejected=assert.rejects(pending,err=>{
+        assert.equal(err.code,1);
+        assert.deepEqual(JSON.parse(err.stdout).modes,[
+          {mode:"regular",status:"failed",step:"commit",reason:"pointer_changed",attempts:1},
+          {mode:"pve",status:"skipped"}]);
+        return true;
+      });
+      rejected.catch(()=>{});
+      try {
+        for(let i=0;i<500&&!existsSync(fixture.marker(1));i++)await sleep(10);
+        assert.ok(existsSync(fixture.marker(1)));
+        const winner=JSON.parse((await exec(rustBackendBinary(),["publish-regular-risk-owners",file],
+          {env:{PATH:""},encoding:"utf8",timeout:20_000})).stdout);
+        const winnerOwners=owners(),winnerIndex=indexed();
+        assert.equal(winnerOwners.generated_at,winner.generatedAt);
+        assert.notDeepEqual(winnerOwners,oldOwners);
+        writeFileSync(fixture.release(1),"");
+        await rejected;
+        assert.equal(fixture.count(),1);
+        assert.deepEqual(read("regular"),old);
+        assert.deepEqual(owners(),winnerOwners);
+        assert.deepEqual(indexed(),winnerIndex);
+        assert.deepEqual(read("pve"),pve);
+      } finally {
+        writeFileSync(fixture.release(1),"");
+        await pending.catch(()=>{});
+      }
+    });
     await t.test("direct Regular opt-in repeats only fresh conflict calculations", {skip:process.platform==="win32"},async()=>{
       const pve=read("pve"), fixture=conflictWorker(dir,"direct",worker,1);
       const pending=exec(rustBackendBinary(),["publish-regular-achievement-baseline",file,fixture.mock,"--retry-source-changed"],
