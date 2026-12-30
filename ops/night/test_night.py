@@ -115,7 +115,7 @@ class Receipts(unittest.TestCase):
                           "regularRiskBackfill": {"status": "failed", "reason": "database_busy",
                                                   "error": "private payload"},
                           "modes": [{"mode": "regular", "status": "failed", "step": "commit",
-                                     "reason": "source_changed", "error": "private payload"},
+                                     "reason": "source_changed", "attempts": 3, "error": "private payload"},
                                     {"mode": "pve", "status": "published"},
                                     {"mode": "private payload", "status": "failed"}]}},
                       {"phase": "progression", "status": "completed", "report": {"scopes": [
@@ -127,7 +127,7 @@ class Receipts(unittest.TestCase):
                 {"mode": "regular", "status": "published"}]},
             {"phase": "achievementBaselines", "status": "failed",
              "backfill": {"status": "failed", "reason": "database_busy"}, "modes": [
-                 {"mode": "regular", "status": "failed", "step": "commit", "reason": "source_changed"},
+                 {"mode": "regular", "status": "failed", "step": "commit", "reason": "source_changed", "attempts": 3},
                  {"mode": "pve", "status": "published"}]},
             {"phase": "progression", "status": "completed", "modes": [
                 {"mode": "regular", "status": "published"},
@@ -202,13 +202,16 @@ class Receipts(unittest.TestCase):
         before = {"average": {m: (9, 20) for m in night.MODES}, "baseline": {m: (9, 20) for m in night.MODES[:2]},
                   "progress": {m + ":persistent": (9, 20) for m in night.MODES[:2]}}
         after = deepcopy(before)
+        observed = {}
 
         def run():
             with patch.object(night, "execute", return_value=(40, {"ok": True, "phases": phases})), \
                  patch.object(night, "pointers", side_effect=[before, after]), patch.object(night, "event") as event, \
                  patch.object(night, "query", return_value=[(52, 4)]):
                 night.publications(())
-                return {call.args[0]: call.kwargs["published"] for call in event.call_args_list}
+                observed.clear()
+                observed.update({call.args[0]: call.kwargs for call in event.call_args_list})
+                return {key: kwargs["published"] for key, kwargs in observed.items()}
 
         self.assertEqual(run(), {"average": {}, "baseline": {}, "progress": {}})  # legitimate not-due skips leave the old serving pointers alone
         for key, row, name in (("average", average[2], "arena"), ("baseline", baseline[1], "pve"),
@@ -233,6 +236,15 @@ class Receipts(unittest.TestCase):
                                   (average[0], "publication", {}), (phases[1], "status", "deferred")):
             with patch.dict(row, {field: wrong}), self.assertRaises(RuntimeError):
                 run()
+        receipt = {"mode": "regular", "generation": 11, "generatedAt": 53, "attempts": 2}
+        after["baseline"]["regular"] = (11, 53)
+        baseline[0].update(status="published", publication=receipt)
+        run()
+        self.assertEqual(observed["baseline"]["regular_attempts"], 2)
+        for bad in (True, 0, 4, "private payload"):
+            with patch.dict(receipt, attempts=bad):
+                run()
+                self.assertNotIn("regular_attempts", observed["baseline"])
 
     def test_seasonal_pointer_drift_blocks_next_stage(self):
         with patch.object(night, "sources", return_value={1}), \

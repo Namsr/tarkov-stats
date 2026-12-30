@@ -205,6 +205,10 @@ def publication_diagnostics(result):
                     row["step"] = step
                 if scope.get("reason") in reasons:
                     row["reason"] = scope["reason"]
+                if name == "achievementBaselines" and mode == "regular":
+                    attempts = scope.get("attempts")
+                    if type(attempts) is int and 1 <= attempts <= 3:
+                        row["attempts"] = attempts
             entry["modes"].append(row)
     summary["phases"] = rows
     return summary
@@ -403,7 +407,13 @@ def publications(args):
                             == [(stamp, total)], "owner receipt mismatch")
                 else:
                     require(status == "skipped" and "publication" not in row, "invalid publication status")
-        event(key, statuses={mode: row["status"] for mode, row in by_mode.items()}, published=published)
+        diagnostics = {}
+        if key == "baseline" and by_mode["regular"]["status"] == "published":
+            attempts = by_mode["regular"]["publication"].get("attempts")
+            if type(attempts) is int and 1 <= attempts <= 3:
+                diagnostics["regular_attempts"] = attempts
+        event(key, statuses={mode: row["status"] for mode, row in by_mode.items()},
+              published=published, **diagnostics)
 
 
 def register_untar(probe, *, commit):

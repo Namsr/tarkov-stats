@@ -13,6 +13,20 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS achievement_baseline_publicatio
     total INTEGER NOT NULL, achievements_json TEXT NOT NULL)";
 type Failure = Box<dyn std::error::Error>;
 
+const REGULAR_ATTEMPTS: u8 = 3;
+const SOURCE_RETRY_PAUSE: Duration = Duration::from_millis(750);
+
+// A typed rejection from the existing data_version fence, not a string
+// supplied by a worker or a database error.
+#[derive(Debug)]
+struct SourceChanged;
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Regular achievement source changed during calculation")
+    }
+}
+impl std::error::Error for SourceChanged {}
+
 // Night exposes only these bounded codes, never SQLite/worker error text.
 // Preserve the original error for the separately invoked operator CLI.
 pub(super) fn failure_reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
@@ -76,13 +90,17 @@ fn failure_codes_do_not_forward_sqlite_or_unknown_messages() {
     }
     let unknown: Failure = "private payload".into();
     assert_eq!(failure_reason(unknown.as_ref()), "unknown");
-    let conflict: Failure = "Regular achievement source changed during calculation".into();
+    let conflict: Failure = SourceChanged.into();
     assert_eq!(failure_reason(conflict.as_ref()), "source_changed");
+    assert!(conflict.is::<SourceChanged>());
+    let text: Failure = "Regular achievement source changed during calculation".into();
+    assert!(!text.is::<SourceChanged>());
 }
 
 pub(super) struct PublishFailure {
     pub(super) step: &'static str,
     pub(super) reason: &'static str,
+    pub(super) attempts: u8,
     detail: Failure,
 }
 impl std::fmt::Display for PublishFailure {
@@ -218,23 +236,192 @@ fn token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, i64)>> {
     )
     .optional()
 }
-pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, PublishFailure> {
-    let mut step = "prepare";
-    publish_inner(path, worker, mode, &mut step).map_err(|detail| PublishFailure {
+fn existing_token(db: &Connection, mode: Mode) -> rusqlite::Result<Option<(i64, i64)>> {
+    let table=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='achievement_baseline_publications' AND type='table')",
+        [],|r|r.get::<_,bool>(0))?;
+    if table { token(db, mode) } else { Ok(None) }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServingTokens {
+    baseline: Option<(i64, i64)>,
+    owners: Option<(i64, i64)>,
+    regular_schema: Option<i64>,
+}
+fn serving_tokens(db: &Connection, mode: Mode) -> rusqlite::Result<ServingTokens> {
+    let baseline = existing_token(db, mode)?;
+    let owners = if mode == Mode::Regular && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='regular_risk_reference_state' AND type='table')",
+        [], |r| r.get::<_, bool>(0),
+    )? {
+        db.query_row("SELECT generated_at,total FROM regular_risk_reference_state WHERE id=1",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
+    } else {
+        None
+    };
+    // The standalone owners publisher uses wall-clock time, not a monotone
+    // generation. Its mandatory DROP/CREATE of owner invalidation triggers
+    // changes the SQLite schema cookie even if (generated_at,total) repeats.
+    // Treat any concurrent DDL conservatively as a non-retryable conflict.
+    let regular_schema = if mode == Mode::Regular {
+        Some(db.pragma_query_value(None, "schema_version", |r| r.get(0))?)
+    } else {
+        None
+    };
+    Ok(ServingTokens {
+        baseline,
+        owners,
+        regular_schema,
+    })
+}
+fn pin_tokens(expected: &mut Option<ServingTokens>, current: ServingTokens) -> Result<(), Failure> {
+    if expected.is_some_and(|prior| prior != current) {
+        return Err("achievement baseline changed during calculation".into());
+    }
+    *expected = Some(current); // unchanged after the first successful pin
+    Ok(())
+}
+fn failure_at(step: &'static str, detail: Failure) -> PublishFailure {
+    PublishFailure {
         step,
         reason: if step == "validate" {
             "invalid_estimate"
         } else {
             failure_reason(detail.as_ref())
         },
+        attempts: 1,
         detail,
-    })
+    }
+}
+pub(super) fn publish(path: &Path, worker: &Path, mode: Mode) -> Result<Value, PublishFailure> {
+    publish_attempt(path, worker, mode, &mut None)
+}
+fn publish_attempt(
+    path: &Path,
+    worker: &Path,
+    mode: Mode,
+    expected: &mut Option<ServingTokens>,
+) -> Result<Value, PublishFailure> {
+    let mut step = "prepare";
+    publish_inner(path, worker, mode, &mut step, expected)
+        .map_err(|detail| failure_at(step, detail))
+}
+pub(super) fn publish_regular_with_retry(
+    path: &Path,
+    worker: &Path,
+) -> Result<Value, PublishFailure> {
+    retry_regular(
+        |expected| publish_attempt(path, worker, Mode::Regular, expected),
+        || std::thread::sleep(SOURCE_RETRY_PAUSE),
+    )
+}
+fn retry_regular(
+    mut publish: impl FnMut(&mut Option<ServingTokens>) -> Result<Value, PublishFailure>,
+    mut pause: impl FnMut(),
+) -> Result<Value, PublishFailure> {
+    let mut expected = None;
+    let mut attempt = 1;
+    loop {
+        // Each call opens a new connection, captures its own source version,
+        // runs a new worker, validates the result and obtains its own write
+        // transaction. The failed transaction is dropped before retrying.
+        match publish(&mut expected) {
+            Ok(mut receipt) => {
+                receipt["attempts"] = json!(attempt);
+                return Ok(receipt);
+            }
+            Err(mut failure) => {
+                failure.attempts = attempt;
+                if attempt == REGULAR_ATTEMPTS || !failure.detail.is::<SourceChanged>() {
+                    return Err(failure);
+                }
+                pause();
+                attempt += 1;
+            }
+        }
+    }
+}
+#[test]
+fn retry_keeps_original_pair_when_a_competitor_publishes_during_backoff() {
+    // Exercise the real retry controller and SQLite token checks; inject the
+    // competing commit exactly at the pause boundary rather than a flaky
+    // timed race. Native worker races are also covered by CLI tests.
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch("INSERT INTO achievement_baseline_publications VALUES('regular',1,1,1,'[]');
+        CREATE TABLE regular_risk_reference_state(id INTEGER PRIMARY KEY,generated_at INTEGER,total INTEGER);
+        INSERT INTO regular_risk_reference_state VALUES(1,1,1);").unwrap();
+    let calculations = std::cell::Cell::new(0);
+    let result = retry_regular(
+        |expected| {
+            let prior = serving_tokens(&db, Mode::Regular).unwrap();
+            pin_tokens(expected, prior).map_err(|e| failure_at("prepare", e))?;
+            calculations.set(calculations.get() + 1);
+            Err(failure_at("commit", SourceChanged.into()))
+        },
+        || {
+            db.execute_batch("BEGIN IMMEDIATE;
+                UPDATE achievement_baseline_publications SET generation=2,generated_at=2 WHERE mode='regular';
+                UPDATE regular_risk_reference_state SET generated_at=2 WHERE id=1;
+                COMMIT;").unwrap();
+        },
+    ).unwrap_err();
+    assert_eq!(result.reason, "pointer_changed");
+    assert_eq!(result.attempts, 2);
+    assert_eq!(calculations.get(), 1);
+    let winner = serving_tokens(&db, Mode::Regular).unwrap();
+    assert_eq!(winner.baseline, Some((2, 2)));
+    assert_eq!(winner.owners, Some((2, 1)));
+}
+#[test]
+fn retry_refuses_owner_rebuild_with_identical_timestamp_and_population() {
+    // Use the real native owner's stage, passing an identical wall-clock
+    // timestamp to simulate a same-millisecond rebuild/clock rollback.
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch(
+        "CREATE TABLE players(aid INTEGER PRIMARY KEY,hours REAL,achievements TEXT);
+        CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+        INSERT INTO players VALUES(1,10,'[\"old\"]');
+        INSERT INTO achievement_baseline_publications VALUES('regular',1,1,1,'[]');",
+    )
+    .unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
+        tx.commit().unwrap();
+    }
+    let prior = serving_tokens(&db, Mode::Regular).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "UPDATE players SET achievements='[\"winner\"]' WHERE aid=1",
+        [],
+    )
+    .unwrap();
+    crate::regular_risk_owner_publish::stage(&tx, 42).unwrap();
+    tx.commit().unwrap();
+    let winner = serving_tokens(&db, Mode::Regular).unwrap();
+    assert_eq!(prior.baseline, winner.baseline);
+    assert_eq!(prior.owners, winner.owners);
+    assert_ne!(prior.regular_schema, winner.regular_schema);
+    let mut pinned = Some(prior);
+    let rejection = pin_tokens(&mut pinned, winner).unwrap_err();
+    assert_eq!(failure_reason(rejection.as_ref()), "pointer_changed");
+    assert_eq!(
+        db.query_row(
+            "SELECT ach_id FROM regular_risk_achievement_owners",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "winner"
+    );
 }
 fn publish_inner(
     path: &Path,
     worker: &Path,
     mode: Mode,
     step: &mut &'static str,
+    expected: &mut Option<ServingTokens>,
 ) -> Result<Value, Failure> {
     if !path.is_file() {
         return Err("achievement publication requires an existing SQLite file".into());
@@ -244,9 +431,17 @@ fn publish_inner(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let table=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='achievement_baseline_publications' AND type='table')",
-        [],|r|r.get::<_,bool>(0))?;
-    let prior = if table { token(&db, mode)? } else { None };
+    let prior = if mode == Mode::Regular {
+        // Read both serving pointers from one snapshot and pin them for the
+        // entire logical publication, including every retry/backoff window.
+        let read = db.transaction()?;
+        let pair = serving_tokens(&read, mode)?;
+        read.commit()?;
+        pair
+    } else {
+        serving_tokens(&db, mode)?
+    };
+    pin_tokens(expected, prior)?;
     let source_version = if mode == Mode::Regular {
         Some(db.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))?)
     } else {
@@ -278,16 +473,21 @@ fn publish_inner(
     let (total, achievements, count) = check(value, mode)?;
     *step = "commit";
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A competing publication (including the owners-only writer) also
+    // changes data_version. Never classify it as a retryable source change.
+    if mode == Mode::Regular && serving_tokens(&tx, mode)? != prior {
+        return Err("achievement baseline changed during calculation".into());
+    }
     if let Some(version) = source_version
         && tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? != version
     {
-        return Err("Regular achievement source changed during calculation".into());
+        return Err(SourceChanged.into());
     }
     tx.execute_batch(SCHEMA)?;
-    if token(&tx, mode)? != prior {
+    if token(&tx, mode)? != prior.baseline {
         return Err("achievement baseline changed during calculation".into());
     }
-    let (prior_generation, prior_time) = prior.unwrap_or_default();
+    let (prior_generation, prior_time) = prior.baseline.unwrap_or_default();
     let at = crate::now_ms().max(prior_time);
     let generation = at.max(prior_generation.saturating_add(1));
     if !(1..=MAX_SAFE).contains(&generation) {
@@ -315,20 +515,48 @@ fn publish_inner(
 pub(crate) fn run(regular: bool) -> i32 {
     let mode = if regular { Mode::Regular } else { Mode::Pve };
     let mut args = std::env::args_os().skip(2);
-    let (Some(path), Some(worker), None) = (args.next(), args.next(), args.next()) else {
+    let parsed = match (args.next(), args.next(), args.next(), args.next()) {
+        (Some(path), Some(worker), None, None) => Some((path, worker, false)),
+        (Some(path), Some(worker), Some(flag), None)
+            if regular && flag == "--retry-source-changed" =>
+        {
+            Some((path, worker, true))
+        }
+        _ => None,
+    };
+    let Some((path, worker, retry)) = parsed else {
         eprintln!(
-            "publish-{}-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER",
-            mode.name()
+            "publish-{}-achievement-baseline EXISTING_PLAYERS_SQLITE RUST_WORKER{}",
+            mode.name(),
+            if regular {
+                " [--retry-source-changed]"
+            } else {
+                ""
+            }
         );
         return 2;
     };
-    match publish(Path::new(&path), Path::new(&worker), mode) {
+    let path = Path::new(&path);
+    let worker = Path::new(&worker);
+    let result = if retry {
+        publish_regular_with_retry(path, worker)
+    } else {
+        publish(path, worker, mode)
+    };
+    match result {
         Ok(v) => {
             println!("{v}");
             0
         }
         Err(e) => {
-            eprintln!("{} achievement baseline not published: {e}", mode.name());
+            if retry {
+                println!(
+                    "{}",
+                    json!({"mode":mode.name(),"status":"failed","step":e.step,"reason":e.reason,"attempts":e.attempts})
+                );
+            } else {
+                eprintln!("{} achievement baseline not published: {e}", mode.name());
+            }
             1
         }
     }
