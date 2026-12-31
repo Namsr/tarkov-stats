@@ -69,9 +69,9 @@ test("opt-in Rust site entry serves original brand files and localized document-
   const emptyApp = await raw(native.base,"/app",{method:"HEAD"});
   assert.equal(emptyApp.status,200);
   assert.equal(emptyApp.body.length,0);
-  for (const [lang,host,download,metric] of [
-    ["ru","tarkovstats.ru","Скачать .exe","Память в простое"],
-    ["en","tarkovstats.online","Download .exe","Idle RAM"],
+  for (const [lang,host,download,github,metric] of [
+    ["ru","tarkovstats.ru","Скачать .exe","Открыть GitHub","Память в простое"],
+    ["en","tarkovstats.online","Download .exe","Open GitHub","Idle RAM"],
   ]) {
     const response=await raw(native.base,"/app",{headers:{host}});
     assert.equal(response.status,200);
@@ -83,14 +83,17 @@ test("opt-in Rust site entry serves original brand files and localized document-
     const nav=html.match(/<nav\b[^>]*\bclass="site-header__nav"[^>]*>([\s\S]*?)<\/nav>/)[1];
     const links=[...nav.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>/g)].map(m=>m[1]);
     assert.deepEqual(links.flatMap((v,i)=>v==="/leaderboard"?[links[i+1]]:[]),["/app","/app"]);
-    assert.ok(main.includes(download) && main.includes(metric) && main.includes("5800X3D"));
+    assert.ok(main.includes(metric) && main.includes("5800X3D"));
     for (const note of (lang==="ru" ? ["по желанию","без цифровой подписи"] : ["choose to share","installer is unsigned"])) assert.ok(main.includes(note),note);
     const video=main.match(/<video\b[^>]*>/)[0];
     assert.match(video,/\bcontrols\b/); assert.match(video,/preload="none"/);
     assert.doesNotMatch(video,/\bautoplay\b/);
     assert.ok(main.includes('src="'+movie+'"') && main.includes('href="'+movie+'"'));
-    const direct=main.indexOf('href="'+repo+'/releases/latest/download/TarkovStatsSetup.exe"');
-    assert.ok(direct>=0 && main.indexOf('href="'+repo+'"')>direct);
+    const actions=main.split('<div class="app-actions">')[1].split('</div>')[0];
+    const buttons=[...actions.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)];
+    assert.deepEqual(buttons.map(m=>m[1]),[repo+"/releases/download/v0.6.2/TarkovStatsSetup.exe",repo]);
+    assert.deepEqual(buttons.map(m=>m[2].replace(/<[^>]*>/g,"").trim()),[download,github]);
+    assert.match(buttons[1][2],/<svg\b[^>]*aria-hidden="true"/);
   }
   assert.ok(!(await raw(native.base,"/missing-page",{headers:htmlAccept})).headers["content-security-policy"].includes("media-src"));
   for (const [name,mime] of [["page.css","text/css; charset=utf-8"],["journal.png","image/png"],["raid-statistics.png","image/png"],["promo-preview.jpg","image/jpeg"]]) {

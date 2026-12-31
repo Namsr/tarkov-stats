@@ -29,10 +29,12 @@
 .app-download { display: flex; align-items: flex-end; justify-content: space-between; gap: 36px; scroll-margin-top: 84px; }
 .app-download h2 { margin: 10px 0; }
 .app-actions { flex: none; display: flex; gap: 10px; }
-.app-actions a { display: inline-flex; align-items: center; justify-content: center; gap: 16px; min-height: 48px; padding: 0 18px; border: 1px solid var(--card-border); border-radius: 8px; font-weight: 650; }
-.app-primary { background: var(--foreground); color: var(--background); }
+.app-actions a { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 48px; padding: 0 18px; border: 1px solid var(--card-border); border-radius: 10px; font-size: .9375rem; letter-spacing: -.01em; font-weight: 500; }
+.app-actions svg { flex: none; }
+.app-actions .app-primary { background: var(--foreground); color: var(--background); font-weight: 600; }
 .app-secondary { background: var(--card-bg); color: var(--foreground); }
-.app-actions a:hover { outline: 1px solid var(--muted); }
+.app-primary:hover { background: var(--accent-dim); }
+.app-secondary:hover { background: var(--input-bg); border-color: var(--muted); }
 @media (max-width: 800px) {
   .app-landing { width: min(100% - 36px, 650px); }
   .app-hero, .app-heading { grid-template-columns: 1fr; gap: 15px; }
@@ -47,5 +49,6 @@
   .app-metrics { gap: 0; border-top: 1px solid var(--card-border); }
   .app-metrics div { flex-direction: row; align-items: center; justify-content: space-between; border: 0; border-bottom: 1px solid var(--card-border); border-radius: 0; padding: 14px 0; background: transparent; }
   .app-metrics dt { max-width: 55%; }
-  .app-actions { flex-wrap: wrap; }
+  .app-actions { width: 100%; flex-wrap: wrap; }
+  .app-actions a { flex: 1 0 9rem; gap: 7px; padding: 0 8px; font-size: .875rem; }
 }
