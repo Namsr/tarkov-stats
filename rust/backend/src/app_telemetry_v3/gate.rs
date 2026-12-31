@@ -546,8 +546,8 @@ pub(super) fn check_and_record_receipt(
         }
         if tx
             .execute(
-                "UPDATE ledger_control SET serial=?1,digest=?2 WHERE id=1 AND serial=?3",
-                params![next, verified.digest.as_slice(), serial],
+                "UPDATE ledger_control SET serial=?1,digest=?2,started=?3,verified=?4,sealed=?5,archive_cursor=?6,stage_seq=?7,registry_seq=?8 WHERE id=1 AND serial=?9",
+                params![next,verified.digest.as_slice(),verified.receipt.snapshot_started_ms,verified.receipt.verified_ms,verified.receipt.sealed_through,verified.receipt.archive_cursor,verified.receipt.stage_seq,verified.receipt.registry_seq,serial],
             )
             .map_err(unavailable)?
             != 1
@@ -656,5 +656,90 @@ mod tests {
         let mut future = receipt(now);
         future.verified_ms = now + 1;
         assert!(verify_envelope(&sign(future), public, now).is_err());
+    }
+    #[test]
+    fn signed_next_serial_cannot_regress_any_persisted_receipt_field() {
+        use ring::signature::KeyPair;
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let sign = |r: Receipt| {
+            let payload = serde_json::to_string(&r).unwrap();
+            let signature = key
+                .sign(&receipt_signing_bytes(&payload))
+                .as_ref()
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>();
+            serde_json::to_vec(&Envelope { payload, signature }).unwrap()
+        };
+        let now = crate::now_ms();
+        let mut r = receipt(now);
+        r.sealed_through = now.div_euclid(DAY) - 31;
+        r.stage_seq = 10;
+        r.registry_seq = 20;
+        r.archive_cursor = 3;
+        r.archive_chain = vec![Chunk {
+            first: 0,
+            through: 3,
+            sha256: "04".repeat(32),
+            logical_sha256: "05".repeat(32),
+        }];
+        let first = verify_envelope(&sign(r.clone()), public, now).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE ledger_control(id INTEGER PRIMARY KEY,serial INTEGER,digest BLOB,started INTEGER,verified INTEGER,sealed INTEGER,archive_cursor INTEGER,stage_seq INTEGER,registry_seq INTEGER);INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1,-1,-1,0,0);").unwrap();
+        record_receipt(&mut db, &first).unwrap();
+        let observed:(i64,i64,i64,i64,i64,i64,i64)=db.query_row("SELECT serial,started,verified,sealed,archive_cursor,stage_seq,registry_seq FROM ledger_control",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
+        assert_eq!(
+            observed,
+            (
+                1,
+                r.snapshot_started_ms,
+                r.verified_ms,
+                r.sealed_through,
+                3,
+                10,
+                20
+            )
+        );
+        let next = |f: fn(&mut Receipt)| {
+            let mut n = r.clone();
+            n.serial = 2;
+            n.previous_receipt_sha256 =
+                Some(first.digest.iter().map(|b| format!("{b:02x}")).collect());
+            f(&mut n);
+            verify_envelope(&sign(n), public, now).unwrap()
+        };
+        for change in [
+            (|r: &mut Receipt| {
+                r.snapshot_started_ms -= 1;
+                r.snapshot_expires_ms -= 1;
+            }) as fn(&mut Receipt),
+            |r| r.verified_ms -= 1,
+            |r| r.sealed_through -= 1,
+            |r| r.stage_seq -= 1,
+            |r| r.registry_seq -= 1,
+            |r| {
+                r.archive_cursor = -1;
+                r.archive_chain.clear();
+            },
+            |r| r.serial = 3,
+        ] {
+            assert_eq!(
+                record_receipt(&mut db, &next(change)),
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            );
+            let serial: i64 = db
+                .query_row("SELECT serial FROM ledger_control", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(serial, 1);
+        }
+        let good = next(|_| {});
+        record_receipt(&mut db, &good).unwrap();
+        assert_eq!(
+            db.query_row("SELECT serial FROM ledger_control", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 }

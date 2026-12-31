@@ -171,6 +171,23 @@ mod night_scope;
 
 fn main() {
     if let Some(command)=env::args_os().nth(1){
+        let command=command.to_string_lossy();
+        let args:Vec<_>=env::args_os().collect();
+        let path=|i:usize|args.get(i).map(std::path::Path::new).ok_or(axum::http::StatusCode::BAD_REQUEST);
+        let result=match command.as_ref(){
+            "app-v3-keygen"=>Some(path(2).and_then(app_telemetry_v3::run_keygen)),
+            "app-v3-vault-init"=>Some(path(2).and_then(|v|path(3).and_then(|k|app_telemetry_v3::run_vault_init(v,k)))),
+            "app-v3-export"=>Some(path(2).and_then(|r|path(3).and_then(|d|app_telemetry_v3::run_export(r,d)))),
+            "app-v3-offhost-sign"=>Some(path(2).and_then(|b|path(3).and_then(|v|path(4).and_then(|k|app_telemetry_v3::run_offhost_sign(b,v,k))))),
+            "app-v3-import-receipt"=>Some(path(2).and_then(|r|path(3).and_then(|p|app_telemetry_v3::run_import_receipt(r,p)))),
+            "app-v3-vault-gc"=>Some(path(2).and_then(app_telemetry_v3::run_vault_gc)),
+            "app-v3-clean-export"=>Some(path(2).and_then(|r|path(3).and_then(|p|app_telemetry_v3::run_clean_export(r,p)))),
+            "app-v3-restore"=>Some(path(2).and_then(|v|path(3).and_then(|r|args.get(4).and_then(|x|x.to_str()).ok_or(axum::http::StatusCode::BAD_REQUEST).and_then(|k|app_telemetry_v3::run_restore(v,r,k))))),
+            _=>None,
+        };
+        if let Some(result)=result{if result.is_err(){eprintln!("APP v3 operator command refused");std::process::exit(2);}return}
+    }
+    if let Some(command)=env::args_os().nth(1){
         if command=="app-v3-maintain" || command=="app-v3-status"{
             let args:Vec<_>=env::args_os().collect();
             let result=if args.len()!=3{Err(axum::http::StatusCode::BAD_REQUEST)}else if command=="app-v3-maintain"{app_telemetry_v3::run_maintenance(std::path::Path::new(&args[2]))}else{app_telemetry_v3::run_status(std::path::Path::new(&args[2]))};

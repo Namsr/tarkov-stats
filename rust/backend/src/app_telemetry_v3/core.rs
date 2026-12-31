@@ -2129,7 +2129,7 @@ fn require_authoritative_archive(db: &Connection, proof: &ArchiveProof) -> R<()>
             r.get(0)
         })
         .map_err(unavailable)?;
-    let residue:i64=db.query_row("SELECT (SELECT count(*) FROM staged_events WHERE day<=?1)+(SELECT count(*) FROM week_pending WHERE day<=?1)+(SELECT count(*) FROM daily_totals WHERE day<=?1)+(SELECT count(*) FROM daily_extra WHERE day<=?1)+(SELECT count(*) FROM privacy_counts WHERE last_day<=?1)+(SELECT count(*) FROM extra_privacy WHERE last_day<=?1)+(SELECT count(*) FROM rank_hist WHERE last_day<=?1)",[proof.through],|r|r.get(0)).map_err(unavailable)?;
+    let residue:i64=db.query_row("SELECT (SELECT count(*) FROM staged_events WHERE day<=?1)+(SELECT count(*) FROM week_pending WHERE day<=?1)+(SELECT count(*) FROM daily_totals WHERE day<=?1)+(SELECT count(*) FROM daily_extra WHERE day<=?1)+(SELECT count(*) FROM privacy_counts WHERE last_day<=?1)+(SELECT count(*) FROM extra_privacy WHERE last_day<=?1)+(SELECT count(*) FROM rank_hist WHERE last_day<=?1)+(SELECT count(*) FROM closed_periods WHERE last_day<=?1)",[proof.through],|r|r.get(0)).map_err(unavailable)?;
     if store != proof.store
         || through != proof.through
         || last.as_deref() != Some(proof.digest.as_slice())
@@ -2834,20 +2834,21 @@ fn expire_inactive(registry: &Connection, today: i64) -> R<usize> {
     registry
         .pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
-    let deleted = registry
+    let tx = registry.unchecked_transaction().map_err(unavailable)?;
+    let deleted = tx
         .execute(
             "DELETE FROM registrations WHERE coalesce(last_active,first_day)<?1",
             [today - 90],
         )
         .map_err(unavailable)?;
     if deleted > 0 {
-        registry
-            .execute(
-                "UPDATE registry_control SET seq=seq+?1 WHERE id=1",
-                [deleted as i64],
-            )
-            .map_err(unavailable)?;
+        tx.execute(
+            "UPDATE registry_control SET seq=seq+?1 WHERE id=1",
+            [deleted as i64],
+        )
+        .map_err(unavailable)?;
     }
+    tx.commit().map_err(unavailable)?;
     checkpoint_secure(registry)?;
     Ok(deleted)
 }
@@ -3635,6 +3636,14 @@ fn mirrored_chunk_verified_before_purge_and_stale_restore_refused() {
     commit_verified_archive(&mut db, &first, &copy, &proof).unwrap();
     commit_verified_archive(&mut db, &first, &copy, &proof).unwrap();
     assert_eq!(totals(&db).0, 0);
+    let residue: i64 = db
+        .query_row(
+            "SELECT count(*) FROM closed_periods WHERE last_day<=?1",
+            [proof.through],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(residue, 0);
     require_authoritative_archive(&db, &proof).unwrap();
     let stale_db =
         Connection::open_with_flags(&stale, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -4333,6 +4342,22 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap()
     };
     call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
+    for spoof in [
+        "",
+        "X-App-V3-Proxy: not-authorized\r\n",
+        "X-App-V3-Proxy: ab\r\nX-Real-IP: 192.0.2.1\r\n",
+    ] {
+        let token = format!("{}.{}", "91".repeat(16), "92".repeat(32));
+        let body = r#"{"version":3}"#;
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(format!("POST /api/app/v3/register HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{spoof}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(10), sock.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    }
     let valid = receipt(1, None);
     std::fs::write(root.join("receipt.json"), &valid).unwrap();
     call(addr, "/api/app/v3/register", json!({"version":3}), 204).await;
@@ -4646,3 +4671,10 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
     submit(&mut db, cred(1), build(1), day, &[]).unwrap();
     assert_eq!(totals(&db), (1, 1, 1, 120));
 }
+
+#[path = "operator.rs"]
+mod operator;
+pub(crate) use operator::{
+    run_clean_export, run_export, run_import_receipt, run_keygen, run_offhost_sign, run_restore,
+    run_vault_gc, run_vault_init,
+};
