@@ -624,7 +624,7 @@ fn page_document_plus_style(
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
                 <title>{if messages == DocumentMessages::DesktopApp { "Tarkov Stats App".into() } else { lang.t("meta.title") }}</title>
-                <meta name="description" content={if messages == DocumentMessages::DesktopApp { crate::desktop_app::intro(lang).to_owned() } else { lang.t("meta.description") }}/>
+                <meta name="description" content={if messages == DocumentMessages::DesktopApp { lang.t("desktopApp.intro") } else { lang.t("meta.description") }}/>
                 <link rel="icon" href="/favicon.ico"/>
                 <link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg"/>
                 <link rel="stylesheet" href=format!("/{package}/tarkov_ui.css")/>
