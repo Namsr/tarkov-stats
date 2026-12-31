@@ -137,7 +137,7 @@ def main(binary, work):
             ).stdout
 
         adapted = adapt("Caddyfile.rust-site-host-staging")
-        assert TAG.encode() not in adapted
+        assert TAG.encode() not in adapted and APP_PROXY_TAG.encode() not in adapted
         config = json.loads(adapted)
         http_cfg = config["apps"]["http"]
         assert config["admin"] == {"disabled": True, "config": {"persist": False}}
@@ -157,7 +157,7 @@ def main(binary, work):
             f"127.0.0.1:{web}", f"127.0.0.1:{admission}",
         }
         assert {p["health_checks"]["passive"]["unhealthy_request_count"] for p in proxies if "health_checks" in p} == {8, 16, 32}
-        assert {o["max_size"] for o in objects(config) if o.get("handler") == "request_body"} == {8000, 256000, 14000000}
+        assert {o["max_size"] for o in objects(config) if o.get("handler") == "request_body"} == {8000, 256000, 524288, 14000000}
         # Adapted graph itself disables automatic certificate management and
         # contains only the explicitly provisioned per-zone TLS pairs.
         assert all(s["automatic_https"] == {"disable": True} for s in http_cfg["servers"].values())

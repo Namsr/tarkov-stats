@@ -846,16 +846,17 @@ fn sign_inner(
     }
     verify_bundle_files(bundle, &m)?;
     let prior = verify_vault_history(vault, public, now)?;
-    if let Some(p) = &prior {
-        if p.receipt.serial == m.serial && verify_receipt_bundle(&p.receipt, &m) {
-            // Reissue only while the independently verified paired raw snapshot actually exists.
-            verified_snapshot(vault, &m)?;
-            atomic_replace(
-                &vault.join("latest.receipt.json"),
-                &gate::capped_read(&receipt_path(vault, p.receipt.serial), MAX_MANIFEST)?,
-            )?;
-            return Ok(p.clone());
-        }
+    if let Some(p) = &prior
+        && p.receipt.serial == m.serial
+        && verify_receipt_bundle(&p.receipt, &m)
+    {
+        // Reissue only while the independently verified paired raw snapshot actually exists.
+        verified_snapshot(vault, &m)?;
+        atomic_replace(
+            &vault.join("latest.receipt.json"),
+            &gate::capped_read(&receipt_path(vault, p.receipt.serial), MAX_MANIFEST)?,
+        )?;
+        return Ok(p.clone());
     }
     prospective(&m, prior.as_ref(), now)?;
     // Validate the prospective signed receipt *before* any immutable archive,

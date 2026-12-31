@@ -27,13 +27,13 @@ proposal for APP data. Existing release 0.6.1 remains a local-only journal.
   and dominance checks, whole-category complementary suppression and broader
   weekly pooling reduce disclosure. This is not a mathematical anonymity
   guarantee against colluding/self-registering clients or side information.
-  Sparse data may be suppressed rather than retained indefinitely in exact
+  Unmirrored, non-approved exact aggregate candidates have an additional two UTC-day deadline after weekly sealing eligibility (not permanent raw history). If authority is unavailable past that deadline, discard candidate rows/markers and hold intake/archive publication for investigation; do not erase verified anonymous archive. Sparse data may be suppressed rather than retained indefinitely in exact
   small cells. Ranking/public read, month/season rank bins and external release
   of archive slices are separate decisions. No claim of individual or named
   global rankings, exact downloads or error-free client-reported stats.
 - Long-lived *sufficiently anonymized* statistics have no age TTL. Temporary
   snapshots, transport copies and interrupted copies have their own bounded
-  48-hour lifecycle from snapshot start. This is not a guarantee of physical
+  48-hour lifecycle from snapshot start. Loss/corruption of expiry metadata means the known temporary raw copy is untrusted and must be discarded; unknown paths are not touched. This is not a guarantee of physical
   SSD overwrite or a promise to retain pseudonymous records forever.
   Requirements for lawful temporary processing and handling requests must be
   checked before actual collection. Do not retain or export raw backups in a
@@ -191,7 +191,7 @@ second same-serial export when a receipt has been signed but import is pending.
   maintenance/expiry job and off-host PC expiry job independently. Use the
   actual service user and approved pinned executable; nonblocking existing
   deploy lock, low CPU/I/O priority, no Night overlap. Verify behavior through
-  PC/VPS restart, expiry and stopped-PC interval. Do not activate timers from
+  PC/VPS restart, expiry and stopped-PC interval. Powered-off or inaccessible storage cannot execute an expiry job; this is a production gate requiring reliable owner-controlled protected availability and a verified cleanup-on-start, not a promise that an offline PC physically erased files. Do not activate timers from
   this change. A daily signed backup is a suggested cadence; 48h maximum
   freshness is a hard intake gate, not permission to extend raw retention.
 - Check stage/registry and WAL sizes, temporary transport and archive growth,

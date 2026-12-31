@@ -233,6 +233,7 @@ pub(super) struct Usage {
     pub storage_available: u64,
     pub warning: bool,
 }
+type StoreIdentity = ([u8; 16], i64, Option<Vec<u8>>, i64);
 impl PilotStore {
     pub(super) fn configured() -> R<Self> {
         if std::env::var_os("APP_TELEMETRY_DB").is_some()
@@ -265,8 +266,7 @@ impl PilotStore {
         if pinned != public
             || !reserve.is_absolute()
             || !reserve.is_dir()
-            || volume_total(parent)? > CAP
-            || volume_total(parent)? < HEADROOM
+            || !(HEADROOM..=CAP).contains(&volume_total(parent)?)
             || free_space(parent).map_err(unavailable)? < bytes.saturating_add(HEADROOM)
             || free_space(&reserve).map_err(unavailable)? < RESERVE
         {
@@ -305,7 +305,7 @@ impl PilotStore {
         // physical capacity <= pilot cap. Its backing allocation is accounted
         // by the independent website reserve check. Default shared root fails.
         let total = volume_total(&s.root)?;
-        if total > CAP || total < HEADROOM {
+        if !(HEADROOM..=CAP).contains(&total) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         #[cfg(unix)]
@@ -434,11 +434,7 @@ impl PilotStore {
         }
         Ok(u)
     }
-    pub(super) fn identity(
-        &self,
-        registry: &Connection,
-        stage: &Connection,
-    ) -> R<([u8; 16], i64, Option<Vec<u8>>, i64)> {
+    pub(super) fn identity(&self, registry: &Connection, stage: &Connection) -> R<StoreIdentity> {
         if stage
             .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
             .map_err(unavailable)?

@@ -1118,6 +1118,8 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
     // exported or mixed with period histograms.
     tx.execute("DELETE FROM receipt_quota WHERE day<?1", [today])
         .map_err(unavailable)?;
+    tx.execute("DELETE FROM receipt_totals WHERE day<?1", [today])
+        .map_err(unavailable)?;
     tx.execute(
         "DELETE FROM period_keys WHERE kind='quota' AND last_day<?1",
         [today],
@@ -1207,6 +1209,103 @@ fn retention_pass(stage: &mut Connection, registry: &Connection, today: i64) -> 
     let stage_result = retention_stage(stage, today);
     registry_result?;
     stage_result
+}
+// Temporary exact aggregate candidates are not the reviewed anonymous
+// archive. If the owner/receipt is unavailable for two UTC days past the
+// week sealing deadline, discard only those unverified sparse rows/markers.
+// Stay sticky closed; the already verified durable archive is never deleted.
+fn expire_stuck_candidates(db: &mut Connection, today: i64) -> R<()> {
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(unavailable)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    let cutoff = today - GRACE - 2;
+    let mut n = 0usize;
+    for table in ["daily_totals", "daily_extra"] {
+        n += tx
+            .execute(
+                &format!("DELETE FROM {table} WHERE day+6-((day+3)%7)<?1"),
+                [cutoff],
+            )
+            .map_err(unavailable)?;
+    }
+    for table in [
+        "privacy_counts",
+        "extra_privacy",
+        "rank_hist",
+        "closed_periods",
+    ] {
+        n += tx
+            .execute(
+                &format!("DELETE FROM {table} WHERE last_day+6-((last_day+3)%7)<?1"),
+                [cutoff],
+            )
+            .map_err(unavailable)?;
+    }
+    if n > 0 {
+        tx.execute("UPDATE retention_fault SET fault=1 WHERE id=1", [])
+            .map_err(unavailable)?;
+        tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
+            .map_err(unavailable)?;
+        // A prepared projection of now-discarded raw candidates may no
+        // longer be claimed complete. Keep physical aggregate files for
+        // independent recovery, not the unverified raw-bound metadata.
+        tx.execute("DELETE FROM archive_prepared", [])
+            .map_err(unavailable)?;
+    }
+    tx.commit().map_err(unavailable)?;
+    checkpoint_secure(db)?;
+    if n > 0 {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Ok(())
+    }
+}
+#[test]
+fn overdue_unmirrored_exact_candidates_expire_without_touching_verified_archive() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(STAGE).unwrap();
+    let day = 20818;
+    let week_end = day + 6 - (day + 3) % 7;
+    submit(
+        &mut db,
+        cred(1),
+        packet(1, 1, day, "customs", Some(1)),
+        day,
+        &[],
+    )
+    .unwrap();
+    finalize(&mut db, week_end + 31).unwrap();
+    assert_eq!(totals(&db).0, 1);
+    // Up to 48 hours after week eligibility, retain candidate for backup.
+    expire_stuck_candidates(&mut db, week_end + 32).unwrap();
+    assert_eq!(totals(&db).0, 1);
+    assert!(expire_stuck_candidates(&mut db, week_end + 33).is_err());
+    assert_eq!(totals(&db).0, 0);
+    assert!(require_retention_safe(&db).is_err());
+    for table in [
+        "daily_extra",
+        "privacy_counts",
+        "extra_privacy",
+        "rank_hist",
+        "closed_periods",
+        "archive_prepared",
+    ] {
+        let n: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+    let cursor: i64 = db
+        .query_row("SELECT closed_through FROM archive_control", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        cursor, -1,
+        "expiry cannot manufacture a verified archive cursor"
+    );
 }
 fn retention_stage(stage: &mut Connection, today: i64) -> R<()> {
     let sealed = finalize(stage, today);
@@ -1927,13 +2026,13 @@ fn logical_archive_digest(db: &Connection, schema: &str) -> R<[u8; 32]> {
     }
     h.finish().as_ref().try_into().map_err(unavailable)
 }
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn file_identity(path: &Path) -> R<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).map_err(unavailable)?;
     Ok((m.dev(), m.ino()))
 }
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn file_identity(path: &Path) -> R<(u64, u64)> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -2140,8 +2239,9 @@ fn prepare_archive_inner(
                 let mut nonce = [0u8; 16];
                 SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
                 let quarantine = root.join(format!(
-                    "unbound-{}-{}.db",
+                    "unbound-{}-{}-{}.db",
                     through,
+                    crate::now_ms(),
                     nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
                 ));
                 if quarantine.exists() {
@@ -2241,6 +2341,7 @@ fn require_authoritative_archive(db: &Connection, proof: &ArchiveProof) -> R<()>
     }
     Ok(())
 }
+#[cfg(test)]
 fn require_complete_archive_chain(
     db: &Connection,
     authoritative: &[(PathBuf, ArchiveProof)],
@@ -2268,6 +2369,7 @@ fn require_complete_archive_chain(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     require_authoritative_archive(db, last)
 }
+#[cfg(test)]
 fn commit_verified_archive(
     db: &mut Connection,
     source: &Path,
@@ -4663,39 +4765,63 @@ fn reconcile_receipt(
     }
     Ok(Some(verified))
 }
-fn expire_unbound_quarantine(store: &super::gate::PilotStore, now: i64) -> R<()> {
-    let dir = archive_dir(store)?;
+fn expire_unbound_quarantine(root: &Path, now: i64) -> R<()> {
+    let dir = root.join("archives");
+    if !dir.exists() {
+        return Ok(());
+    }
+    let dir = super::gate::private_root(&dir)?;
+    if dir.parent() != Some(root) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut bad = false;
     for item in std::fs::read_dir(dir).map_err(unavailable)? {
         let item = item.map_err(unavailable)?;
         let name = item.file_name();
-        let Some(name) = name.to_str() else { continue };
         let Some(stem) = name
-            .strip_prefix("unbound-")
-            .and_then(|v| v.strip_suffix(".db"))
+            .to_str()
+            .and_then(|n| n.strip_prefix("unbound-"))
+            .and_then(|n| n.strip_suffix(".db"))
         else {
             continue;
         };
-        let Some((through, nonce)) = stem.rsplit_once('-') else {
+        let Some((prefix, nonce)) = stem.rsplit_once('-') else {
+            bad = true;
             continue;
         };
-        if through.parse::<i64>().is_err() || hex::<16>(nonce).is_none() {
+        if hex::<16>(nonce).is_none() {
+            bad = true;
             continue;
         }
-        let meta = std::fs::symlink_metadata(item.path()).map_err(unavailable)?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let modified = meta
-            .modified()
-            .map_err(unavailable)?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(unavailable)?
-            .as_millis() as i64;
-        if now.saturating_sub(modified) > 48 * 60 * 60 * 1000 {
-            std::fs::remove_file(item.path()).map_err(unavailable)?;
+        // Timestamp is embedded when the private unbound copy is created;
+        // mtime cannot extend its deadline. Legacy exact names without
+        // timestamp have no expiry proof and are discarded immediately.
+        let started = match prefix.rsplit_once('-') {
+            Some((through, at)) if through.parse::<i64>().is_ok() => at.parse::<i64>().ok(),
+            None if prefix.parse::<i64>().is_ok() => None,
+            _ => {
+                bad = true;
+                continue;
+            }
+        };
+        let result = (|| -> R<()> {
+            super::gate::regular(&item.path())?;
+            if started
+                .is_none_or(|t| t <= 0 || t > now || now.saturating_sub(t) > 48 * 60 * 60 * 1000)
+            {
+                std::fs::remove_file(item.path()).map_err(unavailable)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            bad = true;
         }
     }
-    Ok(())
+    if bad {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Ok(())
+    }
 }
 fn retention_on_root(root: &Path, now: i64) -> R<()> {
     // The operator's dedicated private root only; no generic database cleanup.
@@ -4713,6 +4839,7 @@ fn retention_on_root(root: &Path, now: i64) -> R<()> {
         .map_err(unavailable)?;
     f.try_lock().map_err(unavailable)?;
     let source_gc = operator::gc_exports(&root, now);
+    let quarantine_gc = expire_unbound_quarantine(&root, now);
     let open_checked = |name: &str, app: i64| -> R<Connection> {
         let p = root.join(name);
         super::gate::regular(&p)?;
@@ -4730,9 +4857,14 @@ fn retention_on_root(root: &Path, now: i64) -> R<()> {
     // Each DB is attempted independently, even if the other is corrupted.
     let rg = open_checked("activity.db", super::gate::REGISTRY_ID)
         .and_then(|db| expire_inactive(&db, today).map(|_| ()));
-    let st = open_checked("stage.db", super::gate::STAGE_ID)
-        .and_then(|mut db| retention_stage(&mut db, today));
+    let st = open_checked("stage.db", super::gate::STAGE_ID).and_then(|mut db| {
+        let raw = retention_stage(&mut db, today);
+        let candidates = expire_stuck_candidates(&mut db, today);
+        raw?;
+        candidates
+    });
     source_gc?;
+    quarantine_gc?;
     rg?;
     st
 }
@@ -4746,7 +4878,6 @@ pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     retention_on_root(root, now)?;
     let store = super::gate::PilotStore::open(root)?;
     let _lease = store.acquire()?;
-    expire_unbound_quarantine(&store, now)?;
     let _ = store.maintenance_precheck()?;
     let mut stage = local_open(&store.stage())?;
     let registry = local_open(&store.registry())?;
