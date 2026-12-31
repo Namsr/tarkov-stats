@@ -86,6 +86,7 @@ mechanism and the audited mount paths:
 APP_V3_STORAGE_ROOT=/app-v3-data
 APP_V3_WEBSITE_RESERVE_PATH=/data
 APP_V3_LEDGER_PUBLIC_KEY=<actual pinned Ed25519 public key, hex>
+APP_V3_ANCHOR_ID=<actual signed owner anchor ID, hex>
 APP_ANONYMOUS_V3_ENABLED=0
 APP_ANONYMOUS_V3_PILOT_APPROVED=0
 APP_V3_PROXY_VERIFIED=0
@@ -123,8 +124,7 @@ tarkov-backend app-v3-vault-init <private-vault> <private-keys>
 tarkov-backend app-v3-anchor-init <separate-private-anchor> <private-vault> <private-keys>
 ```
 
-The anchor root must be separate from the vault and key directory, protected on an independent rollback/failure domain (for example owner-approved separate protected system volume/credential storage, not a subfolder in the backup). The CLI creates a one-time signed genesis binding in the empty vault and independent anchor. A missing anchor is refusal, not permission to reinitialize or adopt an old vault. Preserve the independently authenticated highest anchor state, not just a copy inside the vault. Export only `ledger.pub` to the server through the authenticated channel,
-pin the same key independently in its protected configuration. The signing
+The anchor root must be separate from the vault and key directory, protected on an independent rollback/failure domain (for example owner-approved separate protected system volume/credential storage, not a subfolder in the backup). The CLI creates a one-time signed genesis binding in the empty vault and independent anchor. A missing anchor is refusal, not permission to reinitialize or adopt an old vault. Preserve the independently authenticated highest anchor state, not just a copy inside the vault. Export only `ledger.pub` and the non-secret signed anchor-init ID to the server through the authenticated channel; pin both independently in its protected configuration. The signing
 PKCS8 private key never leaves the owner vault.
 
 **Server (actual web runtime ownership, Night-safe lock):**
@@ -167,12 +167,12 @@ second same-serial export when a receipt has been signed but import is pending.
    tarkov-backend app-v3-offhost-sign <private-vault>/incoming/<serial> <private-vault> <separate-private-anchor> <private-keys>
    tarkov-backend app-v3-vault-gc <private-vault>
    ```
-   Verify the exact immutable receipt serial/digest. Signer requires the protected independent authenticated anchor and atomically updates it before publishing the transport-ready latest.receipt.json pointer. If the machine interrupted between immutable receipt and anchor update, retry only the exact identical still-verified bundle; a full older vault or missing anchor is refusal, never automatically adopt it. Signer checks the paired snapshot
+   Verify the exact immutable receipt serial/digest. Signer requires the protected independent authenticated anchor and atomically updates it before publishing the transport-ready latest.anchored.json signed anchor envelope. If the machine interrupted between immutable receipt and anchor update, retry only the exact identical still-verified bundle; a full older vault or missing anchor is refusal, never automatically adopt it. Signer checks the paired snapshot
    digest/length/SQLite integrity/lineage, contiguous authority, sealed archive
    physical bytes and logical digest. A retry of an already signed receipt
    requires the actual retained pair to still verify. No private signing keys
    or raw database bytes are sent back to VPS.
-4. After the signer exits successfully and the independent anchor matches, transfer only the exact transport-ready latest.receipt.json (never an unacknowledged immutable file) to a protected server control path:
+4. After the signer exits successfully and the independent anchor matches, transfer only the exact transport-ready latest.anchored.json (never a bare immutable receipt) to a protected server control path. The server verifies the signed anchor, pinned ID and embedded receipt on import and every intake request:
    ```
    tarkov-backend app-v3-import-receipt <private-live-root> <signed-json>
    tarkov-backend app-v3-clean-export <private-live-root> <exact-export-directory>

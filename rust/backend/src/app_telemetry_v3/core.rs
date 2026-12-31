@@ -2723,6 +2723,17 @@ fn local_open(path: &Path) -> R<Connection> {
         .map_err(unavailable)?;
     db.pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
+    // No raw SQLite sort/temporary files on an unprotected OS temp
+    // volume outside the bounded pilot or encrypted owner vault.
+    db.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(unavailable)?;
+    if db
+        .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+        .map_err(unavailable)?
+        != 2
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok(db)
 }
 #[allow(deprecated)]
@@ -4556,7 +4567,19 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         let signature = hx(key
             .sign(&super::gate::receipt_signing_bytes(&payload))
             .as_ref());
-        serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap()
+        let raw = serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap();
+        let state = super::gate::AnchorState {
+            version: 1,
+            public_key: hx(key.public_key().as_ref()),
+            anchor_id: "ad".repeat(16),
+            receipt: Some(String::from_utf8(raw.clone()).unwrap()),
+        };
+        let payload = serde_json::to_string(&state).unwrap();
+        let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
+        (
+            raw,
+            serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap(),
+        )
     };
     call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
     for spoof in [
@@ -4575,7 +4598,29 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
     }
-    let valid = receipt(1, None);
+    let (raw_valid, valid) = receipt(1, None);
+    std::fs::write(root.join("receipt.json"), &raw_valid).unwrap();
+    call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
+    // A genuine signature but wrong independent anchor ID is refused too.
+    let bad_anchor = super::gate::AnchorState {
+        version: 1,
+        public_key: hx(key.public_key().as_ref()),
+        anchor_id: "bc".repeat(16),
+        receipt: Some(String::from_utf8(raw_valid.clone()).unwrap()),
+    };
+    let payload = serde_json::to_string(&bad_anchor).unwrap();
+    let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
+    let bad = serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap();
+    std::fs::write(root.join("receipt.json"), bad).unwrap();
+    call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
+    let stage = local_open(&store.stage()).unwrap();
+    assert_eq!(
+        stage
+            .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(stage);
     std::fs::write(root.join("receipt.json"), &valid).unwrap();
     call(addr, "/api/app/v3/register", json!({"version":3}), 204).await;
     let body = serde_json::to_value(packet(
@@ -4591,10 +4636,10 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     call(addr, "/api/app/v2/raids", body.clone(), 404).await;
     call(addr, "/api/app/v3/stats", json!({}), 404).await;
     call(addr, "/api/app/v3/raids?secret=x", body, 400).await;
-    let different = receipt(1, None);
+    let (_, different) = receipt(1, None);
     std::fs::write(root.join("receipt.json"), different).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
-    let second = receipt(2, Some(hx(&Sha256::digest(&valid))));
+    let (_, second) = receipt(2, Some(hx(&Sha256::digest(&raw_valid))));
     std::fs::write(root.join("receipt.json"), &second).unwrap();
     let held = store.acquire().unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;

@@ -2,7 +2,9 @@
 //! The off-host signer independently checks the exported bytes and keeps the
 //! Ed25519 private key out of the web service. Transfers are explicit operator
 //! actions over the already authenticated SSH channel, never by the client.
-use super::super::gate::{self, Chunk, Envelope, PilotStore, Receipt, Verified};
+use super::super::gate::{
+    self, AnchorState, Chunk, Envelope, MAX_ANCHOR, PilotStore, Receipt, Verified,
+};
 use super::*;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::io::Write;
@@ -459,8 +461,39 @@ fn read_bundle(dir: &Path) -> R<Bundle> {
     validate_manifest(&m)?;
     Ok(m)
 }
+fn raw_sidecars(path: &Path, refuse: bool) -> R<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let side = PathBuf::from(name);
+        match std::fs::symlink_metadata(&side) {
+            Ok(_) => {
+                gate::regular(&side)?;
+                require_owner_encryption(&side)?;
+                if refuse {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    Ok(())
+}
 fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Connection> {
     bounded_regular(path, Some(size))?;
+    raw_sidecars(path, true)?;
+    // Compact VACUUM INTO snapshots must be clean rollback-mode databases.
+    // Refuse WAL-format headers before SQLite can create any auxiliary files.
+    let mut header = [0u8; 100];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open(path).map_err(unavailable)?,
+        &mut header,
+    )
+    .map_err(unavailable)?;
+    if &header[..16] != b"SQLite format 3\0" || header[18] != 1 || header[19] != 1 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if digest_file(path)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -469,6 +502,15 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(unavailable)?;
+    db.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(unavailable)?;
+    if db
+        .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+        .map_err(unavailable)?
+        != 2
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if db
         .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
         .map_err(unavailable)?
@@ -496,13 +538,7 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut path_os = path.as_os_str().to_os_string();
-        path_os.push(suffix);
-        if PathBuf::from(path_os).exists() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-    }
+    raw_sidecars(path, true)?;
     if digest_file(path)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -804,55 +840,22 @@ fn vault_public(vault: &Path) -> R<[u8; 32]> {
     hex::<32>(std::str::from_utf8(&b).map_err(unavailable)?.trim())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
-const ANCHOR_DOMAIN: &[u8] = b"TarkovStats-APP-v3-independent-anchor-v1\0";
-const ANCHOR_MAX: usize = MAX_MANIFEST * 3;
 const ANCHOR_STATE: &str = "anchor.state.json";
 const ANCHOR_BINDING: &str = "anchor.genesis.json";
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AnchorState {
-    version: u32,
-    public_key: String,
-    anchor_id: String,
-    receipt: Option<String>,
-}
-fn anchor_message(payload: &str) -> Vec<u8> {
-    let mut bytes = ANCHOR_DOMAIN.to_vec();
-    bytes.extend_from_slice(payload.as_bytes());
-    bytes
-}
 fn sign_anchor(state: &AnchorState, key: &Ed25519KeyPair) -> R<Vec<u8>> {
     let payload = serde_json::to_string(state).map_err(unavailable)?;
     let bytes = serde_json::to_vec(&Envelope {
-        signature: hex_string(key.sign(&anchor_message(&payload)).as_ref()),
+        signature: hex_string(key.sign(&gate::anchor_message(&payload)).as_ref()),
         payload,
     })
     .map_err(unavailable)?;
-    if bytes.len() > ANCHOR_MAX {
+    if bytes.len() > MAX_ANCHOR {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(bytes)
 }
 fn read_anchor(path: &Path, public: [u8; 32], now: i64) -> R<(AnchorState, Option<Verified>)> {
-    let env: Envelope =
-        serde_json::from_slice(&gate::capped_read(path, ANCHOR_MAX)?).map_err(unavailable)?;
-    let signature = hex::<64>(&env.signature).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
-        .verify(&anchor_message(&env.payload), &signature)
-        .map_err(unavailable)?;
-    let state: AnchorState = serde_json::from_str(&env.payload).map_err(unavailable)?;
-    if state.version != 1
-        || hex::<32>(&state.public_key) != Some(public)
-        || hex::<16>(&state.anchor_id).is_none()
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let head = state
-        .receipt
-        .as_ref()
-        .map(|r| gate::verify_envelope_mode(r.as_bytes(), public, now, false))
-        .transpose()?;
-    Ok((state, head))
+    gate::verify_anchor_state(&gate::capped_read(path, MAX_ANCHOR)?, public, now, false)
 }
 fn separate_roots(a: &Path, b: &Path) -> R<()> {
     if a.starts_with(b) || b.starts_with(a) {
@@ -936,7 +939,11 @@ fn anchor_init_inner(
     Ok(())
 }
 pub(crate) fn run_anchor_init(anchor: &Path, vault: &Path, keydir: &Path) -> R<()> {
-    anchor_init_inner(anchor, vault, keydir, &read_key(keydir)?, crate::now_ms())
+    let now = crate::now_ms();
+    anchor_init_inner(anchor, vault, keydir, &read_key(keydir)?, now)?;
+    let (state, _) = bound_anchor(vault, anchor, vault_public(vault)?, now)?;
+    println!("{}", json!({"anchor_id":state.anchor_id}));
+    Ok(())
 }
 fn anchor_matches(head: Option<&Verified>, prior: Option<&Verified>) -> bool {
     match (head, prior) {
@@ -1159,13 +1166,15 @@ fn sign_anchored(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     state.receipt = Some(String::from_utf8(bytes).map_err(unavailable)?);
-    atomic_replace(&anchor.join(ANCHOR_STATE), &sign_anchor(&state, key)?)?;
+    let anchored = sign_anchor(&state, key)?;
+    atomic_replace(&anchor.join(ANCHOR_STATE), &anchored)?;
     let (_, actual) = bound_anchor(vault, anchor, public, now)?;
     if !anchor_matches(actual.as_ref(), Some(&signed)) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     // Publish the transport-ready pointer only after the external anchor
     // durably acknowledges this exact immutable receipt.
+    atomic_replace(&vault.join("latest.anchored.json"), &anchored)?;
     atomic_replace(
         &vault.join("latest.receipt.json"),
         state
@@ -1531,8 +1540,8 @@ fn gc_vault_inner(vault: &Path, public: [u8; 32], now: i64) -> R<()> {
 }
 fn import_inner(store: &PilotStore, receipt_file: &Path, now: i64) -> R<()> {
     let _lease = store.acquire()?;
-    let bytes = gate::capped_read(receipt_file, MAX_MANIFEST)?;
-    let v = gate::verify_envelope(&bytes, store.public_key(), now)?;
+    let bytes = gate::capped_read(receipt_file, MAX_ANCHOR)?;
+    let v = store.verify_transport(&bytes, now, true)?;
     let mut st = local_open(&store.stage())?;
     let rg = local_open(&store.registry())?;
     let (lineage, cursor, last, sealed) = store.identity(&rg, &st)?;
@@ -1767,14 +1776,24 @@ pub(crate) fn run_restore_gc(root: &Path) -> R<()> {
     pending?;
     promoted
 }
+struct RestoreAuthority<'a> {
+    expected: &'a Verified,
+    anchor_id: [u8; 16],
+    transport: &'a Path,
+}
 fn restore_inner(
     vault: &Path,
     root: &Path,
     public: [u8; 32],
-    expected: &Verified,
+    authority: RestoreAuthority<'_>,
     now: i64,
     test_mode: bool,
 ) -> R<()> {
+    let RestoreAuthority {
+        expected,
+        anchor_id,
+        transport,
+    } = authority;
     let _guard = acquire_vault(vault)?;
     let latest =
         verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -1804,6 +1823,7 @@ fn restore_inner(
         gate::PilotStore::restore_volume(
             &parent,
             public,
+            anchor_id,
             m.stage_bytes
                 .saturating_add(m.activity_bytes)
                 .saturating_add(archive_bytes),
@@ -1833,7 +1853,7 @@ fn restore_inner(
         #[cfg(test)]
         {
             if test_mode {
-                PilotStore::open_for_test(&q)?
+                PilotStore::open_for_test_with_anchor(&q, anchor_id)?
             } else {
                 PilotStore::open(&q)?
             }
@@ -1856,11 +1876,13 @@ fn restore_inner(
         let db = local_open(&path)?;
         db.pragma_update(None, "journal_mode", "WAL")
             .map_err(unavailable)?;
+        raw_sidecars(&path, false)?;
         db.pragma_update(None, "secure_delete", "ON")
             .map_err(unavailable)?;
         checkpoint_secure(&db)?;
+        raw_sidecars(&path, false)?;
     }
-    import_inner(&store, &receipt_path(vault, latest.receipt.serial), now)?;
+    import_inner(&store, transport, now)?;
     let _lease = store.acquire()?;
     let mut st = local_open(&store.stage())?;
     let rg = local_open(&store.registry())?;
@@ -1874,6 +1896,8 @@ fn restore_inner(
     store.postcheck()?;
     checkpoint_secure(&st)?;
     checkpoint_secure(&rg)?;
+    raw_sidecars(&store.stage(), false)?;
+    raw_sidecars(&store.registry(), false)?;
     drop(st);
     drop(rg);
     drop(_lease);
@@ -1904,9 +1928,21 @@ fn restore_anchored(
     let target = parent.join(root.file_name().ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
     separate_roots(&target, &gate::private_root(vault)?)?;
     separate_roots(&target, &gate::private_root(anchor)?)?;
-    let (_, expected) = bound_anchor(vault, anchor, public, now)?;
+    let (state, expected) = bound_anchor(vault, anchor, public, now)?;
     let expected = expected.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    restore_inner(vault, root, public, &expected, now, test_mode)
+    let anchor_id = hex::<16>(&state.anchor_id).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    restore_inner(
+        vault,
+        root,
+        public,
+        RestoreAuthority {
+            expected: &expected,
+            anchor_id,
+            transport: &anchor.join(ANCHOR_STATE),
+        },
+        now,
+        test_mode,
+    )
 }
 pub(crate) fn run_restore(vault: &Path, anchor: &Path, root: &Path, public_hex: &str) -> R<()> {
     let public = hex::<32>(public_hex).ok_or(StatusCode::BAD_REQUEST)?;
@@ -1931,19 +1967,30 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     run_vault_init(&vault, &keys).unwrap();
     let public_bytes = gate::capped_read(&keys.join("ledger.pub"), 128).unwrap();
     fresh_file(&server.join("ledger.pub"), &public_bytes).unwrap();
-    let store = PilotStore::open_for_test(&server).unwrap();
     let key = read_key(&keys).unwrap();
     let public = vault_public(&vault).unwrap();
     let now = crate::now_ms();
     anchor_init_inner(&anchor, &vault, &keys, &key, now).unwrap();
+    let anchor_id = hex::<16>(
+        &bound_anchor(&vault, &anchor, public, now)
+            .unwrap()
+            .0
+            .anchor_id,
+    )
+    .unwrap();
+    let store = PilotStore::open_for_test_with_anchor(&server, anchor_id).unwrap();
     let today = now.div_euclid(DAY);
     let b1 = server.join("export-first");
     export_inner(&store, &b1, now).unwrap();
     let first = sign_anchored(&b1, &vault, &anchor, &key, now + 1, true).unwrap();
-    let anchor_one = gate::capped_read(&anchor.join(ANCHOR_STATE), ANCHOR_MAX).unwrap();
+    let anchor_one = gate::capped_read(&anchor.join(ANCHOR_STATE), MAX_ANCHOR).unwrap();
     assert_eq!(first.receipt.serial, 1);
     let first_bytes = gate::capped_read(&receipt_path(&vault, 1), MAX_MANIFEST).unwrap();
-    import_inner(&store, &receipt_path(&vault, 1), now + 2).unwrap();
+    assert!(
+        import_inner(&store, &receipt_path(&vault, 1), now + 2).is_err(),
+        "immutable receipt without anchor never admits"
+    );
+    import_inner(&store, &vault.join("latest.anchored.json"), now + 2).unwrap();
 
     // Existing user data never enters this synthetic proof. Five fresh
     // internally generated raids, then simulated UTC retention expiration.
@@ -1986,6 +2033,16 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     let b2 = server.join("export-second");
     let m2 = export_inner(&store, &b2, later).unwrap();
     assert_eq!(m2.serial, 2);
+    // Hash-valid WAL header is still not an acceptable clean raw snapshot;
+    // reject before SQLite can create any plaintext auxiliary file.
+    let bad_header = server.join("synthetic-wal-header.db");
+    let mut bad_bytes = std::fs::read(b2.join("stage.db")).unwrap();
+    bad_bytes[18] = 2;
+    bad_bytes[19] = 2;
+    fresh_file(&bad_header, &bad_bytes).unwrap();
+    let hash = digest_file(&bad_header).unwrap();
+    assert!(verify_database(&bad_header, hash, bad_bytes.len() as u64, gate::STAGE_ID).is_err());
+    raw_sidecars(&bad_header, true).unwrap();
     assert_eq!(m2.archive_cursor, proof.through);
     let forged = server.join("export-forged");
     private_new_dir(&forged).unwrap();
@@ -2070,9 +2127,13 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     let (_, head) = bound_anchor(&vault, &anchor, public, later + 1).unwrap();
     let prior = verify_vault_history(&vault, public, later + 1).unwrap();
     assert!(anchor_progress(head.as_ref(), prior.as_ref(), &wrong_bundle).is_err());
+    assert!(
+        import_inner(&store, &receipt_path(&vault, 2), later + 2).is_err(),
+        "unanchored immutable receipt must not purge"
+    );
     let repaired = sign_anchored(&incoming, &vault, &anchor, &key, later + 2, true).unwrap();
     assert_eq!(second.digest, repaired.digest);
-    let anchor_two = gate::capped_read(&anchor.join(ANCHOR_STATE), ANCHOR_MAX).unwrap();
+    let anchor_two = gate::capped_read(&anchor.join(ANCHOR_STATE), MAX_ANCHOR).unwrap();
     assert_ne!(anchor_one, anchor_two);
     assert_eq!(second.receipt.serial, 2);
     assert!(
@@ -2085,7 +2146,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
             .join(archive_name(second.receipt.archive_chain.last().unwrap()))
             .is_file()
     );
-    import_inner(&store, &receipt_path(&vault, 2), later + 2).unwrap();
+    import_inner(&store, &vault.join("latest.anchored.json"), later + 2).unwrap();
     let st = local_open(&store.stage()).unwrap();
     assert_eq!(totals(&st).0, 0);
     require_authoritative_archive(&st, &proof).unwrap();
@@ -2155,7 +2216,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     fresh_file(&anchor.join(ANCHOR_STATE), &anchor_two).unwrap();
     let restored = base.join("restored");
     restore_anchored(&vault, &anchor, &restored, public, later + 2, true).unwrap();
-    let restored_store = PilotStore::open_for_test(&restored).unwrap();
+    let restored_store = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();
     let st = local_open(&restored_store.stage()).unwrap();
     require_authoritative_archive(&st, &proof).unwrap();
     assert_eq!(totals(&st).0, 0);

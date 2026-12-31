@@ -11,6 +11,8 @@ pub(super) const RESERVE: u64 = 5 * 1024 * 1024 * 1024;
 const HEADROOM: u64 = 64 * 1024 * 1024;
 const GROWTH: u64 = 16 * 1024 * 1024;
 const MAX_RECEIPT: usize = 1024 * 1024;
+pub(super) const MAX_ANCHOR: usize = MAX_RECEIPT * 3;
+const ANCHOR_DOMAIN: &[u8] = b"TarkovStats-APP-v3-independent-anchor-v1\0";
 const FRESH_MS: i64 = 48 * 60 * 60 * 1000;
 const DOMAIN: &[u8] = b"TarkovStats-APP-v3-offhost-receipt-v1\0";
 
@@ -216,10 +218,52 @@ pub(super) fn verify_envelope_mode(
         last_archive_digest: last,
     })
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnchorState {
+    pub version: u32,
+    pub public_key: String,
+    pub anchor_id: String,
+    pub receipt: Option<String>,
+}
+pub(super) fn anchor_message(payload: &str) -> Vec<u8> {
+    let mut bytes = ANCHOR_DOMAIN.to_vec();
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes
+}
+pub(super) fn verify_anchor_state(
+    bytes: &[u8],
+    public: [u8; 32],
+    now: i64,
+    fresh: bool,
+) -> R<(AnchorState, Option<Verified>)> {
+    if bytes.len() > MAX_ANCHOR {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(unavailable)?;
+    let sig = hex::<64>(&envelope.signature).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    signature::UnparsedPublicKey::new(&signature::ED25519, public)
+        .verify(&anchor_message(&envelope.payload), &sig)
+        .map_err(unavailable)?;
+    let state: AnchorState = serde_json::from_str(&envelope.payload).map_err(unavailable)?;
+    if state.version != 1
+        || hex::<32>(&state.public_key) != Some(public)
+        || hex::<16>(&state.anchor_id).is_none()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let head = state
+        .receipt
+        .as_ref()
+        .map(|r| verify_envelope_mode(r.as_bytes(), public, now, fresh))
+        .transpose()?;
+    Ok((state, head))
+}
 #[derive(Clone)]
 pub(super) struct PilotStore {
     root: PathBuf,
     public: [u8; 32],
+    anchor_id: [u8; 16],
     cap: u64,
     reserve: u64,
     headroom: u64,
@@ -254,7 +298,12 @@ impl PilotStore {
         }
         Self::open(&root)
     }
-    pub(super) fn restore_volume(parent: &Path, public: [u8; 32], bytes: u64) -> R<()> {
+    pub(super) fn restore_volume(
+        parent: &Path,
+        public: [u8; 32],
+        anchor_id: [u8; 16],
+        bytes: u64,
+    ) -> R<()> {
         let pinned = std::env::var("APP_V3_LEDGER_PUBLIC_KEY")
             .ok()
             .and_then(|v| hex::<32>(&v))
@@ -264,6 +313,10 @@ impl PilotStore {
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         );
         if pinned != public
+            || std::env::var("APP_V3_ANCHOR_ID")
+                .ok()
+                .and_then(|v| hex::<16>(&v))
+                != Some(anchor_id)
             || !reserve.is_absolute()
             || !reserve.is_dir()
             || !(HEADROOM..=CAP).contains(&volume_total(parent)?)
@@ -295,9 +348,14 @@ impl PilotStore {
         if !reserve_root.is_absolute() || !reserve_root.is_dir() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+        let anchor_id = std::env::var("APP_V3_ANCHOR_ID")
+            .ok()
+            .and_then(|v| hex::<16>(&v))
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let s = Self::open_with_key(
             root,
             public,
+            anchor_id,
             std::fs::canonicalize(reserve_root).map_err(unavailable)?,
             true,
         )?;
@@ -324,6 +382,7 @@ impl PilotStore {
     fn open_with_key(
         root: &Path,
         public: [u8; 32],
+        anchor_id: [u8; 16],
         reserve_root: PathBuf,
         dedicated: bool,
     ) -> R<Self> {
@@ -340,6 +399,7 @@ impl PilotStore {
         Ok(Self {
             root,
             public,
+            anchor_id,
             cap: CAP,
             reserve: RESERVE,
             headroom: HEADROOM,
@@ -349,10 +409,14 @@ impl PilotStore {
     }
     #[cfg(test)]
     pub(super) fn open_for_test(root: &Path) -> R<Self> {
+        Self::open_for_test_with_anchor(root, [0xad; 16])
+    }
+    #[cfg(test)]
+    pub(super) fn open_for_test_with_anchor(root: &Path, anchor_id: [u8; 16]) -> R<Self> {
         let key = capped_read(&root.join("ledger.pub"), 128)?;
         let public = hex::<32>(std::str::from_utf8(&key).map_err(unavailable)?.trim())
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut s = Self::open_with_key(root, public, root.to_path_buf(), false)?;
+        let mut s = Self::open_with_key(root, public, anchor_id, root.to_path_buf(), false)?;
         s.cap = 32 * 1024 * 1024;
         s.reserve = 0;
         s.headroom = 2 * 1024 * 1024;
@@ -410,11 +474,18 @@ impl PilotStore {
         }
         Ok(())
     }
+    pub(super) fn verify_transport(&self, bytes: &[u8], now: i64, fresh: bool) -> R<Verified> {
+        let (anchor, receipt) = verify_anchor_state(bytes, self.public, now, fresh)?;
+        if hex::<16>(&anchor.anchor_id) != Some(self.anchor_id) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        receipt.ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
     pub(super) fn receipt(&self, now: i64) -> R<Verified> {
-        verify_envelope(
-            &capped_read(&self.root.join("receipt.json"), MAX_RECEIPT)?,
-            self.public,
+        self.verify_transport(
+            &capped_read(&self.root.join("receipt.json"), MAX_ANCHOR)?,
             now,
+            true,
         )
     }
     pub(super) fn historical_receipt(&self, now: i64) -> R<Option<Verified>> {
@@ -422,10 +493,8 @@ impl PilotStore {
         if !p.exists() {
             return Ok(None);
         }
-        verify_envelope_mode(&capped_read(&p, MAX_RECEIPT)?, self.public, now, false).map(Some)
-    }
-    pub(super) fn public_key(&self) -> [u8; 32] {
-        self.public
+        self.verify_transport(&capped_read(&p, MAX_ANCHOR)?, now, false)
+            .map(Some)
     }
     pub(super) fn maintenance_precheck(&self) -> R<Usage> {
         let u = self.usage()?;
