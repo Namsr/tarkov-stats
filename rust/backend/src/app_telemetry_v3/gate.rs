@@ -36,7 +36,12 @@ pub(super) fn private_root(root: &Path) -> R<PathBuf> {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
-    std::fs::canonicalize(root).map_err(unavailable)
+    let canonical = std::fs::canonicalize(root).map_err(unavailable)?;
+    #[cfg(unix)]
+    if canonical != root {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(canonical)
 }
 pub(super) fn regular(path: &Path) -> R<()> {
     let m = std::fs::symlink_metadata(path).map_err(unavailable)?;
@@ -568,6 +573,11 @@ fn tree_bytes(root: &Path) -> R<u64> {
     let mut stack = vec![(root.to_path_buf(), 0u8)];
     let mut bytes = 0u64;
     let mut entries = 0u32;
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(root).map_err(unavailable)?.dev()
+    };
     while let Some((dir, depth)) = stack.pop() {
         if depth > 5 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -579,6 +589,13 @@ fn tree_bytes(root: &Path) -> R<u64> {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             let m = std::fs::symlink_metadata(e.path()).map_err(unavailable)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.dev() != device {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
             if m.file_type().is_symlink() {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }

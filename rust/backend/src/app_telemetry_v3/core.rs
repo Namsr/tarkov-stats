@@ -4394,6 +4394,28 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
     std::fs::remove_file(full).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 204).await;
+    // A same-store older restored database with otherwise identical cursor
+    // must not satisfy the latest signed receipt's continuity counters.
+    {
+        let db = local_open(&store.stage()).unwrap();
+        let seq: i64 = db
+            .query_row("SELECT seq FROM continuity", [], |r| r.get(0))
+            .unwrap();
+        db.execute("UPDATE continuity SET seq=0", []).unwrap();
+        drop(db);
+        call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
+        let db = local_open(&store.stage()).unwrap();
+        db.execute("UPDATE continuity SET seq=?1,maintenance_day=-1", [seq])
+            .unwrap();
+        drop(db);
+        call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
+        let db = local_open(&store.stage()).unwrap();
+        db.execute(
+            "UPDATE continuity SET maintenance_day=?1",
+            [crate::now_ms().div_euclid(DAY)],
+        )
+        .unwrap();
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
     let db = local_open(&store.stage()).unwrap();
@@ -4540,6 +4562,40 @@ fn reconcile_receipt(
     }
     Ok(Some(verified))
 }
+fn expire_unbound_quarantine(store: &super::gate::PilotStore, now: i64) -> R<()> {
+    let dir = archive_dir(store)?;
+    for item in std::fs::read_dir(dir).map_err(unavailable)? {
+        let item = item.map_err(unavailable)?;
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name
+            .strip_prefix("unbound-")
+            .and_then(|v| v.strip_suffix(".db"))
+        else {
+            continue;
+        };
+        let Some((through, nonce)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        if through.parse::<i64>().is_err() || hex::<16>(nonce).is_none() {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(item.path()).map_err(unavailable)?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let modified = meta
+            .modified()
+            .map_err(unavailable)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unavailable)?
+            .as_millis() as i64;
+        if now.saturating_sub(modified) > 48 * 60 * 60 * 1000 {
+            std::fs::remove_file(item.path()).map_err(unavailable)?;
+        }
+    }
+    Ok(())
+}
 pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     let store = super::gate::PilotStore::open(root)?;
     let _lease = store.acquire()?;
@@ -4547,6 +4603,7 @@ pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     let mut stage = local_open(&store.stage())?;
     let registry = local_open(&store.registry())?;
     let now = crate::now_ms();
+    expire_unbound_quarantine(&store, now)?;
     let today = now.div_euclid(DAY);
     reconcile_receipt(&store, &registry, &mut stage, now)?;
     // Bound a maintenance pass to the oldest due period/day. If backlog

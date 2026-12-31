@@ -131,6 +131,32 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .map_err(unavailable)?;
+    let page_size: i64 = db
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .map_err(unavailable)?;
+    let free: i64 = db
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .map_err(unavailable)?;
+    if pages <= 0
+        || page_size <= 0
+        || (pages as u64).checked_mul(page_size as u64) != Some(size)
+        || free != 0
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path_os = path.as_os_str().to_os_string();
+        path_os.push(suffix);
+        if PathBuf::from(path_os).exists() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    if digest_file(path)? != expected {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok(db)
 }
 fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
@@ -235,7 +261,10 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
             |r| r.get(0),
         )
         .map_err(unavailable)?;
-    if expired || expired_registry {
+    let maintenance: i64 = st
+        .query_row("SELECT maintenance_day FROM continuity", [], |r| r.get(0))
+        .map_err(unavailable)?;
+    if expired || expired_registry || maintenance < today - 1 {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut chain = prior
@@ -877,6 +906,14 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
             &d.join(archive_name(&c)),
             hex::<32>(&c.sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         )?;
+    }
+    for path in [store.stage(), store.registry()] {
+        let db = local_open(&path)?;
+        db.pragma_update(None, "journal_mode", "WAL")
+            .map_err(unavailable)?;
+        db.pragma_update(None, "secure_delete", "ON")
+            .map_err(unavailable)?;
+        checkpoint_secure(&db)?;
     }
     import_inner(&store, &receipt_path(vault, latest.receipt.serial), now)?;
     let _lease = store.acquire()?;
