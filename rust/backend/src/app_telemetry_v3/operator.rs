@@ -545,6 +545,8 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
         m.activity_bytes,
         gate::REGISTRY_ID,
     )?;
+    pilot_registry_state(&rg)?;
+    receipt_guard_state(&st)?;
     let (store, cursor, last_digest): ([u8; 16], i64, Option<Vec<u8>>) = st
         .query_row(
             "SELECT store_id,closed_through,last_digest FROM archive_control",
@@ -1872,6 +1874,7 @@ fn restore_inner(
     let rg = local_open(&store.registry())?;
     // Retention is recomputed at actual restore date, not the snapshot date.
     retention_pass(&mut st, &rg, now.div_euclid(DAY))?;
+    restrict_recovered_pilot(&mut st, &rg, now.div_euclid(DAY))?;
     store.identity(&rg, &st)?;
     let (ss, rs) = store.continuity(&rg, &st)?;
     if ss < latest.receipt.stage_seq || rs < latest.receipt.registry_seq {
@@ -2203,6 +2206,13 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     restore_anchored(&vault, &anchor, &restored, public, later + 2, true).unwrap();
     let restored_store = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();
     let st = local_open(&restored_store.stage()).unwrap();
+    let rg = local_open(&restored_store.registry()).unwrap();
+    assert!(pilot_registry_state(&rg).unwrap().1);
+    assert_eq!(
+        receipt_guard_state(&st).unwrap().1,
+        (later + 2).div_euclid(DAY)
+    );
+    drop(rg);
     require_authoritative_archive(&st, &proof).unwrap();
     assert_eq!(totals(&st).0, 0);
     let rows: i64 = st

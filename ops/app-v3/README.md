@@ -196,8 +196,7 @@ second same-serial export when a receipt has been signed but import is pending.
   freshness is a hard intake gate, not permission to extend raw retention.
 - Check stage/registry and WAL sizes, temporary transport and archive growth,
   physical free blocks, website reserve, oldest temporary data, backlog,
-  latest signed serial and its original age. 400 MiB warn, 512 MiB hard volume
-  and 5 GiB website reserve. Any unverified partial or stale reserve stops
+  latest signed serial and its original age. 256 MiB warn, new enrollment stops at 320 MiB, all APP intake stops at 400 MiB, 512 MiB hard volume and 5 GiB website reserve. Conservative 4/16 MiB transaction margins may stop enrollment/intake earlier; physical use and apparent file sizes both count. Existing authenticated repeat-registration/activity/raid requests remain eligible between the new-enrollment and receipt stops. Any unverified partial or stale reserve stops
   admission. No real data until a loss/recovery drill and alert delivery work.
   Permanent archive growth can eventually require more storage; pause and
   review capacity, never silently delete durable anonymous history.
@@ -218,7 +217,7 @@ second same-serial export when a receipt has been signed but import is pending.
   A stale snapshot cannot be made fresh by touching files. Recompute expiry
   on restore; never restore public intake until verified. A complete failure
   can lose accepted raw facts after the last backup; backup RPO is bounded by
-  actual successful cadence, not zero. The player's local journal is unchanged.
+  actual successful cadence, not zero. Restore preserves known counts but closes new enrollment permanently for the pilot lineage, and blocks new raid and correction receipt mutations through the restore UTC day; exact known replays remain idempotent and existing registrations stay usable. This conservative guard cannot recover unbacked facts or admit replacements silently; it prevents a restore from resetting the cumulative or same-day hard caps. Next UTC day a fresh receipt-day budget may resume for known credentials. The player's local journal is unchanged.
 - For rollback/incident, close both rollout switches first. Do not delete the
   app mount or anonymous archive, change existing site data, enable v2, or
   disable expiration solely because a backup failed. Verify both domains,
@@ -333,10 +332,7 @@ synthetic proof passes. If any gate fails, leave intake and publication OFF.
    host-local copies or a flag saying protection is verified.
 7. Only then enable the narrowly approved initial pilot with both explicit
    rollout switches and actual verified proxy config; keep Google/account
-   linking, legacy v2 and all public APP reads/rank endpoints absent. Begin
-   with roughly 100 installations or smaller measured load, not a promise
-   of 5,000 on this 512 MiB disk. Sample and alert well before 400 MiB, keep
-   physical 512 MiB cap and 5 GiB website reserve. If any verification fails,
+   linking, legacy v2 and all public APP reads/rank endpoints absent. Enforce at most 100 cumulative new admissions for this pilot lineage, 1,000 NEW logical raid identities per UTC receipt day, separately at most 1,000 changed corrections per UTC receipt day, and at most 200 accepted mutations per credential per receipt day. These are durable atomic controls; repeat acknowledgements do not consume them. Expiration or revocation of a credential never reopens a pilot slot. New enrollment at an exhausted or recovered-closed pilot returns 429; storage/authority outage returns 503; client retains eligible unacknowledged contributions and may retry. A daily quota 429 carries Retry-After to the next UTC day; minute limits remain distinct. Warn at 256 MiB, stop new enrollment by 320 MiB and all intake by 400 MiB (earlier with conservative bounded-transaction margins), keep physical 512 MiB cap, 64 MiB free guard and 5 GiB website reserve. A measured 100-installation pilot is not a promise of 5,000; expansion requires a separate approved limit and verified full retention, seal, backup and recovery cycle. If any verification fails,
    turn switches OFF and leave the site/Night and user's local journals
    unchanged. A new choice or unreviewed code requires the owner's fresh
    authorization rather than silently extending this plan.

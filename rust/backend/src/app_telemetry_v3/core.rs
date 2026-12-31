@@ -10,6 +10,11 @@ use ring::{
 use rusqlite::Transaction;
 
 const GRACE: i64 = 30;
+// Initial controlled pilot. These are durable limits, not environment hints.
+const PILOT_INSTALLATIONS: i64 = 100;
+const PILOT_NEW_RAIDS: i64 = 1000;
+const PILOT_CORRECTIONS: i64 = 1000;
+const PILOT_PER_KEY_RECEIPTS: i64 = 200;
 const STAGE: &str = "
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,facts INTEGER NOT NULL,evidence BLOB NOT NULL CHECK(length(evidence)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
@@ -35,8 +40,12 @@ CREATE INDEX staged_week_order ON staged_events((day-((day+3)%7)),week_slot);
 -- contribution and scoped weekly token survive until the week ends + grace.
 CREATE TABLE week_pending(day INTEGER NOT NULL,slot BLOB NOT NULL CHECK(length(slot)=32),mode INTEGER NOT NULL,map INTEGER NOT NULL,role INTEGER NOT NULL,cycle TEXT NOT NULL,outcome INTEGER NOT NULL,kills INTEGER,seconds INTEGER,xp INTEGER,extras BLOB NOT NULL,week_tag BLOB NOT NULL CHECK(length(week_tag)=16));
 CREATE INDEX week_pending_order ON week_pending((day-((day+3)%7)),slot);
-CREATE TABLE receipt_quota(day INTEGER,slot BLOB,accepted INTEGER NOT NULL,PRIMARY KEY(day,slot)) WITHOUT ROWID;
-CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL);
+CREATE TABLE receipt_quota(day INTEGER,slot BLOB,accepted INTEGER NOT NULL CHECK(accepted BETWEEN 0 AND 200),PRIMARY KEY(day,slot)) WITHOUT ROWID;
+CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL,new_raids INTEGER NOT NULL CHECK(new_raids BETWEEN 0 AND 1000),corrections INTEGER NOT NULL CHECK(corrections BETWEEN 0 AND 1000),CHECK(accepted=new_raids+corrections));
+-- Persist the UTC receipt-day high-water mark even after quota detail expires.
+-- Recovery can conservatively close a receipt day without fabricating counts.
+CREATE TABLE receipt_guard(id INTEGER PRIMARY KEY CHECK(id=1),day_floor INTEGER NOT NULL,blocked_through INTEGER NOT NULL);
+INSERT INTO receipt_guard VALUES(1,-1,-1);
 CREATE TABLE daily_totals(day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,raids INTEGER NOT NULL,known_outcome INTEGER NOT NULL,survived INTEGER NOT NULL,killed INTEGER NOT NULL,kills INTEGER NOT NULL,known_kills INTEGER NOT NULL,seconds INTEGER NOT NULL,known_seconds INTEGER NOT NULL,xp INTEGER NOT NULL,known_xp INTEGER NOT NULL,PRIMARY KEY(day,mode,map,role,cycle)) WITHOUT ROWID;
 CREATE TABLE daily_extra(day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,bucket TEXT,observations INTEGER NOT NULL,value INTEGER NOT NULL,PRIMARY KEY(day,mode,map,role,cycle,metric,bucket)) WITHOUT ROWID;
 CREATE TABLE extra_privacy(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,bucket TEXT,n INTEGER NOT NULL,max_observations INTEGER NOT NULL,total_observations INTEGER NOT NULL,max_value INTEGER NOT NULL,total_value INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle,metric,bucket)) WITHOUT ROWID;
@@ -46,6 +55,10 @@ const ACTIVITY: &str = "
 CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
 CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL,active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
+-- Lifetime pilot admissions, not unique humans, and no new identifier history.
+-- Expired registrations do not make room. Recovery closes future enrollment.
+CREATE TABLE pilot_registration(id INTEGER PRIMARY KEY CHECK(id=1),admitted INTEGER NOT NULL CHECK(admitted BETWEEN 0 AND 100),closed INTEGER NOT NULL CHECK(closed IN (0,1)));
+INSERT INTO pilot_registration VALUES(1,0,0);
 ";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -678,6 +691,23 @@ fn adjust(tx: &Transaction<'_>, day: i64, f: &Fact, sign: i64) -> R<()> {
     }
     Ok(())
 }
+pub(super) fn receipt_guard_state(db: &Connection) -> R<(i64, i64)> {
+    let (floor, blocked): (i64, i64) = db
+        .query_row(
+            "SELECT day_floor,blocked_through FROM receipt_guard WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(unavailable)?;
+    if floor < -1 || blocked < -1 || blocked > floor {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let future: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_totals WHERE day>?1) OR EXISTS(SELECT 1 FROM receipt_quota WHERE day>?1)", [floor], |r| r.get(0)).map_err(unavailable)?;
+    if future {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok((floor, blocked))
+}
 #[allow(deprecated)]
 fn submit(
     db: &mut Connection,
@@ -697,6 +727,10 @@ fn submit(
             r.get(0)
         })
         .map_err(unavailable)?;
+    let (floor, blocked) = receipt_guard_state(&tx)?;
+    if today < floor || today < 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let mut seen = HashSet::new();
     let quota = cohort_slot(
         &tx,
@@ -714,15 +748,34 @@ fn submit(
             |r| r.get(0),
         )
         .map_err(unavailable)?;
-    let global_count: i64 = tx
+    let (accepted, global_new, global_corrections): (i64, i64, i64) = tx
         .query_row(
-            "SELECT coalesce((SELECT accepted FROM receipt_totals WHERE day=?1),0)",
+            "SELECT accepted,new_raids,corrections FROM receipt_totals WHERE day=?1",
+            [today],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(unavailable)?
+        .unwrap_or((0, 0, 0));
+    let quota_sum: i64 = tx
+        .query_row(
+            "SELECT coalesce(sum(accepted),0) FROM receipt_quota WHERE day=?1",
             [today],
             |r| r.get(0),
         )
         .map_err(unavailable)?;
-    let remaining = (5000 - token_count).min(1_000_000 - global_count);
+    if !(0..=PILOT_PER_KEY_RECEIPTS).contains(&token_count)
+        || !(0..=PILOT_NEW_RAIDS).contains(&global_new)
+        || !(0..=PILOT_CORRECTIONS).contains(&global_corrections)
+        || accepted != global_new + global_corrections
+        || quota_sum != accepted
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let remaining = PILOT_PER_KEY_RECEIPTS - token_count;
     let mut changed = 0i64;
+    let mut new_raids = 0i64;
+    let mut corrections = 0i64;
     let mut extra_work = 0usize;
     for w in packet.raids {
         let (id, day, revision, fp, f) = normalize(w, today, cycles)?;
@@ -817,18 +870,24 @@ fn submit(
             if !old_fact.cycle.is_empty() && old_fact.cycle != f.cycle {
                 return Err(StatusCode::CONFLICT);
             }
-            if changed >= remaining {
+            if today <= blocked
+                || changed >= remaining
+                || global_corrections + corrections >= PILOT_CORRECTIONS
+            {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
+            corrections += 1;
             extra_work = extra_work.saturating_add(old_fact.extras.len());
             if extra_work > 1024 {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
             adjust(&tx, day, &old_fact, -1)?;
         } else {
-            if changed >= remaining {
+            if today <= blocked || changed >= remaining || global_new + new_raids >= PILOT_NEW_RAIDS
+            {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
+            new_raids += 1;
             let individual: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM staged_events WHERE day=?1 AND day_slot=?2",
@@ -876,7 +935,15 @@ fn submit(
         tx.execute("UPDATE continuity SET seq=seq+?1 WHERE id=1", [changed])
             .map_err(unavailable)?;
         tx.execute("INSERT INTO receipt_quota VALUES(?1,?2,?3) ON CONFLICT(day,slot) DO UPDATE SET accepted=accepted+excluded.accepted",params![today,quota.as_slice(),changed]).map_err(unavailable)?;
-        tx.execute("INSERT INTO receipt_totals VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted",params![today,changed]).map_err(unavailable)?;
+        tx.execute("INSERT INTO receipt_totals VALUES(?1,?2,?3,?4) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted,new_raids=new_raids+excluded.new_raids,corrections=corrections+excluded.corrections",params![today,changed,new_raids,corrections]).map_err(unavailable)?;
+    }
+    if today > floor {
+        tx.execute("UPDATE receipt_guard SET day_floor=?1 WHERE id=1", [today])
+            .map_err(unavailable)?;
+        if changed == 0 {
+            tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
+                .map_err(unavailable)?;
+        }
     }
     tx.commit().map_err(unavailable)
 }
@@ -1113,6 +1180,16 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
     let orphan:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT day FROM staged_events) d WHERE NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='day' AND k.first_day=d.day AND k.last_day=d.day)) OR EXISTS(SELECT 1 FROM (SELECT day-((day+3)%7) AS w FROM staged_events UNION SELECT day-((day+3)%7) AS w FROM week_pending) d WHERE NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='week' AND k.first_day=d.w AND k.last_day=d.w+6))",[],|r|r.get(0)).map_err(unavailable)?;
     if orphan {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // The permanent scalar floor prevents re-opening a receipt day after
+    // cleanup or a backward wall-clock adjustment.
+    let (floor, _) = receipt_guard_state(&tx)?;
+    if today < floor {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if today > floor {
+        tx.execute("UPDATE receipt_guard SET day_floor=?1 WHERE id=1", [today])
+            .map_err(unavailable)?;
     }
     // Receipt quotas are needed only for the current UTC day. They are never
     // exported or mixed with period histograms.
@@ -1395,7 +1472,28 @@ fn raw_expiry_on_corrupt_period_is_sticky_and_registry_is_independent() {
     // projection after this corruption; live gate remains sticky closed.
 }
 // Deliberately separate registry connection, has no events/cohort/tokens.
-#[allow(deprecated)]
+pub(super) fn pilot_registry_state(db: &Connection) -> R<(i64, bool)> {
+    let (admitted, closed): (i64, i64) = db
+        .query_row(
+            "SELECT admitted,closed FROM pilot_registration WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(unavailable)?;
+    let (counted, lowest): (i64,i64) = db.query_row("SELECT coalesce(sum(new_registrations),0),coalesce(min(new_registrations),0) FROM activity_daily", [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
+    let live: i64 = db
+        .query_row("SELECT count(*) FROM registrations", [], |r| r.get(0))
+        .map_err(unavailable)?;
+    if !(0..=PILOT_INSTALLATIONS).contains(&admitted)
+        || !matches!(closed, 0 | 1)
+        || counted != admitted
+        || lowest < 0
+        || live > admitted
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok((admitted, closed == 1))
+}
 fn activity(
     registry: &mut Connection,
     c: Credential,
@@ -1403,7 +1501,21 @@ fn activity(
     register: bool,
     upload: bool,
 ) -> R<()> {
-    let tx = registry.transaction().map_err(unavailable)?;
+    activity_with_enrollment(registry, c, today, register, upload, true)
+}
+#[allow(deprecated)]
+fn activity_with_enrollment(
+    registry: &mut Connection,
+    c: Credential,
+    today: i64,
+    register: bool,
+    upload: bool,
+    enrollment_allowed: bool,
+) -> R<()> {
+    let tx = registry
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    let (admitted, closed) = pilot_registry_state(&tx)?;
     let old: Option<(Vec<u8>, Option<i64>, Option<i64>)> = tx
         .query_row(
             "SELECT hash,last_active,last_upload FROM registrations WHERE credential_id=?1",
@@ -1426,16 +1538,13 @@ fn activity(
         if !register {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        let n: i64 = tx
-            .query_row(
-                "SELECT coalesce((SELECT new_registrations FROM activity_daily WHERE day=?1),0)",
-                [today],
-                |r| r.get(0),
-            )
-            .map_err(unavailable)?;
-        if n >= 20000 {
+        if !enrollment_allowed {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if closed || admitted >= PILOT_INSTALLATIONS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        if tx.execute("UPDATE pilot_registration SET admitted=admitted+1 WHERE id=1 AND admitted=?1 AND closed=0", [admitted]).map_err(unavailable)? != 1 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
         tx.execute(
             "INSERT INTO registrations VALUES(?1,?2,?3,NULL,NULL)",
             params![c.id.as_slice(), c.hash.as_slice(), today],
@@ -2769,6 +2878,7 @@ fn local_open(path: &Path) -> R<Connection> {
 }
 #[allow(deprecated)]
 fn verify_registry(db: &Connection, c: Credential) -> R<()> {
+    pilot_registry_state(db)?;
     let found: Option<Vec<u8>> = db
         .query_row(
             "SELECT hash FROM registrations WHERE credential_id=?1",
@@ -2787,7 +2897,7 @@ fn verify_registry(db: &Connection, c: Credential) -> R<()> {
 }
 async fn local_job<F>(a: LocalHttp, c: Credential, f: F) -> Response
 where
-    F: FnOnce(&mut Connection, &mut Connection, Credential, i64) -> R<()> + Send + 'static,
+    F: FnOnce(&mut Connection, &mut Connection, Credential, i64, bool) -> R<()> + Send + 'static,
 {
     let Ok(Ok(permit)) =
         tokio::time::timeout(Duration::from_secs(2), a.gate.clone().acquire_owned()).await
@@ -2807,17 +2917,21 @@ where
         };
         let mut registry = local_open(&a.registry)?;
         let mut aggregate = local_open(&a.aggregate)?;
-        if let Some(s) = &a.store {
-            s.admit(&mut registry, &mut aggregate, crate::now_ms())?;
-        }
+        let now = crate::now_ms();
+        let enrollment_allowed = if let Some(s) = &a.store {
+            s.admit(&mut registry, &mut aggregate, now)?
+        } else {
+            true
+        };
         let result = f(
             &mut registry,
             &mut aggregate,
             c,
-            crate::now_ms().div_euclid(DAY),
+            now.div_euclid(DAY),
+            enrollment_allowed,
         );
         if let Some(s) = &a.store {
-            s.postcheck()?;
+            s.intake_postcheck()?;
         }
         result
     })
@@ -2825,7 +2939,11 @@ where
     let mut response = match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) if e == StatusCode::TOO_MANY_REQUESTS => {
-            (e, [("retry-after", "60")]).into_response()
+            // Durable per-day quotas (or closed pilot enrollment): retry no
+            // earlier than the next UTC day. Middleware minute limits retain
+            // their separate 60-second Retry-After.
+            let wait = 86400 - crate::now_ms().div_euclid(1000).rem_euclid(86400);
+            (e, [("retry-after", wait.to_string())]).into_response()
         }
         Ok(Err(e)) if e == StatusCode::SERVICE_UNAVAILABLE => {
             (e, [("retry-after", "2")]).into_response()
@@ -2847,7 +2965,10 @@ async fn local_register(
     if v.version != 3 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    local_job(a, c, |r, _, c, day| activity(r, c, day, true, false)).await
+    local_job(a, c, |r, _, c, day, allowed| {
+        activity_with_enrollment(r, c, day, true, false, allowed)
+    })
+    .await
 }
 async fn local_activity(
     State(a): State<LocalHttp>,
@@ -2857,7 +2978,7 @@ async fn local_activity(
     if v.version != 3 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    local_job(a, c, |r, _, c, day| activity(r, c, day, false, false)).await
+    local_job(a, c, |r, _, c, day, _| activity(r, c, day, false, false)).await
 }
 async fn local_raids(
     State(a): State<LocalHttp>,
@@ -2865,7 +2986,7 @@ async fn local_raids(
     Json(p): Json<Packet>,
 ) -> Response {
     let cycles = a.cycles.clone();
-    local_job(a, c, move |r, d, c, day| {
+    local_job(a, c, move |r, d, c, day, _| {
         verify_registry(r, c)?;
         submit(d, c, p, day, &cycles)?;
         activity(r, c, day, false, true)
@@ -2989,65 +3110,102 @@ fn malformed_private_payload_and_cutoff_fail_closed() {
     .unwrap();
     assert_eq!(totals(&db), (1, 0, 1, 120));
 }
+#[cfg(test)]
+fn pilot_packet(id: u32, rev: u64, day: i64, kills: u32) -> Packet {
+    let mut p = packet(1, rev, day, "woods", Some(kills));
+    p.raids[0].id = format!("{id:064x}");
+    p
+}
+#[cfg(test)]
+fn pilot_batch(first: u32, count: u32, rev: u64, day: i64) -> Packet {
+    let mut p = Packet {
+        version: 3,
+        raids: Vec::new(),
+    };
+    for id in first..first + count {
+        p.raids
+            .extend(pilot_packet(id, rev, day, rev as u32 - 1).raids);
+    }
+    p
+}
+#[cfg(test)]
+fn receipt_counts(db: &Connection, day: i64) -> (i64, i64, i64) {
+    db.query_row(
+        "SELECT accepted,new_raids,corrections FROM receipt_totals WHERE day=?1",
+        [day],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .unwrap()
+    .unwrap_or((0, 0, 0))
+}
 #[test]
 fn accepted_receipt_quota_is_atomic_and_retries_cost_no_extra() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(STAGE).unwrap();
     let day = 20818;
-    let c = cred(1);
-    submit(&mut db, c, packet(1, 1, day, "woods", Some(0)), day, &[]).unwrap();
-    db.execute("UPDATE receipt_quota SET accepted=5000", [])
-        .unwrap();
-    submit(&mut db, c, packet(1, 1, day, "woods", Some(0)), day, &[]).unwrap();
-    assert_eq!(
-        submit(&mut db, c, packet(1, 2, day, "woods", Some(1)), day, &[]),
-        Err(StatusCode::TOO_MANY_REQUESTS)
-    );
-    assert_eq!(totals(&db), (1, 0, 1, 120));
-    db.execute("UPDATE receipt_totals SET accepted=999999", [])
-        .unwrap();
-    let mut b = packet(2, 1, day, "woods", Some(2));
-    b.raids.extend(packet(3, 1, day, "woods", Some(3)).raids);
-    assert_eq!(
-        submit(&mut db, cred(2), b, day, &[]),
-        Err(StatusCode::TOO_MANY_REQUESTS)
-    );
-    assert_eq!(totals(&db), (1, 0, 1, 120));
-    submit(
-        &mut db,
-        cred(2),
-        packet(2, 1, day, "woods", Some(2)),
-        day,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(totals(&db), (2, 2, 2, 240));
-    submit(
-        &mut db,
-        cred(2),
-        packet(2, 1, day, "woods", Some(2)),
-        day,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(
+    for i in 0..10u32 {
+        let count = if i == 9 { 99 } else { 100 };
         submit(
             &mut db,
-            cred(2),
-            packet(3, 1, day, "woods", Some(3)),
+            cred(i as u8 + 1),
+            pilot_batch(1 + i * 100, count, 1, day),
             day,
-            &[]
-        ),
-        Err(StatusCode::TOO_MANY_REQUESTS)
-    );
-    let count: i64 = db
-        .query_row(
-            "SELECT accepted FROM receipt_totals WHERE day=?1",
-            [day],
-            |r| r.get(0),
+            &[],
         )
         .unwrap();
-    assert_eq!(count, 1_000_000);
+    }
+    assert_eq!(receipt_counts(&db, day), (999, 999, 0));
+    // Mixed over-bound batch rolls back in full, even though its first fact could fit.
+    assert_eq!(
+        submit(&mut db, cred(10), pilot_batch(1000, 2, 1, day), day, &[]),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(totals(&db).0, 999);
+    submit(&mut db, cred(10), pilot_packet(1000, 1, day, 0), day, &[]).unwrap();
+    assert_eq!(receipt_counts(&db, day), (1000, 1000, 0));
+    assert_eq!(
+        submit(&mut db, cred(11), pilot_packet(1001, 1, day, 0), day, &[]),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    submit(&mut db, cred(10), pilot_packet(1000, 1, day, 0), day, &[]).unwrap();
+    // Corrections have their own budget: 1000 at an exhausted new-raid limit.
+    for i in 0..10u32 {
+        submit(
+            &mut db,
+            cred(i as u8 + 1),
+            pilot_batch(1 + i * 100, 100, 2, day),
+            day,
+            &[],
+        )
+        .unwrap();
+    }
+    assert_eq!(receipt_counts(&db, day), (2000, 1000, 1000));
+    assert_eq!(totals(&db), (1000, 1000, 1000, 120000));
+    submit(&mut db, cred(1), pilot_packet(1, 2, day, 1), day, &[]).unwrap();
+    assert_eq!(
+        submit(&mut db, cred(1), pilot_packet(1, 3, day, 2), day, &[]),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(receipt_counts(&db, day), (2000, 1000, 1000));
+    // Receipt day differs from raid day. New UTC day opens a fresh budget;
+    // cleanup never re-opens a prior day on backward clock movement.
+    finalize(&mut db, day + 1).unwrap();
+    assert_eq!(receipt_counts(&db, day), (0, 0, 0));
+    assert_eq!(
+        submit(&mut db, cred(1), pilot_packet(1, 3, day, 2), day, &[]),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    submit(&mut db, cred(1), pilot_packet(1, 3, day, 2), day + 1, &[]).unwrap();
+    submit(
+        &mut db,
+        cred(11),
+        pilot_packet(1001, 1, day, 0),
+        day + 1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(receipt_counts(&db, day + 1), (2, 1, 1));
 }
 #[test]
 fn registration_bound_and_wrong_credential_are_fail_closed() {
@@ -3065,14 +3223,141 @@ fn registration_bound_and_wrong_credential_are_fail_closed() {
         activity(&mut db, wrong, day, false, true),
         Err(StatusCode::UNAUTHORIZED)
     );
-    db.execute("UPDATE activity_daily SET new_registrations=20000", [])
-        .unwrap();
-    activity(&mut db, c, day, true, false).unwrap();
+    // Disk enrollment stop blocks only a new registration; an existing key and
+    // its acknowledgement (including lost ACK repeat) remain usable.
+    activity_with_enrollment(&mut db, c, day, true, false, false).unwrap();
     assert_eq!(
-        activity(&mut db, cred(2), day, true, false),
+        activity_with_enrollment(&mut db, cred(2), day, true, false, false),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    for i in 2..=100 {
+        activity(&mut db, cred(i), day + (i % 3) as i64, true, false).unwrap();
+    }
+    assert_eq!(pilot_registry_state(&db).unwrap(), (100, false));
+    activity(&mut db, c, day + 3, true, false).unwrap();
+    assert_eq!(
+        activity(&mut db, cred(101), day + 3, true, false),
         Err(StatusCode::TOO_MANY_REQUESTS)
     );
-    assert_eq!(verify_registry(&db, cred(2)), Err(StatusCode::UNAUTHORIZED));
+    assert_eq!(
+        verify_registry(&db, cred(101)),
+        Err(StatusCode::UNAUTHORIZED)
+    );
+    // Expiration removes temporary credentials, never reopens lifetime pilot admissions.
+    assert_eq!(expire_inactive(&db, day + 94).unwrap(), 100);
+    assert_eq!(pilot_registry_state(&db).unwrap(), (100, false));
+    assert_eq!(
+        activity(&mut db, cred(1), day + 94, true, false),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    // Inconsistent permanent admission scalar/count evidence is a fail-closed fault.
+    db.execute("UPDATE activity_daily SET new_registrations=0", [])
+        .unwrap();
+    assert_eq!(
+        activity(&mut db, cred(102), day + 94, true, false),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+}
+#[test]
+fn pilot_counters_survive_restart_and_concurrent_last_slot() {
+    let root = std::env::temp_dir().join(format!(
+        "tarkov-v3-pilot-boundary-{}-{}",
+        std::process::id(),
+        crate::now_ms()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let reg = root.join("activity.db");
+    let stage = root.join("stage.db");
+    let day = 20818;
+    {
+        let mut r = Connection::open(&reg).unwrap();
+        r.execute_batch(ACTIVITY).unwrap();
+        // Include registry continuity row as the real store does.
+        r.execute(
+            "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+            [],
+        )
+        .unwrap();
+        for i in 1..=99 {
+            activity(&mut r, cred(i), day, true, false).unwrap();
+        }
+        let mut d = Connection::open(&stage).unwrap();
+        d.execute_batch(STAGE).unwrap();
+        for i in 0..10u32 {
+            submit(
+                &mut d,
+                cred(i as u8 + 1),
+                pilot_batch(1 + i * 100, if i == 9 { 99 } else { 100 }, 1, day),
+                day,
+                &[],
+            )
+            .unwrap();
+        }
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (100..102u8)
+        .map(|id| {
+            let b = barrier.clone();
+            let p = reg.clone();
+            std::thread::spawn(move || {
+                let mut r = Connection::open(p).unwrap();
+                r.busy_timeout(Duration::from_secs(10)).unwrap();
+                b.wait();
+                activity(&mut r, cred(id), day, true, false)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == Err(StatusCode::TOO_MANY_REQUESTS))
+            .count(),
+        1
+    );
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (1000..1002u32)
+        .map(|id| {
+            let b = barrier.clone();
+            let p = stage.clone();
+            std::thread::spawn(move || {
+                let mut d = Connection::open(p).unwrap();
+                d.busy_timeout(Duration::from_secs(10)).unwrap();
+                b.wait();
+                submit(&mut d, cred(11), pilot_packet(id, 1, day, 0), day, &[])
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == Err(StatusCode::TOO_MANY_REQUESTS))
+            .count(),
+        1
+    );
+    {
+        let r = Connection::open(&reg).unwrap();
+        let mut d = Connection::open(&stage).unwrap();
+        assert_eq!(pilot_registry_state(&r).unwrap(), (100, false));
+        assert_eq!(receipt_counts(&d, day), (1000, 1000, 0));
+        assert_eq!(totals(&d).0, 1000);
+        restrict_recovered_pilot(&mut d, &r, day + 1).unwrap();
+        assert_eq!(pilot_registry_state(&r).unwrap(), (100, true));
+        assert_eq!(receipt_guard_state(&d).unwrap(), (day + 1, day + 1));
+        assert_eq!(
+            submit(&mut d, cred(1), pilot_packet(1, 2, day, 1), day + 1, &[]),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        submit(&mut d, cred(1), pilot_packet(1, 1, day, 0), day + 1, &[]).unwrap();
+        submit(&mut d, cred(1), pilot_packet(1, 2, day, 1), day + 2, &[]).unwrap();
+        assert_eq!(receipt_counts(&d, day + 2), (1, 0, 1));
+    }
+    std::fs::remove_file(reg).unwrap();
+    std::fs::remove_file(stage).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 #[test]
 fn rank_from_sealed_frequency_not_identity() {
@@ -4722,6 +5007,44 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     std::fs::remove_dir(root).unwrap();
 }
 
+pub(super) fn restrict_recovered_pilot(
+    stage: &mut Connection,
+    registry: &Connection,
+    today: i64,
+) -> R<()> {
+    let (admitted, _) = pilot_registry_state(registry)?;
+    let (floor, blocked) = receipt_guard_state(stage)?;
+    if today < floor || today < blocked {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // A latest authorized snapshot can still miss later acknowledged writes.
+    // Do not reopen admissions or today's mutation budget after total loss.
+    let tx = stage
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    tx.execute(
+        "UPDATE receipt_guard SET day_floor=?1,blocked_through=?1 WHERE id=1",
+        [today],
+    )
+    .map_err(unavailable)?;
+    tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
+        .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)?;
+    let tx = registry.unchecked_transaction().map_err(unavailable)?;
+    if tx
+        .execute(
+            "UPDATE pilot_registration SET closed=1 WHERE id=1 AND admitted=?1",
+            [admitted],
+        )
+        .map_err(unavailable)?
+        != 1
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    tx.execute("UPDATE registry_control SET seq=seq+1 WHERE id=1", [])
+        .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)
+}
 pub(crate) fn run_status(root: &Path) -> R<()> {
     let store = super::gate::PilotStore::open(root)?;
     let _lease = store.acquire()?;
@@ -4735,9 +5058,21 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
     let carry: i64 = stage
         .query_row("SELECT count(*) FROM week_pending", [], |r| r.get(0))
         .map_err(unavailable)?;
+    let (admitted, closed) = pilot_registry_state(&registry)?;
+    let (day_floor, blocked_through) = receipt_guard_state(&stage)?;
+    let today = crate::now_ms().div_euclid(DAY);
+    let (new_raids, corrections): (i64, i64) = stage
+        .query_row(
+            "SELECT new_raids,corrections FROM receipt_totals WHERE day=?1",
+            [today],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(unavailable)?
+        .unwrap_or((0, 0));
     println!(
         "{}",
-        json!({"bytes":u.bytes,"available_bytes":u.available,"warning":u.warning,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
+        json!({"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":u.registration_stopped||closed||admitted>=PILOT_INSTALLATIONS,"receipt_stop":u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"pilot_admitted":admitted,"pilot_new_raids_today":new_raids,"pilot_corrections_today":corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
     );
     Ok(())
 }

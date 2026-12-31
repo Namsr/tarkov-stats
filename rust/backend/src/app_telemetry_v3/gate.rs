@@ -6,7 +6,21 @@ use std::fs::{File, OpenOptions};
 pub(super) const STAGE_ID: i64 = 0x54415633;
 pub(super) const REGISTRY_ID: i64 = 0x54414333;
 pub(super) const CAP: u64 = 512 * 1024 * 1024;
-pub(super) const WARN: u64 = 400 * 1024 * 1024;
+pub(super) const WARN: u64 = 256 * 1024 * 1024;
+const REGISTRATION_STOP: u64 = 320 * 1024 * 1024;
+const RECEIPT_STOP: u64 = 400 * 1024 * 1024;
+// Reserve room for a bounded admitted transaction and SQLite sidecars before
+// reaching either hard stop. Maintenance/retention uses the physical limit,
+// never the intake thresholds.
+const ENROLL_MARGIN: u64 = 4 * 1024 * 1024;
+const INTAKE_MARGIN: u64 = 16 * 1024 * 1024;
+fn pilot_disk_flags(used: u64) -> (bool, bool, bool) {
+    (
+        used >= WARN,
+        used >= REGISTRATION_STOP || used.saturating_add(ENROLL_MARGIN) > REGISTRATION_STOP,
+        used >= RECEIPT_STOP || used.saturating_add(INTAKE_MARGIN) > RECEIPT_STOP,
+    )
+}
 pub(super) const RESERVE: u64 = 5 * 1024 * 1024 * 1024;
 const HEADROOM: u64 = 64 * 1024 * 1024;
 const GROWTH: u64 = 16 * 1024 * 1024;
@@ -273,9 +287,12 @@ pub(super) struct PilotStore {
 #[derive(Debug)]
 pub(super) struct Usage {
     pub bytes: u64,
+    pub used: u64,
     pub available: u64,
     pub storage_available: u64,
     pub warning: bool,
+    pub registration_stopped: bool,
+    pub receipt_stopped: bool,
 }
 type StoreIdentity = ([u8; 16], i64, Option<Vec<u8>>, i64);
 impl PilotStore {
@@ -450,11 +467,22 @@ impl PilotStore {
         let bytes = tree_bytes(&self.root)?;
         let available = free_space(&self.reserve_root).map_err(unavailable)?;
         let storage_available = free_space(&self.root).map_err(unavailable)?;
+        // Count actual assigned-volume use (including filesystem overhead,
+        // raw temp files or other allocation), not just apparent DB sizes.
+        let used = if self.dedicated {
+            bytes.max(volume_total(&self.root)?.saturating_sub(storage_available))
+        } else {
+            bytes
+        };
+        let (warning, registration_stopped, receipt_stopped) = pilot_disk_flags(used);
         Ok(Usage {
             bytes,
+            used,
             available,
             storage_available,
-            warning: bytes >= WARN,
+            warning,
+            registration_stopped,
+            receipt_stopped,
         })
     }
     pub(super) fn precheck(&self) -> R<Usage> {
@@ -466,6 +494,13 @@ impl PilotStore {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok(u)
+    }
+    pub(super) fn intake_postcheck(&self) -> R<()> {
+        self.postcheck()?;
+        if self.usage()?.used > RECEIPT_STOP {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(())
     }
     pub(super) fn postcheck(&self) -> R<()> {
         let u = self.usage()?;
@@ -565,8 +600,16 @@ impl PilotStore {
         registry: &mut Connection,
         stage: &mut Connection,
         now: i64,
-    ) -> R<()> {
+    ) -> R<bool> {
         let u = self.precheck()?;
+        if u.receipt_stopped {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        super::core::pilot_registry_state(registry)?;
+        let (floor, _) = super::core::receipt_guard_state(stage)?;
+        if now.div_euclid(DAY) < floor {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let verified = self.receipt(now)?;
         let (store, cursor, last, sealed) = self.identity(registry, stage)?;
         if store != verified.store
@@ -602,11 +645,13 @@ impl PilotStore {
         // Conservative bounded pager growth and WAL reserve. The host cap
         // includes all files under this private root. No unbounded admissions;
         // the production load test must validate margin under worst payload.
-        let grow = GROWTH.min(
-            self.cap
-                .saturating_sub(u.bytes)
-                .saturating_sub(self.headroom / 2),
-        );
+        let grow = GROWTH
+            .min(
+                self.cap
+                    .saturating_sub(u.used)
+                    .saturating_sub(self.headroom / 2),
+            )
+            .min(RECEIPT_STOP.saturating_sub(u.used) / 4);
         for db in [&*registry, &*stage] {
             let pages: i64 = db
                 .pragma_query_value(None, "page_count", |r| r.get(0))
@@ -627,7 +672,7 @@ impl PilotStore {
             db.pragma_update(None, "cache_size", -4096i64)
                 .map_err(unavailable)?;
         }
-        Ok(())
+        Ok(!u.registration_stopped)
     }
 }
 pub(super) fn check_and_record_receipt(
@@ -867,4 +912,17 @@ mod tests {
             2
         );
     }
+}
+
+#[test]
+fn pilot_disk_threshold_flags_are_conservative_and_exact() {
+    const M: u64 = 1024 * 1024;
+    assert_eq!(pilot_disk_flags(256 * M - 1), (false, false, false));
+    assert_eq!(pilot_disk_flags(256 * M), (true, false, false));
+    assert_eq!(pilot_disk_flags(316 * M), (true, false, false));
+    assert_eq!(pilot_disk_flags(316 * M + 1), (true, true, false));
+    assert_eq!(pilot_disk_flags(320 * M), (true, true, false));
+    assert_eq!(pilot_disk_flags(384 * M), (true, true, false));
+    assert_eq!(pilot_disk_flags(384 * M + 1), (true, true, true));
+    assert_eq!(pilot_disk_flags(400 * M), (true, true, true));
 }
