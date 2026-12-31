@@ -29,10 +29,15 @@ The already published 0.6.1 remains a local-only journal.
   use owner-reviewed aggregate-only recovery if the hold persists.
 - Temporary raid/weekly staging, registration hashes/credential IDs,
   technical dedup/quota keys, private proof cases and their linking metadata
-  exist only on the VPS. **No raw backups, stage/registry SQLite exports, raw
-  digests or personal-case receipt transfers to the owner PC.** Exclude the
-  entire APP temporary volume from generic site backup/provider snapshots;
-  never restore it from an old volume image. No copies to GitHub/Library.
+  remain in active VPS storage. **APP-managed backups never export raw
+  stage/registry SQLite, raw digests or personal-case receipts to the owner
+  PC.** The website-managed backup excludes the APP temporary mount. Existing
+  hosting-provider full VPS disk snapshots may contain temporary server disk
+  data, under the provider's separate retention/access policy; their
+  configuration is unchanged. Active-service retention and verified erasure
+  do not guarantee deletion from independently retained provider snapshots.
+  Never restore APP temporary state from an old volume image. No raw copies
+  to GitHub/Library.
 - Registration credentials expire after 90 inactive days. Exact daily
   activity counters (registrations, active/uploading installations) have no
   individual history and remain nonpublic on the VPS; they are not exported
@@ -67,6 +72,22 @@ owner consent, both domains' health, current web SHA, Night/UNTAR status, site
 backup result and existing nonblocking `/run/lock/tarkovstats-deploy.lock`.
 Standard guarded web deployment only; no interruption of Night or site data.
 Keep all enabled flags OFF, including separate privacy proof and erase operator.
+For final explicitly authorized activation, keep the real intake switches
+boot-local (a verified runtime-only systemd drop-in in /run, not replacements
+in the persistent role environment). First verify that the actual launcher
+honors the volatile settings and that reboot defaults OFF. A normal reboot
+then pauses APP intake until the operator verifies the current independently
+anchored permanent authority and appropriate recovery state and explicitly
+re-enables it; clients retain their local journals and retry eligible queued
+submissions. The production backup receiver also requires an operator-created
+root-owned boot-local verification marker bound to the current boot, pinned
+binary and authority and exact live root; it must not automatically recreate
+this marker or export or acknowledge new aggregates without it. Independent
+local temporary-record expiry remains active. This is a deliberate
+availability tradeoff.
+Do not claim a runtime-only switch protects a restored VM memory snapshot:
+whole-host restore still requires network isolation before APP exposure.
+If the actual boot gate cannot be verified, keep intake OFF.
 
 ```
 APP_V3_STORAGE_ROOT=/app-v3-data
@@ -165,8 +186,15 @@ No old raw protocol or raw recovery commands are available in this branch.
    recovery UTC day, and never reconstructs prior per-user records. Verify
    fresh restore before any intake. An unverified/suspect host rollback or
    missing current independent authority requires operator review, not use of
-   older volume snapshots. If all permanent copies or key are lost, stop and
-   ask owner; do not silently start a replacement for the same archive history.
+   older volume snapshots. For a provider-restored VPS, keep all APP routes
+   unreachable and flags OFF before connecting the restored host. Do not
+   attach or replay its old temporary APP database. Isolate that old state,
+   use only the latest independently verified permanent authority to restore
+   a fresh stage, and confirm the current UTC recovery cutoff before any
+   reactivation. If safe isolation cannot be guaranteed, do not reconnect
+   the restored APP service. If all permanent copies or key are lost, stop
+   and ask owner; do not silently start a replacement for the same archive
+   history.
 
 The immutable archive copy/receipt can be scheduled with the existing backup
 cadence (e.g. every three hours while owner logged in), a separate scoped
