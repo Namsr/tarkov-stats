@@ -2079,13 +2079,58 @@ fn file_identity(path: &Path) -> R<(u64, u64)> {
         (u64::from(i.index_hi) << 32) | u64::from(i.index_lo),
     ))
 }
+fn require_no_compact_sidecars(p: &Path) -> R<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = p.as_os_str().to_os_string();
+        path.push(suffix);
+        match std::fs::symlink_metadata(PathBuf::from(path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+    Ok(())
+}
+fn require_compact_header(p: &Path) -> R<()> {
+    super::gate::regular(p)?;
+    let len = std::fs::metadata(p).map_err(unavailable)?.len();
+    if len < 100 || len > super::gate::CAP {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    require_no_compact_sidecars(p)?;
+    let mut header = [0u8; 100];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open(p).map_err(unavailable)?,
+        &mut header,
+    )
+    .map_err(unavailable)?;
+    if &header[..16] != b"SQLite format 3\0" || header[18] != 1 || header[19] != 1 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
+fn memory_temp_store(db: &Connection) -> R<()> {
+    db.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(unavailable)?;
+    if db
+        .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+        .map_err(unavailable)?
+        != 2
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
 fn inspect_archive(p: &Path) -> R<ArchiveProof> {
+    // Even an aggregate candidate is untrusted until physical/semantic
+    // validation, so it may not force plaintext SQLite auxiliary files.
+    require_compact_header(p)?;
     let digest = digest_file(p)?;
     let a = Connection::open_with_flags(
         p,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(unavailable)?;
+    memory_temp_store(&a)?;
     let actual = std::fs::metadata(p).map_err(unavailable)?.len();
     let pages: i64 = a
         .pragma_query_value(None, "page_count", |r| r.get(0))
@@ -2103,13 +2148,7 @@ fn inspect_archive(p: &Path) -> R<ArchiveProof> {
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut os = p.as_os_str().to_os_string();
-        os.push(suffix);
-        if PathBuf::from(os).exists() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-    }
+    require_no_compact_sidecars(p)?;
     let schema_objects: i64 = a
         .query_row(
             "SELECT count(*) FROM sqlite_schema WHERE type<>'table'",
@@ -2725,15 +2764,7 @@ fn local_open(path: &Path) -> R<Connection> {
         .map_err(unavailable)?;
     // No raw SQLite sort/temporary files on an unprotected OS temp
     // volume outside the bounded pilot or encrypted owner vault.
-    db.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(unavailable)?;
-    if db
-        .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
-        .map_err(unavailable)?
-        != 2
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    memory_temp_store(&db)?;
     Ok(db)
 }
 #[allow(deprecated)]

@@ -485,15 +485,7 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
     raw_sidecars(path, true)?;
     // Compact VACUUM INTO snapshots must be clean rollback-mode databases.
     // Refuse WAL-format headers before SQLite can create any auxiliary files.
-    let mut header = [0u8; 100];
-    std::io::Read::read_exact(
-        &mut std::fs::File::open(path).map_err(unavailable)?,
-        &mut header,
-    )
-    .map_err(unavailable)?;
-    if &header[..16] != b"SQLite format 3\0" || header[18] != 1 || header[19] != 1 {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    require_compact_header(path)?;
     if digest_file(path)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -502,15 +494,7 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(unavailable)?;
-    db.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(unavailable)?;
-    if db
-        .pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
-        .map_err(unavailable)?
-        != 2
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    memory_temp_store(&db)?;
     if db
         .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
         .map_err(unavailable)?
@@ -2042,6 +2026,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     fresh_file(&bad_header, &bad_bytes).unwrap();
     let hash = digest_file(&bad_header).unwrap();
     assert!(verify_database(&bad_header, hash, bad_bytes.len() as u64, gate::STAGE_ID).is_err());
+    assert!(inspect_archive(&bad_header).is_err());
     raw_sidecars(&bad_header, true).unwrap();
     assert_eq!(m2.archive_cursor, proof.through);
     let forged = server.join("export-forged");
