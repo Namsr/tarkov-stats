@@ -773,7 +773,7 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
     let rg = local_open(&store.registry())?;
     erase::require_idle(&st, &rg)?;
     let prior = reconcile_receipt(store, &rg, &mut st, now)?;
-    let (lineage, cursor, _, _sealed) = store.identity(&rg, &st)?;
+    let (lineage, cursor, _, sealed) = store.identity(&rg, &st)?;
     if let Some(p) = &prior {
         finish_ack_tombstone(root, &p.receipt, p.digest)?;
     }
@@ -796,12 +796,9 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
                 return Ok(b);
             }
             prospective(&b, prior.as_ref(), now)?;
-            if names(existing)? == bundle_names(&b.manifest) {
-                verify_bundle_files(existing, &b, false)?;
-                return Ok(b);
-            }
-            // Manifest-first publication interrupted: reconstruct the exact
-            // current candidate below and verify every surviving file.
+            // Even a complete unacknowledged transport copy is not authority:
+            // recheck current retention and the exact native prepared tuple
+            // below on every retry, before any bytes can leave the VPS.
         }
     }
     let usage = store.precheck()?;
@@ -814,7 +811,7 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
         .map(|p| p.receipt.archive_chain.clone())
         .unwrap_or_default();
     let (new, source, size) = if prior.is_none() {
-        if cursor != -1 {
+        if cursor != -1 || pending_archive(&st)?.is_some() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         (None, None, 0)
@@ -822,7 +819,11 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
         let Some((id, first, through, k, logical, Some(digest))) = pending_archive(&st)? else {
             return Err(StatusCode::CONFLICT);
         };
-        if id != lineage || cursor.checked_add(1) != Some(first) {
+        if id != lineage
+            || cursor.checked_add(1) != Some(first)
+            || through > sealed
+            || through > now.div_euclid(DAY) - GRACE - 1
+        {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let source = archive_dir(store)?.join(format!("sealed-{first}-{through}.db"));
@@ -1448,6 +1449,30 @@ fn import_inner(store: &PilotStore, receipt_file: &Path, now: i64) -> R<()> {
         } else {
             verify_bundle_files(dir, &b, false)?;
             prospective(&b, previous.as_ref(), now)?;
+            let today = now.div_euclid(DAY);
+            if v.receipt.archive_cursor > cursor {
+                // The owner could have downloaded this exact verified
+                // projection before retention, suspended, and signed after
+                // the deadline. Prove the existing immutable binding first.
+                // Independent raw expiry still runs; no new source data is
+                // exported, and a genuine sticky fault is never cleared.
+                proof_from_signed_pending(store, &st, &v)?;
+                if has_overdue_candidates(&st, today)? {
+                    // This pass intentionally reports an error when it
+                    // discarded exact candidates and set the sticky hold.
+                    let _ = expire_stuck_candidates(&mut st, today);
+                    checkpoint_secure(&st)?;
+                    if has_overdue_candidates(&st, today)? {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    proof_from_signed_pending(store, &st, &v)?;
+                }
+            } else {
+                require_retention_safe(&st)?;
+                if has_overdue_candidates(&st, today)? {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
         }
     } else {
         // Lost ACK after cleanup: only re-import the exact already committed
@@ -1742,7 +1767,7 @@ fn transfer_bundle(source: &Path, vault: &Path) -> R<PathBuf> {
 #[test]
 #[ignore = "actual dedicated synthetic aggregate source, not a production command"]
 fn actual_dedicated_synthetic_archive() {
-    let root = actual_qa_root();
+    let root = actual_qa_root("/srv/tarkov-app-v3/synthetic");
     let store = PilotStore::open(&root).unwrap();
     let actual = crate::now_ms();
     let actual_day = actual.div_euclid(DAY);
@@ -1988,6 +2013,25 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     assert!(gc_exports(&server, later).is_ok());
     assert_eq!(export_inner(&store, &b2, later).unwrap().digest, m2.digest);
     let chunk = m2.manifest.new_chunk.as_ref().unwrap();
+    // A complete transport copy cannot substitute for the current native
+    // prepared tuple. Refuse even a perfectly intact stale export when the
+    // local immutable binding is missing or differs.
+    {
+        let st = local_open(&store.stage()).unwrap();
+        let saved = pending_archive(&st).unwrap().unwrap();
+        st.execute(
+            "UPDATE archive_prepared SET logical_digest=zeroblob(32)",
+            [],
+        )
+        .unwrap();
+        assert!(export_inner(&store, &b2, later).is_err());
+        st.execute(
+            "UPDATE archive_prepared SET logical_digest=?1",
+            [saved.4.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(export_inner(&store, &b2, later).unwrap().digest, m2.digest);
+    }
     assert_eq!(
         names(&b2).unwrap(),
         BTreeSet::from(["manifest.json".to_owned(), archive_name(chunk)])
@@ -2014,6 +2058,23 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     );
     // Existing test transfer helper expects empty reservation.
     let inc2 = transfer_bundle(&b2, &vault).unwrap();
+    // Real distributed interruption: the exact projected bytes arrived before
+    // the deadline, but the owner was suspended through raw candidate expiry.
+    // No new transfer is allowed; raw candidates are scrubbed, the existing
+    // immutable aggregate-only proof remains to accept precisely a late ACK.
+    let late = (week_end + GRACE + 3) * DAY + now.rem_euclid(DAY);
+    assert!(export_inner(&store, &b2, late).is_err());
+    {
+        let mut st = local_open(&store.stage()).unwrap();
+        let saved = pending_archive(&st).unwrap().unwrap();
+        assert!(has_overdue_candidates(&st, late.div_euclid(DAY)).unwrap());
+        assert!(expire_stuck_candidates(&mut st, late.div_euclid(DAY)).is_err());
+        assert!(!has_overdue_candidates(&st, late.div_euclid(DAY)).unwrap());
+        assert_eq!(totals(&st).0, 0);
+        assert_eq!(pending_archive(&st).unwrap(), Some(saved));
+        assert!(require_retention_safe(&st).is_err());
+    }
+    assert!(export_inner(&store, &b2, late).is_err());
     let immutable = vault.join("archives").join(archive_name(chunk));
     copy_verified(
         &inc2.join(archive_name(chunk)),
@@ -2038,7 +2099,7 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
         )
         .unwrap();
     }
-    let second = sign_anchored(&inc2, &vault, &anchor, &key, later + 1, true).unwrap();
+    let second = sign_anchored(&inc2, &vault, &anchor, &key, late + 1, true).unwrap();
     assert_eq!(second.receipt.serial, 2);
     assert_eq!(second.receipt.manifest_sha256, hex_string(&m2.digest));
     for p in [
@@ -2065,7 +2126,7 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     }
 
     assert_eq!(
-        sign_anchored(&inc2, &vault, &anchor, &key, later + 2, true)
+        sign_anchored(&inc2, &vault, &anchor, &key, late + 2, true)
             .unwrap()
             .digest,
         second.digest
@@ -2079,13 +2140,13 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
             &anchor,
             &base.join("stale-recovery"),
             public,
-            later + 3,
+            late + 3,
             true
         )
         .is_err()
     );
     assert_eq!(
-        sign_anchored(&inc2, &vault, &anchor, &key, later + 3, true)
+        sign_anchored(&inc2, &vault, &anchor, &key, late + 3, true)
             .unwrap()
             .digest,
         second.digest
@@ -2099,24 +2160,36 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
         payload,
     })
     .unwrap();
-    let mut wrong_anchor = bound_anchor(&vault, &anchor, public, later + 4).unwrap().0;
+    let mut wrong_anchor = bound_anchor(&vault, &anchor, public, late + 4).unwrap().0;
     wrong_anchor.receipt = Some(String::from_utf8(bytes).unwrap());
     let wrong_path = base.join("wrong-signed-manifest.json");
     fresh_file(&wrong_path, &sign_anchor(&wrong_anchor, &key).unwrap()).unwrap();
-    assert!(import_inner(&store, &wrong_path, later + 4).is_err());
-    import_inner(&store, &vault.join("latest.anchored.json"), later + 4).unwrap();
+    assert!(import_inner(&store, &wrong_path, late + 4).is_err());
+    import_inner(&store, &vault.join("latest.anchored.json"), late + 4).unwrap();
+    {
+        let mut st = local_open(&store.stage()).unwrap();
+        let mut rg = local_open(&store.registry()).unwrap();
+        assert!(require_retention_safe(&st).is_err());
+        assert!(pending_archive(&st).unwrap().is_none());
+        assert_eq!(
+            store.identity(&rg, &st).unwrap().1,
+            second.receipt.archive_cursor
+        );
+        assert!(store.admit(&mut rg, &mut st, late + 4).is_err());
+        assert_eq!(totals(&st).0, 0);
+    }
     // Crash during duplicate aggregate cleanup: only manifest remains. Exact
     // committed ACK retry is accepted and removes that known residual manifest.
     std::fs::remove_file(b2.join(archive_name(chunk))).unwrap();
-    import_inner(&store, &vault.join("latest.anchored.json"), later + 4).unwrap();
+    import_inner(&store, &vault.join("latest.anchored.json"), late + 4).unwrap();
     // Crash after atomic cleanup rename and after final manifest removal.
     let tomb = ack_tombstone(&server, &second.receipt, second.digest);
     std::fs::rename(&b2, &tomb).unwrap();
     std::fs::remove_file(tomb.join("manifest.json")).unwrap();
-    clean_export_inner(&store, &b2, later + 4).unwrap();
+    clean_export_inner(&store, &b2, late + 4).unwrap();
     assert!(!tomb.exists());
     let restored = base.join("recovery");
-    restore_anchored(&vault, &anchor, &restored, public, later + 5, true).unwrap();
+    restore_anchored(&vault, &anchor, &restored, public, late + 5, true).unwrap();
     let fresh = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();
     let st = local_open(&fresh.stage()).unwrap();
     let rg = local_open(&fresh.registry()).unwrap();
@@ -2147,7 +2220,7 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     assert!(!receipt_matches(&second.receipt, &b));
     // Strict PC inventory refuses even a stray raw-looking file; no GC deletes it.
     fresh_file(&vault.join("stage.db"), b"synthetic reject").unwrap();
-    assert!(verify_vault_history(&vault, public, later + 6, None).is_err());
+    assert!(verify_vault_history(&vault, public, late + 6, None).is_err());
     assert!(vault.join("stage.db").exists());
     drop(st);
     drop(rg);

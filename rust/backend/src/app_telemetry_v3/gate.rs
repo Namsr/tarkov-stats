@@ -577,6 +577,23 @@ impl PilotStore {
         Ok((store, cursor, digest, sealed))
     }
     pub(super) fn continuity(&self, registry: &Connection, stage: &Connection) -> R<(i64, i64)> {
+        self.continuity_inner(registry, stage, false)
+    }
+    /// Ledger reconciliation only: retain a genuine sticky expiry fault and
+    /// do not admit or create any new projection through this check.
+    pub(super) fn continuity_for_archive_ack(
+        &self,
+        registry: &Connection,
+        stage: &Connection,
+    ) -> R<(i64, i64)> {
+        self.continuity_inner(registry, stage, true)
+    }
+    fn continuity_inner(
+        &self,
+        registry: &Connection,
+        stage: &Connection,
+        ack_only: bool,
+    ) -> R<(i64, i64)> {
         let st = stage
             .query_row("SELECT seq FROM continuity WHERE id=1", [], |r| {
                 r.get::<_, i64>(0)
@@ -592,7 +609,7 @@ impl PilotStore {
                 r.get(0)
             })
             .map_err(unavailable)?;
-        if st < 0 || rg < 0 || fault != 0 {
+        if st < 0 || rg < 0 || !matches!(fault, 0 | 1) || (!ack_only && fault != 0) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok((st, rg))

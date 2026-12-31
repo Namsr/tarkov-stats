@@ -1401,10 +1401,12 @@ fn expire_stuck_candidates(db: &mut Connection, today: i64) -> R<()> {
             .map_err(unavailable)?;
         tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
             .map_err(unavailable)?;
-        // A prepared projection of now-discarded raw candidates may no
-        // longer be claimed complete. Keep physical aggregate files for
-        // independent recovery, not the unverified raw-bound metadata.
-        tx.execute("DELETE FROM archive_prepared", [])
+        // A projection already created, inspected and bound to its exact
+        // immutable file digest contains no linkable facts. Preserve only
+        // that proof: an owner may already hold these bytes and sign after
+        // a suspended transfer crosses the deadline. The sticky fault still
+        // blocks new exports/intake. An unbound/incomplete proof cannot ACK.
+        tx.execute("DELETE FROM archive_prepared WHERE typeof(file_digest)<>'blob' OR length(file_digest)<>32 OR typeof(logical_digest)<>'blob' OR length(logical_digest)<>32", [])
             .map_err(unavailable)?;
     }
     tx.commit().map_err(unavailable)?;
@@ -2689,7 +2691,13 @@ fn commit_prepared(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
-    require_retention_safe(&tx)?;
+    // Only an independently authenticated exact receipt can finish an already
+    // bound projection after expiry. This does not clear retention_fault, revive
+    // a fact or authorize any later candidate. Unsigned/local projection
+    // commits must still have clean retention.
+    if receipt.is_none() {
+        require_retention_safe(&tx)?;
+    }
     let (store, cursor): ([u8; 16], i64) = tx
         .query_row(
             "SELECT store_id,closed_through FROM archive_control WHERE id=1",
@@ -3235,7 +3243,7 @@ async fn anonymous_v3_external_loopback() {
 /// Explicit test-binary-only guards for a real dedicated synthetic filesystem.
 /// Never a production operator subcommand or a production web route.
 #[cfg(all(test, unix))]
-fn actual_qa_root() -> PathBuf {
+fn actual_qa_root(expected: &str) -> PathBuf {
     assert_eq!(std::env::var("APP_V3_ACTUAL_QA").as_deref(), Ok("1"));
     for name in [
         "APP_ANONYMOUS_V3_ENABLED",
@@ -3252,7 +3260,11 @@ fn actual_qa_root() -> PathBuf {
     }
     let root =
         PathBuf::from(std::env::var_os("APP_V3_ACTUAL_QA_ROOT").expect("explicit synthetic root"));
-    assert_eq!(root, Path::new("/srv/tarkov-app-v3/synthetic"));
+    assert!(matches!(
+        expected,
+        "/srv/tarkov-app-v3/synthetic" | "/srv/tarkov-app-v3/synthetic-http"
+    ));
+    assert_eq!(root, Path::new(expected));
     assert_eq!(
         super::gate::private_root(&root).expect("private synthetic root"),
         root
@@ -3263,7 +3275,7 @@ fn actual_qa_root() -> PathBuf {
 #[tokio::test]
 #[ignore = "actual dedicated VPS synthetic proof, no public or production router"]
 async fn actual_dedicated_synthetic_loopback() {
-    let root = actual_qa_root();
+    let root = actual_qa_root("/srv/tarkov-app-v3/synthetic-http");
     let store = super::gate::PilotStore::open(&root).expect("actual cap and pinned authority");
     let proxy =
         hex::<32>(&std::env::var("APP_V3_SYNTHETIC_PROXY_KEY").expect("fresh synthetic proxy key"))
@@ -5853,7 +5865,10 @@ fn reconcile_receipt(
         }
         return Ok(None);
     };
-    store.continuity(registry, stage)?;
+    // Reconcile an independently signed immutable aggregate even if a later
+    // raw-expiry fault closed admission. Keep the fault sticky, and require
+    // the same exact bound pending proof below for a new cursor.
+    store.continuity_for_archive_ack(registry, stage)?;
     if lineage != verified.store || verified.receipt.archive_cursor > sealed {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }

@@ -21,6 +21,12 @@ The already published 0.6.1 remains a local-only journal.
   at week-end + 17 if the external archive is unavailable; a sticky error
   prevents further unsafe intake or incomplete archive publication. No
   indefinite retention of individual raid IDs or exact narrow candidate cells.
+  An already inspected, fully digest-bound projection contains no raw
+  records; its aggregate-only binding can survive expiry solely so an exact
+  independently signed ACK of bytes already delivered can be reconciled.
+  Expiry never extends raw retention, authorizes a new export, or clears the
+  sticky hold. A later healthy receipt does not silently reopen service;
+  use owner-reviewed aggregate-only recovery if the hold persists.
 - Temporary raid/weekly staging, registration hashes/credential IDs,
   technical dedup/quota keys, private proof cases and their linking metadata
   exist only on the VPS. **No raw backups, stage/registry SQLite exports, raw
@@ -196,8 +202,12 @@ expiry. Remove only still-linkable subject facts, rebuild affected candidate
 and privacy evidence, preserve other contributors/global quotas and prior
 immutable archive/receipt history. Remove relevant registration/technical proof
 maps; bounded same-key anti-replay marker until erasure day + 14. The local
-journal never changes. Crash after one transaction resumes exact operation,
-no arbitrary reset. At actual proof deadline independent maintenance strips
+journal never changes. A previously prepared older projection is preserved
+when the verified request concerns strictly disjoint newer linked records;
+overlap or unresolved integrity is a refusal. Crash after one transaction
+resumes exact operation, no arbitrary reset. An opaque local completion receipt
+permits exact response retry only through the original case window. At actual
+proof deadline independent maintenance strips
 linkable pending metadata and retains only an opaque hold; corrupted scope
 stays non-serving. If linkage/proof truly expired, protected operator may give
 truthful terminal indeterminate outcome; do not claim successful erasure or
