@@ -1207,13 +1207,19 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
 fn retention_pass(stage: &mut Connection, registry: &Connection, today: i64) -> R<()> {
     let registry_result = expire_inactive(registry, today);
     let stage_result = retention_stage(stage, today);
+    let candidates = expire_stuck_candidates(stage, today);
     registry_result?;
-    stage_result
+    stage_result?;
+    candidates
 }
 // Temporary exact aggregate candidates are not the reviewed anonymous
 // archive. If the owner/receipt is unavailable for two UTC days past the
 // week sealing deadline, discard only those unverified sparse rows/markers.
 // Stay sticky closed; the already verified durable archive is never deleted.
+pub(super) fn has_overdue_candidates(db: &Connection, today: i64) -> R<bool> {
+    let cutoff = today - GRACE - 2;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM daily_totals WHERE day+6-((day+3)%7)<?1) OR EXISTS(SELECT 1 FROM daily_extra WHERE day+6-((day+3)%7)<?1) OR EXISTS(SELECT 1 FROM privacy_counts WHERE last_day+6-((last_day+3)%7)<?1) OR EXISTS(SELECT 1 FROM extra_privacy WHERE last_day+6-((last_day+3)%7)<?1) OR EXISTS(SELECT 1 FROM rank_hist WHERE last_day+6-((last_day+3)%7)<?1) OR EXISTS(SELECT 1 FROM closed_periods WHERE last_day+6-((last_day+3)%7)<?1)",[cutoff],|r|r.get(0)).map_err(unavailable)
+}
 fn expire_stuck_candidates(db: &mut Connection, today: i64) -> R<()> {
     db.pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
@@ -1280,8 +1286,15 @@ fn overdue_unmirrored_exact_candidates_expire_without_touching_verified_archive(
     assert_eq!(totals(&db).0, 1);
     // Up to 48 hours after week eligibility, retain candidate for backup.
     expire_stuck_candidates(&mut db, week_end + 32).unwrap();
+    assert!(!has_overdue_candidates(&db, week_end + 32).unwrap());
     assert_eq!(totals(&db).0, 1);
-    assert!(expire_stuck_candidates(&mut db, week_end + 33).is_err());
+    assert!(has_overdue_candidates(&db, week_end + 33).unwrap());
+    let rg = Connection::open_in_memory().unwrap();
+    rg.execute_batch(ACTIVITY).unwrap();
+    // Restore uses this same privacy pass, even across a midnight cutoff
+    // inside the original 48-hour snapshot freshness window.
+    assert!(retention_pass(&mut db, &rg, week_end + 33).is_err());
+    assert!(!has_overdue_candidates(&db, week_end + 33).unwrap());
     assert_eq!(totals(&db).0, 0);
     assert!(require_retention_safe(&db).is_err());
     for table in [
@@ -1316,6 +1329,7 @@ fn retention_stage(stage: &mut Connection, today: i64) -> R<()> {
         let n=tx.execute("DELETE FROM staged_events WHERE day<?1",[today-GRACE]).map_err(unavailable)?
             +tx.execute("DELETE FROM week_pending WHERE day+6-((day+3)%7)<?1",[today-GRACE]).map_err(unavailable)?
             +tx.execute("DELETE FROM receipt_quota WHERE day<?1",[today]).map_err(unavailable)?
+            +tx.execute("DELETE FROM receipt_totals WHERE day<?1",[today]).map_err(unavailable)?
             +tx.execute("DELETE FROM period_keys WHERE (kind='quota' AND last_day<?1) OR (kind<>'quota' AND last_day<?2)",params![today,today-GRACE]).map_err(unavailable)?;
         if n > 0 {
             tx.execute("UPDATE retention_fault SET fault=1 WHERE id=1", [])

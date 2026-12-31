@@ -347,7 +347,7 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
             r.get(0)
         })
         .map_err(unavailable)?;
-    if fault != 0 {
+    if fault != 0 || has_overdue_candidates(&st, m.started_ms.div_euclid(DAY))? {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let registry_seq: i64 = rg
@@ -426,7 +426,8 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
     let maintenance: i64 = st
         .query_row("SELECT maintenance_day FROM continuity", [], |r| r.get(0))
         .map_err(unavailable)?;
-    if expired || expired_registry || maintenance < today - 1 {
+    if expired || expired_registry || maintenance < today - 1 || has_overdue_candidates(&st, today)?
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut chain = prior
@@ -1484,14 +1485,26 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
         submit(
             &mut st,
             cred(i),
-            packet(i, 1, today - 30, "customs", Some(2)),
+            packet(i, 1, today - 20, "customs", Some(2)),
             today,
             &[],
         )
         .unwrap();
     }
-    let later = now + 40 * DAY;
+    let event_day = today - 20;
+    let week_end = event_day + 6 - (event_day + 3) % 7;
+    let later = (week_end + 31) * DAY + now.rem_euclid(DAY);
     finalize(&mut st, later.div_euclid(DAY)).unwrap();
+    // At week+33, even with maintenance-day still in date, a stale
+    // unmirrored exact candidate cannot be exported to refresh its lifetime.
+    st.execute(
+        "UPDATE continuity SET maintenance_day=?1",
+        [(later + 2 * DAY).div_euclid(DAY)],
+    )
+    .unwrap();
+    let midnight_export = server.join("export-expired-candidate");
+    assert!(export_inner(&store, &midnight_export, later + 2 * DAY).is_err());
+    assert!(!midnight_export.exists());
     let (_, proof) = prepare_archive_file(
         &mut st,
         later.div_euclid(DAY),

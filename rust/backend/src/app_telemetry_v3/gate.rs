@@ -526,7 +526,7 @@ impl PilotStore {
         let today = now.div_euclid(DAY);
         let expired:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events WHERE day<?1) OR EXISTS(SELECT 1 FROM week_pending WHERE day+6-((day+3)%7)<?1)",[today-30],|r|r.get(0)).map_err(unavailable)?;
         let expired_registry:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations WHERE coalesce(last_active,first_day)<?1)",[today-90],|r|r.get(0)).map_err(unavailable)?;
-        if expired || expired_registry {
+        if expired || expired_registry || super::core::has_overdue_candidates(stage, today)? {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         record_receipt(stage, &verified)?;
