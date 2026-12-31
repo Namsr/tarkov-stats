@@ -1,5 +1,7 @@
 # TarkovStats APP v2 telemetry: operator checklist (not enabled by a merge)
 
+> Frozen historical v2 proposal. Do not deploy or enable it for 0.6.2. The current write-only v3 candidate and separate release gates are in [APP v3](app-v3/README.md).
+
 APP earns access to the community statistics by explicitly opting into pseudonymous
 sharing. Google sign-in is a separate, optional account connection. The APP's own
 journal continues to be local; changing the sharing switch does not remove it.

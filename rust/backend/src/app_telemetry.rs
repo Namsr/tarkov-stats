@@ -946,6 +946,8 @@ async fn stats(State(a): State<App>, h: HeaderMap, Query(q): Query<StatsQuery>) 
     })
     .await
 }
+// Legacy v2 reference tests only; new production router is v3 write-only.
+#[allow(dead_code)]
 pub(crate) fn router(config: crate::config::Config) -> Router {
     let Some(db) = std::env::var_os("APP_TELEMETRY_DB")
         .map(PathBuf::from)
