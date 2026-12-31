@@ -724,7 +724,7 @@ fn recovered_private_proof_stays_invalid_after_same_day_clock_catches_up() {
     d.execute_batch(STAGE).unwrap();
     let day = 20818;
     let morning = day * DAY + 100;
-    let later = morning + 3600_000;
+    let later = morning + 3_600_000;
     activity(&mut r, cred(1), day, true, false).unwrap();
     submit(&mut d, cred(1), pilot_packet(1, 1, day, 1), day, &[]).unwrap();
     let old = issue(&mut r, "review", later).unwrap();
