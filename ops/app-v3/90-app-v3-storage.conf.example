@@ -1,0 +1,14 @@
+# TEMPLATE ONLY. Never apply automatically from a web release.
+# Require dedicated bounded filesystem verified <=512 MiB and separate
+# website reserve path. Existing deployment mount remains unchanged.
+[Service]
+BindPaths=-/srv/tarkov-app-v3/live:/app-v3-data
+ReadWritePaths=-/app-v3-data
+# Native launch.py builds its own environment: use protected role credentials
+# for APP_V3_PROXY_KEY and root-controlled public role config for other keys.
+# APP_V3_STORAGE_ROOT=/app-v3-data
+# APP_V3_WEBSITE_RESERVE_PATH=/data
+# APP_V3_LEDGER_PUBLIC_KEY=<pinned Ed25519 public key, hexadecimal>
+# APP_ANONYMOUS_V3_ENABLED=0
+# APP_ANONYMOUS_V3_PILOT_APPROVED=0
+# APP_V3_PROXY_VERIFIED=0

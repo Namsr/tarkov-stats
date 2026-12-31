@@ -17,8 +17,10 @@ CREATE TABLE sealed_watermark(id INTEGER PRIMARY KEY CHECK(id=1),day INTEGER NOT
 INSERT INTO sealed_watermark VALUES(1,-1);
 CREATE TABLE archive_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),closed_through INTEGER NOT NULL,last_digest BLOB,last_first INTEGER);
 INSERT INTO archive_control VALUES(1,randomblob(16),-1,NULL,NULL);
-CREATE TABLE ledger_control(id INTEGER PRIMARY KEY CHECK(id=1),serial INTEGER NOT NULL,digest BLOB);
-INSERT INTO ledger_control VALUES(1,0,NULL);
+CREATE TABLE ledger_control(id INTEGER PRIMARY KEY CHECK(id=1),serial INTEGER NOT NULL,digest BLOB,started INTEGER NOT NULL,verified INTEGER NOT NULL,sealed INTEGER NOT NULL,archive_cursor INTEGER NOT NULL,stage_seq INTEGER NOT NULL,registry_seq INTEGER NOT NULL);
+INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1,-1,-1,0,0);
+CREATE TABLE continuity(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL,maintenance_day INTEGER NOT NULL);
+INSERT INTO continuity VALUES(1,0,-1);
 CREATE TABLE archive_prepared(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL,first_day INTEGER NOT NULL,through_day INTEGER NOT NULL,k INTEGER NOT NULL,logical_digest BLOB NOT NULL,file_digest BLOB);
 CREATE TABLE cycle_bounds(id TEXT PRIMARY KEY,first_day INTEGER NOT NULL,last_day INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE privacy_counts(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,n INTEGER NOT NULL,largest_raids INTEGER NOT NULL,total_raids INTEGER NOT NULL,out_n INTEGER NOT NULL,max_out INTEGER NOT NULL,max_surv INTEGER NOT NULL,max_killed INTEGER NOT NULL,kills_n INTEGER NOT NULL,max_kills INTEGER NOT NULL,sec_n INTEGER NOT NULL,max_sec INTEGER NOT NULL,xp_n INTEGER NOT NULL,max_xp INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle)) WITHOUT ROWID;
@@ -37,7 +39,7 @@ CREATE TABLE extra_privacy(kind TEXT,first_day INTEGER,last_day INTEGER,mode INT
 CREATE TABLE rank_hist(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,value INTEGER,installations INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle,metric,value)) WITHOUT ROWID;
 ";
 const ACTIVITY: &str = "
-CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16));
+CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
 CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL,active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
 ";
@@ -60,10 +62,6 @@ struct Wire {
     duration_seconds: Option<u32>,
     in_party: Option<bool>,
     cycle_id: Option<String>,
-    reconnects: Option<u32>,
-    fast_reconnects: Option<u32>,
-    screen_seconds: Option<u32>,
-    preparation: Option<u32>,
     stats: Option<Stats>,
     quality: Option<Quality>,
 }
@@ -100,7 +98,7 @@ struct Fact {
     xp: Option<i64>,
     extras: Vec<Extra>,
 }
-fn collect_extras(r: &Raid, reconnects: Option<u32>, fast: Option<u32>) -> Vec<Extra> {
+fn collect_extras(r: &Raid) -> Vec<Extra> {
     let mut m = std::collections::BTreeMap::<(String, String), (i64, i64)>::new();
     let mut add = |metric: &str, bucket: &str, value: u32, observations: i64| {
         let row = m.entry((metric.into(), bucket.into())).or_default();
@@ -115,13 +113,7 @@ fn collect_extras(r: &Raid, reconnects: Option<u32>, fast: Option<u32>) -> Vec<E
         1,
         1,
     );
-    for (metric, value) in [
-        ("reconnects", reconnects),
-        ("fast_reconnects", fast),
-        ("screen_seconds", r.screen_seconds),
-        ("preparation_seconds", r.preparation),
-        ("in_party", r.in_party.map(u32::from)),
-    ] {
+    for (metric, value) in [("in_party", r.in_party.map(u32::from))] {
         if let Some(v) = value {
             add(metric, "", v, 1);
         }
@@ -135,15 +127,7 @@ fn collect_extras(r: &Raid, reconnects: Option<u32>, fast: Option<u32>) -> Vec<E
             ("fatal_hits", s.fatal_hits),
             ("accuracy_bp", s.accuracy_bp),
             ("meters", s.meters),
-            ("ocr_seconds", s.seconds),
             ("headshots", s.headshots),
-            ("health_centi", s.health_centi),
-            ("fractures", s.fractures),
-            ("bodies", s.bodies),
-            ("safes", s.safes),
-            ("weapons_looted", s.weapons),
-            ("mods", s.mods),
-            ("gear", s.gear),
         ] {
             if let Some(v) = value {
                 add(metric, "", v, 1);
@@ -190,9 +174,6 @@ fn collect_extras(r: &Raid, reconnects: Option<u32>, fast: Option<u32>) -> Vec<E
             }
             if let Some(d) = detail.distance_dm {
                 add("kill_distance_dm", "", d, 1);
-            }
-            if let Some(t) = detail.elapsed {
-                add("kill_elapsed_seconds", "", t, 1);
             }
         }
     }
@@ -566,10 +547,14 @@ fn normalize(w: Wire, today: i64, cycles: &[CycleSpec]) -> R<([u8; 32], i64, i64
     let unknown_map = w.map == "unknown";
     let day = w.day;
     let revision = w.revision;
+    if w.quality
+        .as_ref()
+        .is_some_and(|q| q.duration_seconds != w.duration_seconds)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let duration = w.duration_seconds;
     let cycle_id = w.cycle_id.clone();
-    let reconnects = w.reconnects;
-    let fast = w.fast_reconnects;
     let mut legacy = Raid {
         id: w.id,
         revision,
@@ -578,12 +563,12 @@ fn normalize(w: Wire, today: i64, cycles: &[CycleSpec]) -> R<([u8; 32], i64, i64
         started_at: day.checked_mul(DAY).ok_or(StatusCode::BAD_REQUEST)?,
         ended_at: None,
         estimated_end: None,
-        reconnects: w.reconnects.unwrap_or(0),
-        fast_reconnects: w.fast_reconnects.unwrap_or(0),
+        reconnects: 0,
+        fast_reconnects: 0,
         outcome: w.outcome,
         role: w.role,
-        screen_seconds: w.screen_seconds,
-        preparation: w.preparation,
+        screen_seconds: None,
+        preparation: None,
         in_party: w.in_party,
         stats: w.stats,
         quality: w.quality,
@@ -646,11 +631,9 @@ fn normalize(w: Wire, today: i64, cycles: &[CycleSpec]) -> R<([u8; 32], i64, i64
         cycle_last: cycle.map(|c| c.last).unwrap_or(0),
         outcome,
         kills: stats.and_then(|s| s.kills).map(i64::from),
-        seconds: duration
-            .or_else(|| stats.and_then(|s| s.seconds))
-            .map(i64::from),
+        seconds: duration.map(i64::from),
         xp: stats.and_then(|s| s.xp).map(i64::from),
-        extras: collect_extras(&legacy, reconnects, fast),
+        extras: collect_extras(&legacy),
     };
     Ok((id, day, i64::try_from(revision).map_err(invalid)?, fp, f))
 }
@@ -736,6 +719,7 @@ fn submit(
         .map_err(unavailable)?;
     let remaining = (5000 - token_count).min(1_000_000 - global_count);
     let mut changed = 0i64;
+    let mut extra_work = 0usize;
     for w in packet.raids {
         let (id, day, revision, fp, f) = normalize(w, today, cycles)?;
         if day <= sealed {
@@ -832,6 +816,10 @@ fn submit(
             if changed >= remaining {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
+            extra_work = extra_work.saturating_add(old_fact.extras.len());
+            if extra_work > 1024 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
             adjust(&tx, day, &old_fact, -1)?;
         } else {
             if changed >= remaining {
@@ -847,6 +835,10 @@ fn submit(
             if individual >= 512 {
                 return Err(StatusCode::UNPROCESSABLE_ENTITY);
             }
+        }
+        extra_work = extra_work.saturating_add(f.extras.len());
+        if extra_work > 1024 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         adjust(&tx, day, &f, 1)?;
         changed += 1;
@@ -877,6 +869,8 @@ fn submit(
         tx.execute("INSERT OR REPLACE INTO staged_events VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",params![id.as_slice(),day,slot.as_slice(),revision,fp.as_slice(),f.mode,f.map,f.role,f.cycle,f.cycle_first,f.cycle_last,f.outcome,f.kills,f.seconds,f.xp,encoded,week_slot.as_slice(),day_tag.as_slice(),week_tag.as_slice()]).map_err(unavailable)?;
     }
     if changed > 0 {
+        tx.execute("UPDATE continuity SET seq=seq+?1 WHERE id=1", [changed])
+            .map_err(unavailable)?;
         tx.execute("INSERT INTO receipt_quota VALUES(?1,?2,?3) ON CONFLICT(day,slot) DO UPDATE SET accepted=accepted+excluded.accepted",params![today,quota.as_slice(),changed]).map_err(unavailable)?;
         tx.execute("INSERT INTO receipt_totals VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted",params![today,changed]).map_err(unavailable)?;
     }
@@ -1178,6 +1172,11 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
         [today - GRACE - 1],
     )
     .map_err(unavailable)?;
+    tx.execute(
+        "UPDATE continuity SET seq=seq+1,maintenance_day=max(maintenance_day,?1) WHERE id=1",
+        [today],
+    )
+    .map_err(unavailable)?;
     tx.commit().map_err(unavailable)?;
     // Core draft: after sealing, try to truncate the WAL, otherwise the
     // production privacy export must wait, never claim old key bytes erased.
@@ -1245,6 +1244,10 @@ fn activity(
     };
     tx.execute("UPDATE registrations SET last_active=max(coalesce(last_active,?2),?2),last_upload=CASE WHEN ?3 THEN max(coalesce(last_upload,?2),?2) ELSE last_upload END WHERE credential_id=?1",params![c.id.as_slice(),today,upload]).map_err(unavailable)?;
     tx.execute("INSERT INTO activity_daily VALUES(?1,?2,?3,?4) ON CONFLICT(day) DO UPDATE SET new_registrations=new_registrations+excluded.new_registrations,active_installations=active_installations+excluded.active_installations,uploading_installations=uploading_installations+excluded.uploading_installations",params![today,new,active,uploader]).map_err(unavailable)?;
+    if new != 0 || active != 0 || uploader != 0 {
+        tx.execute("UPDATE registry_control SET seq=seq+1 WHERE id=1", [])
+            .map_err(unavailable)?;
+    }
     tx.commit().map_err(unavailable)
 }
 // Prototype projection copies final rows into a separate schema without any ID or key.
@@ -2288,6 +2291,8 @@ fn commit_prepared(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
+        .map_err(unavailable)?;
     tx.commit().map_err(unavailable)?;
     checkpoint_secure(db)?;
     require_authoritative_archive(db, proof)
@@ -2487,6 +2492,7 @@ struct LocalHttp {
     cycles: Arc<Vec<CycleSpec>>,
     store: Option<Arc<super::gate::PilotStore>>,
     trusted: Arc<String>,
+    proxy_key: Option<[u8; 32]>,
 }
 fn local_open(path: &Path) -> R<Connection> {
     let db = Connection::open_with_flags(
@@ -2617,6 +2623,7 @@ fn local_router(a: LocalHttp) -> Router {
     let admission = Admission {
         admission: Arc::new(Semaphore::new(32)),
         limits: Arc::new(Mutex::new(Limits::new())),
+        proxy_key: a.proxy_key,
     };
     let trusted = a.trusted.clone();
     Router::new()
@@ -2653,6 +2660,7 @@ async fn anonymous_v3_external_loopback() {
         cycles: Arc::new(Vec::new()),
         store: None,
         trusted: Arc::new("x-real-ip".into()),
+        proxy_key: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2832,6 +2840,14 @@ fn expire_inactive(registry: &Connection, today: i64) -> R<usize> {
             [today - 90],
         )
         .map_err(unavailable)?;
+    if deleted > 0 {
+        registry
+            .execute(
+                "UPDATE registry_control SET seq=seq+?1 WHERE id=1",
+                [deleted as i64],
+            )
+            .map_err(unavailable)?;
+    }
     checkpoint_secure(registry)?;
     Ok(deleted)
 }
@@ -3010,7 +3026,7 @@ fn weapon_hit_faction_party_and_levels_correct_then_suppress_rare_categories() {
         .collect();
     assert_eq!(codes.len(), 2);
     let make = |i: u8, rev: u64, common: bool, party: bool| -> Packet {
-        serde_json::from_value(json!({"version":3,"raids":[{"id":format!("{i:02x}").repeat(32),"revision":rev,"day":day,"map":"customs","mode":"regular","role":"pmc","outcome":if i==1{"killed"}else{"survived"},"duration_seconds":120,"in_party":party,"stats":{"kills":1,"shots":if common{None}else{Some(3)},"hits":2,"damage":40,"xp":100,"pmc_level":30,"headshots":0,"xp_parts":{"combat":30},"fatal_hit":if i==1{Some(if common{"thorax"}else{"head"})}else{None},"victims":[{"faction":"USEC","count":1}],"details":[{"index":1,"weapon":if common{codes[1]}else{codes[0]},"elapsed":60,"hit":if common{"thorax"}else{"head"},"distance_dm":100,"faction":"USEC"}]}}]})).unwrap()
+        serde_json::from_value(json!({"version":3,"raids":[{"id":format!("{i:02x}").repeat(32),"revision":rev,"day":day,"map":"customs","mode":"regular","role":"pmc","outcome":if i==1{"killed"}else{"survived"},"duration_seconds":120,"in_party":party,"stats":{"kills":1,"shots":if common{None}else{Some(3)},"hits":2,"damage":40,"xp":100,"pmc_level":30,"headshots":0,"xp_parts":{"combat":30},"fatal_hit":if i==1{Some(if common{"thorax"}else{"head"})}else{None},"victims":[{"faction":"USEC","count":1}],"details":[{"index":1,"weapon":if common{codes[1]}else{codes[0]},"hit":if common{"thorax"}else{"head"},"distance_dm":100,"faction":"USEC"}]}}]})).unwrap()
     };
     submit(&mut db, cred(1), make(1, 1, false, true), day, &[]).unwrap();
     let old: i64 = db
@@ -3122,6 +3138,7 @@ async fn true_seasonal_http_and_physical_archive_proof() {
         cycles: Arc::new(vec![season.clone()]),
         store: None,
         trusted: Arc::new("x-real-ip".into()),
+        proxy_key: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4084,6 +4101,19 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
     let Ok(store) = super::gate::PilotStore::configured() else {
         return Router::new();
     };
+    let bind = std::env::var("RUST_API_BIND").unwrap_or_else(|_| "127.0.0.1:3001".into());
+    if !bind
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback())
+    {
+        return Router::new();
+    }
+    let Some(proxy_key) = std::env::var("APP_V3_PROXY_KEY")
+        .ok()
+        .and_then(|v| hex::<32>(&v))
+    else {
+        return Router::new();
+    };
     let trusted = Arc::new("x-real-ip".to_owned());
     let cycles = config
         .public_seasons(crate::now_ms())
@@ -4108,6 +4138,7 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
         cycles: Arc::new(cycles),
         store: Some(Arc::new(store)),
         trusted,
+        proxy_key: Some(proxy_key),
     })
 }
 pub(crate) fn run_init(root: &Path) -> R<()> {
@@ -4122,6 +4153,17 @@ pub(crate) fn run_init(root: &Path) -> R<()> {
         .map_err(unavailable)?;
     st.pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
+    let today = crate::now_ms().div_euclid(DAY);
+    st.execute(
+        "UPDATE continuity SET maintenance_day=?1 WHERE id=1",
+        [today],
+    )
+    .map_err(unavailable)?;
+    st.execute(
+        "UPDATE sealed_watermark SET day=?1 WHERE id=1",
+        [today - GRACE - 1],
+    )
+    .map_err(unavailable)?;
     let store: [u8; 16] = st
         .query_row("SELECT store_id FROM archive_control WHERE id=1", [], |r| {
             r.get(0)
@@ -4132,7 +4174,7 @@ pub(crate) fn run_init(root: &Path) -> R<()> {
         .map_err(unavailable)?;
     r.execute_batch(ACTIVITY).map_err(unavailable)?;
     r.execute(
-        "INSERT INTO registry_control VALUES(1,?1)",
+        "INSERT INTO registry_control(id,store_id) VALUES(1,?1)",
         [store.as_slice()],
     )
     .map_err(unavailable)?;
@@ -4221,6 +4263,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         cycles: Arc::new(vec![]),
         store: Some(Arc::new(store.clone())),
         trusted: Arc::new("x-real-ip".into()),
+        proxy_key: Some([0xab; 32]),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4237,7 +4280,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         let token = format!("{}.{}", "91".repeat(16), "92".repeat(32));
         let body = serde_json::to_string(&data).unwrap();
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-        sock.write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        sock.write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nX-App-V3-Proxy: {}\r\nX-Real-IP: 192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}","ab".repeat(32),body.len()).as_bytes()).await.unwrap();
         let mut response = String::new();
         tokio::time::timeout(Duration::from_secs(10), sock.read_to_string(&mut response))
             .await
@@ -4256,6 +4299,12 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         let lineage: [u8; 16] = db
             .query_row("SELECT store_id FROM archive_control", [], |r| r.get(0))
             .unwrap();
+        let (stage_seq, registry_seq) = store
+            .continuity(&local_open(&store.registry()).unwrap(), &db)
+            .unwrap();
+        let sealed: i64 = db
+            .query_row("SELECT day FROM sealed_watermark", [], |r| r.get(0))
+            .unwrap();
         drop(db);
         let now = crate::now_ms();
         let r = super::gate::Receipt {
@@ -4271,7 +4320,9 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             registry_sha256: hx(&digest_file(&store.registry()).unwrap()),
             stage_bytes: std::fs::metadata(store.stage()).unwrap().len(),
             registry_bytes: std::fs::metadata(store.registry()).unwrap().len(),
-            sealed_through: -1,
+            sealed_through: sealed,
+            stage_seq,
+            registry_seq,
             archive_cursor: -1,
             archive_chain: vec![],
         };
@@ -4426,6 +4477,10 @@ fn reconcile_receipt(
         }
         return Ok(None);
     };
+    let (stage_seq, registry_seq) = store.continuity(registry, stage)?;
+    if stage_seq < verified.receipt.stage_seq || registry_seq < verified.receipt.registry_seq {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if lineage != verified.store || verified.receipt.sealed_through > sealed {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -4557,4 +4612,37 @@ fn reverse_missing_candidate_rows_refuse_archive_and_purge() {
         archive_projection(&both, day + 80, 5),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
+}
+
+#[test]
+fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
+    let day = 20818;
+    let mut v = serde_json::to_value(packet(1, 1, day, "customs", Some(1))).unwrap();
+    v["raids"][0]["reconnects"] = json!(1);
+    assert!(serde_json::from_value::<Packet>(v).is_err());
+    let mut v = serde_json::to_value(packet(1, 1, day, "customs", Some(1))).unwrap();
+    v["raids"][0]["stats"]["health_centi"] = json!(1);
+    assert!(serde_json::from_value::<Packet>(v).is_err());
+    let mut v = serde_json::to_value(packet(1, 1, day, "customs", Some(1))).unwrap();
+    v["raids"][0]["stats"]["details"] = json!([{"index":1,"elapsed":1}]);
+    assert!(serde_json::from_value::<Packet>(v).is_err());
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(STAGE).unwrap();
+    let mut batch = Packet {
+        version: 3,
+        raids: Vec::new(),
+    };
+    let build = |i: u8| {
+        serde_json::from_value::<Packet>(json!({"version":3,"raids":[{"id":format!("{i:02x}").repeat(32),"revision":1,"day":day,"map":"customs","mode":"regular","role":"pmc","outcome":"survived","in_party":true,"duration_seconds":120,"quality":{"schema":1,"app":[0,6,2],"duration_source":1,"duration_seconds":120,"capture":{"ocr":1,"pages":[3,3,3,3],"unclassified":0,"dropped":0,"rows":0,"expected":0}},"stats":{"kills":1,"shots":10,"hits":2,"damage":100,"armor_damage":20,"fatal_hits":1,"accuracy_bp":2000,"meters":100,"xp":30,"pmc_level":10,"headshots":0,"xp_parts":{"combat":30},"victims":[],"details":[]}}]})).unwrap()
+    };
+    for i in 1..=100u8 {
+        batch.raids.extend(build(i).raids)
+    }
+    assert_eq!(
+        submit(&mut db, cred(1), batch, day, &[]),
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert_eq!(totals(&db), (0, 0, 0, 0));
+    submit(&mut db, cred(1), build(1), day, &[]).unwrap();
+    assert_eq!(totals(&db), (1, 1, 1, 120));
 }

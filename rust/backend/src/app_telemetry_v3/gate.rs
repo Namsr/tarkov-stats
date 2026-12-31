@@ -116,6 +116,8 @@ pub(super) struct Receipt {
     pub stage_bytes: u64,
     pub registry_bytes: u64,
     pub sealed_through: i64,
+    pub stage_seq: i64,
+    pub registry_seq: i64,
     pub archive_cursor: i64,
     pub archive_chain: Vec<Chunk>,
 }
@@ -173,6 +175,8 @@ pub(super) fn verify_envelope_mode(
         || r.sealed_through < r.archive_cursor
         || r.sealed_through > now.div_euclid(DAY)
         || r.archive_cursor < -1
+        || r.stage_seq < 0
+        || r.registry_seq < 0
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -183,7 +187,11 @@ pub(super) fn verify_envelope_mode(
         if hex::<32>(&chunk.logical_sha256).is_none()
             || chunk.first != next
             || chunk.through < chunk.first
-            || (chunk.through + 4).rem_euclid(7) != 0
+            || chunk.through > r.archive_cursor
+            || chunk
+                .through
+                .checked_add(4)
+                .is_none_or(|x| x.rem_euclid(7) != 0)
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -210,11 +218,14 @@ pub(super) struct PilotStore {
     cap: u64,
     reserve: u64,
     headroom: u64,
+    reserve_root: PathBuf,
+    dedicated: bool,
 }
 #[derive(Debug)]
 pub(super) struct Usage {
     pub bytes: u64,
     pub available: u64,
+    pub storage_available: u64,
     pub warning: bool,
 }
 impl PilotStore {
@@ -230,28 +241,75 @@ impl PilotStore {
         Self::open(&root)
     }
     pub(super) fn open(root: &Path) -> R<Self> {
+        let public = std::env::var("APP_V3_LEDGER_PUBLIC_KEY")
+            .ok()
+            .and_then(|v| hex::<32>(&v))
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let reserve_root = PathBuf::from(
+            std::env::var_os("APP_V3_WEBSITE_RESERVE_PATH")
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        );
+        if !reserve_root.is_absolute() || !reserve_root.is_dir() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let s = Self::open_with_key(
+            root,
+            public,
+            std::fs::canonicalize(reserve_root).map_err(unavailable)?,
+            true,
+        )?;
+        // A real dedicated bounded volume, not an operator string: require
+        // physical capacity <= pilot cap. Its backing allocation is accounted
+        // by the independent website reserve check. Default shared root fails.
+        let total = volume_total(&s.root)?;
+        if total > CAP || total < HEADROOM {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&s.root).map_err(unavailable)?.dev()
+                == std::fs::metadata(&s.reserve_root)
+                    .map_err(unavailable)?
+                    .dev()
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        Ok(s)
+    }
+    fn open_with_key(
+        root: &Path,
+        public: [u8; 32],
+        reserve_root: PathBuf,
+        dedicated: bool,
+    ) -> R<Self> {
         let root = private_root(root)?;
         for name in ["stage.db", "activity.db", "writer.lock", "ledger.pub"] {
             regular(&root.join(name))?;
         }
-        let public_utf8 = capped_read(&root.join("ledger.pub"), 128)?;
-        let public = hex::<32>(
-            std::str::from_utf8(&public_utf8)
-                .map_err(unavailable)?
-                .trim(),
-        )
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let local = capped_read(&root.join("ledger.pub"), 128)?;
+        let local = hex::<32>(std::str::from_utf8(&local).map_err(unavailable)?.trim())
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if local != public {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         Ok(Self {
             root,
             public,
             cap: CAP,
             reserve: RESERVE,
             headroom: HEADROOM,
+            reserve_root,
+            dedicated,
         })
     }
     #[cfg(test)]
     pub(super) fn open_for_test(root: &Path) -> R<Self> {
-        let mut s = Self::open(root)?;
+        let key = capped_read(&root.join("ledger.pub"), 128)?;
+        let public = hex::<32>(std::str::from_utf8(&key).map_err(unavailable)?.trim())
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut s = Self::open_with_key(root, public, root.to_path_buf(), false)?;
         s.cap = 32 * 1024 * 1024;
         s.reserve = 0;
         s.headroom = 2 * 1024 * 1024;
@@ -278,18 +336,25 @@ impl PilotStore {
         Ok(f)
     }
     pub(super) fn usage(&self) -> R<Usage> {
+        private_root(&self.root)?;
+        if self.dedicated && volume_total(&self.root)? > self.cap {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let bytes = tree_bytes(&self.root)?;
-        let available = free_space(&self.root).map_err(unavailable)?;
+        let available = free_space(&self.reserve_root).map_err(unavailable)?;
+        let storage_available = free_space(&self.root).map_err(unavailable)?;
         Ok(Usage {
             bytes,
             available,
+            storage_available,
             warning: bytes >= WARN,
         })
     }
     pub(super) fn precheck(&self) -> R<Usage> {
         let u = self.usage()?;
         if u.bytes.saturating_add(self.headroom) > self.cap
-            || u.available < self.reserve.saturating_add(self.headroom)
+            || u.available < self.reserve
+            || u.storage_available < self.headroom
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -366,6 +431,22 @@ impl PilotStore {
         }
         Ok((store, cursor, digest, sealed))
     }
+    pub(super) fn continuity(&self, registry: &Connection, stage: &Connection) -> R<(i64, i64)> {
+        let st = stage
+            .query_row("SELECT seq FROM continuity WHERE id=1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(unavailable)?;
+        let rg = registry
+            .query_row("SELECT seq FROM registry_control WHERE id=1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(unavailable)?;
+        if st < 0 || rg < 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok((st, rg))
+    }
     pub(super) fn admit(
         &self,
         registry: &mut Connection,
@@ -380,6 +461,22 @@ impl PilotStore {
             || sealed < verified.receipt.sealed_through
             || last.as_deref() != verified.last_archive_digest.as_ref().map(|x| x.as_slice())
         {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let (st, rg) = self.continuity(registry, stage)?;
+        let today = now.div_euclid(DAY);
+        let maintenance: i64 = stage
+            .query_row("SELECT maintenance_day FROM continuity", [], |r| r.get(0))
+            .map_err(unavailable)?;
+        if st < verified.receipt.stage_seq
+            || rg < verified.receipt.registry_seq
+            || maintenance < today - 1
+            || verified.receipt.sealed_through < today - 33
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let late_archive:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM closed_periods WHERE kind='week' AND facts>0 AND last_day>?1 AND closed_on<?2)",params![cursor,today-2],|r|r.get(0)).map_err(unavailable)?;
+        if late_archive {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let today = now.div_euclid(DAY);
@@ -424,13 +521,16 @@ pub(super) fn check_and_record_receipt(
     tx: &rusqlite::Transaction<'_>,
     verified: &Verified,
 ) -> R<()> {
-    let (serial, digest): (i64, Option<Vec<u8>>) = tx
-        .query_row(
-            "SELECT serial,digest FROM ledger_control WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(unavailable)?;
+    let (serial,digest,started,verified_at,sealed,cursor,stage_seq,registry_seq):(i64,Option<Vec<u8>>,i64,i64,i64,i64,i64,i64)=tx.query_row("SELECT serial,digest,started,verified,sealed,archive_cursor,stage_seq,registry_seq FROM ledger_control WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).map_err(unavailable)?;
+    if verified.receipt.snapshot_started_ms < started
+        || verified.receipt.verified_ms < verified_at
+        || verified.receipt.sealed_through < sealed
+        || verified.receipt.archive_cursor < cursor
+        || verified.receipt.stage_seq < stage_seq
+        || verified.receipt.registry_seq < registry_seq
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let next = verified.receipt.serial;
     if next < serial || next == serial && digest.as_deref() != Some(verified.digest.as_slice()) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -514,6 +614,8 @@ mod tests {
             stage_bytes: 8192,
             registry_bytes: 4096,
             sealed_through: -1,
+            stage_seq: 0,
+            registry_seq: 0,
             archive_cursor: -1,
             archive_chain: vec![],
         }

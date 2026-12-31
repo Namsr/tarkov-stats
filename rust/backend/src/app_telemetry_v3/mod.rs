@@ -115,23 +115,22 @@ const ZONES: &[&str] = &[
 ];
 const MAX_BODY: usize = 512 * 1024;
 const DAY: i64 = 86_400_000;
-fn source(h: &HeaderMap, trusted: &str) -> String {
+fn source(h: &HeaderMap, trusted: &str) -> Option<String> {
     let mut values = h.get_all(trusted).iter();
-    let Some(value) = values.next() else {
-        return "unknown".into();
-    };
+    let value = values.next()?;
     if values.next().is_some() {
-        return "unknown".into();
+        return None;
     }
     value
         .to_str()
+        .ok()?
+        .parse::<std::net::IpAddr>()
         .ok()
-        .and_then(|x| x.parse::<std::net::IpAddr>().ok())
         .map(|x| x.to_string())
-        .unwrap_or_else(|| "unknown".into())
 }
 #[derive(Clone)]
 struct Admission {
+    proxy_key: Option<[u8; 32]>,
     admission: Arc<Semaphore>,
     limits: Arc<Mutex<Limits>>,
 }
@@ -218,11 +217,30 @@ fn allow(a: &Admission, c: Credential, registration_source: Option<String>) -> R
 }
 
 // Cover JSON extraction as well as work waiting for SQLite.
+#[allow(deprecated)]
 async fn admit(
     State((a, trusted)): State<(Admission, Arc<String>)>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if let Some(expected) = a.proxy_key {
+        let mut values = req.headers().get_all("x-app-v3-proxy").iter();
+        let actual = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(hex::<32>);
+        if values.next().is_some()
+            || !actual.is_some_and(|x| {
+                ring::constant_time::verify_slices_are_equal(&x, &expected).is_ok()
+            })
+            || source(req.headers(), &trusted).is_none()
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else {
+        #[cfg(not(test))]
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let c = match credential(req.headers()) {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -231,7 +249,7 @@ async fn admit(
         .uri()
         .path()
         .ends_with("/register")
-        .then(|| source(req.headers(), &trusted));
+        .then(|| source(req.headers(), &trusted).unwrap_or_else(|| "unknown".into()));
     if let Err(e) = allow(&a, c, source) {
         return (e, [("retry-after", "60")]).into_response();
     }
@@ -300,6 +318,44 @@ fn free_space(p: &Path) -> std::io::Result<u64> {
     }
     Ok(avail)
 }
+#[cfg(unix)]
+fn volume_total(p: &Path) -> R<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(unavailable)?;
+    let mut v = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c.as_ptr(), v.as_mut_ptr()) } != 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let v = unsafe { v.assume_init() };
+    u64::try_from(u128::from(v.f_blocks) * u128::from(v.f_frsize)).map_err(unavailable)
+}
+#[cfg(windows)]
+fn volume_total(p: &Path) -> R<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            name: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut total = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            std::ptr::null_mut(),
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(total)
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Raid {
@@ -359,7 +415,6 @@ struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     accuracy_bp: Option<u32>,
     meters: Option<u32>,
-    seconds: Option<u32>,
     xp: Option<u32>,
     // Omit absent levels so retries keep their pre-extension fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -367,13 +422,6 @@ struct Stats {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     xp_parts: std::collections::BTreeMap<String, u32>,
     headshots: Option<u32>,
-    health_centi: Option<u32>,
-    fractures: Option<u32>,
-    bodies: Option<u32>,
-    safes: Option<u32>,
-    weapons: Option<u32>,
-    mods: Option<u32>,
-    gear: Option<u32>,
     fatal_hit: Option<String>,
     victims: Vec<Victim>,
     details: Vec<Detail>,
@@ -389,7 +437,6 @@ struct Victim {
 struct Detail {
     index: u32,
     weapon: Option<String>,
-    elapsed: Option<u32>,
     hit: Option<String>,
     distance_dm: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -459,10 +506,9 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
             || s.accuracy_bp.is_some_and(|v| v > 10000)
             || s.fatal_hits.is_some_and(|v| v > 1000)
             || s.armor_damage.is_some_and(|v| v > 100000)
-            || s.xp_parts.iter().any(|(key, value)| {
-                !XP_FIELDS.contains(&key.as_str())
-                    || *value > if key == "bonus_pct" { 1000 } else { 999999 }
-            })
+            || s.xp_parts
+                .iter()
+                .any(|(key, value)| key != "combat" || *value > 999999)
             || s.victims.len() > FACTIONS.len()
             || s.details.len() > 100
             || !permitted(&s.fatal_hit, ZONES)
@@ -478,31 +524,16 @@ fn validate(r: &Raid, now: i64) -> R<([u8; 32], i64, i64)> {
                     || d.weapon.as_deref().is_some_and(|w| !weapons(w))
                     || !permitted(&d.faction, FACTIONS)
                     || !permitted(&d.hit, ZONES)
-                    || d.elapsed.is_some_and(|n| n > 86400)
                     || d.distance_dm.is_some_and(|n| n > 100_000)
             })
             || [s.kills, s.headshots]
                 .into_iter()
                 .flatten()
                 .any(|x| x > 1000)
-            || [
-                s.shots,
-                s.hits,
-                s.damage,
-                s.meters,
-                s.seconds,
-                s.xp,
-                s.health_centi,
-                s.fractures,
-                s.bodies,
-                s.safes,
-                s.weapons,
-                s.mods,
-                s.gear,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|n| n > 10_000_000)
+            || [s.shots, s.hits, s.damage, s.meters, s.xp]
+                .into_iter()
+                .flatten()
+                .any(|n| n > 10_000_000)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -522,7 +553,6 @@ fn filter_ocr(r: &mut Raid) {
     s.hits = s.hits.filter(|&n| n < 10000);
     s.damage = s.damage.filter(|&n| n <= 100000);
     s.meters = s.meters.filter(|&n| n <= 100000);
-    s.seconds = s.seconds.filter(|&n| n <= 86400);
     s.xp = s.xp.filter(|&n| n <= 999999);
 }
 

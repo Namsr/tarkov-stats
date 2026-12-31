@@ -75,6 +75,8 @@ GEMINI.md
 !/docs/progression-materialization-benchmark.json
 !/docs/storage-format.md
 /ops/*
+!/ops/app-v3/
+!/ops/app-v3/*
 !/ops/night/
 /ops/night/*
 !/ops/night/night.py
