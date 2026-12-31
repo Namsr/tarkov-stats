@@ -534,4 +534,4 @@ struct Version {
 
 mod core;
 mod gate;
-pub(crate) use core::{router, run_init};
+pub(crate) use core::{router, run_init, run_maintenance, run_status};

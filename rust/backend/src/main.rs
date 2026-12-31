@@ -170,6 +170,14 @@ mod regular_risk_reference_backfill;
 mod night_scope;
 
 fn main() {
+    if let Some(command)=env::args_os().nth(1){
+        if command=="app-v3-maintain" || command=="app-v3-status"{
+            let args:Vec<_>=env::args_os().collect();
+            let result=if args.len()!=3{Err(axum::http::StatusCode::BAD_REQUEST)}else if command=="app-v3-maintain"{app_telemetry_v3::run_maintenance(std::path::Path::new(&args[2]))}else{app_telemetry_v3::run_status(std::path::Path::new(&args[2]))};
+            if result.is_err(){eprintln!("APP v3 maintenance/status refused");std::process::exit(2);}return;
+        }
+    }
+
     if env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("app-v3-init")){
         let args:Vec<_>=env::args_os().collect();
         if args.len()!=3 || app_telemetry_v3::run_init(std::path::Path::new(&args[2])).is_err(){

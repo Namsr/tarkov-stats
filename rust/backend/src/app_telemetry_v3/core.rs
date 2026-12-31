@@ -12,7 +12,7 @@ use rusqlite::Transaction;
 const GRACE: i64 = 30;
 const STAGE: &str = "
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
-CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
+CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,facts INTEGER NOT NULL,evidence BLOB NOT NULL CHECK(length(evidence)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE sealed_watermark(id INTEGER PRIMARY KEY CHECK(id=1),day INTEGER NOT NULL);
 INSERT INTO sealed_watermark VALUES(1,-1);
 CREATE TABLE archive_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),closed_through INTEGER NOT NULL,last_digest BLOB,last_first INTEGER);
@@ -943,7 +943,7 @@ fn flush_sealed_slot(
 const DAY_SCAN: &str = "SELECT day_slot AS slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,day_tag AS tag FROM staged_events WHERE day=?1 ORDER BY slot";
 const WEEK_SCAN: &str = "SELECT week_slot AS slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,week_tag AS tag FROM staged_events WHERE day-((day+3)%7)=?1 UNION ALL SELECT slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,week_tag AS tag FROM week_pending WHERE day-((day+3)%7)=?1 ORDER BY slot";
 #[allow(deprecated)]
-fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<()> {
+fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<i64> {
     let key = verified_period_key(tx, p)?;
     // At seal time, stream complete contributions ordered by one period slot.
     // The slot is not written to any per-aggregate row. The weekly carry
@@ -956,9 +956,11 @@ fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<()> {
     let mut st = tx.prepare(sql).map_err(unavailable)?;
     let mut rows = st.query([p.first]).map_err(unavailable)?;
     let mut prior = None::<[u8; 32]>;
+    let mut facts = 0i64;
     let mut core = SlotCore::new();
     let mut extra = SlotExtras::new();
     while let Some(r) = rows.next().map_err(unavailable)? {
+        facts += 1;
         let slot: [u8; 32] = r.get(0).map_err(unavailable)?;
         if prior.is_some_and(|x| x != slot) {
             flush_sealed_slot(tx, p, &mut core, &mut extra)?;
@@ -1026,7 +1028,81 @@ fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<()> {
         }
     }
     flush_sealed_slot(tx, p, &mut core, &mut extra)?;
-    Ok(())
+    Ok(facts)
+}
+fn period_evidence_digest(db: &Connection, p: &Period) -> R<[u8; 32]> {
+    // At sealing, bind the *complete* raw daily and computed privacy/rank
+    // candidate sets, including empty sets, until verified archive purge.
+    // This detects reverse missing rows as corruption, not sparse policy.
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    for (table, filter, order) in [
+        (
+            "daily_totals",
+            "day BETWEEN ?2 AND ?3",
+            "day,mode,map,role,cycle",
+        ),
+        (
+            "daily_extra",
+            "day BETWEEN ?2 AND ?3",
+            "day,mode,map,role,cycle,metric,bucket",
+        ),
+        (
+            "privacy_counts",
+            "kind=?1 AND first_day=?2 AND last_day=?3",
+            "kind,first_day,last_day,mode,map,role,cycle",
+        ),
+        (
+            "extra_privacy",
+            "kind=?1 AND first_day=?2 AND last_day=?3",
+            "kind,first_day,last_day,mode,map,role,cycle,metric,bucket",
+        ),
+        (
+            "rank_hist",
+            "kind=?1 AND first_day=?2 AND last_day=?3",
+            "kind,first_day,last_day,mode,map,role,cycle,metric,value",
+        ),
+    ] {
+        h.update(table.as_bytes());
+        h.update(&[0]);
+        let mut st = db
+            .prepare(&format!(
+                "SELECT * FROM {table} WHERE {filter} ORDER BY {order}"
+            ))
+            .map_err(unavailable)?;
+        let columns = st.column_count();
+        let mut rows = st
+            .query(params![p.kind, p.first, p.last])
+            .map_err(unavailable)?;
+        let mut n = 0u64;
+        while let Some(r) = rows.next().map_err(unavailable)? {
+            n += 1;
+            h.update(&[0xfe]);
+            for i in 0..columns {
+                use rusqlite::types::ValueRef;
+                match r.get_ref(i).map_err(unavailable)? {
+                    ValueRef::Null => h.update(&[0]),
+                    ValueRef::Integer(v) => {
+                        h.update(&[1]);
+                        h.update(&v.to_le_bytes());
+                    }
+                    ValueRef::Text(v) => {
+                        h.update(&[2]);
+                        h.update(&(v.len() as u64).to_le_bytes());
+                        h.update(v);
+                    }
+                    ValueRef::Blob(v) => {
+                        h.update(&[3]);
+                        h.update(&(v.len() as u64).to_le_bytes());
+                        h.update(v);
+                    }
+                    _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                }
+            }
+        }
+        h.update(&[0xff]);
+        h.update(&n.to_le_bytes());
+    }
+    h.finish().as_ref().try_into().map_err(unavailable)
 }
 fn finalize(db: &mut Connection, today: i64) -> R<()> {
     db.pragma_update(None, "secure_delete", "ON")
@@ -1073,10 +1149,11 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
         if ring::digest::digest(&ring::digest::SHA256, &secret).as_ref() != digest.as_slice() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        materialize_period(&tx, &p)?;
+        let facts = materialize_period(&tx, &p)?;
+        let evidence = period_evidence_digest(&tx, &p)?;
         tx.execute(
-            "INSERT INTO closed_periods VALUES(?1,?2,?3,?4)",
-            params![p.kind, p.first, p.last, today],
+            "INSERT INTO closed_periods VALUES(?1,?2,?3,?4,?5,?6)",
+            params![p.kind, p.first, p.last, today, facts, evidence.as_slice()],
         )
         .map_err(unavailable)?;
         tx.execute(
@@ -1324,6 +1401,29 @@ fn write_safe_extra(db: &Connection, s: &SafeRollup, k: i64) -> R<bool> {
             .or_default()
             .push((bucket, obs, val, n, safe));
     }
+    let mut expected=db.prepare("SELECT metric,bucket,total_observations,total_value FROM extra_privacy WHERE kind=?1 AND first_day=?2 AND last_day=?3 AND mode=?4 AND map=?5 AND role=?6 AND cycle=?7").map_err(unavailable)?;
+    let checked = expected
+        .query_map(
+            params![s.kind, s.first, s.last, mode, map, role, cycle],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .map_err(unavailable)?;
+    for item in checked {
+        let (metric, bucket, obs, val) = item.map_err(unavailable)?;
+        if !groups.get(&metric).is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r.0 == bucket && r.1 == obs && r.2 == val)
+        }) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
     let mut blocked = std::collections::BTreeSet::<String>::new();
     for (metric, rows) in &groups {
         let obs = rows.iter().map(|r| r.1).sum::<i64>();
@@ -1408,7 +1508,7 @@ fn write_safe(db: &Connection, s: SafeRollup, k: i64) -> R<()> {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(unavailable)?;
         if values.iter().map(|(_, n)| *n).sum::<i64>() != p.n {
-            continue;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         for (lo, hi, n) in rank_bins(metric, &values, k) {
             db.execute(
@@ -1516,6 +1616,39 @@ fn archive_projection(db: &Connection, today: i64, k: i64) -> R<()> {
     let unclosed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT DISTINCT day FROM daily_totals WHERE day BETWEEN ?1 AND ?2) d WHERE NOT EXISTS(SELECT 1 FROM closed_periods c WHERE c.kind='day' AND c.first_day=d.day AND c.last_day=d.day) OR NOT EXISTS(SELECT 1 FROM closed_periods c WHERE c.kind='week' AND c.first_day=d.day-((d.day+3)%7) AND c.last_day=d.day-((d.day+3)%7)+6))",params![cursor+1,through],|r|r.get(0)).map_err(unavailable)?;
     if unclosed {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    {
+        let mut st=db.prepare("SELECT kind,first_day,last_day,facts,evidence FROM closed_periods WHERE first_day>=?1 AND last_day<=?2").map_err(unavailable)?;
+        let rows = st
+            .query_map(params![cursor + 1, through], |r| {
+                Ok((
+                    Period {
+                        kind: r.get(0)?,
+                        first: r.get(1)?,
+                        last: r.get(2)?,
+                    },
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, [u8; 32]>(4)?,
+                ))
+            })
+            .map_err(unavailable)?;
+        for row in rows {
+            let (period, facts, evidence) = row.map_err(unavailable)?;
+            let sum: i64 = db
+                .query_row(
+                    "SELECT coalesce(sum(raids),0) FROM daily_totals WHERE day BETWEEN ?1 AND ?2",
+                    params![period.first, period.last],
+                    |r| r.get(0),
+                )
+                .map_err(unavailable)?;
+            if sum != facts || period_evidence_digest(db, &period)? != evidence {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        let orphan:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM privacy_counts p WHERE p.kind='day' AND p.first_day BETWEEN ?1 AND ?2 AND p.mode<>0 AND p.map<>0 AND p.role<>0 AND NOT EXISTS(SELECT 1 FROM daily_totals d WHERE d.day=p.first_day AND d.mode=p.mode AND d.map=p.map AND d.role=p.role AND d.cycle=p.cycle AND d.raids=p.total_raids))",params![cursor+1,through],|r|r.get(0)).map_err(unavailable)?;
+        if orphan {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
     let weeks = {
         let mut st = db
@@ -2053,6 +2186,13 @@ fn commit_verified_archive(
         .open(verified_copy)
         .and_then(|f| f.sync_all())
         .map_err(unavailable)?;
+    commit_prepared(db, proof, None)
+}
+fn commit_prepared(
+    db: &mut Connection,
+    proof: &ArchiveProof,
+    receipt: Option<&super::gate::Verified>,
+) -> R<()> {
     db.pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
     let tx = db
@@ -2067,6 +2207,23 @@ fn commit_verified_archive(
         .map_err(unavailable)?;
     if store != proof.store {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Some(receipt) = receipt {
+        if receipt.store != proof.store
+            || receipt.receipt.archive_cursor != proof.through
+            || receipt.last_archive_digest != Some(proof.digest)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let chunk = receipt
+            .receipt
+            .archive_chain
+            .last()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if chunk.first != proof.first || hex::<32>(&chunk.logical_sha256) != Some(proof.logical) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        super::gate::check_and_record_receipt(&tx, receipt)?;
     }
     if cursor == proof.through {
         require_authoritative_archive(&tx, proof)?;
@@ -2108,7 +2265,12 @@ fn commit_verified_archive(
         )
         .map_err(unavailable)?;
     }
-    for table in ["privacy_counts", "extra_privacy", "rank_hist"] {
+    for table in [
+        "privacy_counts",
+        "extra_privacy",
+        "rank_hist",
+        "closed_periods",
+    ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE last_day<=?1"),
             [proof.through],
@@ -3951,6 +4113,8 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
 pub(crate) fn run_init(root: &Path) -> R<()> {
     let (registry, stage) = super::gate::create_store(root)?;
     let st = Connection::open(&stage).map_err(unavailable)?;
+    st.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+        .map_err(unavailable)?;
     st.execute_batch(STAGE).map_err(unavailable)?;
     st.pragma_update(None, "application_id", super::gate::STAGE_ID)
         .map_err(unavailable)?;
@@ -3964,6 +4128,8 @@ pub(crate) fn run_init(root: &Path) -> R<()> {
         })
         .map_err(unavailable)?;
     let r = Connection::open(&registry).map_err(unavailable)?;
+    r.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+        .map_err(unavailable)?;
     r.execute_batch(ACTIVITY).map_err(unavailable)?;
     r.execute(
         "INSERT INTO registry_control VALUES(1,?1)",
@@ -4085,7 +4251,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             assert_eq!(response.split("\r\n\r\n").nth(1), Some(""));
         }
     }
-    let receipt = |serial: i64| {
+    let receipt = |serial: i64, previous_receipt_sha256: Option<String>| {
         let db = local_open(&store.stage()).unwrap();
         let lineage: [u8; 16] = db
             .query_row("SELECT store_id FROM archive_control", [], |r| r.get(0))
@@ -4096,6 +4262,9 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             version: 1,
             store_id: hx(&lineage),
             serial,
+            previous_receipt_sha256,
+            snapshot_expires_ms: now - 1000 + 48 * 60 * 60 * 1000,
+            protected_temporary_vault: true,
             snapshot_started_ms: now - 1000,
             verified_ms: now - 1,
             stage_sha256: hx(&digest_file(&store.stage()).unwrap()),
@@ -4113,7 +4282,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap()
     };
     call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
-    let valid = receipt(1);
+    let valid = receipt(1, None);
     std::fs::write(root.join("receipt.json"), &valid).unwrap();
     call(addr, "/api/app/v3/register", json!({"version":3}), 204).await;
     let body = serde_json::to_value(packet(
@@ -4129,10 +4298,10 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     call(addr, "/api/app/v2/raids", body.clone(), 404).await;
     call(addr, "/api/app/v3/stats", json!({}), 404).await;
     call(addr, "/api/app/v3/raids?secret=x", body, 400).await;
-    let different = receipt(1);
+    let different = receipt(1, None);
     std::fs::write(root.join("receipt.json"), different).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
-    let second = receipt(2);
+    let second = receipt(2, Some(hx(&Sha256::digest(&valid))));
     std::fs::write(root.join("receipt.json"), &second).unwrap();
     let held = store.acquire().unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
@@ -4160,4 +4329,232 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         std::fs::remove_file(e.path()).unwrap();
     }
     std::fs::remove_dir(root).unwrap();
+}
+
+pub(crate) fn run_status(root: &Path) -> R<()> {
+    let store = super::gate::PilotStore::open(root)?;
+    let _lease = store.acquire()?;
+    let u = store.usage()?;
+    let registry = local_open(&store.registry())?;
+    let stage = local_open(&store.stage())?;
+    let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
+    let staged: i64 = stage
+        .query_row("SELECT count(*) FROM staged_events", [], |r| r.get(0))
+        .map_err(unavailable)?;
+    let carry: i64 = stage
+        .query_row("SELECT count(*) FROM week_pending", [], |r| r.get(0))
+        .map_err(unavailable)?;
+    println!(
+        "{}",
+        json!({"bytes":u.bytes,"available_bytes":u.available,"warning":u.warning,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
+    );
+    Ok(())
+}
+fn private_new_dir(path: &Path) -> R<()> {
+    if !path.is_absolute() || path.exists() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(unavailable)?;
+    super::gate::private_root(path).map(|_| ())
+}
+fn archive_dir(store: &super::gate::PilotStore) -> R<PathBuf> {
+    let d = store.root().join("archives");
+    if !d.exists() {
+        private_new_dir(&d)?;
+    }
+    super::gate::private_root(&d)
+}
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|x| format!("{x:02x}")).collect()
+}
+fn proof_from_signed_pending(
+    store: &super::gate::PilotStore,
+    stage: &Connection,
+    verified: &super::gate::Verified,
+) -> R<ArchiveProof> {
+    let Some((lineage, first, through, k, logical, Some(digest))) = pending_archive(stage)? else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let signed = verified
+        .receipt
+        .archive_chain
+        .last()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if verified.store != lineage
+        || signed.first != first
+        || signed.through != through
+        || hex::<32>(&signed.logical_sha256) != Some(logical)
+        || hex::<32>(&signed.sha256).as_ref().map(|x| x.as_slice()) != Some(digest.as_slice())
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let source = archive_dir(store)?.join(format!("sealed-{first}-{through}.db"));
+    let proof = inspect_archive(&source)?;
+    if (
+        proof.store,
+        proof.first,
+        proof.through,
+        proof.k,
+        proof.logical,
+    ) != (lineage, first, through, k, logical)
+        || proof.digest.as_slice() != digest
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(proof)
+}
+fn reconcile_receipt(
+    store: &super::gate::PilotStore,
+    registry: &Connection,
+    stage: &mut Connection,
+    now: i64,
+) -> R<Option<super::gate::Verified>> {
+    let (lineage, cursor, last, sealed) = store.identity(registry, stage)?;
+    let Some(verified) = store.historical_receipt(now)? else {
+        let serial: i64 = stage
+            .query_row("SELECT serial FROM ledger_control", [], |r| r.get(0))
+            .map_err(unavailable)?;
+        if serial != 0 || cursor != -1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        return Ok(None);
+    };
+    if lineage != verified.store || verified.receipt.sealed_through > sealed {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if verified.receipt.archive_cursor == cursor {
+        if verified.last_archive_digest.as_ref().map(|x| x.as_slice()) != last.as_deref() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        super::gate::record_receipt(stage, &verified)?;
+    } else if verified.receipt.archive_cursor > cursor {
+        let chunk = verified
+            .receipt
+            .archive_chain
+            .last()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if chunk.first != cursor + 1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let prev = verified.receipt.archive_chain.iter().rev().nth(1);
+        if cursor >= 0 && prev.map(|x| x.through) != Some(cursor)
+            || prev
+                .and_then(|x| hex::<32>(&x.sha256))
+                .as_ref()
+                .map(|x| x.as_slice())
+                != last.as_deref()
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let proof = proof_from_signed_pending(store, stage, &verified)?;
+        commit_prepared(stage, &proof, Some(&verified))?;
+    } else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Some(verified))
+}
+pub(crate) fn run_maintenance(root: &Path) -> R<()> {
+    let store = super::gate::PilotStore::open(root)?;
+    let _lease = store.acquire()?;
+    let _ = store.maintenance_precheck()?;
+    let mut stage = local_open(&store.stage())?;
+    let registry = local_open(&store.registry())?;
+    let now = crate::now_ms();
+    let today = now.div_euclid(DAY);
+    reconcile_receipt(&store, &registry, &mut stage, now)?;
+    // Bound a maintenance pass to the oldest due period/day. If backlog
+    // remains, admission is fail-closed until subsequent passes catch up.
+    let due: Option<i64> = stage
+        .query_row(
+            "SELECT min(last_day) FROM period_keys WHERE kind<>'quota' AND last_day<?1",
+            [today - GRACE],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    let effective = due.map_or(today, |d| today.min(d + GRACE + 1));
+    finalize(&mut stage, effective)?;
+    expire_inactive(&registry, today)?;
+    let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
+    let through = sealed - (sealed + 4).rem_euclid(7);
+    let candidate: bool = stage
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM daily_totals WHERE day BETWEEN ?1 AND ?2)",
+            params![cursor + 1, through],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    let mut prepared = false;
+    if pending_archive(&stage)?.is_some() || through > cursor && candidate {
+        let dir = archive_dir(&store)?;
+        let _ = prepare_archive_file(&mut stage, effective, 5, &dir)?;
+        prepared = true;
+    }
+    // Reclaim bounded free pages after previously verified purge; no
+    // full VACUUM and no unbounded scratch allocation on the site disk.
+    for db in [&stage, &registry] {
+        db.execute_batch("PRAGMA incremental_vacuum(1024)")
+            .map_err(unavailable)?;
+        checkpoint_secure(db)?;
+    }
+    store.postcheck()?;
+    println!(
+        "{}",
+        json!({"sealed_through":sealed,"archive_prepared":prepared,"archive_cursor":cursor})
+    );
+    Ok(())
+}
+
+#[test]
+fn reverse_missing_candidate_rows_refuse_archive_and_purge() {
+    let day = 20818;
+    let make = || {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(STAGE).unwrap();
+        for i in 1..=6u8 {
+            let mut p = packet(i, 1, day, "customs", Some(1));
+            p.raids[0].outcome = Some(if i == 6 { "killed" } else { "survived" }.into());
+            submit(&mut db, cred(i), p, day, &[]).unwrap();
+        }
+        finalize(&mut db, day + 80).unwrap();
+        db
+    };
+    let missing = make();
+    missing
+        .execute(
+            "DELETE FROM daily_extra WHERE metric='raid_outcome' AND bucket='killed'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        archive_projection(&missing, day + 80, 5),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let lost = make();
+    lost.execute("DELETE FROM daily_totals", []).unwrap();
+    assert_eq!(
+        archive_projection(&lost, day + 80, 5),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let both = make();
+    both.execute(
+        "DELETE FROM daily_extra WHERE metric='raid_outcome' AND bucket='killed'",
+        [],
+    )
+    .unwrap();
+    both.execute(
+        "DELETE FROM extra_privacy WHERE metric='raid_outcome' AND bucket='killed'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        archive_projection(&both, day + 80, 5),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
 }

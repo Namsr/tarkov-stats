@@ -19,7 +19,7 @@ pub(super) fn enabled() -> bool {
         && std::env::var("APP_ANONYMOUS_V3_PILOT_APPROVED").as_deref() == Ok("1")
         && std::env::var("APP_V3_PROXY_VERIFIED").as_deref() == Ok("1")
 }
-fn private_root(root: &Path) -> R<PathBuf> {
+pub(super) fn private_root(root: &Path) -> R<PathBuf> {
     if !root.is_absolute() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -38,7 +38,7 @@ fn private_root(root: &Path) -> R<PathBuf> {
     }
     std::fs::canonicalize(root).map_err(unavailable)
 }
-fn regular(path: &Path) -> R<()> {
+pub(super) fn regular(path: &Path) -> R<()> {
     let m = std::fs::symlink_metadata(path).map_err(unavailable)?;
     if !m.is_file() || m.file_type().is_symlink() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -70,7 +70,7 @@ pub(super) fn create_store(root: &Path) -> R<(PathBuf, PathBuf)> {
         .map_err(unavailable)?;
     Ok((root.join("activity.db"), root.join("stage.db")))
 }
-fn capped_read(path: &Path, max: usize) -> R<Vec<u8>> {
+pub(super) fn capped_read(path: &Path, max: usize) -> R<Vec<u8>> {
     use std::io::Read;
     regular(path)?;
     if std::fs::metadata(path).map_err(unavailable)?.len() > max as u64 {
@@ -106,6 +106,9 @@ pub(super) struct Receipt {
     pub version: u32,
     pub store_id: String,
     pub serial: i64,
+    pub previous_receipt_sha256: Option<String>,
+    pub snapshot_expires_ms: i64,
+    pub protected_temporary_vault: bool,
     pub snapshot_started_ms: i64,
     pub verified_ms: i64,
     pub stage_sha256: String,
@@ -130,6 +133,14 @@ pub(super) struct Verified {
     pub last_archive_digest: Option<[u8; 32]>,
 }
 pub(super) fn verify_envelope(bytes: &[u8], public: [u8; 32], now: i64) -> R<Verified> {
+    verify_envelope_mode(bytes, public, now, true)
+}
+pub(super) fn verify_envelope_mode(
+    bytes: &[u8],
+    public: [u8; 32],
+    now: i64,
+    fresh: bool,
+) -> R<Verified> {
     if bytes.len() > MAX_RECEIPT {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -145,7 +156,14 @@ pub(super) fn verify_envelope(bytes: &[u8], public: [u8; 32], now: i64) -> R<Ver
         || r.snapshot_started_ms <= 0
         || r.verified_ms < r.snapshot_started_ms
         || r.verified_ms > now
-        || now.saturating_sub(r.snapshot_started_ms) > FRESH_MS
+        || r.snapshot_expires_ms != r.snapshot_started_ms.saturating_add(FRESH_MS)
+        || r.verified_ms > r.snapshot_expires_ms
+        || fresh && now > r.snapshot_expires_ms
+        || !r.protected_temporary_vault
+        || (r.serial == 1) != r.previous_receipt_sha256.is_none()
+        || r.previous_receipt_sha256
+            .as_deref()
+            .is_some_and(|x| hex::<32>(x).is_none())
         || r.stage_bytes == 0
         || r.registry_bytes == 0
         || r.stage_bytes > CAP
@@ -291,6 +309,23 @@ impl PilotStore {
             now,
         )
     }
+    pub(super) fn historical_receipt(&self, now: i64) -> R<Option<Verified>> {
+        let p = self.root.join("receipt.json");
+        if !p.exists() {
+            return Ok(None);
+        }
+        verify_envelope_mode(&capped_read(&p, MAX_RECEIPT)?, self.public, now, false).map(Some)
+    }
+    pub(super) fn public_key(&self) -> [u8; 32] {
+        self.public
+    }
+    pub(super) fn maintenance_precheck(&self) -> R<Usage> {
+        let u = self.usage()?;
+        if u.bytes > self.cap || u.available < self.reserve {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(u)
+    }
     pub(super) fn identity(
         &self,
         registry: &Connection,
@@ -347,37 +382,13 @@ impl PilotStore {
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        // Persist monotonic receipt serial/digest; same serial cannot be
-        // replaced by alternate signed payload, even when still fresh.
-        let tx = stage
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(unavailable)?;
-        let (serial, digest): (i64, Option<Vec<u8>>) = tx
-            .query_row(
-                "SELECT serial,digest FROM ledger_control WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(unavailable)?;
-        if verified.receipt.serial < serial
-            || verified.receipt.serial == serial
-                && digest.as_deref() != Some(verified.digest.as_slice())
-        {
+        let today = now.div_euclid(DAY);
+        let expired:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events WHERE day<?1) OR EXISTS(SELECT 1 FROM week_pending WHERE day+6-((day+3)%7)<?1)",[today-30],|r|r.get(0)).map_err(unavailable)?;
+        let expired_registry:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations WHERE coalesce(last_active,first_day)<?1)",[today-90],|r|r.get(0)).map_err(unavailable)?;
+        if expired || expired_registry {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if verified.receipt.serial > serial {
-            if tx
-                .execute(
-                    "UPDATE ledger_control SET serial=?1,digest=?2 WHERE id=1 AND serial=?3",
-                    params![verified.receipt.serial, verified.digest.as_slice(), serial],
-                )
-                .map_err(unavailable)?
-                != 1
-            {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-        }
-        tx.commit().map_err(unavailable)?;
+        record_receipt(stage, &verified)?;
         // Conservative bounded pager growth and WAL reserve. The host cap
         // includes all files under this private root. No unbounded admissions;
         // the production load test must validate margin under worst payload.
@@ -408,6 +419,50 @@ impl PilotStore {
         }
         Ok(())
     }
+}
+pub(super) fn check_and_record_receipt(
+    tx: &rusqlite::Transaction<'_>,
+    verified: &Verified,
+) -> R<()> {
+    let (serial, digest): (i64, Option<Vec<u8>>) = tx
+        .query_row(
+            "SELECT serial,digest FROM ledger_control WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(unavailable)?;
+    let next = verified.receipt.serial;
+    if next < serial || next == serial && digest.as_deref() != Some(verified.digest.as_slice()) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if next > serial {
+        let previous = verified
+            .receipt
+            .previous_receipt_sha256
+            .as_deref()
+            .and_then(hex::<32>);
+        if next != serial + 1 || previous.as_ref().map(|x| x.as_slice()) != digest.as_deref() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if tx
+            .execute(
+                "UPDATE ledger_control SET serial=?1,digest=?2 WHERE id=1 AND serial=?3",
+                params![next, verified.digest.as_slice(), serial],
+            )
+            .map_err(unavailable)?
+            != 1
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+pub(super) fn record_receipt(stage: &mut Connection, verified: &Verified) -> R<()> {
+    let tx = stage
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    check_and_record_receipt(&tx, verified)?;
+    tx.commit().map_err(unavailable)
 }
 fn tree_bytes(root: &Path) -> R<u64> {
     let mut stack = vec![(root.to_path_buf(), 0u8)];
@@ -449,6 +504,9 @@ mod tests {
             version: 1,
             store_id: "01".repeat(16),
             serial: 1,
+            previous_receipt_sha256: None,
+            snapshot_expires_ms: now - 1000 + FRESH_MS,
+            protected_temporary_vault: true,
             snapshot_started_ms: now - 1000,
             verified_ms: now - 1,
             stage_sha256: "02".repeat(32),
