@@ -91,6 +91,8 @@ APP_ANONYMOUS_V3_ENABLED=0
 APP_ANONYMOUS_V3_PILOT_APPROVED=0
 APP_V3_PROXY_VERIFIED=0
 APP_V3_PRIVACY_CONTACT_ENABLED=0
+# Protected operator only; never enabled by an incoming client request.
+APP_V3_ERASURE_OPERATOR_ENABLED=0
 # Optional lower budgets; absent = provisional absolute ceiling.
 APP_V3_REGISTRATIONS_PER_DAY=1000
 APP_V3_NEW_RAIDS_PER_DAY=5000
@@ -107,7 +109,7 @@ before setting proxy verified. External TLS and upstream/CDN infrastructure
 can observe IP metadata; do not claim no party sees it.
 
 The revised 14-day storage format uses a fresh internal schema identity.
-Earlier prototype test databases are not eligible for import or restore; no
+Earlier prototype test databases (including pre-erasure schema identities) are not eligible for import or restore; no
 production v3 data exists. The wire version remains 3. Invalid daily-budget
 settings refuse intake rather than silently relaxing limits; independently
 enabled private proof contact remains available.
@@ -218,7 +220,7 @@ in case status. Final projected irreversible aggregate archives are unchanged.
   for those paths. Storage/proxy/identity safety failures still refuse proof;
   the private contact remains the manual fallback.
 - The operator receives a request through the verified confidential channel,
-  determines its actual scope (`review`, `correction`, `revoke`), and creates a
+  determines its actual scope (`review`, `correction`, `revoke`, `erase`), and creates a
   new one-time case only under authorized service access:
   `tarkov-backend app-v3-privacy-issue <private-live-root> <purpose> <new-private-file>`.
   The private file contains a 256-bit one-time challenge and purpose, not an
@@ -244,17 +246,97 @@ in case status. Final projected irreversible aggregate archives are unchanged.
   Existing raw snapshots have their original 48h expiry. A missing/expired key
   or missing data requires a truthful manual lawful response, not re-enrollment,
   a claim of proof, or a reconstructed personal record.
-- **Outstanding release blocker:** a verified case and scoped counts do not
-  themselves fulfill requests regarding temporary pseudonymous access,
-  rectification or erasure. Owner/legal decision and a separately reviewed safe
-  procedure, including actual backup/restore handling, are still required.
-  No destructive source path is provided by this draft. An approved later
-  procedure could restrict removal strictly to temporary still-linkable data and
-  preserve finalized projected anonymous archives, maintaining cumulative registration counts
-  and already consumed daily quotas; before any actual operation the
-  owner must approve the recovery consequences (potential brief no-raw-recovery
-  window, while prior raw copies are invalidated and a verified redacted pair is
-  established). If authorization or proof is missing, keep collection OFF.
+- A private `erase` case is distinct from review, correction and revoke.
+  Explicitly confirming it pauses future APP sharing; the private proof route
+  returns 204 only for authentication, never an erasure-completed message.
+  Only the protected owner operator can start an erasure, after independently
+  confirming the request and its scope through the working private contact.
+  No public delete or export endpoint exists; local journals and finalized
+  irreversible aggregate archive chunks are not changed.
+
+### Verified still-linkable erasure protocol (draft, no live authorization)
+
+Before actual collection, confirm the applicable legal requirements, operator
+identity, private contact, request handling, protected backup namespaces and
+verified two-host recovery procedure. A confirmed scope alone is not clearance
+to start production. Handle each verified request promptly while its facts are
+still linkable; no attempt to reconstruct a subject after keys expire.
+
+1. Pause the scheduled owner raw export and transfer job; reconcile the latest
+   signed receipt on the VPS and independently anchored owner vault. No
+   unresolved archive preparation, unknown raw copies or alternate live store.
+   Use only the protected operator context with
+   `APP_V3_ERASURE_OPERATOR_ENABLED=1`; defaults remain OFF. The public APP
+   deployment/receipt gates and local affirmative consent are unchanged.
+2. Issue an `erase` challenge with `app-v3-privacy-issue`, obtain the
+   participant's explicit private proof, then run
+   `app-v3-erase-begin <private-live-root> <case-id> <new-private-request-file>`.
+   This verifies the actual confirmed case and durably holds intake, private
+   proof mutations and archive preparation across both databases. It records
+   the count of still-linked facts as a temporary check, not their contents.
+   No target data is deleted before the independently signed hold.
+3. Transfer the opaque request file through the protected operator channel (no
+   user tokens or raw personal data). On the independent owner authority run
+   `app-v3-erase-hold <vault> <anchor> <keydir> <request> <new-private-permit>`.
+   The exact current anchored serial/digest must match. This commits a signed
+   restore fence on the independently protected anchor **before any source
+   erasure or raw-copy invalidation**. While held, even an old otherwise valid
+   signed raw snapshot cannot be restored; permanent aggregate files and
+   immutable receipt history are preserved. The command uses the existing
+   marker-bound raw cleanup for known old vault snapshots and incoming copies.
+   Unknown, conflicting or untrusted paths fail closed and remain subject to
+   the previously audited 48-hour lifecycle and explicit operator investigation;
+   no broad recursive deletion.
+4. Return only the signed hold permit (not the owner signing key), then run
+   `app-v3-erase-apply <private-live-root> <signed-hold-permit>`. The exact
+   verified operation, independent anchor identity and base receipt must match.
+   Known pre-hold export copies are cleaned using their validated markers.
+   Only the authenticated installation's still-linked staged/weekly carry facts,
+   relevant registration and proof mappings, and current per-key quota slots
+   are removed. Affected daily totals and still-open-period evidence are rebuilt
+   from remaining authenticated facts, without regenerating expired day keys
+   or modifying other contributors or finalized chunks. Existing aggregate
+   activity counts and consumed global daily quotas remain unchanged. A
+   temporary domain-hashed anti-replay marker rejects re-registration of the
+   same erased credential through the erasure UTC day + 14 inclusive, then
+   expires; no permanent installation-ID history or auto-key rotation.
+5. The hold stays active through either database transaction or power loss.
+   Retry the same case/permit when interrupted. Do not clear the fence by hand,
+   restore an older raw copy or mark a request completed from proof alone. Normal
+   bounded automatic expiry remains independent; if a previously linked
+   contribution lost its mapping before redaction, the count mismatch keeps
+   intake/archive held rather than claiming success or guessing which aggregate
+   to alter. Investigate promptly through the lawful private process.
+6. Only after both DBs are redacted and checkpointed, make an exact scrubbed
+   replacement `app-v3-export`; use the normal protected
+   `app-v3-vault-incoming` transfer and `app-v3-offhost-sign`. The external
+   signer refuses an ordinary/wrong-operation bundle or leftover prior raw
+   copies, verifies the clean paired snapshot and exact next receipt/unchanged
+   archive chain, then atomically completes the independently signed fence.
+   The same exact successor can recover an interrupted anchor update. Existing
+   48-hour raw cleanup is the fallback where immediate validated removal is not
+   possible; unknown copies can still block completion. Account for all
+   designated restore quarantines/transport paths and no generic backups.
+7. Import the new anchored receipt using `app-v3-import-receipt`. Only the
+   exact completed erasure receipt clears the two durable hold markers. A
+   crash between markers still fails admission until the exact import resumes.
+   A later restore uses the clean pair and reapplies ordinary retention and
+   conservative daily recovery guards. Confirm completion only after this
+   verification. During the temporary no-raw-recovery window, source local
+   journals remain intact; APP receiving may be paused (potentially up to the
+   prior raw snapshot's 48-hour expiry, longer if verification/authority is
+   unavailable). Eligible unsent data retries from local outboxes, while any
+   past the 14-day cutoff remains local.
+
+The synthetic two-host fixture exercises the exact code, including interrupted
+anchor/stage/registry steps, old-restore refusal and clean-pair restoration.
+Independent hold covers the supported restore protocol, not arbitrary manual
+whole-host/hypervisor rollback outside that protocol. Recovered startup must
+require the current independent authority and no untracked raw snapshots.
+Actual owner protection, real backup namespace inventory, private channel
+agreement, recovery drill, legal review and production owner approval still
+gate the release. No individual delete support for already unlinked aggregates,
+no physical SSD overwrite promise.
 
 ## Ongoing maintenance, restore and stop conditions
 

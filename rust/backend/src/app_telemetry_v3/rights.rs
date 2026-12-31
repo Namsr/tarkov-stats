@@ -17,7 +17,7 @@ pub(super) struct Confirm {
     purpose: String,
 }
 fn purpose(s: &str) -> R<&str> {
-    if matches!(s, "review" | "correction" | "revoke") {
+    if matches!(s, "review" | "correction" | "revoke" | "erase") {
         Ok(s)
     } else {
         Err(StatusCode::BAD_REQUEST)
@@ -192,6 +192,9 @@ pub(super) async fn local_confirm(
             s.privacy_precheck()?;
             let stage = local_open(&a.aggregate)?;
             s.identity(&registry, &stage)?;
+            erase::require_idle(&stage, &registry)?;
+        } else if erase::state(&registry)?.is_some() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         prove(&mut registry, c, body, crate::now_ms())
     })
@@ -223,6 +226,7 @@ pub(crate) fn run_privacy_issue(root: &Path, scope: &str, out: &Path) -> R<()> {
     let mut rg = local_open(&store.registry())?;
     let st = local_open(&store.stage())?;
     store.identity(&rg, &st)?;
+    erase::require_idle(&st, &rg)?;
     let issued = issue(&mut rg, scope, crate::now_ms())?;
     operator::fresh_file(out, &serde_json::to_vec(&issued).map_err(unavailable)?)?;
     operator::require_owner_encryption(out)?;
@@ -234,12 +238,12 @@ pub(crate) fn run_privacy_issue(root: &Path, scope: &str, out: &Path) -> R<()> {
     Ok(())
 }
 #[derive(Debug, Serialize, Default, PartialEq, Eq)]
-struct LinkedCounts {
-    staged: i64,
-    weekly: i64,
-    receipt_days: i64,
+pub(super) struct LinkedCounts {
+    pub staged: i64,
+    pub weekly: i64,
+    pub receipt_days: i64,
 }
-fn saved_slot(key: &[u8; 32], id: &[u8; 16]) -> [u8; 32] {
+pub(super) fn saved_slot(key: &[u8; 32], id: &[u8; 16]) -> [u8; 32] {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), id)
         .as_ref()
         .try_into()
@@ -248,7 +252,7 @@ fn saved_slot(key: &[u8; 32], id: &[u8; 16]) -> [u8; 32] {
 /// Read-only subject scope inspection. Never call cohort_slot (which may mint
 /// keys), and never reconstruct a subject after its period key has expired.
 #[allow(deprecated)]
-fn linked_counts(stage: &Connection, id: &[u8; 16]) -> R<LinkedCounts> {
+pub(super) fn linked_counts(stage: &Connection, id: &[u8; 16]) -> R<LinkedCounts> {
     let tx = stage.unchecked_transaction().map_err(unavailable)?;
     let missing:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM staged_events d WHERE NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='day' AND k.first_day=d.day AND k.last_day=d.day) OR NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='week' AND k.first_day=d.day-((d.day+3)%7))) OR EXISTS(SELECT 1 FROM week_pending d WHERE NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='week' AND k.first_day=d.day-((d.day+3)%7))) OR EXISTS(SELECT 1 FROM receipt_quota q WHERE NOT EXISTS(SELECT 1 FROM period_keys k WHERE k.kind='quota' AND k.first_day=q.day AND k.last_day=q.day))",[],|r|r.get(0)).map_err(unavailable)?;
     if missing {
@@ -410,6 +414,34 @@ pub(crate) fn run_privacy_case_status(root: &Path, case: &str) -> R<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn verified_synthetic_case(
+    registry: &mut Connection,
+    scope: &str,
+    c: Credential,
+    now: i64,
+) -> R<String> {
+    let issued = issue(registry, scope, now)?;
+    prove(
+        registry,
+        c,
+        Confirm {
+            version: 3,
+            case: issued.challenge,
+            purpose: scope.into(),
+        },
+        now + 1,
+    )?;
+    Ok(issued.case_id)
+}
+#[cfg(test)]
+pub(super) fn unconfirmed_synthetic_case(
+    registry: &mut Connection,
+    scope: &str,
+    now: i64,
+) -> R<String> {
+    Ok(issue(registry, scope, now)?.case_id)
+}
 #[test]
 fn private_case_proof_is_scoped_single_use_and_never_telemetry() {
     let mut r = Connection::open_in_memory().unwrap();
@@ -712,7 +744,7 @@ async fn privacy_only_guarded_http_confirms_case_without_intake_or_backup_receip
 pub(super) fn synthetic_cases(registry: &mut Connection) -> R<serde_json::Value> {
     let now = crate::now_ms();
     Ok(
-        json!({"review":issue(registry,"review",now)?,"correction":issue(registry,"correction",now)?,"revoke":issue(registry,"revoke",now)?}),
+        json!({"review":issue(registry,"review",now)?,"correction":issue(registry,"correction",now)?,"revoke":issue(registry,"revoke",now)?,"erase":issue(registry,"erase",now)?}),
     )
 }
 #[test]

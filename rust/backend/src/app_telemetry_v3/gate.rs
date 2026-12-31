@@ -3,8 +3,8 @@
 use super::*;
 use ring::signature;
 use std::fs::{File, OpenOptions};
-pub(super) const STAGE_ID: i64 = 0x54415634;
-pub(super) const REGISTRY_ID: i64 = 0x54414334;
+pub(super) const STAGE_ID: i64 = 0x54415635;
+pub(super) const REGISTRY_ID: i64 = 0x54414335;
 pub(super) const CAP: u64 = 512 * 1024 * 1024;
 pub(super) const WARN: u64 = 256 * 1024 * 1024;
 const REGISTRATION_STOP: u64 = 320 * 1024 * 1024;
@@ -243,6 +243,8 @@ pub(super) struct AnchorState {
     pub public_key: String,
     pub anchor_id: String,
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure: Option<super::core::erase::EraseFence>,
 }
 pub(super) fn anchor_message(payload: &str) -> Vec<u8> {
     let mut bytes = ANCHOR_DOMAIN.to_vec();
@@ -275,6 +277,13 @@ pub(super) fn verify_anchor_state(
         .as_ref()
         .map(|r| verify_envelope_mode(r.as_bytes(), public, now, fresh))
         .transpose()?;
+    if state
+        .erasure
+        .as_ref()
+        .is_some_and(|f| !f.valid_for(head.as_ref()))
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok((state, head))
 }
 #[derive(Clone)]
@@ -522,9 +531,21 @@ impl PilotStore {
         }
         Ok(())
     }
-    pub(super) fn verify_transport(&self, bytes: &[u8], now: i64, fresh: bool) -> R<Verified> {
+    pub(super) fn verify_anchor_transport(
+        &self,
+        bytes: &[u8],
+        now: i64,
+        fresh: bool,
+    ) -> R<(AnchorState, Option<Verified>)> {
         let (anchor, receipt) = verify_anchor_state(bytes, self.public, now, fresh)?;
         if hex::<16>(&anchor.anchor_id) != Some(self.anchor_id) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok((anchor, receipt))
+    }
+    pub(super) fn verify_transport(&self, bytes: &[u8], now: i64, fresh: bool) -> R<Verified> {
+        let (anchor, receipt) = self.verify_anchor_transport(bytes, now, fresh)?;
+        if anchor.erasure.as_ref().is_some_and(|f| f.held()) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         receipt.ok_or(StatusCode::SERVICE_UNAVAILABLE)
@@ -614,6 +635,7 @@ impl PilotStore {
         stage: &mut Connection,
         now: i64,
     ) -> R<bool> {
+        super::core::erase::require_idle(stage, registry)?;
         let u = self.precheck()?;
         if u.receipt_stopped {
             return Err(StatusCode::SERVICE_UNAVAILABLE);

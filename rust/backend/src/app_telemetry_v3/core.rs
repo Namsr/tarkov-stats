@@ -56,6 +56,7 @@ impl QuotaPolicy {
 }
 const PILOT_PER_KEY_RECEIPTS: i64 = 200;
 const STAGE: &str = "
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)));
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,facts INTEGER NOT NULL,evidence BLOB NOT NULL CHECK(length(evidence)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE sealed_watermark(id INTEGER PRIMARY KEY CHECK(id=1),day INTEGER NOT NULL);
@@ -81,7 +82,7 @@ CREATE INDEX staged_week_order ON staged_events((day-((day+3)%7)),week_slot);
 CREATE TABLE week_pending(day INTEGER NOT NULL,slot BLOB NOT NULL CHECK(length(slot)=32),mode INTEGER NOT NULL,map INTEGER NOT NULL,role INTEGER NOT NULL,cycle TEXT NOT NULL,outcome INTEGER NOT NULL,kills INTEGER,seconds INTEGER,xp INTEGER,extras BLOB NOT NULL,week_tag BLOB NOT NULL CHECK(length(week_tag)=16));
 CREATE INDEX week_pending_order ON week_pending((day-((day+3)%7)),slot);
 CREATE TABLE receipt_quota(day INTEGER,slot BLOB,accepted INTEGER NOT NULL CHECK(accepted BETWEEN 0 AND 200),PRIMARY KEY(day,slot)) WITHOUT ROWID;
-CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL,new_raids INTEGER NOT NULL CHECK(new_raids BETWEEN 0 AND 5000),corrections INTEGER NOT NULL CHECK(corrections BETWEEN 0 AND 5000),CHECK(accepted=new_raids+corrections));
+CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL,new_raids INTEGER NOT NULL CHECK(new_raids BETWEEN 0 AND 5000),corrections INTEGER NOT NULL CHECK(corrections BETWEEN 0 AND 5000),erased_accepted INTEGER NOT NULL DEFAULT 0 CHECK(erased_accepted>=0 AND erased_accepted<=accepted),CHECK(accepted=new_raids+corrections));
 -- Persist the UTC receipt-day high-water mark even after quota detail expires.
 -- Recovery can conservatively close a receipt day without fabricating counts.
 CREATE TABLE receipt_guard(id INTEGER PRIMARY KEY CHECK(id=1),day_floor INTEGER NOT NULL,blocked_through INTEGER NOT NULL);
@@ -92,6 +93,7 @@ CREATE TABLE extra_privacy(kind TEXT,first_day INTEGER,last_day INTEGER,mode INT
 CREATE TABLE rank_hist(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,value INTEGER,installations INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle,metric,value)) WITHOUT ROWID;
 ";
 const ACTIVITY: &str = "
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)));
 CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
 CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL CHECK(new_registrations BETWEEN 0 AND 1000),active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
@@ -102,7 +104,10 @@ INSERT INTO registration_guard VALUES(1,0,-1);
 -- Temporary one-time private contact proofs. Never a public data/read/delete API.
 CREATE TABLE privacy_guard(id INTEGER PRIMARY KEY CHECK(id=1),invalid_through_ms INTEGER NOT NULL);
 INSERT INTO privacy_guard VALUES(1,-1);
-CREATE TABLE privacy_cases(case_id BLOB PRIMARY KEY CHECK(length(case_id)=16),challenge_hash BLOB UNIQUE NOT NULL CHECK(length(challenge_hash)=32),purpose TEXT NOT NULL CHECK(purpose IN ('review','correction','revoke')),created_ms INTEGER NOT NULL,challenge_expires_ms INTEGER NOT NULL,credential_id BLOB CHECK(credential_id IS NULL OR length(credential_id)=16),confirmed_ms INTEGER,CHECK((credential_id IS NULL)=(confirmed_ms IS NULL))) WITHOUT ROWID;
+-- Short-lived, one-way anti-replay marker, not a retained registration or
+-- permanent identifier; only while an erased old raid could still be accepted.
+CREATE TABLE erased_credentials(tag BLOB PRIMARY KEY CHECK(length(tag)=32),until_day INTEGER NOT NULL CHECK(until_day>=0)) WITHOUT ROWID;
+CREATE TABLE privacy_cases(case_id BLOB PRIMARY KEY CHECK(length(case_id)=16),challenge_hash BLOB UNIQUE NOT NULL CHECK(length(challenge_hash)=32),purpose TEXT NOT NULL CHECK(purpose IN ('review','correction','revoke','erase')),created_ms INTEGER NOT NULL,challenge_expires_ms INTEGER NOT NULL,credential_id BLOB CHECK(credential_id IS NULL OR length(credential_id)=16),confirmed_ms INTEGER,CHECK((credential_id IS NULL)=(confirmed_ms IS NULL))) WITHOUT ROWID;
 ";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -803,15 +808,15 @@ fn submit_with_policy(
             |r| r.get(0),
         )
         .map_err(unavailable)?;
-    let (accepted, global_new, global_corrections): (i64, i64, i64) = tx
+    let (accepted, global_new, global_corrections, erased_accepted): (i64, i64, i64, i64) = tx
         .query_row(
-            "SELECT accepted,new_raids,corrections FROM receipt_totals WHERE day=?1",
+            "SELECT accepted,new_raids,corrections,erased_accepted FROM receipt_totals WHERE day=?1",
             [today],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
         )
         .optional()
         .map_err(unavailable)?
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0,0));
     let quota_sum: i64 = tx
         .query_row(
             "SELECT coalesce(sum(accepted),0) FROM receipt_quota WHERE day=?1",
@@ -823,7 +828,9 @@ fn submit_with_policy(
         || !(0..=MAX_DAILY_NEW_RAIDS).contains(&global_new)
         || !(0..=MAX_DAILY_CORRECTIONS).contains(&global_corrections)
         || accepted != global_new + global_corrections
-        || quota_sum != accepted
+        || erased_accepted < 0
+        || erased_accepted > accepted
+        || quota_sum.checked_add(erased_accepted) != Some(accepted)
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -992,7 +999,7 @@ fn submit_with_policy(
         tx.execute("UPDATE continuity SET seq=seq+?1 WHERE id=1", [changed])
             .map_err(unavailable)?;
         tx.execute("INSERT INTO receipt_quota VALUES(?1,?2,?3) ON CONFLICT(day,slot) DO UPDATE SET accepted=accepted+excluded.accepted",params![today,quota.as_slice(),changed]).map_err(unavailable)?;
-        tx.execute("INSERT INTO receipt_totals VALUES(?1,?2,?3,?4) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted,new_raids=new_raids+excluded.new_raids,corrections=corrections+excluded.corrections",params![today,changed,new_raids,corrections]).map_err(unavailable)?;
+        tx.execute("INSERT INTO receipt_totals(day,accepted,new_raids,corrections) VALUES(?1,?2,?3,?4) ON CONFLICT(day) DO UPDATE SET accepted=accepted+excluded.accepted,new_raids=new_raids+excluded.new_raids,corrections=corrections+excluded.corrections",params![today,changed,new_raids,corrections]).map_err(unavailable)?;
     }
     if today > floor {
         tx.execute("UPDATE receipt_guard SET day_floor=?1 WHERE id=1", [today])
@@ -1064,7 +1071,6 @@ fn flush_sealed_slot(
 }
 const DAY_SCAN: &str = "SELECT day_slot AS slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,day_tag AS tag FROM staged_events WHERE day=?1 ORDER BY slot";
 const WEEK_SCAN: &str = "SELECT week_slot AS slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,week_tag AS tag FROM staged_events WHERE day-((day+3)%7)=?1 UNION ALL SELECT slot,mode,map,role,cycle,outcome,kills,seconds,xp,extras,day,week_tag AS tag FROM week_pending WHERE day-((day+3)%7)=?1 ORDER BY slot";
-#[allow(deprecated)]
 fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<i64> {
     let key = verified_period_key(tx, p)?;
     // At seal time, stream complete contributions ordered by one period slot.
@@ -1075,6 +1081,10 @@ fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<i64> {
         "week" => WEEK_SCAN,
         _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
     };
+    materialize_rows(tx, p, &key, sql)
+}
+#[allow(deprecated)]
+fn materialize_rows(tx: &Transaction<'_>, p: &Period, key: &[u8; 32], sql: &str) -> R<i64> {
     let mut st = tx.prepare(sql).map_err(unavailable)?;
     let mut rows = st.query([p.first]).map_err(unavailable)?;
     let mut prior = None::<[u8; 32]>;
@@ -1100,7 +1110,7 @@ fn materialize_period(tx: &Transaction<'_>, p: &Period) -> R<i64> {
         let day: i64 = r.get(10).map_err(unavailable)?;
         let stored: [u8; 16] = r.get(11).map_err(unavailable)?;
         let expected = phase_tag(
-            &key,
+            key,
             &slot,
             day,
             PhaseFact {
@@ -1612,6 +1622,9 @@ fn activity_with_policy(
     let (total, blocked_through) = pilot_registry_state(&tx)?;
     if today < 0 || today < blocked_through || today < last_activity_day(&tx)? {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if erase::credential_retired(&tx, &c.id, today)? {
+        return Err(StatusCode::UNAUTHORIZED);
     }
     let old: Option<(Vec<u8>, Option<i64>, Option<i64>)> = tx
         .query_row(
@@ -3026,6 +3039,7 @@ where
         let mut aggregate = local_open(&a.aggregate)?;
         let now = crate::now_ms();
         let today = now.div_euclid(DAY);
+        erase::require_idle(&aggregate, &registry)?;
         let (_, blocked) = pilot_registry_state(&registry)?;
         if today < last_activity_day(&registry)? || today < blocked {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -3736,16 +3750,19 @@ fn expire_inactive(registry: &Connection, today: i64) -> R<usize> {
         .map_err(unavailable)?;
     let tx = registry.unchecked_transaction().map_err(unavailable)?;
     let cases_deleted = rights::expire_cases(&tx, today)?;
+    let markers_deleted = tx
+        .execute("DELETE FROM erased_credentials WHERE until_day<?1", [today])
+        .map_err(unavailable)?;
     let deleted = tx
         .execute(
             "DELETE FROM registrations WHERE coalesce(last_active,first_day)<?1",
             [today - 90],
         )
         .map_err(unavailable)?;
-    if deleted + cases_deleted > 0 {
+    if deleted + cases_deleted + markers_deleted > 0 {
         tx.execute(
             "UPDATE registry_control SET seq=seq+?1 WHERE id=1",
-            [(deleted + cases_deleted) as i64],
+            [(deleted + cases_deleted + markers_deleted) as i64],
         )
         .map_err(unavailable)?;
     }
@@ -5276,6 +5293,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             public_key: hx(key.public_key().as_ref()),
             anchor_id: "ad".repeat(16),
             receipt: Some(String::from_utf8(raw.clone()).unwrap()),
+            erasure: None,
         };
         let payload = serde_json::to_string(&state).unwrap();
         let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
@@ -5310,6 +5328,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         public_key: hx(key.public_key().as_ref()),
         anchor_id: "bc".repeat(16),
         receipt: Some(String::from_utf8(raw_valid.clone()).unwrap()),
+        erasure: None,
     };
     let payload = serde_json::to_string(&bad_anchor).unwrap();
     let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
@@ -5488,9 +5507,10 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
         )
         .map_err(unavailable)?;
     let quota = QuotaPolicy::configured()?;
+    let erase_pending = erase::state(&stage)?.is_some() || erase::state(&registry)?.is_some();
     println!(
         "{}",
-        json!({"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":u.registration_stopped||today<=registration_blocked_through||today<last_activity_day(&registry)?||registrations_today>=quota.registrations,"receipt_stop":u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"registration_blocked_through_day":registration_blocked_through,"total_registrations":total_registrations,"registrations_today":registrations_today,"new_raids_today":new_raids,"corrections_today":corrections,"registration_daily_limit":quota.registrations,"new_raid_daily_limit":quota.new_raids,"correction_daily_limit":quota.corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
+        json!({"erase_pending":erase_pending,"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":erase_pending||u.registration_stopped||today<=registration_blocked_through||today<last_activity_day(&registry)?||registrations_today>=quota.registrations,"receipt_stop":erase_pending||u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"registration_blocked_through_day":registration_blocked_through,"total_registrations":total_registrations,"registrations_today":registrations_today,"new_raids_today":new_raids,"corrections_today":corrections,"registration_daily_limit":quota.registrations,"new_raid_daily_limit":quota.new_raids,"correction_daily_limit":quota.corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
     );
     Ok(())
 }
@@ -5726,6 +5746,7 @@ pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     let registry = local_open(&store.registry())?;
     let today = now.div_euclid(DAY);
     require_retention_safe(&stage)?;
+    erase::require_idle(&stage, &registry)?;
     reconcile_receipt(&store, &registry, &mut stage, now)?;
     let effective = today;
     let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
@@ -5839,12 +5860,15 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
     assert_eq!(totals(&db), (1, 1, 1, 120));
 }
 
+#[path = "erase.rs"]
+pub(super) mod erase;
 #[path = "operator.rs"]
 mod operator;
 #[path = "rights.rs"]
 mod rights;
+pub(crate) use erase::{run_apply as run_erase_apply, run_begin as run_erase_begin};
 pub(crate) use operator::{
-    run_anchor_init, run_clean_export, run_export, run_import_receipt, run_keygen,
+    run_anchor_init, run_clean_export, run_erase_hold, run_export, run_import_receipt, run_keygen,
     run_offhost_sign, run_owner_protection_check, run_restore, run_restore_gc, run_vault_gc,
     run_vault_incoming, run_vault_init,
 };
