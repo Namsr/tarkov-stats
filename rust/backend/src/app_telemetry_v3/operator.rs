@@ -155,6 +155,204 @@ fn same_chunk(a: &Chunk, b: &Chunk) -> bool {
 fn archive_name(c: &Chunk) -> String {
     format!("sealed-{}-{}.db", c.first, c.through)
 }
+#[cfg(all(windows, not(test)))]
+fn require_owner_acl(path: &Path) -> R<()> {
+    use std::{
+        ffi::c_void,
+        mem::{offset_of, size_of},
+        os::windows::ffi::OsStrExt,
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+            GetTokenInformation, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    // SAFETY: all Win32 handles/pointers are owned by this scope; the
+    // descriptor is freed only after parsing its validated DACL. The
+    // aligned token buffer remains alive while its referenced SID is read.
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let token = Token(token);
+        let mut len = 0u32;
+        GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut len);
+        if (len as usize) < size_of::<TOKEN_USER>() || len > 65536 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut aligned = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token.0,
+            TokenUser,
+            aligned.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        ) == 0
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let current = (*aligned.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if current.is_null() || IsValidSid(current) == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut owner: PSID = null_mut();
+        let mut acl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 || descriptor.is_null() {
+            if !descriptor.is_null() {
+                LocalFree(descriptor);
+            }
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let _descriptor = Descriptor(descriptor);
+        if owner.is_null()
+            || IsValidSid(owner) == 0
+            || EqualSid(owner, current) == 0
+            || acl.is_null()
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if GetAclInformation(
+            acl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+            || info.AceCount > 128
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut owner_allow = false;
+        for i in 0..info.AceCount {
+            let mut raw: *mut c_void = null_mut();
+            if GetAce(acl, i, &mut raw) == 0 || raw.is_null() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let h = &*raw.cast::<ACE_HEADER>();
+            // An ordinary deny ACE grants no access. All other unfamiliar
+            // object/callback/conditional allow types fail closed.
+            if h.AceType == 1 {
+                continue;
+            }
+            if h.AceType != 0 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+            if (h.AceSize as usize) < offset + 8 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let sid = raw.cast::<u8>().add(offset).cast::<c_void>();
+            if IsValidSid(sid) == 0 || GetLengthSid(sid) as usize > (h.AceSize as usize) - offset {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if EqualSid(sid, current) != 0 {
+                owner_allow = true;
+            } else if IsWellKnownSid(sid, WinLocalSystemSid) == 0
+                && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        if !owner_allow {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+// The owner machine is Windows. New raw backup/spool files must be
+// protected at rest from their first byte, not written plaintext then
+// encrypted. Native NTFS EFS marks both inheriting directories and files;
+// require the actual attribute (and reject reparse points) in production.
+// Linux owner-host protection is a separate verified operator gate; the
+// Windows tests use only synthetic temporary fixtures without OS changes.
+fn require_owner_encryption(path: &Path) -> R<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const ENCRYPTED: u32 = 0x4000;
+        const REPARSE: u32 = 0x0400;
+        let attr = std::fs::symlink_metadata(path)
+            .map_err(unavailable)?
+            .file_attributes();
+        if attr & ENCRYPTED == 0 || attr & REPARSE != 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        require_owner_acl(path)?;
+    }
+    #[cfg(any(not(windows), test))]
+    let _ = path;
+    Ok(())
+}
+pub(crate) fn run_owner_protection_check(path: &Path) -> R<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        if !path.is_absolute() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        require_owner_encryption(path)?;
+        println!("{}", json!({"native_efs_and_owner_acl":true}));
+        Ok(())
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = path;
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+fn require_inheritance(parent: &Path, empty: &Path) -> R<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if std::fs::symlink_metadata(parent)
+            .map_err(unavailable)?
+            .file_attributes()
+            & 0x4000
+            != 0
+        {
+            require_owner_encryption(empty)?;
+        }
+    }
+    #[cfg(any(not(windows), test))]
+    let _ = (parent, empty);
+    Ok(())
+}
 fn sync_dir(path: &Path) -> R<()> {
     #[cfg(unix)]
     {
@@ -184,6 +382,7 @@ fn create_private_file(path: &Path) -> R<std::fs::File> {
 fn write_temp(parent: &Path, bytes: &[u8]) -> R<PathBuf> {
     let temp = temp_name(parent)?;
     let mut f = create_private_file(&temp)?;
+    require_inheritance(parent, &temp)?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
         .map_err(unavailable)?;
@@ -224,6 +423,7 @@ fn copy_verified(source: &Path, dest: &Path, expected: [u8; 32]) -> R<()> {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     if dest.exists() {
+        require_owner_encryption(dest)?;
         bounded_regular(dest, Some(n))?;
         return if digest_file(dest)? == expected {
             Ok(())
@@ -235,6 +435,10 @@ fn copy_verified(source: &Path, dest: &Path, expected: [u8; 32]) -> R<()> {
     let temp = temp_name(parent)?;
     let mut from = std::fs::File::open(source).map_err(unavailable)?;
     let mut out = create_private_file(&temp)?;
+    // Owner-side Windows backups/restores never write an unencrypted raw
+    // copy, even if an explicit path lost its EFS inheritance policy.
+    require_owner_encryption(parent)?;
+    require_owner_encryption(&temp)?;
     let copied =
         std::io::copy(&mut std::io::Read::take(&mut from, n + 1), &mut out).map_err(unavailable)?;
     out.sync_all().map_err(unavailable)?;
@@ -549,6 +753,8 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
 }
 fn read_key(dir: &Path) -> R<Ed25519KeyPair> {
     let dir = gate::private_root(dir)?;
+    require_owner_encryption(&dir)?;
+    require_owner_encryption(&dir.join("signing.pk8"))?;
     let bytes = gate::capped_read(&dir.join("signing.pk8"), 4096)?;
     #[cfg(unix)]
     {
@@ -566,10 +772,13 @@ fn read_key(dir: &Path) -> R<Ed25519KeyPair> {
     Ed25519KeyPair::from_pkcs8(&bytes).map_err(unavailable)
 }
 pub(crate) fn run_keygen(dir: &Path) -> R<()> {
+    require_owner_encryption(dir.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
     private_new_dir(dir)?;
+    require_owner_encryption(dir)?;
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(unavailable)?;
     let parsed = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(unavailable)?;
     fresh_file(&dir.join("signing.pk8"), key.as_ref())?;
+    require_owner_encryption(&dir.join("signing.pk8"))?;
     fresh_file(
         &dir.join("ledger.pub"),
         hex_string(parsed.public_key().as_ref()).as_bytes(),
@@ -577,9 +786,12 @@ pub(crate) fn run_keygen(dir: &Path) -> R<()> {
 }
 pub(crate) fn run_vault_init(vault: &Path, keydir: &Path) -> R<()> {
     let key = read_key(keydir)?;
+    require_owner_encryption(vault.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
     private_new_dir(vault)?;
+    require_owner_encryption(vault)?;
     for d in ["archives", "receipts", "snapshots", "incoming"] {
         private_new_dir(&vault.join(d))?;
+        require_owner_encryption(&vault.join(d))?;
     }
     fresh_file(
         &vault.join("ledger.pub"),
@@ -591,6 +803,166 @@ fn vault_public(vault: &Path) -> R<[u8; 32]> {
     let b = gate::capped_read(&vault.join("ledger.pub"), 128)?;
     hex::<32>(std::str::from_utf8(&b).map_err(unavailable)?.trim())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+const ANCHOR_DOMAIN: &[u8] = b"TarkovStats-APP-v3-independent-anchor-v1\0";
+const ANCHOR_MAX: usize = MAX_MANIFEST * 3;
+const ANCHOR_STATE: &str = "anchor.state.json";
+const ANCHOR_BINDING: &str = "anchor.genesis.json";
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorState {
+    version: u32,
+    public_key: String,
+    anchor_id: String,
+    receipt: Option<String>,
+}
+fn anchor_message(payload: &str) -> Vec<u8> {
+    let mut bytes = ANCHOR_DOMAIN.to_vec();
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes
+}
+fn sign_anchor(state: &AnchorState, key: &Ed25519KeyPair) -> R<Vec<u8>> {
+    let payload = serde_json::to_string(state).map_err(unavailable)?;
+    let bytes = serde_json::to_vec(&Envelope {
+        signature: hex_string(key.sign(&anchor_message(&payload)).as_ref()),
+        payload,
+    })
+    .map_err(unavailable)?;
+    if bytes.len() > ANCHOR_MAX {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(bytes)
+}
+fn read_anchor(path: &Path, public: [u8; 32], now: i64) -> R<(AnchorState, Option<Verified>)> {
+    let env: Envelope =
+        serde_json::from_slice(&gate::capped_read(path, ANCHOR_MAX)?).map_err(unavailable)?;
+    let signature = hex::<64>(&env.signature).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+        .verify(&anchor_message(&env.payload), &signature)
+        .map_err(unavailable)?;
+    let state: AnchorState = serde_json::from_str(&env.payload).map_err(unavailable)?;
+    if state.version != 1
+        || hex::<32>(&state.public_key) != Some(public)
+        || hex::<16>(&state.anchor_id).is_none()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let head = state
+        .receipt
+        .as_ref()
+        .map(|r| gate::verify_envelope_mode(r.as_bytes(), public, now, false))
+        .transpose()?;
+    Ok((state, head))
+}
+fn separate_roots(a: &Path, b: &Path) -> R<()> {
+    if a.starts_with(b) || b.starts_with(a) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
+fn acquire_anchor(vault: &Path, anchor: &Path) -> R<std::fs::File> {
+    let v = gate::private_root(vault)?;
+    let a = gate::private_root(anchor)?;
+    require_owner_encryption(&v)?;
+    require_owner_encryption(&a)?;
+    require_owner_encryption(&a.join(ANCHOR_STATE))?;
+    separate_roots(&v, &a)?;
+    let path = a.join("anchor.lock");
+    gate::regular(&path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(unavailable)?;
+    file.try_lock().map_err(unavailable)?;
+    Ok(file)
+}
+fn bound_anchor(
+    vault: &Path,
+    anchor: &Path,
+    public: [u8; 32],
+    now: i64,
+) -> R<(AnchorState, Option<Verified>)> {
+    require_owner_encryption(&vault.join(ANCHOR_BINDING))?;
+    require_owner_encryption(&anchor.join(ANCHOR_STATE))?;
+    let (binding, head) = read_anchor(&vault.join(ANCHOR_BINDING), public, now)?;
+    if head.is_some() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let (state, head) = read_anchor(&anchor.join(ANCHOR_STATE), public, now)?;
+    if state.anchor_id != binding.anchor_id {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok((state, head))
+}
+fn anchor_init_inner(
+    anchor: &Path,
+    vault: &Path,
+    keydir: &Path,
+    key: &Ed25519KeyPair,
+    now: i64,
+) -> R<()> {
+    if !anchor.is_absolute() || anchor.exists() || anchor.file_name().is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let vault_root = gate::private_root(vault)?;
+    let key_root = gate::private_root(keydir)?;
+    let parent = gate::private_root(anchor.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
+    require_owner_encryption(&parent)?;
+    require_owner_encryption(&vault_root)?;
+    let target = parent.join(anchor.file_name().ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
+    separate_roots(&target, &vault_root)?;
+    separate_roots(&target, &key_root)?;
+    let _vault_guard = acquire_vault(vault)?;
+    let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
+    if verify_vault_history(vault, public, now)?.is_some() || vault.join(ANCHOR_BINDING).exists() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut id = [0u8; 16];
+    SystemRandom::new().fill(&mut id).map_err(unavailable)?;
+    let state = AnchorState {
+        version: 1,
+        public_key: hex_string(&public),
+        anchor_id: hex_string(&id),
+        receipt: None,
+    };
+    let bytes = sign_anchor(&state, key)?;
+    private_new_dir(&target)?;
+    require_owner_encryption(&target)?;
+    fresh_file(&target.join("anchor.lock"), b"")?;
+    fresh_file(&target.join(ANCHOR_STATE), &bytes)?;
+    fresh_file(&vault.join(ANCHOR_BINDING), &bytes)?;
+    bound_anchor(vault, &target, public, now)?;
+    Ok(())
+}
+pub(crate) fn run_anchor_init(anchor: &Path, vault: &Path, keydir: &Path) -> R<()> {
+    anchor_init_inner(anchor, vault, keydir, &read_key(keydir)?, crate::now_ms())
+}
+fn anchor_matches(head: Option<&Verified>, prior: Option<&Verified>) -> bool {
+    match (head, prior) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.receipt.serial == b.receipt.serial && a.digest == b.digest,
+        _ => false,
+    }
+}
+fn anchor_progress(head: Option<&Verified>, prior: Option<&Verified>, m: &Bundle) -> R<()> {
+    if anchor_matches(head, prior) {
+        return Ok(());
+    }
+    // Only the exact just-signed bundle may repair a crash between atomic
+    // immutable receipt publication and external anchor update. Never
+    // adopt an arbitrary higher or older vault head, even if signed.
+    let p = prior.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let next = head.map_or(1, |a| a.receipt.serial + 1);
+    let prev = head.map(|a| hex_string(&a.digest));
+    if p.receipt.serial != next
+        || p.receipt.previous_receipt_sha256 != prev
+        || head.is_some_and(|a| a.store != p.store)
+        || !verify_receipt_bundle(&p.receipt, m)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
 }
 fn receipt_path(vault: &Path, serial: i64) -> PathBuf {
     vault.join("receipts").join(format!("{serial}.json"))
@@ -762,12 +1134,55 @@ fn acquire_vault(vault: &Path) -> R<std::fs::File> {
     f.try_lock().map_err(unavailable)?;
     Ok(f)
 }
+fn sign_anchored(
+    bundle: &Path,
+    vault: &Path,
+    anchor: &Path,
+    key: &Ed25519KeyPair,
+    now: i64,
+    protected: bool,
+) -> R<Verified> {
+    if !protected {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let _anchor_guard = acquire_anchor(vault, anchor)?;
+    let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
+    let (mut state, head) = bound_anchor(vault, anchor, public, now)?;
+    let prior = verify_vault_history(vault, public, now)?;
+    let m = read_bundle(bundle)?;
+    anchor_progress(head.as_ref(), prior.as_ref(), &m)?;
+    let signed = sign_inner(bundle, vault, key, now, protected)?;
+    // No acknowledgement until the separate authenticated anchor has the
+    // exact receipt. On crash the immutable vault head is at most one ahead.
+    let bytes = gate::capped_read(&receipt_path(vault, signed.receipt.serial), MAX_MANIFEST)?;
+    if gate::verify_envelope_mode(&bytes, public, now, false)?.digest != signed.digest {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    state.receipt = Some(String::from_utf8(bytes).map_err(unavailable)?);
+    atomic_replace(&anchor.join(ANCHOR_STATE), &sign_anchor(&state, key)?)?;
+    let (_, actual) = bound_anchor(vault, anchor, public, now)?;
+    if !anchor_matches(actual.as_ref(), Some(&signed)) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Publish the transport-ready pointer only after the external anchor
+    // durably acknowledges this exact immutable receipt.
+    atomic_replace(
+        &vault.join("latest.receipt.json"),
+        state
+            .receipt
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .as_bytes(),
+    )?;
+    Ok(signed)
+}
 fn temp_filename(name: &str) -> bool {
     name.strip_prefix(".pending-")
         .is_some_and(|n| hex::<16>(n).is_some())
 }
 fn fresh_raw_dir(dir: &Path, m: &PendingMarker) -> R<PathBuf> {
     let d = ensure_dir(dir)?;
+    require_owner_encryption(&d)?;
     record_marker(&d, m)?;
     Ok(d)
 }
@@ -785,6 +1200,9 @@ fn write_manifest(dir: &Path, m: &Bundle) -> R<()> {
 }
 fn verified_snapshot(vault: &Path, m: &Bundle) -> R<()> {
     let snap = snapshot_path(vault, m.serial);
+    require_owner_encryption(&snap)?;
+    require_owner_encryption(&snap.join("stage.db"))?;
+    require_owner_encryption(&snap.join("activity.db"))?;
     let saved = read_bundle(&snap)?;
     require_marker(&snap, &saved)?;
     if serde_json::to_vec(&saved).map_err(unavailable)?
@@ -842,6 +1260,9 @@ fn sign_inner(
     gc_vault_inner(vault, public, now)?;
     let m = read_bundle(bundle)?;
     require_marker(bundle, &m)?;
+    require_owner_encryption(bundle)?;
+    require_owner_encryption(&bundle.join("stage.db"))?;
+    require_owner_encryption(&bundle.join("activity.db"))?;
     if now < m.started_ms || now > m.started_ms.saturating_add(FRESH) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -853,10 +1274,6 @@ fn sign_inner(
     {
         // Reissue only while the independently verified paired raw snapshot actually exists.
         verified_snapshot(vault, &m)?;
-        atomic_replace(
-            &vault.join("latest.receipt.json"),
-            &gate::capped_read(&receipt_path(vault, p.receipt.serial), MAX_MANIFEST)?,
-        )?;
         return Ok(p.clone());
     }
     prospective(&m, prior.as_ref(), now)?;
@@ -890,6 +1307,7 @@ fn sign_inner(
     gate::verify_envelope(&bytes, public, now)?;
     if let Some(c) = &m.new_chunk {
         let source = bundle.join(archive_name(c));
+        require_owner_encryption(&source)?;
         bounded_regular(&source, None)?;
         let p = inspect_archive(&source)?;
         if hex_string(&p.store) != m.store_id
@@ -921,7 +1339,6 @@ fn sign_inner(
     write_manifest(&snap, &m)?;
     verified_snapshot(vault, &m)?;
     fresh_file(&receipt_path(vault, m.serial), &bytes)?;
-    atomic_replace(&vault.join("latest.receipt.json"), &bytes)?;
     verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 fn raw_cleanup(dir: &Path, m: &PendingMarker) -> R<()> {
@@ -1157,17 +1574,22 @@ pub(crate) fn run_export(root: &Path, dest: &Path) -> R<()> {
     );
     Ok(())
 }
-pub(crate) fn run_vault_incoming(vault: &Path, manifest: &Path) -> R<()> {
+pub(crate) fn run_vault_incoming(vault: &Path, anchor: &Path, manifest: &Path) -> R<()> {
+    let _anchor_guard = acquire_anchor(vault, anchor)?;
     let _guard = acquire_vault(vault)?;
     let now = crate::now_ms();
     gc_vault_inner(vault, vault_public(vault)?, now)?;
+    require_owner_encryption(manifest)?;
     let m: Bundle =
         serde_json::from_slice(&gate::capped_read(manifest, MAX_MANIFEST)?).map_err(unavailable)?;
     validate_manifest(&m)?;
     if now < m.started_ms || now > m.started_ms.saturating_add(FRESH) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let prior = verify_vault_history(vault, vault_public(vault)?, now)?;
+    let public = vault_public(vault)?;
+    let (_, head) = bound_anchor(vault, anchor, public, now)?;
+    let prior = verify_vault_history(vault, public, now)?;
+    anchor_progress(head.as_ref(), prior.as_ref(), &m)?;
     if !prior
         .as_ref()
         .is_some_and(|p| p.receipt.serial == m.serial && verify_receipt_bundle(&p.receipt, &m))
@@ -1179,13 +1601,31 @@ pub(crate) fn run_vault_incoming(vault: &Path, manifest: &Path) -> R<()> {
         &marker_for(&m),
     )?;
     write_manifest(&dest, &m)?;
+    // Reserve verified empty encrypted files before transfer. A partial
+    // copy has its own marked expiry and can never be signed incomplete.
+    let mut names = vec!["stage.db".to_owned(), "activity.db".to_owned()];
+    if let Some(c) = &m.new_chunk {
+        names.push(archive_name(c));
+    }
+    for name in names {
+        let path = dest.join(name);
+        if !path.exists() {
+            let out = create_private_file(&path)?;
+            require_owner_encryption(&path)?;
+            out.sync_all().map_err(unavailable)?;
+        } else {
+            gate::regular(&path)?;
+            require_owner_encryption(&path)?;
+        }
+    }
+    sync_dir(&dest)?;
     println!(
         "{}",
         json!({"incoming_serial":m.serial,"expires_ms":m.started_ms+FRESH})
     );
     Ok(())
 }
-pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, keydir: &Path) -> R<()> {
+pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, anchor: &Path, keydir: &Path) -> R<()> {
     let incoming = gate::private_root(&vault.join("incoming"))?;
     let bundle = raw_child(&incoming, bundle)?;
     let m = read_bundle(&bundle)?;
@@ -1194,7 +1634,7 @@ pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, keydir: &Path) -> R<
     }
     let key = read_key(keydir)?;
     let protected = std::env::var("APP_V3_VAULT_PROTECTED").as_deref() == Ok("1");
-    let r = sign_inner(&bundle, vault, &key, crate::now_ms(), protected)?;
+    let r = sign_anchored(&bundle, vault, anchor, &key, crate::now_ms(), protected)?;
     println!(
         "{}",
         json!({"verified_serial":r.receipt.serial,"archive_cursor":r.receipt.archive_cursor,"temporary_snapshot_expires_ms":r.receipt.snapshot_expires_ms})
@@ -1327,11 +1767,18 @@ pub(crate) fn run_restore_gc(root: &Path) -> R<()> {
     pending?;
     promoted
 }
-fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mode: bool) -> R<()> {
+fn restore_inner(
+    vault: &Path,
+    root: &Path,
+    public: [u8; 32],
+    expected: &Verified,
+    now: i64,
+    test_mode: bool,
+) -> R<()> {
     let _guard = acquire_vault(vault)?;
     let latest =
         verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if now > latest.receipt.snapshot_expires_ms {
+    if !anchor_matches(Some(expected), Some(&latest)) || now > latest.receipt.snapshot_expires_ms {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let snap = snapshot_path(vault, latest.receipt.serial);
@@ -1340,11 +1787,12 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
     if !verify_receipt_bundle(&latest.receipt, &m) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    verify_bundle_files(&snap, &m)?;
+    verified_snapshot(vault, &m)?;
     if !root.is_absolute() || root.exists() || root.file_name().is_none() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let parent = gate::private_root(root.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
+    require_owner_encryption(&parent)?;
     let _parent_guard = acquire_restore_parent(&parent)?;
     gc_restore_parent(&parent, now)?;
     if !test_mode {
@@ -1365,6 +1813,7 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
     SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
     let q = parent.join(format!("restore-pending-{}", hex_string(&nonce)));
     private_new_dir(&q)?;
+    require_owner_encryption(&q)?;
     record_marker(&q, &marker_for(&m))?;
     fresh_file(&q.join("writer.lock"), b"")?;
     let registry = q.join("activity.db");
@@ -1442,9 +1891,26 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
     sync_dir(root)?;
     Ok(())
 }
-pub(crate) fn run_restore(vault: &Path, root: &Path, public_hex: &str) -> R<()> {
+fn restore_anchored(
+    vault: &Path,
+    anchor: &Path,
+    root: &Path,
+    public: [u8; 32],
+    now: i64,
+    test_mode: bool,
+) -> R<()> {
+    let _anchor_guard = acquire_anchor(vault, anchor)?;
+    let parent = gate::private_root(root.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
+    let target = parent.join(root.file_name().ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
+    separate_roots(&target, &gate::private_root(vault)?)?;
+    separate_roots(&target, &gate::private_root(anchor)?)?;
+    let (_, expected) = bound_anchor(vault, anchor, public, now)?;
+    let expected = expected.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    restore_inner(vault, root, public, &expected, now, test_mode)
+}
+pub(crate) fn run_restore(vault: &Path, anchor: &Path, root: &Path, public_hex: &str) -> R<()> {
     let public = hex::<32>(public_hex).ok_or(StatusCode::BAD_REQUEST)?;
-    restore_inner(vault, root, public, crate::now_ms(), false)
+    restore_anchored(vault, anchor, root, public, crate::now_ms(), false)
 }
 
 #[test]
@@ -1459,6 +1925,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     let server = base.join("server");
     let keys = base.join("keys");
     let vault = base.join("vault");
+    let anchor = base.join("independent-anchor");
     run_init(&server).unwrap();
     run_keygen(&keys).unwrap();
     run_vault_init(&vault, &keys).unwrap();
@@ -1468,10 +1935,12 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     let key = read_key(&keys).unwrap();
     let public = vault_public(&vault).unwrap();
     let now = crate::now_ms();
+    anchor_init_inner(&anchor, &vault, &keys, &key, now).unwrap();
     let today = now.div_euclid(DAY);
     let b1 = server.join("export-first");
     export_inner(&store, &b1, now).unwrap();
-    let first = sign_inner(&b1, &vault, &key, now + 1, true).unwrap();
+    let first = sign_anchored(&b1, &vault, &anchor, &key, now + 1, true).unwrap();
+    let anchor_one = gate::capped_read(&anchor.join(ANCHOR_STATE), ANCHOR_MAX).unwrap();
     assert_eq!(first.receipt.serial, 1);
     let first_bytes = gate::capped_read(&receipt_path(&vault, 1), MAX_MANIFEST).unwrap();
     import_inner(&store, &receipt_path(&vault, 1), now + 2).unwrap();
@@ -1572,7 +2041,39 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
         )
         .unwrap();
     }
+    // Crash window: immutable receipt exists but independent anchor update
+    // was interrupted. Only the exact paired same-serial input can repair.
     let second = sign_inner(&incoming, &vault, &key, later + 1, true).unwrap();
+    assert_eq!(
+        bound_anchor(&vault, &anchor, public, later + 1)
+            .unwrap()
+            .1
+            .unwrap()
+            .receipt
+            .serial,
+        1
+    );
+    let transport_before = gate::verify_envelope_mode(
+        &gate::capped_read(&vault.join("latest.receipt.json"), MAX_MANIFEST).unwrap(),
+        public,
+        later + 1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_before.receipt.serial, 1,
+        "transport pointer cannot lead external anchor"
+    );
+    assert!(sign_anchored(&b1, &vault, &anchor, &key, later + 1, true).is_err());
+    let mut wrong_bundle = m2.clone();
+    wrong_bundle.stage_sha256 = "ab".repeat(32);
+    let (_, head) = bound_anchor(&vault, &anchor, public, later + 1).unwrap();
+    let prior = verify_vault_history(&vault, public, later + 1).unwrap();
+    assert!(anchor_progress(head.as_ref(), prior.as_ref(), &wrong_bundle).is_err());
+    let repaired = sign_anchored(&incoming, &vault, &anchor, &key, later + 2, true).unwrap();
+    assert_eq!(second.digest, repaired.digest);
+    let anchor_two = gate::capped_read(&anchor.join(ANCHOR_STATE), ANCHOR_MAX).unwrap();
+    assert_ne!(anchor_one, anchor_two);
     assert_eq!(second.receipt.serial, 2);
     assert!(
         !snapshot_path(&vault, 1).exists(),
@@ -1629,8 +2130,31 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     fresh_file(&abandoned_restore.join("writer.lock"), b"").unwrap();
     gc_restore_parent(&base, later + 2).unwrap();
     assert!(!abandoned_restore.exists());
+    // Remove the valid newest immutable receipt and stale the mutable
+    // pointer: the vault *alone* now verifies as a complete old history.
+    // The independently signed anchor still says serial 2 and refuses.
+    std::fs::remove_file(receipt_path(&vault, 2)).unwrap();
+    atomic_replace(&vault.join("latest.receipt.json"), &first_bytes).unwrap();
+    assert_eq!(
+        verify_vault_history(&vault, public, later + 2)
+            .unwrap()
+            .unwrap()
+            .receipt
+            .serial,
+        1
+    );
+    let stale_target = base.join("refused-full-vault-rollback");
+    assert!(restore_anchored(&vault, &anchor, &stale_target, public, later + 2, true).is_err());
+    assert!(!stale_target.exists());
+    assert!(sign_anchored(&b2, &vault, &anchor, &key, later + 2, true).is_err());
+    fresh_file(&receipt_path(&vault, 2), &second_bytes).unwrap();
+    // Missing anchor is refusal, not genesis or automatic adoption.
+    std::fs::remove_file(anchor.join(ANCHOR_STATE)).unwrap();
+    assert!(restore_anchored(&vault, &anchor, &stale_target, public, later + 2, true).is_err());
+    assert!(sign_anchored(&b2, &vault, &anchor, &key, later + 2, true).is_err());
+    fresh_file(&anchor.join(ANCHOR_STATE), &anchor_two).unwrap();
     let restored = base.join("restored");
-    restore_inner(&vault, &restored, public, later + 2, true).unwrap();
+    restore_anchored(&vault, &anchor, &restored, public, later + 2, true).unwrap();
     let restored_store = PilotStore::open_for_test(&restored).unwrap();
     let st = local_open(&restored_store.stage()).unwrap();
     require_authoritative_archive(&st, &proof).unwrap();
@@ -1642,7 +2166,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     drop(st);
     // Retrying exact bundle repairs latest and does not sign a new serial.
     assert_eq!(
-        sign_inner(&b2, &vault, &key, later + 3, true)
+        sign_anchored(&b2, &vault, &anchor, &key, later + 3, true)
             .unwrap()
             .receipt
             .serial,
@@ -1707,7 +2231,7 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     gc_vault_inner(&vault, public, after).unwrap();
     assert!(!snapshot_path(&vault, 2).exists());
     let refused = base.join("refused-old-restore");
-    assert!(restore_inner(&vault, &refused, public, after, true).is_err());
+    assert!(restore_anchored(&vault, &anchor, &refused, public, after, true).is_err());
     assert!(!refused.exists());
     assert!(
         vault

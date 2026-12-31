@@ -177,15 +177,17 @@ fn main() {
         let result=match command.as_ref(){
             "app-v3-keygen"=>Some(path(2).and_then(app_telemetry_v3::run_keygen)),
             "app-v3-vault-init"=>Some(path(2).and_then(|v|path(3).and_then(|k|app_telemetry_v3::run_vault_init(v,k)))),
-            "app-v3-vault-incoming"=>Some(path(2).and_then(|v|path(3).and_then(|m|app_telemetry_v3::run_vault_incoming(v,m)))),
+            "app-v3-owner-protection-check"=>Some(path(2).and_then(app_telemetry_v3::run_owner_protection_check)),
+            "app-v3-anchor-init"=>Some(path(2).and_then(|a|path(3).and_then(|v|path(4).and_then(|k|app_telemetry_v3::run_anchor_init(a,v,k))))),
+            "app-v3-vault-incoming"=>Some(path(2).and_then(|v|path(3).and_then(|a|path(4).and_then(|m|app_telemetry_v3::run_vault_incoming(v,a,m))))),
             "app-v3-export"=>Some(path(2).and_then(|r|path(3).and_then(|d|app_telemetry_v3::run_export(r,d)))),
-            "app-v3-offhost-sign"=>Some(path(2).and_then(|b|path(3).and_then(|v|path(4).and_then(|k|app_telemetry_v3::run_offhost_sign(b,v,k))))),
+            "app-v3-offhost-sign"=>Some(path(2).and_then(|b|path(3).and_then(|v|path(4).and_then(|a|path(5).and_then(|k|app_telemetry_v3::run_offhost_sign(b,v,a,k)))))),
             "app-v3-import-receipt"=>Some(path(2).and_then(|r|path(3).and_then(|p|app_telemetry_v3::run_import_receipt(r,p)))),
             "app-v3-vault-gc"=>Some(path(2).and_then(app_telemetry_v3::run_vault_gc)),
             "app-v3-clean-export"=>Some(path(2).and_then(|r|path(3).and_then(|p|app_telemetry_v3::run_clean_export(r,p)))),
             "app-v3-retention-only"=>Some(path(2).and_then(app_telemetry_v3::run_retention_only)),
             "app-v3-restore-gc"=>Some(path(2).and_then(app_telemetry_v3::run_restore_gc)),
-            "app-v3-restore"=>Some(path(2).and_then(|v|path(3).and_then(|r|args.get(4).and_then(|x|x.to_str()).ok_or(axum::http::StatusCode::BAD_REQUEST).and_then(|k|app_telemetry_v3::run_restore(v,r,k))))),
+            "app-v3-restore"=>Some(path(2).and_then(|v|path(3).and_then(|a|path(4).and_then(|r|args.get(5).and_then(|x|x.to_str()).ok_or(axum::http::StatusCode::BAD_REQUEST).and_then(|k|app_telemetry_v3::run_restore(v,a,r,k)))))),
             _=>None,
         };
         if let Some(result)=result{if result.is_err(){eprintln!("APP v3 operator command refused");std::process::exit(2);}return}

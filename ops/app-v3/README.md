@@ -120,9 +120,10 @@ not disable the guard.
 ```
 tarkov-backend app-v3-keygen <private-keys>
 tarkov-backend app-v3-vault-init <private-vault> <private-keys>
+tarkov-backend app-v3-anchor-init <separate-private-anchor> <private-vault> <private-keys>
 ```
 
-Export only `ledger.pub` to the server through the authenticated channel,
+The anchor root must be separate from the vault and key directory, protected on an independent rollback/failure domain (for example owner-approved separate protected system volume/credential storage, not a subfolder in the backup). The CLI creates a one-time signed genesis binding in the empty vault and independent anchor. A missing anchor is refusal, not permission to reinitialize or adopt an old vault. Preserve the independently authenticated highest anchor state, not just a copy inside the vault. Export only `ledger.pub` to the server through the authenticated channel,
 pin the same key independently in its protected configuration. The signing
 PKCS8 private key never leaves the owner vault.
 
@@ -149,7 +150,7 @@ second same-serial export when a receipt has been signed but import is pending.
 1. Transfer only the small manifest into a protected temporary control path.
    Run:
    ```
-   tarkov-backend app-v3-vault-incoming <private-vault> <manifest-json>
+   tarkov-backend app-v3-vault-incoming <private-vault> <separate-private-anchor> <manifest-json>
    ```
    This validates prospective authority lineage and creates
    `<private-vault>/incoming/<serial>` with expiry marker before receiving files.
@@ -163,16 +164,15 @@ second same-serial export when a receipt has been signed but import is pending.
 3. After independently verifying actual protection and identity, set
    `APP_V3_VAULT_PROTECTED=1` for the signer environment only and run
    ```
-   tarkov-backend app-v3-offhost-sign <private-vault>/incoming/<serial> <private-vault> <private-keys>
+   tarkov-backend app-v3-offhost-sign <private-vault>/incoming/<serial> <private-vault> <separate-private-anchor> <private-keys>
    tarkov-backend app-v3-vault-gc <private-vault>
    ```
-   Verify the exact immutable receipt serial/digest and update the
-   independent protected monotonic anchor. Signer checks the paired snapshot
+   Verify the exact immutable receipt serial/digest. Signer requires the protected independent authenticated anchor and atomically updates it before publishing the transport-ready latest.receipt.json pointer. If the machine interrupted between immutable receipt and anchor update, retry only the exact identical still-verified bundle; a full older vault or missing anchor is refusal, never automatically adopt it. Signer checks the paired snapshot
    digest/length/SQLite integrity/lineage, contiguous authority, sealed archive
    physical bytes and logical digest. A retry of an already signed receipt
    requires the actual retained pair to still verify. No private signing keys
    or raw database bytes are sent back to VPS.
-4. Transfer only the exact signed receipt to a protected server control path:
+4. After the signer exits successfully and the independent anchor matches, transfer only the exact transport-ready latest.receipt.json (never an unacknowledged immutable file) to a protected server control path:
    ```
    tarkov-backend app-v3-import-receipt <private-live-root> <signed-json>
    tarkov-backend app-v3-clean-export <private-live-root> <exact-export-directory>
@@ -210,7 +210,7 @@ second same-serial export when a receipt has been signed but import is pending.
   never a standalone older DB. Verify it against the protected external
   highest serial/digest anchor. Use a fresh private root on the actual
   dedicated filesystem with receipt and public key pinned to that lineage:
-  `tarkov-backend app-v3-restore <private-vault> <new-private-root> <public-hex>`.
+  `tarkov-backend app-v3-restore <private-vault> <separate-private-anchor> <new-private-root> <public-hex>`.
   For a two-host restore, first validate locally in isolated protected
   storage, then transfer exactly verified staged files through authenticated
   channels with expiry tracking; do not copy the signing key to VPS.
@@ -228,4 +228,116 @@ This second-stage production proposal still requires real Linux/Caddy/Windows
 installer proof, protected off-host operational setup, measured capacity and
 privacy risk assessment on the final metrics. Local synthetic tests are
 engineering evidence, not proof of actual VPS/PC deployment or legal anonymity.
+
+
+## Explicit preactivation sequence (requires the owner's exact approval)
+
+These are conditional operational gates, not actions taken by this branch.
+The website code can be deployed with all APP switches OFF only after the
+approved merge and standard guarded CI/delivery; the APP installer must not
+be published or ordinary user collection enabled until the following actual
+synthetic proof passes. If any gate fails, leave intake and publication OFF.
+
+1. Recheck exact deployed SHA, Night/UNTAR idle and both public health
+   endpoints. Measure real website disk reserve after other workloads. Prepare
+   one dedicated bounded filesystem and mount only its APP subdirectory, not
+   the website/player DB. Verify actual non-root web UID/GID, protected
+   credentials, sample probe of real free blocks and separate filesystem
+   identity. The regular site and Night remain unchanged. Set all three
+   rollout/proxy flags OFF during preparation.
+2. On the owner Windows PC, use new empty, explicitly chosen private
+   directories only. Windows production owner-side CLI requires actual NTFS
+   EFS encryption attributes on inheriting directories and every key/raw/anchor
+   copy plus an owner/LocalSystem/Administrators-only DACL checked through
+   the native security API (other allowed principals/reparse points refuse).
+   Verify the current non-admin owner's identity. Set restrictive ACL on the
+   new empty parents before enabling EFS: remove inherited broad grants and
+   grant only the current owner, SYSTEM and local Administrators. Enable
+   EFS with the supported Windows tool only on those empty parents, never
+   existing folders, the whole C/D drive, the APP journal or backup history.
+   Verify inheritance on a generated test file, and inspect its EFS owner/
+   recovery principals using the Windows read-only tool. The owner must
+   retain the recovery certificate/key in an explicitly chosen protected
+   offline recovery destination, with their own password; no certificate
+   secrets sent to the server, GitHub, Library or unapproved cloud storage.
+   Do not assume Windows BitLocker or physical separation of C/D: verify
+   actual protection/failure-domain suitability, and if unavailable pause.
+   Native EFS protects confidentiality at rest, signed hashes protect
+   backup integrity; no claim that EFS alone gives cryptographic integrity,
+   protects against a fully compromised privileged PC, or physically
+   erases storage. The independent anchor is separate from the vault/key
+   directories and must be outside an ordinary vault restore/rollback.
+3. Before any real data, run the exact Windows owner executable's keygen,
+   vault and independent-anchor init in the protected empty parents with
+   synthetic source. No plaintext temporary raw landing: incoming command
+   validates the anchored prospective serial, creates the marked encrypted
+   directory, and reserves empty encrypted stage/activity/archive files.
+   Run `tarkov-backend app-v3-owner-protection-check <exact-existing-path>` on every reserved Windows destination before and after transfer (read-only native EFS/ACL check, refuses other OS); signer rechecks the input and verified snapshot files. If
+   encryption inheritance cannot be verified or an unauthorized principal
+   can read test material, refuse and remove the synthetic raw copy. Do
+   not use a system-wide trust store, admin password, or unrelated files
+   to complete this test.
+4. Provision a separate owner backup SSH key and pinned server host key
+   using only the already authorized administrative setup channel. **Do not
+   automate with the existing admin/root SSH key.** The new key must be
+   restricted (no PTY, agent/port forwarding, arbitrary shell or unrelated
+   data access). Use a root-controlled allowlisted command endpoint running
+   APP operations as the actual non-root web service owner under the
+   existing deploy/Night lock. The exact endpoint and client transfer
+   procedure must be reviewed and verified before enabling real intake:
+   - Prepare/retry the exact existing marked export serial (never generate
+     another after signer acknowledgement is pending); return bounded
+     manifest only.
+   - Stream only the manifest-listed stage/activity/optional exact archive
+     from that private export; no caller-supplied paths, symlink following,
+     arbitrary command arguments or generic filesystem read.
+   - Owner downloads through the pinned authenticated SSH channel into the
+     already-created encrypted reserved files. Use binary streaming with
+     manifest size limits (no PowerShell text-redirection of raw bytes,
+     plaintext staging folder, or raw data in logs). Verify SHA-256/size
+     and invoke exact signer. It verifies all archive receipts, actual
+     paired snapshot, immutable history and separate signed anchor before
+     publishing the transport-ready latest receipt.
+   - Submit only that bounded signed receipt to the private control path;
+     server verifies/imports and cleans exactly the acknowledged export.
+     A lost ACK retries the same immutable bytes; no skipped serial or
+     replacement of an independently anchored receipt. Assert command key
+     refuses unknown verbs, paths, unrelated DB reads, oversized input and
+     shell/forwarding access before giving it persistent authorization.
+5. Install explicit reviewed maintenance/expiry schedules, never from
+   a normal web release. Server hourly retention maintenance must run as
+   the actual service user, with exact reviewed native binary, dedicated
+   mount, root-controlled public role config, nonblocking existing Night/
+   deployment lock, low CPU/I/O priority and no restart. Separate
+   retention-only entrypoint must still expire raw records even if
+   authority/reserve checks fail. On the PC schedule vault GC hourly and
+   at owner logon/start, before backup attempt; schedule backup/import
+   daily and on recoverable failure, always under the same protected owner
+   identity and independent anchor. Avoid storing Windows account passwords
+   in scripts/tasks, SYSTEM context cannot substitute the owner's EFS key.
+   A powered-off/unavailable PC cannot execute cleanup; intake must pause
+   at the 48-hour original receipt deadline. If the owner cannot establish
+   reliably available protected storage and cleanup, do not enable. Run
+   recovery quarantine GC on the designated restore volume too. Verify
+   actual task history and alerts; never extend expiry just to keep intake
+   online.
+6. Using generated records only, prove both remote hosts, exact TLS proxy
+   route and authenticated receiver, actual paired off-host backup, exact
+   anchor advancement, lost ACK retry, refusal of stale/full-vault rollback
+   and missing anchor, low disk/receipt outage 503, recovery and fresh
+   protected restore. Confirm actual fresh/dead storage behavior and no
+   raw bytes/bearer/IP in APP logs; test no requests on consent refusal,
+   silent update, opt-out and historic raids with exact Windows installer.
+   Observe site/Night health and capacity while running a small pilot load.
+   Actual independent vault and this drill are mandatory, not replaced by
+   host-local copies or a flag saying protection is verified.
+7. Only then enable the narrowly approved initial pilot with both explicit
+   rollout switches and actual verified proxy config; keep Google/account
+   linking, legacy v2 and all public APP reads/rank endpoints absent. Begin
+   with roughly 100 installations or smaller measured load, not a promise
+   of 5,000 on this 512 MiB disk. Sample and alert well before 400 MiB, keep
+   physical 512 MiB cap and 5 GiB website reserve. If any verification fails,
+   turn switches OFF and leave the site/Night and user's local journals
+   unchanged. A new choice or unreviewed code requires the owner's fresh
+   authorization rather than silently extending this plan.
 

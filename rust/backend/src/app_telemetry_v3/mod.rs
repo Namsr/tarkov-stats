@@ -565,7 +565,8 @@ struct Version {
 mod core;
 mod gate;
 pub(crate) use core::{
-    router, run_clean_export, run_export, run_import_receipt, run_init, run_keygen,
-    run_maintenance, run_offhost_sign, run_restore, run_restore_gc, run_retention_only, run_status,
-    run_vault_gc, run_vault_incoming, run_vault_init,
+    router, run_anchor_init, run_clean_export, run_export, run_import_receipt, run_init,
+    run_keygen, run_maintenance, run_offhost_sign, run_owner_protection_check, run_restore,
+    run_restore_gc, run_retention_only, run_status, run_vault_gc, run_vault_incoming,
+    run_vault_init,
 };

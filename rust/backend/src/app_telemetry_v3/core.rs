@@ -5013,6 +5013,7 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
 #[path = "operator.rs"]
 mod operator;
 pub(crate) use operator::{
-    run_clean_export, run_export, run_import_receipt, run_keygen, run_offhost_sign, run_restore,
-    run_restore_gc, run_vault_gc, run_vault_incoming, run_vault_init,
+    run_anchor_init, run_clean_export, run_export, run_import_receipt, run_keygen,
+    run_offhost_sign, run_owner_protection_check, run_restore, run_restore_gc, run_vault_gc,
+    run_vault_incoming, run_vault_init,
 };
