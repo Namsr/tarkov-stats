@@ -9,16 +9,19 @@ unverified, client-reported sample.
 ## Before first public ingestion
 
 - Verify an isolated Rust APP compatibility/loopback test and Windows APP
-  consent, offline, retry, revision, withdrawal of future sharing, and account-handoff tests. No real
+  consent, offline, retry, revision, withdrawal and deletion of own contribution, and account-handoff tests. No real
   player journals should be used for testing. Do not release v2 until the
   backend and the APP wire contracts match.
 - Follow the [dedicated storage and recovery runbook](app-storage/README.md).
-  The default without APP_TELEMETRY_DB is disabled. Pre-provision a separate
+  Both APP_TELEMETRY_ENABLED=1 and an absolute APP_TELEMETRY_DB are required;
+  a configured DB path alone never opens routes. Pre-provision a separate
   file with the explicit initializer. Never point it at site profile data.
   Allow 12 GiB per year at 50,000 raids/day plus WAL, headroom and backups.
   Track actual growth and expand in advance. Keep the 5 GiB default reserve.
 - Sharing requires explicit disclosure of indefinite retention. Turning sharing
-  off stops future uploads. Accepted facts and aggregates remain on the server.
+  off stops future uploads. A participant may separately request deletion of
+  their entire contribution. This removes their individual facts and all
+  associated statistical contributions and revokes their credential. No age TTL.
   Keep tokens, identifiers, private payloads and backup sets out of public logs.
 - Treat installation counts/ranks as a non-verified, self-selected sample; one
   participant can have several installations and attacker-controlled clients can
@@ -86,8 +89,11 @@ in the companion desktop checkout. These checks use synthetic data.
 The native site backup has a fixed inventory. Use the separate
 [APP snapshot, monitoring and restore procedure](app-storage/README.md).
 Require a successful off-host restore drill before public ingestion.
-Blocking a credential preserves historical statistics. Before any restore
-reopens, reconcile credential blocks independently of the snapshot.
+An operator credential block preserves historical statistics (status 1).
+Authenticated withdrawal removes the contribution and records a tombstone
+(status 2). A later restore must replay all confirmed withdrawals/blocks
+from an independently verified authoritative source before opening routes.
+Ordinary copy verification is not authorization to reopen from a stale backup.
 
 ## Auth
 

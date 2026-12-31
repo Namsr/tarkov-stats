@@ -461,7 +461,7 @@ fn open(a: &App) -> R<Connection> {
     Ok(db)
 }
 #[allow(deprecated)] // ring 0.17 pinned constant-time digest equality
-fn verify(db: &Connection, c: Credential) -> R<()> {
+fn verify_status(db: &Connection, c: Credential, allow_revoked: bool) -> R<()> {
     let found: Option<(Vec<u8>, i64)> = db
         .query_row(
             "SELECT hash,revoked FROM installations WHERE id=?1",
@@ -473,11 +473,14 @@ fn verify(db: &Connection, c: Credential) -> R<()> {
     if let Some((hash, revoked)) = found
         && hash.len() == 32
         && ring::constant_time::verify_slices_are_equal(&c.hash, &hash).is_ok()
-        && revoked == 0
+        && (revoked == 0 || (allow_revoked && matches!(revoked, 1 | 2)))
     {
         return Ok(());
     }
     Err(StatusCode::UNAUTHORIZED)
+}
+fn verify(db: &Connection, c: Credential) -> R<()> {
+    verify_status(db, c, false)
 }
 async fn job<F>(a: App, c: Credential, write: bool, f: F) -> Response
 where
@@ -1171,6 +1174,57 @@ async fn raids(
     })
     .await
 }
+// Withdrawal is authenticated even when an installation is blocked. Status 1
+// is an operator credential block; status 2 is an explicit deleted-contribution
+// tombstone. Retain the verification hash so a retry is safe and the old key
+// cannot become active again. All fact and aggregate changes are atomic.
+fn revoke_installation(db: &mut Connection, c: Credential) -> R<()> {
+    let tx = db.transaction().map_err(unavailable)?;
+    verify_status(&tx, c, true)?;
+    // Use the archive's install-first primary key and daily_facts' full key.
+    // Never scan the whole archive for a single installation's deletion.
+    tx.execute("DELETE FROM daily_facts WHERE (day,mode,map,install,id) IN (SELECT day,mode,map,install,id FROM raids WHERE install=?1)", [c.id.as_slice()]).map_err(unavailable)?;
+    tx.execute("DELETE FROM counts WHERE install=?1", [c.id.as_slice()])
+        .map_err(unavailable)?;
+    tx.execute("DELETE FROM raids WHERE install=?1", [c.id.as_slice()])
+        .map_err(unavailable)?;
+    tx.execute(
+        "DELETE FROM received_daily WHERE install=?1",
+        [c.id.as_slice()],
+    )
+    .map_err(unavailable)?;
+    // received_global is a non-identifying abuse-prevention counter; don't
+    // refund global receive quotas when a contribution is removed.
+    tx.execute(
+        "UPDATE installations SET revoked=2 WHERE id=?1",
+        [c.id.as_slice()],
+    )
+    .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)
+}
+async fn delete(
+    State(a): State<App>,
+    Extension(c): Extension<Credential>,
+    Json(v): Json<Version>,
+) -> Response {
+    if v.version != 2 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    job(a, c, false, |a, db, c| {
+        verify_status(db, c, true)?;
+        // Privacy withdrawal is independent of upload admission, including an
+        // expired backup receipt or the ordinary 5 GiB site reserve. Keep the
+        // emergency disk floor; report a retryable failure if it cannot commit.
+        if free_space(a.db.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).map_err(unavailable)?
+            < 32 * 1024 * 1024
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        revoke_installation(db, c)?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatsQuery {
@@ -1249,11 +1303,25 @@ async fn stats(
     })
     .await
 }
+fn receiver_db(enabled: Option<&str>, path: Option<PathBuf>) -> Option<PathBuf> {
+    if enabled != Some("1") {
+        return None;
+    }
+    path.filter(|p| p.is_absolute() && p.file_name().is_some())
+}
 pub(crate) fn router(config: crate::config::Config) -> Router {
-    let Some(db) = std::env::var_os("APP_TELEMETRY_DB")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.file_name().is_some())
-    else {
+    configured_router(
+        config,
+        std::env::var("APP_TELEMETRY_ENABLED").ok().as_deref(),
+        std::env::var_os("APP_TELEMETRY_DB").map(PathBuf::from),
+    )
+}
+fn configured_router(
+    config: crate::config::Config,
+    enabled: Option<&str>,
+    path: Option<PathBuf>,
+) -> Router {
+    let Some(db) = receiver_db(enabled, path) else {
         return Router::new();
     };
     let reserve = std::env::var("APP_TELEMETRY_RESERVE_BYTES")
@@ -1279,6 +1347,7 @@ fn routes(a: App) -> Router {
     Router::new()
         .route("/api/app/v2/register", post(register))
         .route("/api/app/v2/raids", post(raids))
+        .route("/api/app/v2/delete", post(delete))
         .route("/api/app/v2/stats", get(stats))
         .route("/api/app/v2/daily", get(daily::daily))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -1746,6 +1815,108 @@ mod tests {
         assert!(verify(&db, other).is_ok());
     }
     #[test]
+    fn explicit_withdrawal_removes_only_own_facts_and_rollups() {
+        let (a, mut db, c) = setup();
+        let other = Credential {
+            id: [3; 16],
+            hash: [4; 32],
+        };
+        register_installation(&mut db, other, NOW).unwrap();
+        let make = |n, map: &str| {
+            let mut r = raid(n, 1, Some("regular"), Some("survived"));
+            r.map = map.into();
+            r.role = Some("pmc".into());
+            r
+        };
+        ingest(
+            &a,
+            &mut db,
+            c,
+            batch(vec![make(1, "woods"), make(2, "customs")]),
+            NOW,
+        )
+        .unwrap();
+        ingest(&a, &mut db, other, batch(vec![make(1, "woods")]), NOW).unwrap();
+        let check = |db: &Connection, expected: i64| {
+            for table in [
+                "raids",
+                "daily_facts",
+                "counts",
+                "scope_counts",
+                "received_daily",
+            ] {
+                let n: i64 = db
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE install=?1"),
+                        [c.id.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    n,
+                    expected.min(if table == "received_daily" { 1 } else { 2 }),
+                    "{table}"
+                );
+            }
+        };
+        check(&db, 2);
+        let bad = Credential {
+            id: c.id,
+            hash: [9; 32],
+        };
+        assert_eq!(
+            revoke_installation(&mut db, bad),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        check(&db, 2);
+        // If a write fails halfway through deletion, rollback every fact/rollup.
+        db.execute_batch("CREATE TRIGGER reject_delete BEFORE DELETE ON raids BEGIN SELECT RAISE(ABORT,'test rejection'); END;").unwrap();
+        assert_eq!(
+            revoke_installation(&mut db, c),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        check(&db, 2);
+        db.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        db.execute(
+            "UPDATE installations SET revoked=1 WHERE id=?1",
+            [c.id.as_slice()],
+        )
+        .unwrap();
+        revoke_installation(&mut db, c).unwrap();
+        revoke_installation(&mut db, c).unwrap();
+        check(&db, 0);
+        assert_eq!(counts(&db), (1, 1, 1));
+        let total: i64 = db
+            .query_row("SELECT sum(raids) FROM global_daily", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 1);
+        assert!(verify(&db, other).is_ok());
+        assert_eq!(
+            register_installation(&mut db, c, NOW),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            ingest(&a, &mut db, c, batch(vec![make(3, "woods")]), NOW),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        let total: i64 = db
+            .query_row("SELECT sum(accepted) FROM received_global", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+    }
+    #[test]
+    fn receiver_must_be_explicitly_enabled_and_given_absolute_db() {
+        let path = std::env::temp_dir().join("synthetic-app.db");
+        for flag in [None, Some("0"), Some("true"), Some("yes"), Some(" 1")] {
+            assert!(receiver_db(flag, Some(path.clone())).is_none());
+        }
+        assert!(receiver_db(Some("1"), None).is_none());
+        assert!(receiver_db(Some("1"), Some(PathBuf::from("relative.db"))).is_none());
+        assert_eq!(receiver_db(Some("1"), Some(path.clone())), Some(path));
+    }
+    #[test]
     fn distinct_raid_quota_cannot_be_bypassed_by_batch() {
         let (a, mut db, c) = setup();
         let day = (NOW - 3600000).div_euclid(DAY);
@@ -1764,13 +1935,18 @@ mod tests {
         assert_eq!(n, 0);
     }
     #[tokio::test]
-    async fn http_entrypoint_register_retry_reopen_and_retain() {
+    async fn http_entrypoint_register_retry_reopen_and_withdraw() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        async fn start(a: App) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        async fn start_router(
+            router: Router,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let task = tokio::spawn(async move { axum::serve(listener, routes(a)).await.unwrap() });
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             (addr, task)
+        }
+        async fn start(a: App) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            start_router(routes(a)).await
         }
         async fn call(
             addr: std::net::SocketAddr,
@@ -1816,6 +1992,21 @@ mod tests {
         let reg = r#"{"version":2}"#;
         assert!(open(&a).is_err());
         assert!(!db.exists());
+        // A DB path alone never accepts real or synthetic requests, even when
+        // the launcher mistakenly retains configuration from a prior pilot.
+        let (off_addr, off_task) =
+            start_router(configured_router(a.config.clone(), None, Some(db.clone()))).await;
+        status(
+            &call(off_addr, "POST", "/api/app/v2/register", Some(&token), reg).await,
+            404,
+        );
+        status(
+            &call(off_addr, "POST", "/api/app/v2/raids", Some(&token), reg).await,
+            404,
+        );
+        assert!(!db.exists());
+        off_task.abort();
+        let _ = off_task.await;
         let stale = db.with_extension("sqlite-wal");
         std::fs::write(&stale, b"stale").unwrap();
         assert!(create_db(&db).is_err());
@@ -1872,6 +2063,28 @@ mod tests {
         r["map"] = json!("end-of-the-line");
         r["stats"]["xp_parts"] = json!({"combat":100,"eliminations":80,"headshots":20});
         let batch = json!({"version":2,"raids":[r]}).to_string();
+        // Simulate a lost ACK: send the complete packet, close the connection
+        // before reading its response, and verify that the retry is idempotent.
+        {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(format!("POST /api/app/v2/raids HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch}",batch.len()).as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let conn = Connection::open(&db).unwrap();
+                    conn.busy_timeout(Duration::from_millis(500)).unwrap();
+                    let n: i64 = conn
+                        .query_row("SELECT count(*) FROM raids", [], |row| row.get(0))
+                        .unwrap();
+                    if n == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(socket);
+        }
         status(
             &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
             204,
@@ -1882,7 +2095,11 @@ mod tests {
         );
         task.abort();
         let _ = task.await;
-        let (addr, task) = start(a).await;
+        let (addr, task) = start(App {
+            limits: Arc::new(Mutex::new(Limits::new())),
+            ..a
+        })
+        .await;
         let body = call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await;
         status(&body, 200);
         assert!(body.contains("cache-control: no-store"));
@@ -1891,20 +2108,61 @@ mod tests {
         assert_eq!(value["own"]["raids"], 1);
         assert!(value["community"].is_null());
         status(
-            &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
-            404,
+            &call(addr, "POST", "/api/app/v2/delete", None, reg).await,
+            401,
         );
-        let body = call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await;
-        status(&body, 200);
-        let retained: serde_json::Value =
-            serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(retained["own"]["raids"], 1);
+        let wrong = format!("{}.{}", "01".repeat(16), "03".repeat(32));
+        status(
+            &call(addr, "POST", "/api/app/v2/delete", Some(&wrong), reg).await,
+            401,
+        );
         let path = format!(
             "/api/app/v2/daily?mode=pve&map=customs&role=pmc&day={}",
             crate::now_ms() / DAY
         );
         status(&call(addr, "GET", &path, None, "").await, 401);
         status(&call(addr, "GET", &path, Some(&token), "").await, 200);
+        for _ in 0..2 {
+            status(
+                &call(addr, "POST", "/api/app/v2/delete", Some(&token), reg).await,
+                204,
+            );
+        }
+        status(
+            &call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await,
+            401,
+        );
+        status(&call(addr, "GET", &path, Some(&token), "").await, 401);
+        status(
+            &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
+            401,
+        );
+        status(
+            &call(addr, "POST", registration, Some(&token), reg).await,
+            401,
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            for table in [
+                "raids",
+                "daily_facts",
+                "counts",
+                "scope_counts",
+                "global_daily",
+                "received_daily",
+            ] {
+                let n: i64 = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(n, 0, "{table}");
+            }
+            let status: i64 = conn
+                .query_row("SELECT revoked FROM installations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(status, 2);
+        }
         task.abort();
         let _ = task.await;
         for suffix in ["", "-wal", "-shm"] {

@@ -130,6 +130,13 @@ def verify(path):
             for a, b in ((expected, actual), (actual, expected)):
                 require(db.execute(f"{a} EXCEPT {b} LIMIT 1").fetchone() is None, table + "_mismatch")
         check_facts(db)
+        # Explicitly withdrawn contributions must never be present in a
+        # published archive. Status 1 is only a credential block (retains facts).
+        require(db.execute("SELECT 1 FROM installations WHERE revoked NOT IN (0,1,2) LIMIT 1").fetchone() is None,
+                "withdrawal_status")
+        for table in ("raids", "counts", "scope_counts", "received_daily", "daily_facts"):
+            require(db.execute(f"SELECT 1 FROM {table} AS t JOIN installations AS i ON i.id=t.install WHERE i.revoked=2 LIMIT 1").fetchone() is None,
+                    "withdrawn_contribution")
         return {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                 for name in ("installations", "raids", "daily_facts")}
 
@@ -223,7 +230,36 @@ def backup(dbfile, work, vault):
                 shutil.rmtree(stage)
 
 
-def restore(folder, target):
+def reconcile_withdrawals(path, authority):
+    # Operator supplies a verified, quiescent authoritative database covering ALL
+    # confirmed withdrawals and blocks after the selected snapshot. The restored
+    # target is temporary and inaccessible to the server until this succeeds.
+    require(path.resolve(strict=True) != authority.resolve(strict=True), "same_database")
+    verify(authority)
+    with database(authority) as source, contextlib.closing(sqlite3.connect(path)) as target:
+        source.execute("BEGIN")
+        target.execute("PRAGMA foreign_keys=ON")
+        with target:
+            for ident, hashed, status in source.execute(
+                    "SELECT id,hash,revoked FROM installations WHERE revoked IN (1,2)"):
+                require(isinstance(ident,bytes) and len(ident)==16 and isinstance(hashed,bytes) and len(hashed)==32,
+                        "withdrawal_identity")
+                current = target.execute("SELECT hash,revoked FROM installations WHERE id=?",(ident,)).fetchone()
+                if current is None:
+                    target.execute("INSERT INTO installations VALUES(?,?,?)",(ident,hashed,status))
+                else:
+                    require(current[0]==hashed, "withdrawal_identity_conflict")
+                    status=max(status,current[1])
+                    if status==2:
+                        target.execute("DELETE FROM daily_facts WHERE (day,mode,map,install,id) IN (SELECT day,mode,map,install,id FROM raids WHERE install=?)",(ident,))
+                        target.execute("DELETE FROM counts WHERE install=?",(ident,))
+                        target.execute("DELETE FROM raids WHERE install=?",(ident,))
+                        target.execute("DELETE FROM received_daily WHERE install=?",(ident,))
+                    target.execute("UPDATE installations SET revoked=? WHERE id=?",(status,ident))
+    return verify(path)
+
+
+def restore(folder, target, withdrawals_from=None):
     private(target.parent)
     meta = manifest(folder)
     for suffix in ("", "-wal", "-shm", "-journal"):
@@ -231,6 +267,10 @@ def restore(folder, target):
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         path = Path(tmp) / "restore.db"
         totals = unpack(folder, path, meta)
+        if withdrawals_from is not None:
+            totals = reconcile_withdrawals(path, withdrawals_from)
+            with path.open("r+b") as f:
+                os.fsync(f.fileno())
         # Windows rename rejects an existing target. POSIX rename would replace it.
         if os.name == "nt":
             os.rename(path, target)
@@ -331,13 +371,15 @@ def main():
     parser.add_argument("--work", type=Path)
     parser.add_argument("--set", dest="archive", type=Path)
     parser.add_argument("--target", type=Path)
+    parser.add_argument("--withdrawals-from", type=Path,
+                        help="authoritative quiescent APP database for recovery, not an ordinary backup drill")
     parser.add_argument("--metrics", type=Path)
     parser.add_argument("--offline", action="store_true", help="skip web heartbeat in staging")
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "restore":
         require(args.archive and args.target, "need_set_and_fresh_target")
-        print(json.dumps(restore(args.archive, args.target)))
+        print(json.dumps(restore(args.archive, args.target, args.withdrawals_from)))
     elif args.action == "verify":
         require(args.db, "need_db")
         print(json.dumps(verify(args.db)))

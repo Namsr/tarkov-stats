@@ -3,6 +3,7 @@
 [Service]
 # launch.py builds its own environment. Configure these keys in public-web.json
 # only after the new web release, DB initialization and PC restore drill.
+# APP_TELEMETRY_ENABLED=1 (keep unset until separately approved)
 # APP_TELEMETRY_DB=/app-telemetry/raids.db
 # APP_TELEMETRY_MONITOR=1
 # APP_TELEMETRY_RESERVE_BYTES=5368709120

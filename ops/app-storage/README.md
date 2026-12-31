@@ -1,7 +1,7 @@
 # APP storage and recovery
 
 These files are inactive templates. No site backup, deployment timer or public
-endpoint installs them. Keep APP_TELEMETRY_DB unset until the pilot is approved.
+endpoint installs them. Keep APP_TELEMETRY_ENABLED and APP_TELEMETRY_DB unset until the pilot is approved.
 Use one native web process. Desktop authentication remains independent.
 
 ## Provisioning for a future Linux rehearsal
@@ -21,7 +21,8 @@ At 5,000 installations and ten raids each per day the synthetic mixed workload
 projects about 9.1 GiB/year. Allow 12 GiB/year before WAL and backups. Track
 actual weekly growth. At less than 5 GiB plus 32 MiB free, ingestion can return
 503 so pending uploads stay queued. Expand storage before reaching the limit.
-Keep accepted history indefinitely, including after sharing stops.
+Keep accepted history indefinitely, including after sharing stops, unless
+the installation explicitly withdraws its contribution.
 
 Require authenticated encrypted transport, encryption at rest and independent
 immutable versions outside the web account's control. The vault must support
@@ -46,6 +47,8 @@ weekly and three monthly versions. Budget conservatively for 15 full sets at
 5. For a separately approved pilot only, the proposed web drop-in goes in
    /etc/systemd/system/tarkovstats-host-web.service.d/90-app-storage.conf,
    after 82-native-web-release.conf. The bind alone leaves APP routes disabled. The launcher reads its web keys from public-web.json, ignoring inherited service environment variables.
+   APP_TELEMETRY_ENABLED=1 is a separate explicit gate. Leave it unset for
+   deployment and all pre-pilot work.
    Verify the effective BindPaths contains the original players bind followed
    by the optional APP bind, in the exact format checked by host-deploy/install.sh.
    Verify host and sandbox see the same DB inode, and no vault or scratch bind.
@@ -84,11 +87,29 @@ Repeat a separate recovery drill monthly from an immutable version.
 
 On incident, stop APP traffic and writes, preserve the original database and
 sidecars, select the most recent trusted set and restore only to a new path.
-Compare counts and sampled summaries. Reconcile credential blocks made after
-the snapshot from independent incident records before reopening. If uncertain,
-keep the service closed. Switch paths only after validation. A daily snapshot
-can lose roughly one day of confirmed uploads, longer after missed jobs.
-If that loss is unacceptable, require a shorter recovery point before launch.
+Compare counts and sampled summaries. Explicit withdrawal deletes all of that
+installation's live facts and rollups, retaining only an authenticated
+credential tombstone to prevent re-registration. A plain backup restore is
+ONLY a copy verification drill. For actual recovery, obtain a private verified
+quiescent database that covers every confirmed withdrawal and block up to the
+service shutdown, and use:
+
+```sh
+python3 -I -B "$tool" restore --set "$vault/${SET_NAME:?}" --target "$target" \
+  --withdrawals-from /private/verified/latest-authoritative.db
+```
+
+This applies both withdrawal tombstones and credential blocks while the restored
+file is still temporary, then verifies every fact and aggregate. Verify the
+source's provenance/completeness; never substitute an older snapshot for
+missing withdrawal coverage. If unable to account for every confirmed deletion,
+keep ingestion disabled and do not serve recovered statistics. Before any
+real pilot, establish independent retention of withdrawal receipts/coverage
+and access controls for old backups; test total-disk-loss recovery as well as
+ordinary copy restore. Do not claim physical erasure from retained old archives.
+Switch paths only after validation. A daily snapshot can lose roughly one day
+of confirmed uploads, longer after missed jobs. If that loss is unacceptable,
+require a shorter recovery point before launch.
 
 ## Monitoring
 

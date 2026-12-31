@@ -76,6 +76,42 @@ class StorageTests(unittest.TestCase):
             ops.restore(folder,target)
         self.assertFalse(target.exists())
 
+    def test_restore_replays_withdrawal_without_erasing_other_installations(self):
+        # The existing synthetic contribution is blocked, but not yet deleted.
+        self.db.execute("INSERT INTO installations VALUES(?,?,0)",(b"a"*16,b"b"*32))
+        self.db.commit()
+        folder=self.snapshot()
+        ident=bytes(16)
+        self.db.execute("DELETE FROM daily_facts WHERE install=?",(ident,))
+        self.db.execute("DELETE FROM counts WHERE install=?",(ident,))
+        self.db.execute("DELETE FROM raids WHERE install=?",(ident,))
+        self.db.execute("UPDATE installations SET revoked=2 WHERE id=?",(ident,))
+        self.db.execute("INSERT INTO installations VALUES(?,?,2)",(b"c"*16,b"d"*32))
+        self.db.commit()
+        self.assertEqual(ops.verify(self.file)["raids"],0)
+        target=self.work/"withdrawn.db"
+        self.assertEqual(ops.restore(folder,target,self.file),{"installations":3,"raids":0,"daily_facts":0})
+        with ops.database(target) as copy:
+            self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(ident,)).fetchone()[0],2)
+            self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(b"a"*16,)).fetchone()[0],0)
+            self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(b"c"*16,)).fetchone()[0],2)
+            self.assertEqual(copy.execute("SELECT count(*) FROM global_daily").fetchone()[0],0)
+        self.assertEqual(ops.restore(folder,self.work/"same-drill.db")["raids"],1)
+        # A mismatched verification hash fails closed before publishing target.
+        self.db.execute("UPDATE installations SET hash=? WHERE id=?",(b"e"*32,ident))
+        self.db.commit()
+        conflict=self.work/"conflict.db"
+        with self.assertRaisesRegex(ops.Invalid,"withdrawal_identity_conflict"):
+            ops.restore(folder,conflict,self.file)
+        self.assertFalse(conflict.exists())
+
+    def test_snapshot_rejects_resurrected_withdrawal(self):
+        self.db.execute("UPDATE installations SET revoked=2")
+        self.db.commit()
+        with self.assertRaisesRegex(ops.Invalid,"withdrawn_contribution"):
+            self.snapshot()
+        self.assertFalse(list(self.vault.iterdir()))
+
     def test_bad_rollup_and_space_preserve_previous(self):
         good=self.snapshot()
         with patch.object(ops,"enough",side_effect=ops.Invalid("insufficient_space")):
