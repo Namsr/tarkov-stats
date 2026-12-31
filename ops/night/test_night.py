@@ -105,6 +105,47 @@ class Receipts(unittest.TestCase):
             event.assert_called_with("profiles", state="failure", exit=75, tags=[],
                                      collector_reason="stalled_single_profile", stalled_modes=["regular"])
 
+    def test_publication_failure_records_only_known_diagnostics(self):
+        import json
+        report = {"ok": False, "reason": "partial_failure", "secret": "private payload",
+                  "phases": [
+                      {"phase": "averages", "status": "completed", "report": {"scopes": [
+                          {"scope": "regular", "status": "published", "publication": "private payload"}]}},
+                      {"phase": "achievementBaselines", "status": "failed", "report": {
+                          "regularRiskBackfill": {"status": "failed", "reason": "database_busy",
+                                                  "error": "private payload"},
+                          "modes": [{"mode": "regular", "status": "failed", "step": "commit",
+                                     "reason": "source_changed", "attempts": 3, "error": "private payload"},
+                                    {"mode": "pve", "status": "published"},
+                                    {"mode": "private payload", "status": "failed"}]}},
+                      {"phase": "progression", "status": "completed", "report": {"scopes": [
+                          {"mode": "regular", "status": "published"},
+                          {"mode": "pve", "status": "failed", "phase": "publication",
+                           "reason": ["private payload"]}]}}]}
+        expected = {"reason": "partial_failure", "phases": [
+            {"phase": "averages", "status": "completed", "modes": [
+                {"mode": "regular", "status": "published"}]},
+            {"phase": "achievementBaselines", "status": "failed",
+             "backfill": {"status": "failed", "reason": "database_busy"}, "modes": [
+                 {"mode": "regular", "status": "failed", "step": "commit", "reason": "source_changed", "attempts": 3},
+                 {"mode": "pve", "status": "published"}]},
+            {"phase": "progression", "status": "completed", "modes": [
+                {"mode": "regular", "status": "published"},
+                {"mode": "pve", "status": "failed", "step": "publication"}]}]}
+        with patch.object(night, "guard"), patch.object(night, "event") as event, \
+             patch.object(night.subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.returncode = 1
+            process.communicate.return_value = (json.dumps(report).encode(), b"private payload")
+            with self.assertRaisesRegex(RuntimeError, "native phase failed: publications"):
+                night.execute("publications", [], {}, set(), "fingerprint")
+            event.assert_called_with("publications", state="failure", exit=1, tags=[],
+                                     publication_result=expected)
+            self.assertNotIn("private payload", str(event.call_args))
+        # Historical, truncated or malformed receipts must not break reporting.
+        for value in (None, {}, "private payload", [False, {}, {"phase": {}, "status": []}]):
+            self.assertEqual(night.publication_diagnostics({"phases": value}).get("phases", []), [])
+
     def test_rank_receipt_matches_committed_current_and_generation(self):
         import sqlite3
         from contextlib import closing
@@ -161,13 +202,16 @@ class Receipts(unittest.TestCase):
         before = {"average": {m: (9, 20) for m in night.MODES}, "baseline": {m: (9, 20) for m in night.MODES[:2]},
                   "progress": {m + ":persistent": (9, 20) for m in night.MODES[:2]}}
         after = deepcopy(before)
+        observed = {}
 
         def run():
             with patch.object(night, "execute", return_value=(40, {"ok": True, "phases": phases})), \
                  patch.object(night, "pointers", side_effect=[before, after]), patch.object(night, "event") as event, \
                  patch.object(night, "query", return_value=[(52, 4)]):
                 night.publications(())
-                return {call.args[0]: call.kwargs["published"] for call in event.call_args_list}
+                observed.clear()
+                observed.update({call.args[0]: call.kwargs for call in event.call_args_list})
+                return {key: kwargs["published"] for key, kwargs in observed.items()}
 
         self.assertEqual(run(), {"average": {}, "baseline": {}, "progress": {}})  # legitimate not-due skips leave the old serving pointers alone
         for key, row, name in (("average", average[2], "arena"), ("baseline", baseline[1], "pve"),
@@ -192,6 +236,15 @@ class Receipts(unittest.TestCase):
                                   (average[0], "publication", {}), (phases[1], "status", "deferred")):
             with patch.dict(row, {field: wrong}), self.assertRaises(RuntimeError):
                 run()
+        receipt = {"mode": "regular", "generation": 11, "generatedAt": 53, "attempts": 2}
+        after["baseline"]["regular"] = (11, 53)
+        baseline[0].update(status="published", publication=receipt)
+        run()
+        self.assertEqual(observed["baseline"]["regular_attempts"], 2)
+        for bad in (True, 0, 4, "private payload"):
+            with patch.dict(receipt, attempts=bad):
+                run()
+                self.assertNotIn("regular_attempts", observed["baseline"])
 
     def test_seasonal_pointer_drift_blocks_next_stage(self):
         with patch.object(night, "sources", return_value={1}), \
