@@ -32,6 +32,42 @@ class Deploy(unittest.TestCase):
             root=Path(d);D["extract"](fixture(),SHA,root)
             self.assertEqual((root/"tarkov-backend").read_bytes(),b"backend")
             self.assertTrue((root/"public/_rust/client/home/manifest.json").is_file())
+            self.assertEqual(json.loads((root/".host-release.json").read_bytes()),
+                             {"revision":SHA,"binary_sha256":hashlib.sha256(b"backend").hexdigest()})
+    def test_artifact_cannot_supply_host_receipt(self):
+        with tempfile.TemporaryDirectory() as d,self.assertRaises(D["Invalid"]):
+            D["extract"](fixture({".host-release.json":b"{}"}),SHA,Path(d))
+    def test_retention_pin_is_not_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);pin=root/"live.json";archive=root/("b"*40);stale=root/("c"*40)
+            old=root/("d"*40);new=root/SHA
+            for d in (old,new,archive,stale):d.mkdir()
+            (root/"current").symlink_to(old,target_is_directory=True)
+            with patch.dict(M,BASE=root,APP_CONFIG=pin,verify=lambda p:None,checked_restart=lambda p:None):
+                self.assertIsNone(D["app_archive_release"]())
+                pin.write_text('{"binary":"/tmp/tarkov-backend"}')
+                with self.assertRaises(OSError):D["app_archive_release"]()
+                pin.write_text(json.dumps({"binary":str(archive/"tarkov-backend")}))
+                self.assertEqual(D["app_archive_release"](),archive)
+                with patch("shutil.rmtree") as remove:
+                    D["promote"](SHA)
+                    self.assertNotIn(archive,[call.args[0] for call in remove.call_args_list])
+                    if stale.stat().st_uid==0:remove.assert_called_once_with(stale)
+    def test_active_intake_must_survive_restart(self):
+        import urllib.error
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(M,APP_APPROVAL=Path(tmp)/"approval"), \
+             patch("urllib.request.build_opener") as client:
+            D["verify_app_intake"]()
+            client.assert_not_called()
+            M["APP_APPROVAL"].touch()
+            send=client.return_value.open
+            for code in (404,503,401,403):
+                send.side_effect=urllib.error.HTTPError("http://localhost/",code,"",{},None)
+                if code==403:D["verify_app_intake"]()
+                else:
+                    with self.assertRaises(D["Invalid"]):D["verify_app_intake"]()
+            send.side_effect=None
+            with self.assertRaises(D["Invalid"]):D["verify_app_intake"]()
     def test_bad_path_rejected(self):
         with tempfile.TemporaryDirectory() as d,self.assertRaises(D["Invalid"]):
             D["extract"](fixture({"../not-an-app-file":b"x"}),SHA,Path(d))
@@ -65,7 +101,7 @@ class Deploy(unittest.TestCase):
                 if path == root and (root/"current").resolve() == new:
                     raise OSError("fixture: cannot enumerate stale releases")
                 return original_iterdir(path)
-            with patch.dict(M,BASE=root,ORIGINAL=old,QUEUE=root,LOCK=lock,
+            with patch.dict(M,BASE=root,ORIGINAL=old,QUEUE=root,LOCK=lock,APP_CONFIG=root/"not-enabled",
                 quiet_window=lambda:None,verify=lambda p:None,checked_restart=lambda p:None,
                 validate=lambda ids:(SHA,hashlib.sha256(data).hexdigest(),len(data)),
                 metadata=lambda path:{"object":{"sha":SHA}}),patch.object(Path,"iterdir",unavailable_prune):
