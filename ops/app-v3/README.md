@@ -340,4 +340,3 @@ synthetic proof passes. If any gate fails, leave intake and publication OFF.
    turn switches OFF and leave the site/Night and user's local journals
    unchanged. A new choice or unreviewed code requires the owner's fresh
    authorization rather than silently extending this plan.
-
