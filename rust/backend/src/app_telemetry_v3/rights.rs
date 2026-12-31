@@ -701,3 +701,54 @@ async fn privacy_only_guarded_http_confirms_case_without_intake_or_backup_receip
     }
     std::fs::remove_dir(&root).unwrap();
 }
+
+#[cfg(test)]
+pub(super) fn synthetic_cases(registry: &mut Connection) -> R<serde_json::Value> {
+    let now = crate::now_ms();
+    Ok(
+        json!({"review":issue(registry,"review",now)?,"correction":issue(registry,"correction",now)?,"revoke":issue(registry,"revoke",now)?}),
+    )
+}
+#[test]
+fn recovered_private_proof_stays_invalid_after_same_day_clock_catches_up() {
+    let mut r = Connection::open_in_memory().unwrap();
+    r.execute_batch(ACTIVITY).unwrap();
+    r.execute(
+        "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+        [],
+    )
+    .unwrap();
+    let mut d = Connection::open_in_memory().unwrap();
+    d.execute_batch(STAGE).unwrap();
+    let day = 20818;
+    let morning = day * DAY + 100;
+    let later = morning + 3600_000;
+    activity(&mut r, cred(1), day, true, false).unwrap();
+    submit(&mut d, cred(1), pilot_packet(1, 1, day, 1), day, &[]).unwrap();
+    let old = issue(&mut r, "review", later).unwrap();
+    let proof = || Confirm {
+        version: 3,
+        case: old.challenge.clone(),
+        purpose: "review".into(),
+    };
+    prove(&mut r, cred(1), proof(), later + 1).unwrap();
+    restrict_recovered_pilot(&mut d, &r, morning + 1).unwrap();
+    assert_eq!(privacy_floor(&r).unwrap(), later);
+    assert_eq!(
+        prove(&mut r, cred(1), proof(), later + 2),
+        Err(StatusCode::GONE)
+    );
+    let new = issue(&mut r, "review", later + 3).unwrap();
+    prove(
+        &mut r,
+        cred(1),
+        Confirm {
+            version: 3,
+            case: new.challenge,
+            purpose: "review".into(),
+        },
+        later + 4,
+    )
+    .unwrap();
+    assert_eq!(totals(&d).0, 1);
+}

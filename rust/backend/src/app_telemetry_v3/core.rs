@@ -3048,6 +3048,22 @@ async fn anonymous_v3_external_loopback() {
         db.pragma_update(None, "journal_mode", "WAL").unwrap();
         db.pragma_update(None, "secure_delete", "ON").unwrap();
     }
+    // Explicit, ignored, fresh synthetic fixture; never a production route.
+    let privacy = std::env::var("APP_V3_EXTERNAL_QA_PRIVACY").as_deref() == Ok("1");
+    if privacy {
+        let mut r = Connection::open(&registry).unwrap();
+        r.execute(
+            "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+            [],
+        )
+        .unwrap();
+        let cases = rights::synthetic_cases(&mut r).unwrap();
+        std::fs::write(
+            root.join("synthetic-privacy-cases.json"),
+            serde_json::to_vec(&cases).unwrap(),
+        )
+        .unwrap();
+    }
     let state = LocalHttp {
         registry,
         aggregate,
@@ -3061,7 +3077,7 @@ async fn anonymous_v3_external_loopback() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::fs::write(root.join("url.txt"), &url).unwrap();
     println!("V3_SYNTHETIC_BACKEND_READY {url}");
-    axum::serve(listener, local_router(state))
+    axum::serve(listener, local_routes(state, true, privacy))
         .with_graceful_shutdown(async move {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(600) && !root.join("stop").exists() {
@@ -5079,10 +5095,19 @@ pub(super) fn restrict_recovered_pilot(
     // Restoring an older snapshot cannot reopen a consumed privacy challenge.
     // Invalidate prior proofs conservatively without deleting the data they
     // concern. The person can explicitly obtain a fresh private case.
-    rights::privacy_floor(registry)?;
+    rights::privacy_floor(&tx)?;
+    // Same-day clock rollback must not allow a proof from a later timestamp
+    // in the restored image to become valid again when the clock catches up.
+    let last_issued: i64 = tx
+        .query_row(
+            "SELECT coalesce(max(created_ms),-1) FROM privacy_cases",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
     tx.execute(
-        "UPDATE privacy_guard SET invalid_through_ms=max(invalid_through_ms,?1) WHERE id=1",
-        [now_ms],
+        "UPDATE privacy_guard SET invalid_through_ms=max(invalid_through_ms,?1,?2) WHERE id=1",
+        params![now_ms, last_issued],
     )
     .map_err(unavailable)?;
     tx.execute("UPDATE registry_control SET seq=seq+1 WHERE id=1", [])
