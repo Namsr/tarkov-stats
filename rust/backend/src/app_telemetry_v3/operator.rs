@@ -304,7 +304,7 @@ fn require_owner_acl(path: &Path) -> R<()> {
 // require the actual attribute (and reject reparse points) in production.
 // Linux owner-host protection is a separate verified operator gate; the
 // Windows tests use only synthetic temporary fixtures without OS changes.
-fn require_owner_encryption(path: &Path) -> R<()> {
+pub(super) fn require_owner_encryption(path: &Path) -> R<()> {
     #[cfg(all(windows, not(test)))]
     {
         use std::os::windows::fs::MetadataExt;
@@ -391,7 +391,7 @@ fn write_temp(parent: &Path, bytes: &[u8]) -> R<PathBuf> {
     drop(f);
     Ok(temp)
 }
-fn fresh_file(path: &Path, bytes: &[u8]) -> R<()> {
+pub(super) fn fresh_file(path: &Path, bytes: &[u8]) -> R<()> {
     let parent = path.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let temp = write_temp(parent, bytes)?;
     let published = std::fs::hard_link(&temp, path).map_err(unavailable);
@@ -546,6 +546,7 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
         gate::REGISTRY_ID,
     )?;
     pilot_registry_state(&rg)?;
+    rights::privacy_floor(&rg)?;
     receipt_guard_state(&st)?;
     let (store, cursor, last_digest): ([u8; 16], i64, Option<Vec<u8>>) = st
         .query_row(
@@ -1874,7 +1875,7 @@ fn restore_inner(
     let rg = local_open(&store.registry())?;
     // Retention is recomputed at actual restore date, not the snapshot date.
     retention_pass(&mut st, &rg, now.div_euclid(DAY))?;
-    restrict_recovered_pilot(&mut st, &rg, now.div_euclid(DAY))?;
+    restrict_recovered_pilot(&mut st, &rg, now)?;
     store.identity(&rg, &st)?;
     let (ss, rs) = store.continuity(&rg, &st)?;
     if ss < latest.receipt.stage_seq || rs < latest.receipt.registry_seq {

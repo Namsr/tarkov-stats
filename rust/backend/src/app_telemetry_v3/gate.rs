@@ -35,6 +35,10 @@ pub(super) fn enabled() -> bool {
         && std::env::var("APP_ANONYMOUS_V3_PILOT_APPROVED").as_deref() == Ok("1")
         && std::env::var("APP_V3_PROXY_VERIFIED").as_deref() == Ok("1")
 }
+pub(super) fn privacy_enabled() -> bool {
+    std::env::var("APP_V3_PRIVACY_CONTACT_ENABLED").as_deref() == Ok("1")
+        && std::env::var("APP_V3_PROXY_VERIFIED").as_deref() == Ok("1")
+}
 pub(super) fn private_root(root: &Path) -> R<PathBuf> {
     if !root.is_absolute() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -494,6 +498,15 @@ impl PilotStore {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok(u)
+    }
+    pub(super) fn privacy_precheck(&self) -> R<()> {
+        // Rights verification can run during intake pause or stale backup,
+        // but must not endanger the bounded volume or the website reserve.
+        let u = self.maintenance_precheck()?;
+        if u.storage_available < 4 * 1024 * 1024 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(())
     }
     pub(super) fn intake_postcheck(&self) -> R<()> {
         self.postcheck()?;

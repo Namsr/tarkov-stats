@@ -59,6 +59,10 @@ CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NO
 -- Expired registrations do not make room. Recovery closes future enrollment.
 CREATE TABLE pilot_registration(id INTEGER PRIMARY KEY CHECK(id=1),admitted INTEGER NOT NULL CHECK(admitted BETWEEN 0 AND 100),closed INTEGER NOT NULL CHECK(closed IN (0,1)));
 INSERT INTO pilot_registration VALUES(1,0,0);
+-- Temporary one-time private contact proofs. Never a public data/read/delete API.
+CREATE TABLE privacy_guard(id INTEGER PRIMARY KEY CHECK(id=1),invalid_through_ms INTEGER NOT NULL);
+INSERT INTO privacy_guard VALUES(1,-1);
+CREATE TABLE privacy_cases(case_id BLOB PRIMARY KEY CHECK(length(case_id)=16),challenge_hash BLOB UNIQUE NOT NULL CHECK(length(challenge_hash)=32),purpose TEXT NOT NULL CHECK(purpose IN ('review','correction','revoke')),created_ms INTEGER NOT NULL,challenge_expires_ms INTEGER NOT NULL,credential_id BLOB CHECK(credential_id IS NULL OR length(credential_id)=16),confirmed_ms INTEGER,CHECK((credential_id IS NULL)=(confirmed_ms IS NULL))) WITHOUT ROWID;
 ";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1542,7 +1546,7 @@ fn activity_with_enrollment(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         if closed || admitted >= PILOT_INSTALLATIONS {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            return Err(StatusCode::CONFLICT);
         }
         if tx.execute("UPDATE pilot_registration SET admitted=admitted+1 WHERE id=1 AND admitted=?1 AND closed=0", [admitted]).map_err(unavailable)? != 1 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
         tx.execute(
@@ -2999,17 +3003,28 @@ async fn reject_query(req: axum::extract::Request, next: axum::middleware::Next)
     }
     next.run(req).await
 }
+#[cfg(test)]
 fn local_router(a: LocalHttp) -> Router {
+    local_routes(a, true, false)
+}
+fn local_routes(a: LocalHttp, intake: bool, privacy: bool) -> Router {
     let admission = Admission {
         admission: Arc::new(Semaphore::new(32)),
         limits: Arc::new(Mutex::new(Limits::new())),
         proxy_key: a.proxy_key,
     };
     let trusted = a.trusted.clone();
-    Router::new()
-        .route("/api/app/v3/register", post(local_register))
-        .route("/api/app/v3/activity", post(local_activity))
-        .route("/api/app/v3/raids", post(local_raids))
+    let mut routes = Router::new();
+    if intake {
+        routes = routes
+            .route("/api/app/v3/register", post(local_register))
+            .route("/api/app/v3/activity", post(local_activity))
+            .route("/api/app/v3/raids", post(local_raids));
+    }
+    if privacy {
+        routes = routes.route("/api/app/v3/privacy/confirm", post(rights::local_confirm));
+    }
+    routes
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .route_layer(axum::middleware::from_fn_with_state(
             (admission, trusted),
@@ -3237,7 +3252,7 @@ fn registration_bound_and_wrong_credential_are_fail_closed() {
     activity(&mut db, c, day + 3, true, false).unwrap();
     assert_eq!(
         activity(&mut db, cred(101), day + 3, true, false),
-        Err(StatusCode::TOO_MANY_REQUESTS)
+        Err(StatusCode::CONFLICT)
     );
     assert_eq!(
         verify_registry(&db, cred(101)),
@@ -3248,7 +3263,7 @@ fn registration_bound_and_wrong_credential_are_fail_closed() {
     assert_eq!(pilot_registry_state(&db).unwrap(), (100, false));
     assert_eq!(
         activity(&mut db, cred(1), day + 94, true, false),
-        Err(StatusCode::TOO_MANY_REQUESTS)
+        Err(StatusCode::CONFLICT)
     );
     // Inconsistent permanent admission scalar/count evidence is a fail-closed fault.
     db.execute("UPDATE activity_daily SET new_registrations=0", [])
@@ -3312,7 +3327,7 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
     assert_eq!(
         results
             .iter()
-            .filter(|r| **r == Err(StatusCode::TOO_MANY_REQUESTS))
+            .filter(|r| **r == Err(StatusCode::CONFLICT))
             .count(),
         1
     );
@@ -3344,7 +3359,7 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
         assert_eq!(pilot_registry_state(&r).unwrap(), (100, false));
         assert_eq!(receipt_counts(&d, day), (1000, 1000, 0));
         assert_eq!(totals(&d).0, 1000);
-        restrict_recovered_pilot(&mut d, &r, day + 1).unwrap();
+        restrict_recovered_pilot(&mut d, &r, (day + 1) * DAY).unwrap();
         assert_eq!(pilot_registry_state(&r).unwrap(), (100, true));
         assert_eq!(receipt_guard_state(&d).unwrap(), (day + 1, day + 1));
         assert_eq!(
@@ -3379,16 +3394,17 @@ fn expire_inactive(registry: &Connection, today: i64) -> R<usize> {
         .pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
     let tx = registry.unchecked_transaction().map_err(unavailable)?;
+    let cases_deleted = rights::expire_cases(&tx, today)?;
     let deleted = tx
         .execute(
             "DELETE FROM registrations WHERE coalesce(last_active,first_day)<?1",
             [today - 90],
         )
         .map_err(unavailable)?;
-    if deleted > 0 {
+    if deleted + cases_deleted > 0 {
         tx.execute(
             "UPDATE registry_control SET seq=seq+?1 WHERE id=1",
-            [deleted as i64],
+            [(deleted + cases_deleted) as i64],
         )
         .map_err(unavailable)?;
     }
@@ -3541,8 +3557,20 @@ fn seasonal_bounds_immutable_and_seal_resists_clock_rollback() {
     submit(&mut db, c, seasonal(2), day, std::slice::from_ref(&season)).unwrap();
     assert_eq!(totals(&db), (1, 2, 1, 120));
     finalize(&mut db, day + 71).unwrap();
+    // The durable receipt clock floor refuses rollback temporarily rather
+    // than telling a client to discard a revision using an untrusted clock.
     assert_eq!(
         submit(&mut db, c, seasonal(2), day, std::slice::from_ref(&season)),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(
+        submit(
+            &mut db,
+            c,
+            seasonal(2),
+            day + 71,
+            std::slice::from_ref(&season)
+        ),
         Err(StatusCode::GONE)
     );
     let n: i64 = db
@@ -4648,7 +4676,9 @@ fn missing_privacy_evidence_is_corruption_not_suppression() {
 }
 
 pub(crate) fn router(config: crate::config::Config) -> Router {
-    if !super::gate::enabled() {
+    let intake = super::gate::enabled();
+    let privacy = super::gate::privacy_enabled();
+    if !intake && !privacy {
         return Router::new();
     }
     let Ok(store) = super::gate::PilotStore::configured() else {
@@ -4684,15 +4714,19 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
             )
         })
         .collect();
-    local_router(LocalHttp {
-        registry: store.registry(),
-        aggregate: store.stage(),
-        gate: Arc::new(Semaphore::new(1)),
-        cycles: Arc::new(cycles),
-        store: Some(Arc::new(store)),
-        trusted,
-        proxy_key: Some(proxy_key),
-    })
+    local_routes(
+        LocalHttp {
+            registry: store.registry(),
+            aggregate: store.stage(),
+            gate: Arc::new(Semaphore::new(1)),
+            cycles: Arc::new(cycles),
+            store: Some(Arc::new(store)),
+            trusted,
+            proxy_key: Some(proxy_key),
+        },
+        intake,
+        privacy,
+    )
 }
 pub(crate) fn run_init(root: &Path) -> R<()> {
     let (registry, stage) = super::gate::create_store(root)?;
@@ -5010,8 +5044,9 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
 pub(super) fn restrict_recovered_pilot(
     stage: &mut Connection,
     registry: &Connection,
-    today: i64,
+    now_ms: i64,
 ) -> R<()> {
+    let today = now_ms.div_euclid(DAY);
     let (admitted, _) = pilot_registry_state(registry)?;
     let (floor, blocked) = receipt_guard_state(stage)?;
     if today < floor || today < blocked {
@@ -5041,6 +5076,15 @@ pub(super) fn restrict_recovered_pilot(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    // Restoring an older snapshot cannot reopen a consumed privacy challenge.
+    // Invalidate prior proofs conservatively without deleting the data they
+    // concern. The person can explicitly obtain a fresh private case.
+    rights::privacy_floor(registry)?;
+    tx.execute(
+        "UPDATE privacy_guard SET invalid_through_ms=max(invalid_through_ms,?1) WHERE id=1",
+        [now_ms],
+    )
+    .map_err(unavailable)?;
     tx.execute("UPDATE registry_control SET seq=seq+1 WHERE id=1", [])
         .map_err(unavailable)?;
     tx.commit().map_err(unavailable)
@@ -5423,8 +5467,11 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
 
 #[path = "operator.rs"]
 mod operator;
+#[path = "rights.rs"]
+mod rights;
 pub(crate) use operator::{
     run_anchor_init, run_clean_export, run_export, run_import_receipt, run_keygen,
     run_offhost_sign, run_owner_protection_check, run_restore, run_restore_gc, run_vault_gc,
     run_vault_incoming, run_vault_init,
 };
+pub(crate) use rights::{run_privacy_case_status, run_privacy_issue};

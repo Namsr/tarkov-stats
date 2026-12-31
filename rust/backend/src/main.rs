@@ -180,6 +180,20 @@ fn main() {
         };
         let result = match command.as_ref() {
             "app-v3-keygen" => Some(path(2).and_then(app_telemetry_v3::run_keygen)),
+            "app-v3-privacy-issue" => Some(path(2).and_then(|r| {
+                let purpose = args
+                    .get(3)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                path(4).and_then(|out| app_telemetry_v3::run_privacy_issue(r, purpose, out))
+            })),
+            "app-v3-privacy-case-status" => Some(path(2).and_then(|r| {
+                let case = args
+                    .get(3)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                app_telemetry_v3::run_privacy_case_status(r, case)
+            })),
             "app-v3-vault-init" => Some(
                 path(2).and_then(|v| path(3).and_then(|k| app_telemetry_v3::run_vault_init(v, k))),
             ),

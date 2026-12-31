@@ -90,6 +90,7 @@ APP_V3_ANCHOR_ID=<actual signed owner anchor ID, hex>
 APP_ANONYMOUS_V3_ENABLED=0
 APP_ANONYMOUS_V3_PILOT_APPROVED=0
 APP_V3_PROXY_VERIFIED=0
+APP_V3_PRIVACY_CONTACT_ENABLED=0
 ```
 
 Generate a separate high-entropy proxy credential and provision it exclusively
@@ -185,6 +186,66 @@ second same-serial export when a receipt has been signed but import is pending.
    Vault temporary copies expire from the original start, not last touch; the
    permanent identifier-free archive and signed receipts do not expire.
 
+## Private contact verification (draft; separate release gate)
+
+The published privacy notice must identify the actual operator and a suitable,
+owner-confirmed confidential contact (the project currently links to the Email
+channel on <https://tarkovstats.online/about>). Confirm applicable law, lawful
+basis, storage locations and notice/response obligations before enabling real
+collection. Do not instruct users to post credentials, raw logs or installation
+references in public Issues. This code is **not** a public access, correction,
+erasure or automatic revocation API. It only verifies control of a currently
+retained credential for a specific private support case and allows a private
+operator to inspect counts of still-linkable temporary records. No bearer secret,
+credential hash, raid content or identifier is returned to the user or printed
+in case status. Final projected irreversible aggregate archives are unchanged.
+
+- Separately review and explicitly authorize `APP_V3_PRIVACY_CONTACT_ENABLED=1`
+  and actual trusted loopback/proxy/TLS/no-log configuration before activating
+  the proof-only endpoint. It stays OFF in preparation/current deployment.
+  This endpoint may remain available during an approved later intake pause,
+  but it has no registration/activity/raid path and no backup freshness bypass
+  for those paths. Storage/proxy/identity safety failures still refuse proof;
+  the private contact remains the manual fallback.
+- The operator receives a request through the verified confidential channel,
+  determines its actual scope (`review`, `correction`, `revoke`), and creates a
+  new one-time case only under authorized service access:
+  `tarkov-backend app-v3-privacy-issue <private-live-root> <purpose> <new-private-file>`.
+  The private file contains a 256-bit one-time challenge and purpose, not an
+  installation credential. Transfer only the challenge and purpose through the
+  confirmed private channel, keep it out of logs/history and handle temporary
+  case files under the protected operator lifecycle. The challenge expires in
+  24 elapsed hours, maximum 128 pending cases. Explicit APP proof uses only the
+  existing DPAPI credential directly over canonical HTTPS, even after sharing is
+  turned off; it never creates/registers a key or sends raid/activity data. It
+  binds purpose, challenge and authenticated installation atomically; same
+  credential's exact repeat recovers a lost reply only within the original
+  expiry, other credential/purpose is refused. Strict independent per-minute
+  proof limits apply (100 global, 3 per key, 5 per source, 1 KiB request body).
+- Private operator `app-v3-privacy-case-status <private-live-root> <case-id>`
+  reports confirmed state and counts of still-linkable staged/week-carry and
+  receipt-day technical records using existing verified period keys and MACs.
+  It never regenerates expired keys. No proof output identifies another
+  installation or exposes credentials. Proof cases retain bounded temporary
+  mappings until housekeeping (unconfirmed ~2 UTC days maximum, confirmed ~8
+  UTC days maximum; validity of challenge remains exactly 24h). A restored
+  snapshot conservatively invalidates all older challenges/confirmations, so the
+  user must re-verify via private contact; replay cannot reopen a consumed case.
+  Existing raw snapshots have their original 48h expiry. A missing/expired key
+  or missing data requires a truthful manual lawful response, not re-enrollment,
+  a claim of proof, or a reconstructed personal record.
+- **Outstanding release blocker:** a verified case and scoped counts do not
+  themselves fulfill requests regarding temporary pseudonymous access,
+  rectification or erasure. Owner/legal decision and a separately reviewed safe
+  procedure, including actual backup/restore handling, are still required.
+  No destructive source path is provided by this draft. An approved later
+  procedure could restrict removal strictly to temporary still-linkable data and
+  preserve finalized projected anonymous archives, maintaining lifetime pilot
+  admissions and already consumed daily quotas; before any actual operation the
+  owner must approve the recovery consequences (potential brief no-raw-recovery
+  window, while prior raw copies are invalidated and a verified redacted pair is
+  established). If authorization or proof is missing, keep collection OFF.
+
 ## Ongoing maintenance, restore and stop conditions
 
 - Before enabling, verify an explicitly scheduled, protected hourly local
@@ -242,8 +303,7 @@ synthetic proof passes. If any gate fails, leave intake and publication OFF.
    one dedicated bounded filesystem and mount only its APP subdirectory, not
    the website/player DB. Verify actual non-root web UID/GID, protected
    credentials, sample probe of real free blocks and separate filesystem
-   identity. The regular site and Night remain unchanged. Set all three
-   rollout/proxy flags OFF during preparation.
+   identity. The regular site and Night remain unchanged. Set all rollout/proxy and separate privacy-contact flags OFF during preparation.
 2. On the owner Windows PC, use new empty, explicitly chosen private
    directories only. Windows production owner-side CLI requires actual NTFS
    EFS encryption attributes on inheriting directories and every key/raw/anchor
@@ -332,7 +392,7 @@ synthetic proof passes. If any gate fails, leave intake and publication OFF.
    host-local copies or a flag saying protection is verified.
 7. Only then enable the narrowly approved initial pilot with both explicit
    rollout switches and actual verified proxy config; keep Google/account
-   linking, legacy v2 and all public APP reads/rank endpoints absent. Enforce at most 100 cumulative new admissions for this pilot lineage, 1,000 NEW logical raid identities per UTC receipt day, separately at most 1,000 changed corrections per UTC receipt day, and at most 200 accepted mutations per credential per receipt day. These are durable atomic controls; repeat acknowledgements do not consume them. Expiration or revocation of a credential never reopens a pilot slot. New enrollment at an exhausted or recovered-closed pilot returns 429; storage/authority outage returns 503; client retains eligible unacknowledged contributions and may retry. A daily quota 429 carries Retry-After to the next UTC day; minute limits remain distinct. Warn at 256 MiB, stop new enrollment by 320 MiB and all intake by 400 MiB (earlier with conservative bounded-transaction margins), keep physical 512 MiB cap, 64 MiB free guard and 5 GiB website reserve. A measured 100-installation pilot is not a promise of 5,000; expansion requires a separate approved limit and verified full retention, seal, backup and recovery cycle. If any verification fails,
+   linking, legacy v2 and all public APP reads/rank endpoints absent. Enforce at most 100 cumulative new admissions for this pilot lineage, 1,000 NEW logical raid identities per UTC receipt day, separately at most 1,000 changed corrections per UTC receipt day, and at most 200 accepted mutations per credential per receipt day. These are durable atomic controls; repeat acknowledgements do not consume them. Expiration or revocation of a credential never reopens a pilot slot. New enrollment at an exhausted or recovered-closed pilot returns registration-only 409 (not a daily rate budget; stop passive retries, remain a local journal, no automatic key rotation or historical backfill); storage/authority outage returns 503; client retains eligible unacknowledged contributions and may retry. A daily quota 429 carries Retry-After to the next UTC day; minute limits remain distinct. Warn at 256 MiB, stop new enrollment by 320 MiB and all intake by 400 MiB (earlier with conservative bounded-transaction margins), keep physical 512 MiB cap, 64 MiB free guard and 5 GiB website reserve. The 100 cumulative registration cap is first-come technical keys, not a human identity or invite cohort. Before real rollout the owner must explicitly decide between an open first-100 pilot and separately reviewed one-time invitation admission; per-source rate limits do not prove Sybil resistance. A measured 100-installation pilot is not a promise of 5,000; expansion requires a separate approved limit and verified full retention, seal, backup and recovery cycle. If any verification fails,
    turn switches OFF and leave the site/Night and user's local journals
    unchanged. A new choice or unreviewed code requires the owner's fresh
    authorization rather than silently extending this plan.

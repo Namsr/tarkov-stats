@@ -140,6 +140,9 @@ struct Limits {
     registrations: u32,
     sources: HashMap<String, u32>,
     clients: HashMap<[u8; 16], u32>,
+    privacy_total: u32,
+    privacy_sources: HashMap<String, u32>,
+    privacy_clients: HashMap<[u8; 16], u32>,
 }
 impl Limits {
     fn new() -> Self {
@@ -149,6 +152,9 @@ impl Limits {
             registrations: 0,
             sources: HashMap::new(),
             clients: HashMap::new(),
+            privacy_total: 0,
+            privacy_sources: HashMap::new(),
+            privacy_clients: HashMap::new(),
         }
     }
 }
@@ -196,10 +202,29 @@ fn credential(h: &HeaderMap) -> R<Credential> {
         hash: Sha256::digest(secret).into(),
     })
 }
-fn allow(a: &Admission, c: Credential, registration_source: Option<String>) -> R<()> {
+fn allow(
+    a: &Admission,
+    c: Credential,
+    registration_source: Option<String>,
+    privacy_source: Option<String>,
+) -> R<()> {
     let mut l = a.limits.lock().map_err(unavailable)?;
     if l.start.elapsed() >= Duration::from_secs(60) {
         *l = Limits::new();
+    }
+    // A one-time privacy proof is a distinct, small, explicit operation.
+    // Keep an independent bounded minute map, even for guessed credentials.
+    if let Some(source) = privacy_source {
+        if l.privacy_total >= 100
+            || l.privacy_clients.get(&c.id).copied().unwrap_or(0) >= 3
+            || l.privacy_sources.get(&source).copied().unwrap_or(0) >= 5
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        l.privacy_total += 1;
+        *l.privacy_clients.entry(c.id).or_default() += 1;
+        *l.privacy_sources.entry(source).or_default() += 1;
+        return Ok(());
     }
     if l.total >= 30_000 || l.clients.get(&c.id).copied().unwrap_or(0) >= 120 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -245,12 +270,15 @@ async fn admit(
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
-    let source = req
+    let privacy = req.uri().path() == "/api/app/v3/privacy/confirm";
+    let registration_source = req
         .uri()
         .path()
         .ends_with("/register")
         .then(|| source(req.headers(), &trusted).unwrap_or_else(|| "unknown".into()));
-    if let Err(e) = allow(&a, c, source) {
+    let privacy_source =
+        privacy.then(|| source(req.headers(), &trusted).unwrap_or_else(|| "unknown".into()));
+    if let Err(e) = allow(&a, c, registration_source, privacy_source) {
         return (e, [("retry-after", "60")]).into_response();
     }
     let Ok(_slot) = a.admission.try_acquire_owned() else {
@@ -261,7 +289,7 @@ async fn admit(
         let body = std::mem::take(req.body_mut());
         let bytes = match tokio::time::timeout(
             Duration::from_secs(25),
-            axum::body::to_bytes(body, MAX_BODY),
+            axum::body::to_bytes(body, if privacy { 1024 } else { MAX_BODY }),
         )
         .await
         {
@@ -566,7 +594,7 @@ mod core;
 mod gate;
 pub(crate) use core::{
     router, run_anchor_init, run_clean_export, run_export, run_import_receipt, run_init,
-    run_keygen, run_maintenance, run_offhost_sign, run_owner_protection_check, run_restore,
-    run_restore_gc, run_retention_only, run_status, run_vault_gc, run_vault_incoming,
-    run_vault_init,
+    run_keygen, run_maintenance, run_offhost_sign, run_owner_protection_check,
+    run_privacy_case_status, run_privacy_issue, run_restore, run_restore_gc, run_retention_only,
+    run_status, run_vault_gc, run_vault_incoming, run_vault_init,
 };
