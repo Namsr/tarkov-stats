@@ -14,7 +14,13 @@ pub(crate) fn page(lang: Lang) -> impl IntoView {
             <a href=path aria-label=label>
                 <img src=path width="1150" height="810" loading="lazy" decoding="async" alt=alt/>
             </a>
-            <figcaption><h3>{title}</h3><p>{caption}</p></figcaption>
+            <figcaption><h3>{title}</h3><p>{caption}</p>
+                {(path == "/app/media/journal.png").then(|| view! {
+                    <a class="app-credits" href="https://github.com/Namsr/tarkov-stats-app/blob/2145a8fc57544776e553e39c4e715f8e808151f6/assets/map-thumbnails/LICENSE.md">
+                        {lang.t("desktopApp.mapCredits")}
+                    </a>
+                })}
+            </figcaption>
         </figure>}
     };
     view! {

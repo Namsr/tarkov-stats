@@ -17,8 +17,9 @@
 .app-heading { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: end; margin-bottom: 24px; }
 .app-heading p, .app-shot p, .app-download p:not(.app-eyebrow) { color: var(--muted-strong); line-height: 1.55; max-width: 63ch; }
 .app-shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(16px, 2vw, 32px); }
-.app-shot a { display: block; border-radius: 12px; }
+.app-shot > a { display: block; border-radius: 12px; }
 .app-shot img { background: var(--card-bg); aspect-ratio: 1150 / 810; }
+.app-shot .app-credits { display: inline-block; margin-top: 6px; color: var(--muted); font-size: .79rem; text-decoration: underline; text-underline-offset: .2em; }
 .app-shot a:hover img { border-color: var(--muted); }
 .app-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 .app-metrics div { display: flex; flex-direction: column-reverse; gap: 8px; justify-content: end; padding: clamp(16px, 2.1vw, 28px); border: 1px solid var(--card-border); border-radius: 12px; background: var(--card-bg); }
