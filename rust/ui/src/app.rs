@@ -57,6 +57,17 @@ pub fn document(initial: ArenaInitial, lang: Lang, package: String) -> impl Into
     )
 }
 
+#[cfg(feature = "ssr")]
+pub fn desktop_app_document(lang: Lang, package: String) -> impl IntoView {
+    page_document_plus_style(
+        lang,
+        package,
+        DocumentMessages::DesktopApp,
+        Some("/app/media/page.css".into()),
+        view! {<ClientShell lang return_to="/app".to_owned()>{crate::desktop_app::page(lang)}</ClientShell>},
+    )
+}
+
 pub use crate::community::CommunityFeatures;
 
 // Hydrate only the shared header and footer on mixed React pages. The
@@ -612,8 +623,8 @@ fn page_document_plus_style(
             <head>
                 <meta charset="utf-8"/>
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-                <title>{lang.t("meta.title")}</title>
-                <meta name="description" content=lang.t("meta.description")/>
+                <title>{if messages == DocumentMessages::DesktopApp { "Tarkov Stats App".into() } else { lang.t("meta.title") }}</title>
+                <meta name="description" content={if messages == DocumentMessages::DesktopApp { lang.t("desktopApp.intro") } else { lang.t("meta.description") }}/>
                 <link rel="icon" href="/favicon.ico"/>
                 <link rel="icon" type="image/svg+xml" sizes="any" href="/icon.svg"/>
                 <link rel="stylesheet" href=format!("/{package}/tarkov_ui.css")/>

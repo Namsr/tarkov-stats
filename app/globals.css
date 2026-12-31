@@ -325,7 +325,8 @@ select:focus-visible {
 #header-search .search-unit { margin: 0; }
 #header-search:has([data-open="true"]) { min-height: min(390px, calc(100dvh - 82px)); }
 
-@media (max-width: 999px) {
+/* Keep the search affordance visible beside the extra desktop App tab. */
+@media (max-width: 1099px) {
   .header-search { width: 44px; padding: 0; justify-content: center; border: 0; }
   .header-search span { display: none; }
 }

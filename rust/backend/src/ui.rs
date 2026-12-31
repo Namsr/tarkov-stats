@@ -3,6 +3,7 @@ pub(crate) mod admin_page;
 mod browser;
 pub(crate) mod community;
 pub(crate) mod compare_page;
+pub(crate) mod desktop_app;
 pub(crate) mod home_page;
 pub(crate) mod leaderboard_page;
 pub(crate) mod player_page;

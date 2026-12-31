@@ -59,6 +59,49 @@ test("opt-in Rust site entry serves original brand files and localized document-
       assert.deepEqual(asset.body, bytes, file);
     }
   }
+  // The download tab is an ordinary SSR link. Both desktop and popover nav
+  // must place it immediately after Leaderboards, before WASM executes.
+  const movie = "https://github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b";
+  const repo = "https://github.com/Namsr/tarkov-stats-app";
+  assert.equal((await raw(disabled.base,"/app")).status,404);
+  assert.equal((await raw(native.base,"/app/")).headers.location,"/app");
+  assert.equal((await raw(native.base,"/app",{method:"POST"})).status,405);
+  const emptyApp = await raw(native.base,"/app",{method:"HEAD"});
+  assert.equal(emptyApp.status,200);
+  assert.equal(emptyApp.body.length,0);
+  for (const [lang,host,download,github,metric] of [
+    ["ru","tarkovstats.ru","Скачать .exe","Открыть GitHub","Память в простое"],
+    ["en","tarkovstats.online","Download .exe","Open GitHub","Idle RAM"],
+  ]) {
+    const response=await raw(native.base,"/app",{headers:{host}});
+    assert.equal(response.status,200);
+    assert.equal(response.headers.vary,"Cookie, Accept-Language");
+    assert.equal(response.headers["cache-control"],"no-store");
+    assert.match(response.headers["content-security-policy"],/; media-src 'self' https:\/\/github\.com\/user-attachments\/assets\//);
+    const html=response.body.toString("utf8"), main=html.split('<main class="app-landing">')[1].split('</main>')[0];
+    assert.ok(html.includes('lang="'+lang+'"') && html.includes("<title>Tarkov Stats App</title>"));
+    const nav=html.match(/<nav\b[^>]*\bclass="site-header__nav"[^>]*>([\s\S]*?)<\/nav>/)[1];
+    const links=[...nav.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>/g)].map(m=>m[1]);
+    assert.deepEqual(links.flatMap((v,i)=>v==="/leaderboard"?[links[i+1]]:[]),["/app","/app"]);
+    assert.ok(main.includes(metric) && main.includes("5800X3D"));
+    for (const note of (lang==="ru" ? ["по желанию","без цифровой подписи"] : ["choose to share","installer is unsigned"])) assert.ok(main.includes(note),note);
+    const video=main.match(/<video\b[^>]*>/)[0];
+    assert.match(video,/\bcontrols\b/); assert.match(video,/preload="none"/);
+    assert.doesNotMatch(video,/\bautoplay\b/);
+    assert.ok(main.includes('src="'+movie+'"') && main.includes('href="'+movie+'"'));
+    const actions=main.split('<div class="app-actions">')[1].split('</div>')[0];
+    const buttons=[...actions.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)];
+    assert.deepEqual(buttons.map(m=>m[1]),[repo+"/releases/download/v0.6.2/TarkovStatsSetup.exe",repo]);
+    assert.deepEqual(buttons.map(m=>m[2].replace(/<[^>]*>/g,"").trim()),[download,github]);
+    assert.match(buttons[1][2],/<svg\b[^>]*aria-hidden="true"/);
+  }
+  assert.ok(!(await raw(native.base,"/missing-page",{headers:htmlAccept})).headers["content-security-policy"].includes("media-src"));
+  for (const [name,mime] of [["page.css","text/css; charset=utf-8"],["journal.png","image/png"],["raid-statistics.png","image/png"],["promo-preview.jpg","image/jpeg"]]) {
+    const asset=await raw(native.base,"/app/media/"+name);
+    assert.equal(asset.status,200,name); assert.equal(asset.headers["content-type"],mime);
+    assert.deepEqual(asset.body,readFileSync("rust/backend/src/ui/app_media/"+name));
+  }
+  assert.equal((await raw(native.base,"/app/media/unknown.png")).status,404);
   const head = await raw(native.base,"/missing-page",{method:"HEAD",headers:htmlAccept});
   assert.equal(head.status,404);
   assert.equal(head.headers["content-type"],"text/html; charset=utf-8");

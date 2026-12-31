@@ -1,4 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg">
+  <path id="monitor" d="M3 4h18v13H3z M9 21h6m-3-4v4"/>
   <path id="grid" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>
   <path id="down" d="m6 9 6 6 6-6"/>
   <path id="compare" d="M3 7h17l-4-4M21 17H4l4 4"/>

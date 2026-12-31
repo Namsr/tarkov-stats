@@ -84,6 +84,7 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
                         <h2>{move ||lang.get().t("nav.stats")}</h2>
                         {nav("/compare","nav.compare","compare")}
                         {nav("/leaderboard","nav.leaderboard","cup")}
+                        {nav("/app","nav.desktopApp","monitor")}
                         {nav("/population","nav.population","chart")}
                     </section>
                     <section>
@@ -95,6 +96,7 @@ pub fn SiteShell(lang: RwSignal<Lang>, return_to: String, children: Children) ->
                 </div>
                 {nav("/compare","nav.compareShort","")}
                 {nav("/leaderboard","nav.leaderboard","")}
+                {nav("/app","nav.desktopApp","")}
             </nav>
             <div class="site-header__utilities">
                 <button type="button" class="header-search" popovertarget="header-search" aria-label=move ||lang.get().t("nav.find")
