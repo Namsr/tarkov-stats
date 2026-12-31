@@ -23,6 +23,8 @@ BASE = Path("/opt/tarkovstats-host/web-releases")
 ORIGINAL = Path("/opt/tarkovstats-host/app")
 QUEUE = Path("/var/spool/tarkovstats-web-release")
 LOCK = Path("/run/lock/tarkovstats-deploy.lock")
+APP_CONFIG = Path("/etc/tarkovstats-app-v3-live.json")
+APP_APPROVAL = Path("/run/tarkovstats-app-v3-launch/approval.json")
 REPO = "Namsr/tarkov-stats"
 REPO_ID = 1271225508
 BUILD_ID = 456961501
@@ -97,6 +99,39 @@ def extract(raw,sha,dest):
             target.chmod(0o755 if n.startswith("bin/") else 0o644)
     check({"bin/tarkov-backend","bin/tarkov-cohort-worker","REVISION","public/_rust/client/home/manifest.json"}<=names
           and (dest/"REVISION").read_text().strip()==sha,"incomplete or incorrect revision")
+    # This file cannot come from an archive. Only the trusted host writes it
+    # after checking the workflow, commit, quality gate and artifact digest.
+    with (dest/".host-release.json").open("x", encoding="ascii") as f:
+        json.dump({"revision":sha,"binary_sha256":hashlib.sha256((dest/"tarkov-backend").read_bytes()).hexdigest()},f)
+    (dest/".host-release.json").chmod(0o644)
+
+def app_archive_release():
+    # The independent retention and archive services still run this binary
+    # when the web site advances. A bad pin must defer cleanup, not promotion.
+    try:
+        raw=APP_CONFIG.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        binary=Path(json.loads(raw)["binary"])
+        if binary.name=="tarkov-backend" and binary.parent.parent==BASE and SHA.fullmatch(binary.parent.name):
+            return binary.parent
+    except (ValueError,TypeError,KeyError):
+        pass
+    raise OSError("invalid APP archive pin")
+
+def verify_app_intake():
+    # The direct listener must reject a missing proxy credential before
+    # processing the body. An absent route (404) means intake was lost.
+    if not APP_APPROVAL.is_file():return
+    req=urllib.request.Request("http://127.0.0.1:3001/api/app/v3/register",data=b"")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req,timeout=3):pass
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code==403:return
+    raise Invalid("APP intake unavailable or proxy check failed")
 
 def state(name,data):
     p=BASE/(name+".tmp")
@@ -171,7 +206,10 @@ def verify(target):
 def checked_restart(target):
     run("systemctl","restart",*UNITS,timeout=100)
     for i in range(6):
-        try: return verify(target)
+        try:
+            verify(target)
+            verify_app_intake()
+            return
         except Exception:
             if i==5: raise
             time.sleep(2)
@@ -204,8 +242,9 @@ def promote(sha):
     # Promotion is already committed and verified; cleanup must not report it
     # as a failed promotion or trigger an unnecessary deployment retry.
     try:
+        archive=app_archive_release()
         for d in BASE.iterdir():
-            if SHA.fullmatch(d.name) and not d.is_symlink() and d.is_dir() and d not in (new,old) and d.stat().st_uid==0:
+            if SHA.fullmatch(d.name) and not d.is_symlink() and d.is_dir() and d not in (new,old,archive) and d.stat().st_uid==0:
                 shutil.rmtree(d)
     except OSError as exc:
         print("Warning: verified release active; stale release cleanup failed:", exc, file=sys.stderr, flush=True)
