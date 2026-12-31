@@ -6,6 +6,8 @@ const CHALLENGE_MS: i64 = DAY;
 const CASE_DAYS: i64 = 7;
 const CASE_LIMIT: i64 = 128;
 const CASE_DOMAIN: &[u8] = b"TarkovStats-APP-v3-private-contact-case-v1\0";
+type ProofCaseRow = ([u8; 16], i64, i64, Option<Vec<u8>>);
+type StatusCaseRow = (String, i64, i64, Option<i64>, Option<[u8; 16]>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +126,7 @@ fn prove(registry: &mut Connection, c: Credential, request: Confirm, now: i64) -
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let row:Option<([u8;16],i64,i64,Option<Vec<u8>>)>=tx.query_row("SELECT case_id,created_ms,challenge_expires_ms,credential_id FROM privacy_cases WHERE challenge_hash=?1 AND purpose=?2",params![digest.as_slice(),purpose],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(unavailable)?;
+    let row:Option<ProofCaseRow>=tx.query_row("SELECT case_id,created_ms,challenge_expires_ms,credential_id FROM privacy_cases WHERE challenge_hash=?1 AND purpose=?2",params![digest.as_slice(),purpose],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(unavailable)?;
     let Some((id, created, expires, bound)) = row else {
         return Err(StatusCode::GONE);
     };
@@ -388,7 +390,7 @@ pub(crate) fn run_privacy_case_status(root: &Path, case: &str) -> R<()> {
     let rg = local_open(&store.registry())?;
     let st = local_open(&store.stage())?;
     store.identity(&rg, &st)?;
-    let row:Option<(String,i64,i64,Option<i64>,Option<[u8;16]>)>=rg.query_row("SELECT purpose,created_ms,challenge_expires_ms,confirmed_ms,credential_id FROM privacy_cases WHERE case_id=?1",[id.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(unavailable)?;
+    let row:Option<StatusCaseRow>=rg.query_row("SELECT purpose,created_ms,challenge_expires_ms,confirmed_ms,credential_id FROM privacy_cases WHERE case_id=?1",[id.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(unavailable)?;
     let Some((scope, created, expires, confirmed, subject)) = row else {
         return Err(StatusCode::GONE);
     };
