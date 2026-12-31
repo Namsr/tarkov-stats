@@ -17,8 +17,8 @@ proposal for APP data. Existing release 0.6.1 remains a local-only journal.
   installation, never an account or web API master key. They are separate
   from any Google or profile flow.
 - Corrections and duplicate receipts are handled while the UTC day remains
-  eligible (through day + 30). Temporary day material and weekly carry expire
-  after the relevant period + 30 days (weekly carry can last about 36 days).
+  eligible (through day + 14). Temporary day material and weekly carry expire
+  after the relevant period + 14 days (weekly carry can last about 20 days).
   Activity credentials expire after 90 inactive days; registration counts are
   **registrations**, not unique lifetime downloads, people, or devices.
 - Sealed durable archive files contain projected statistics, not installation
@@ -27,7 +27,7 @@ proposal for APP data. Existing release 0.6.1 remains a local-only journal.
   and dominance checks, whole-category complementary suppression and broader
   weekly pooling reduce disclosure. This is not a mathematical anonymity
   guarantee against colluding/self-registering clients or side information.
-  Unmirrored, non-approved exact aggregate candidates have an additional two UTC-day deadline after weekly sealing eligibility (not permanent raw history). If authority is unavailable past that deadline, discard candidate rows/markers and hold intake/archive publication for investigation; do not erase verified anonymous archive. Sparse data may be suppressed rather than retained indefinitely in exact
+  Unmirrored, non-approved exact aggregate candidates have an additional two UTC-day deadline after weekly sealing eligibility (discard at week-end + 17) (not permanent raw history). If authority is unavailable past that deadline, discard candidate rows/markers and hold intake/archive publication for investigation; do not erase verified anonymous archive. Sparse data may be suppressed rather than retained indefinitely in exact
   small cells. Ranking/public read, month/season rank bins and external release
   of archive slices are separate decisions. No claim of individual or named
   global rankings, exact downloads or error-free client-reported stats.
@@ -91,6 +91,10 @@ APP_ANONYMOUS_V3_ENABLED=0
 APP_ANONYMOUS_V3_PILOT_APPROVED=0
 APP_V3_PROXY_VERIFIED=0
 APP_V3_PRIVACY_CONTACT_ENABLED=0
+# Optional lower budgets; absent = provisional absolute ceiling.
+APP_V3_REGISTRATIONS_PER_DAY=1000
+APP_V3_NEW_RAIDS_PER_DAY=5000
+APP_V3_CORRECTIONS_PER_DAY=5000
 ```
 
 Generate a separate high-entropy proxy credential and provision it exclusively
@@ -101,6 +105,12 @@ proxy-auth and source-address headers, and skips APP access logging. Verify
 the actual deployment config and native service logs with synthetic requests
 before setting proxy verified. External TLS and upstream/CDN infrastructure
 can observe IP metadata; do not claim no party sees it.
+
+The revised 14-day storage format uses a fresh internal schema identity.
+Earlier prototype test databases are not eligible for import or restore; no
+production v3 data exists. The wire version remains 3. Invalid daily-budget
+settings refuse intake rather than silently relaxing limits; independently
+enabled private proof contact remains available.
 
 No remote database/UI path enables public collection by itself. A current
 signed PC backup receipt, monotonic live continuity, retention and maintenance
@@ -240,8 +250,8 @@ in case status. Final projected irreversible aggregate archives are unchanged.
   procedure, including actual backup/restore handling, are still required.
   No destructive source path is provided by this draft. An approved later
   procedure could restrict removal strictly to temporary still-linkable data and
-  preserve finalized projected anonymous archives, maintaining lifetime pilot
-  admissions and already consumed daily quotas; before any actual operation the
+  preserve finalized projected anonymous archives, maintaining cumulative registration counts
+  and already consumed daily quotas; before any actual operation the
   owner must approve the recovery consequences (potential brief no-raw-recovery
   window, while prior raw copies are invalidated and a verified redacted pair is
   established). If authorization or proof is missing, keep collection OFF.
@@ -278,7 +288,7 @@ in case status. Final projected irreversible aggregate archives are unchanged.
   A stale snapshot cannot be made fresh by touching files. Recompute expiry
   on restore; never restore public intake until verified. A complete failure
   can lose accepted raw facts after the last backup; backup RPO is bounded by
-  actual successful cadence, not zero. Restore preserves known counts but closes new enrollment permanently for the pilot lineage, and blocks new raid and correction receipt mutations through the restore UTC day; exact known replays remain idempotent and existing registrations stay usable. This conservative guard cannot recover unbacked facts or admit replacements silently; it prevents a restore from resetting the cumulative or same-day hard caps. Next UTC day a fresh receipt-day budget may resume for known credentials. The player's local journal is unchanged.
+  actual successful cadence, not zero. Restore preserves known counts but closes new enrollment and new raid/correction receipt mutations through the restore UTC day; exact known replays and existing registrations stay usable. The next UTC day opens a fresh bounded budget. This conservative guard cannot recover unbacked facts and does not fabricate lost activity counts or silently restore the player's local journal. The player's local journal is unchanged.
 - For rollback/incident, close both rollout switches first. Do not delete the
   app mount or anonymous archive, change existing site data, enable v2, or
   disable expiration solely because a backup failed. Verify both domains,
@@ -392,7 +402,7 @@ synthetic proof passes. If any gate fails, leave intake and publication OFF.
    host-local copies or a flag saying protection is verified.
 7. Only then enable the narrowly approved initial pilot with both explicit
    rollout switches and actual verified proxy config; keep Google/account
-   linking, legacy v2 and all public APP reads/rank endpoints absent. Enforce at most 100 cumulative new admissions for this pilot lineage, 1,000 NEW logical raid identities per UTC receipt day, separately at most 1,000 changed corrections per UTC receipt day, and at most 200 accepted mutations per credential per receipt day. These are durable atomic controls; repeat acknowledgements do not consume them. Expiration or revocation of a credential never reopens a pilot slot. New enrollment at an exhausted or recovered-closed pilot returns registration-only 409 (not a daily rate budget; stop passive retries, remain a local journal, no automatic key rotation or historical backfill); storage/authority outage returns 503; client retains eligible unacknowledged contributions and may retry. A daily quota 429 carries Retry-After to the next UTC day; minute limits remain distinct. Warn at 256 MiB, stop new enrollment by 320 MiB and all intake by 400 MiB (earlier with conservative bounded-transaction margins), keep physical 512 MiB cap, 64 MiB free guard and 5 GiB website reserve. The 100 cumulative registration cap is first-come technical keys, not a human identity or invite cohort. Before real rollout the owner must explicitly decide between an open first-100 pilot and separately reviewed one-time invitation admission; per-source rate limits do not prove Sybil resistance. A measured 100-installation pilot is not a promise of 5,000; expansion requires a separate approved limit and verified full retention, seal, backup and recovery cycle. If any verification fails,
+   linking, legacy v2 and all public APP reads/rank endpoints absent. Enforce provisional absolute ceilings of 1,000 NEW registrations, 5,000 new logical raid identities, separately 5,000 changed corrections per UTC receipt day, and 200 accepted mutations per credential per receipt day. These are durable atomic controls; repeat acknowledgements do not consume them. No cumulative lifetime installation cap. New enrollment and mutation quotas reopen only on the next UTC day, including after a verified restore. Temporary quota 429 carries Retry-After to the next UTC day; minute limits remain distinct. Storage/authority outage returns 503; client retains eligible unacknowledged contributions and may retry, with no automatic credential rotation or historical backfill. Warn at 256 MiB, stop new enrollment by 320 MiB and all intake by 400 MiB (earlier with conservative bounded-transaction margins), keep physical 512 MiB cap, 64 MiB free guard and 5 GiB website reserve. These ceilings are not a capacity guarantee; configure lower measured values if needed. They do not prove Sybil resistance. No 5,000-installation guarantee: validate full retention, seal, backup and recovery at the intended load before expanding. If any verification fails,
    turn switches OFF and leave the site/Night and user's local journals
    unchanged. A new choice or unreviewed code requires the owner's fresh
    authorization rather than silently extending this plan.

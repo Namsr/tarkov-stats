@@ -462,7 +462,7 @@ fn private_case_proof_is_scoped_single_use_and_never_telemetry() {
     );
     let after:(i64,i64,i64)=r.query_row("SELECT new_registrations,active_installations,uploading_installations FROM activity_daily",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(before, after);
-    assert_eq!(pilot_registry_state(&r).unwrap(), (2, false));
+    assert_eq!(pilot_registry_state(&r).unwrap(), (2, -1));
     let (bound, confirmed): ([u8; 16], i64) = r
         .query_row(
             "SELECT credential_id,confirmed_ms FROM privacy_cases",
@@ -504,7 +504,7 @@ fn verified_scope_inspection_is_read_only_and_does_not_recreate_expired_keys() {
         )
         .unwrap();
     }
-    finalize(&mut stage, day + 31).unwrap();
+    finalize(&mut stage, day + GRACE + 1).unwrap();
     let before = totals(&stage);
     assert_eq!(
         linked_counts(&stage, &cred(1).id).unwrap(),
@@ -535,7 +535,7 @@ fn verified_scope_inspection_is_read_only_and_does_not_recreate_expired_keys() {
         )
         .unwrap();
     assert_eq!(day_key, 0);
-    finalize(&mut stage, day + 37).unwrap();
+    finalize(&mut stage, day + GRACE + 7).unwrap();
     assert_eq!(
         linked_counts(&stage, &cred(1).id).unwrap(),
         LinkedCounts::default()
@@ -582,7 +582,10 @@ fn recovered_pilot_invalidates_prior_private_proof_without_data_deletion() {
     )
     .unwrap();
     assert_eq!(totals(&d).0, 1);
-    assert_eq!(pilot_registry_state(&r).unwrap(), (1, true));
+    assert_eq!(
+        pilot_registry_state(&r).unwrap(),
+        (1, (now + 1).div_euclid(DAY))
+    );
 }
 
 #[tokio::test]
@@ -622,6 +625,7 @@ async fn privacy_only_guarded_http_confirms_case_without_intake_or_backup_receip
         store: Some(Arc::new(store.clone())),
         trusted: Arc::new("x-real-ip".into()),
         proxy_key: Some([0xab; 32]),
+        quota: QuotaPolicy::maximum(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

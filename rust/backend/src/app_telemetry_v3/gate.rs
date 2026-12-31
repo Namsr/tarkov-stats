@@ -3,8 +3,8 @@
 use super::*;
 use ring::signature;
 use std::fs::{File, OpenOptions};
-pub(super) const STAGE_ID: i64 = 0x54415633;
-pub(super) const REGISTRY_ID: i64 = 0x54414333;
+pub(super) const STAGE_ID: i64 = 0x54415634;
+pub(super) const REGISTRY_ID: i64 = 0x54414334;
 pub(super) const CAP: u64 = 512 * 1024 * 1024;
 pub(super) const WARN: u64 = 256 * 1024 * 1024;
 const REGISTRATION_STOP: u64 = 320 * 1024 * 1024;
@@ -640,7 +640,7 @@ impl PilotStore {
         if st < verified.receipt.stage_seq
             || rg < verified.receipt.registry_seq
             || maintenance < today - 1
-            || verified.receipt.sealed_through < today - 33
+            || verified.receipt.sealed_through < today - super::core::GRACE - 3
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -649,7 +649,7 @@ impl PilotStore {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let today = now.div_euclid(DAY);
-        let expired:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events WHERE day<?1) OR EXISTS(SELECT 1 FROM week_pending WHERE day+6-((day+3)%7)<?1)",[today-30],|r|r.get(0)).map_err(unavailable)?;
+        let expired:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events WHERE day<?1) OR EXISTS(SELECT 1 FROM week_pending WHERE day+6-((day+3)%7)<?1)",[today-super::core::GRACE],|r|r.get(0)).map_err(unavailable)?;
         let expired_registry:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations WHERE coalesce(last_active,first_day)<?1)",[today-90],|r|r.get(0)).map_err(unavailable)?;
         if expired || expired_registry || super::core::has_overdue_candidates(stage, today)? {
             return Err(StatusCode::SERVICE_UNAVAILABLE);

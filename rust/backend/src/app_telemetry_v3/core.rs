@@ -9,11 +9,51 @@ use ring::{
 };
 use rusqlite::Transaction;
 
-const GRACE: i64 = 30;
-// Initial controlled pilot. These are durable limits, not environment hints.
-const PILOT_INSTALLATIONS: i64 = 100;
-const PILOT_NEW_RAIDS: i64 = 1000;
-const PILOT_CORRECTIONS: i64 = 1000;
+pub(super) const GRACE: i64 = 14;
+// Absolute durable ceilings; operators may lower each daily budget, never
+// raise it without a reviewed schema/capacity change. No lifetime install cap.
+const MAX_DAILY_REGISTRATIONS: i64 = 1000;
+const MAX_DAILY_NEW_RAIDS: i64 = 5000;
+const MAX_DAILY_CORRECTIONS: i64 = 5000;
+#[derive(Clone, Copy)]
+struct QuotaPolicy {
+    registrations: i64,
+    new_raids: i64,
+    corrections: i64,
+}
+impl QuotaPolicy {
+    const fn maximum() -> Self {
+        Self {
+            registrations: MAX_DAILY_REGISTRATIONS,
+            new_raids: MAX_DAILY_NEW_RAIDS,
+            corrections: MAX_DAILY_CORRECTIONS,
+        }
+    }
+    fn bound(value: Option<&str>, max: i64) -> R<i64> {
+        match value {
+            None => Ok(max),
+            Some(v) => v
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+    fn configured() -> R<Self> {
+        fn setting(name: &str, max: i64) -> R<i64> {
+            match std::env::var(name) {
+                Ok(v) => QuotaPolicy::bound(Some(&v), max),
+                Err(std::env::VarError::NotPresent) => QuotaPolicy::bound(None, max),
+                Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+        Ok(Self {
+            registrations: setting("APP_V3_REGISTRATIONS_PER_DAY", MAX_DAILY_REGISTRATIONS)?,
+            new_raids: setting("APP_V3_NEW_RAIDS_PER_DAY", MAX_DAILY_NEW_RAIDS)?,
+            corrections: setting("APP_V3_CORRECTIONS_PER_DAY", MAX_DAILY_CORRECTIONS)?,
+        })
+    }
+}
 const PILOT_PER_KEY_RECEIPTS: i64 = 200;
 const STAGE: &str = "
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
@@ -41,7 +81,7 @@ CREATE INDEX staged_week_order ON staged_events((day-((day+3)%7)),week_slot);
 CREATE TABLE week_pending(day INTEGER NOT NULL,slot BLOB NOT NULL CHECK(length(slot)=32),mode INTEGER NOT NULL,map INTEGER NOT NULL,role INTEGER NOT NULL,cycle TEXT NOT NULL,outcome INTEGER NOT NULL,kills INTEGER,seconds INTEGER,xp INTEGER,extras BLOB NOT NULL,week_tag BLOB NOT NULL CHECK(length(week_tag)=16));
 CREATE INDEX week_pending_order ON week_pending((day-((day+3)%7)),slot);
 CREATE TABLE receipt_quota(day INTEGER,slot BLOB,accepted INTEGER NOT NULL CHECK(accepted BETWEEN 0 AND 200),PRIMARY KEY(day,slot)) WITHOUT ROWID;
-CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL,new_raids INTEGER NOT NULL CHECK(new_raids BETWEEN 0 AND 1000),corrections INTEGER NOT NULL CHECK(corrections BETWEEN 0 AND 1000),CHECK(accepted=new_raids+corrections));
+CREATE TABLE receipt_totals(day INTEGER PRIMARY KEY,accepted INTEGER NOT NULL,new_raids INTEGER NOT NULL CHECK(new_raids BETWEEN 0 AND 5000),corrections INTEGER NOT NULL CHECK(corrections BETWEEN 0 AND 5000),CHECK(accepted=new_raids+corrections));
 -- Persist the UTC receipt-day high-water mark even after quota detail expires.
 -- Recovery can conservatively close a receipt day without fabricating counts.
 CREATE TABLE receipt_guard(id INTEGER PRIMARY KEY CHECK(id=1),day_floor INTEGER NOT NULL,blocked_through INTEGER NOT NULL);
@@ -54,11 +94,11 @@ CREATE TABLE rank_hist(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER
 const ACTIVITY: &str = "
 CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
-CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL,active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
--- Lifetime pilot admissions, not unique humans, and no new identifier history.
--- Expired registrations do not make room. Recovery closes future enrollment.
-CREATE TABLE pilot_registration(id INTEGER PRIMARY KEY CHECK(id=1),admitted INTEGER NOT NULL CHECK(admitted BETWEEN 0 AND 100),closed INTEGER NOT NULL CHECK(closed IN (0,1)));
-INSERT INTO pilot_registration VALUES(1,0,0);
+CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL CHECK(new_registrations BETWEEN 0 AND 1000),active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
+-- Cumulative aggregate registration count and restore-day watermark only.
+-- Neither is a lifetime capacity limit or an individual download history.
+CREATE TABLE registration_guard(id INTEGER PRIMARY KEY CHECK(id=1),registrations_count INTEGER NOT NULL CHECK(registrations_count>=0),blocked_through INTEGER NOT NULL CHECK(blocked_through>=-1));
+INSERT INTO registration_guard VALUES(1,0,-1);
 -- Temporary one-time private contact proofs. Never a public data/read/delete API.
 CREATE TABLE privacy_guard(id INTEGER PRIMARY KEY CHECK(id=1),invalid_through_ms INTEGER NOT NULL);
 INSERT INTO privacy_guard VALUES(1,-1);
@@ -712,13 +752,24 @@ pub(super) fn receipt_guard_state(db: &Connection) -> R<(i64, i64)> {
     }
     Ok((floor, blocked))
 }
-#[allow(deprecated)]
+#[cfg(test)]
 fn submit(
     db: &mut Connection,
     c: Credential,
     packet: Packet,
     today: i64,
     cycles: &[CycleSpec],
+) -> R<()> {
+    submit_with_policy(db, c, packet, today, cycles, QuotaPolicy::maximum())
+}
+#[allow(deprecated)]
+fn submit_with_policy(
+    db: &mut Connection,
+    c: Credential,
+    packet: Packet,
+    today: i64,
+    cycles: &[CycleSpec],
+    policy: QuotaPolicy,
 ) -> R<()> {
     if packet.version != 3 || packet.raids.is_empty() || packet.raids.len() > 100 {
         return Err(StatusCode::BAD_REQUEST);
@@ -769,8 +820,8 @@ fn submit(
         )
         .map_err(unavailable)?;
     if !(0..=PILOT_PER_KEY_RECEIPTS).contains(&token_count)
-        || !(0..=PILOT_NEW_RAIDS).contains(&global_new)
-        || !(0..=PILOT_CORRECTIONS).contains(&global_corrections)
+        || !(0..=MAX_DAILY_NEW_RAIDS).contains(&global_new)
+        || !(0..=MAX_DAILY_CORRECTIONS).contains(&global_corrections)
         || accepted != global_new + global_corrections
         || quota_sum != accepted
     {
@@ -876,7 +927,7 @@ fn submit(
             }
             if today <= blocked
                 || changed >= remaining
-                || global_corrections + corrections >= PILOT_CORRECTIONS
+                || global_corrections + corrections >= policy.corrections
             {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
@@ -887,7 +938,9 @@ fn submit(
             }
             adjust(&tx, day, &old_fact, -1)?;
         } else {
-            if today <= blocked || changed >= remaining || global_new + new_raids >= PILOT_NEW_RAIDS
+            if today <= blocked
+                || changed >= remaining
+                || global_new + new_raids >= policy.new_raids
             {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
@@ -1363,19 +1416,19 @@ fn overdue_unmirrored_exact_candidates_expire_without_touching_verified_archive(
         &[],
     )
     .unwrap();
-    finalize(&mut db, week_end + 31).unwrap();
+    finalize(&mut db, week_end + GRACE + 1).unwrap();
     assert_eq!(totals(&db).0, 1);
     // Up to 48 hours after week eligibility, retain candidate for backup.
-    expire_stuck_candidates(&mut db, week_end + 32).unwrap();
-    assert!(!has_overdue_candidates(&db, week_end + 32).unwrap());
+    expire_stuck_candidates(&mut db, week_end + GRACE + 2).unwrap();
+    assert!(!has_overdue_candidates(&db, week_end + GRACE + 2).unwrap());
     assert_eq!(totals(&db).0, 1);
-    assert!(has_overdue_candidates(&db, week_end + 33).unwrap());
+    assert!(has_overdue_candidates(&db, week_end + GRACE + 3).unwrap());
     let rg = Connection::open_in_memory().unwrap();
     rg.execute_batch(ACTIVITY).unwrap();
     // Restore uses this same privacy pass, even across a midnight cutoff
     // inside the original 48-hour snapshot freshness window.
-    assert!(retention_pass(&mut db, &rg, week_end + 33).is_err());
-    assert!(!has_overdue_candidates(&db, week_end + 33).unwrap());
+    assert!(retention_pass(&mut db, &rg, week_end + GRACE + 3).is_err());
+    assert!(!has_overdue_candidates(&db, week_end + GRACE + 3).unwrap());
     assert_eq!(totals(&db).0, 0);
     assert!(require_retention_safe(&db).is_err());
     for table in [
@@ -1445,7 +1498,7 @@ fn raw_expiry_on_corrupt_period_is_sticky_and_registry_is_independent() {
     submit(
         &mut stage,
         cred(1),
-        packet(1, 1, today - 30, "customs", Some(1)),
+        packet(1, 1, today - GRACE, "customs", Some(1)),
         today,
         &[],
     )
@@ -1461,7 +1514,7 @@ fn raw_expiry_on_corrupt_period_is_sticky_and_registry_is_independent() {
     stage
         .execute(
             "UPDATE period_keys SET secret=randomblob(32) WHERE kind='day' AND first_day=?1",
-            [today - 30],
+            [today - GRACE],
         )
         .unwrap();
     assert!(retention_pass(&mut stage, &registry, today + 1).is_err());
@@ -1476,27 +1529,36 @@ fn raw_expiry_on_corrupt_period_is_sticky_and_registry_is_independent() {
     // projection after this corruption; live gate remains sticky closed.
 }
 // Deliberately separate registry connection, has no events/cohort/tokens.
-pub(super) fn pilot_registry_state(db: &Connection) -> R<(i64, bool)> {
-    let (admitted, closed): (i64, i64) = db
+pub(super) fn pilot_registry_state(db: &Connection) -> R<(i64, i64)> {
+    let (total, blocked_through): (i64, i64) = db
         .query_row(
-            "SELECT admitted,closed FROM pilot_registration WHERE id=1",
+            "SELECT registrations_count,blocked_through FROM registration_guard WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(unavailable)?;
-    let (counted, lowest): (i64,i64) = db.query_row("SELECT coalesce(sum(new_registrations),0),coalesce(min(new_registrations),0) FROM activity_daily", [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
+    let (counted, lowest, highest): (i64,i64,i64) = db.query_row("SELECT coalesce(sum(new_registrations),0),coalesce(min(new_registrations),0),coalesce(max(new_registrations),0) FROM activity_daily", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(unavailable)?;
     let live: i64 = db
         .query_row("SELECT count(*) FROM registrations", [], |r| r.get(0))
         .map_err(unavailable)?;
-    if !(0..=PILOT_INSTALLATIONS).contains(&admitted)
-        || !matches!(closed, 0 | 1)
-        || counted != admitted
+    if total < 0
+        || blocked_through < -1
+        || counted != total
         || lowest < 0
-        || live > admitted
+        || highest > MAX_DAILY_REGISTRATIONS
+        || live > total
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok((admitted, closed == 1))
+    Ok((total, blocked_through))
+}
+fn last_activity_day(db: &Connection) -> R<i64> {
+    db.query_row(
+        "SELECT coalesce(max(day),-1) FROM activity_daily",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(unavailable)
 }
 fn activity(
     registry: &mut Connection,
@@ -1505,9 +1567,17 @@ fn activity(
     register: bool,
     upload: bool,
 ) -> R<()> {
-    activity_with_enrollment(registry, c, today, register, upload, true)
+    activity_with_policy(
+        registry,
+        c,
+        today,
+        register,
+        upload,
+        true,
+        QuotaPolicy::maximum(),
+    )
 }
-#[allow(deprecated)]
+#[cfg(test)]
 fn activity_with_enrollment(
     registry: &mut Connection,
     c: Credential,
@@ -1516,10 +1586,33 @@ fn activity_with_enrollment(
     upload: bool,
     enrollment_allowed: bool,
 ) -> R<()> {
+    activity_with_policy(
+        registry,
+        c,
+        today,
+        register,
+        upload,
+        enrollment_allowed,
+        QuotaPolicy::maximum(),
+    )
+}
+#[allow(deprecated)]
+fn activity_with_policy(
+    registry: &mut Connection,
+    c: Credential,
+    today: i64,
+    register: bool,
+    upload: bool,
+    enrollment_allowed: bool,
+    policy: QuotaPolicy,
+) -> R<()> {
     let tx = registry
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
-    let (admitted, closed) = pilot_registry_state(&tx)?;
+    let (total, blocked_through) = pilot_registry_state(&tx)?;
+    if today < 0 || today < blocked_through || today < last_activity_day(&tx)? {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let old: Option<(Vec<u8>, Option<i64>, Option<i64>)> = tx
         .query_row(
             "SELECT hash,last_active,last_upload FROM registrations WHERE credential_id=?1",
@@ -1545,10 +1638,19 @@ fn activity_with_enrollment(
         if !enrollment_allowed {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if closed || admitted >= PILOT_INSTALLATIONS {
-            return Err(StatusCode::CONFLICT);
+        let today_count: i64 = tx
+            .query_row(
+                "SELECT coalesce((SELECT new_registrations FROM activity_daily WHERE day=?1),0)",
+                [today],
+                |r| r.get(0),
+            )
+            .map_err(unavailable)?;
+        if today <= blocked_through || today_count >= policy.registrations {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        if tx.execute("UPDATE pilot_registration SET admitted=admitted+1 WHERE id=1 AND admitted=?1 AND closed=0", [admitted]).map_err(unavailable)? != 1 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+        if total == i64::MAX || tx.execute("UPDATE registration_guard SET registrations_count=registrations_count+1 WHERE id=1 AND registrations_count=?1", [total]).map_err(unavailable)? != 1 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         tx.execute(
             "INSERT INTO registrations VALUES(?1,?2,?3,NULL,NULL)",
             params![c.id.as_slice(), c.hash.as_slice(), today],
@@ -2862,6 +2964,7 @@ struct LocalHttp {
     store: Option<Arc<super::gate::PilotStore>>,
     trusted: Arc<String>,
     proxy_key: Option<[u8; 32]>,
+    quota: QuotaPolicy,
 }
 fn local_open(path: &Path) -> R<Connection> {
     let db = Connection::open_with_flags(
@@ -2922,6 +3025,11 @@ where
         let mut registry = local_open(&a.registry)?;
         let mut aggregate = local_open(&a.aggregate)?;
         let now = crate::now_ms();
+        let today = now.div_euclid(DAY);
+        let (_, blocked) = pilot_registry_state(&registry)?;
+        if today < last_activity_day(&registry)? || today < blocked {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let enrollment_allowed = if let Some(s) = &a.store {
             s.admit(&mut registry, &mut aggregate, now)?
         } else {
@@ -2943,7 +3051,7 @@ where
     let mut response = match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) if e == StatusCode::TOO_MANY_REQUESTS => {
-            // Durable per-day quotas (or closed pilot enrollment): retry no
+            // Durable per-day quotas (including restored-day enrollment): retry no
             // earlier than the next UTC day. Middleware minute limits retain
             // their separate 60-second Retry-After.
             let wait = 86400 - crate::now_ms().div_euclid(1000).rem_euclid(86400);
@@ -2969,8 +3077,9 @@ async fn local_register(
     if v.version != 3 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    local_job(a, c, |r, _, c, day, allowed| {
-        activity_with_enrollment(r, c, day, true, false, allowed)
+    let quota = a.quota;
+    local_job(a, c, move |r, _, c, day, allowed| {
+        activity_with_policy(r, c, day, true, false, allowed, quota)
     })
     .await
 }
@@ -2990,9 +3099,10 @@ async fn local_raids(
     Json(p): Json<Packet>,
 ) -> Response {
     let cycles = a.cycles.clone();
+    let quota = a.quota;
     local_job(a, c, move |r, d, c, day, _| {
         verify_registry(r, c)?;
-        submit(d, c, p, day, &cycles)?;
+        submit_with_policy(d, c, p, day, &cycles, quota)?;
         activity(r, c, day, false, true)
     })
     .await
@@ -3072,6 +3182,7 @@ async fn anonymous_v3_external_loopback() {
         store: None,
         trusted: Arc::new("x-real-ip".into()),
         proxy_key: None,
+        quota: QuotaPolicy::maximum(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3142,6 +3253,15 @@ fn malformed_private_payload_and_cutoff_fail_closed() {
     assert_eq!(totals(&db), (1, 0, 1, 120));
 }
 #[cfg(test)]
+fn synthetic_credential(i: u32) -> Credential {
+    let mut id = [0u8; 16];
+    id[..4].copy_from_slice(&i.to_le_bytes());
+    Credential {
+        id,
+        hash: Sha256::digest(i.to_be_bytes()).into(),
+    }
+}
+#[cfg(test)]
 fn pilot_packet(id: u32, rev: u64, day: i64, kills: u32) -> Packet {
     let mut p = packet(1, rev, day, "woods", Some(kills));
     p.raids[0].id = format!("{id:064x}");
@@ -3174,6 +3294,26 @@ fn receipt_counts(db: &Connection, day: i64) -> (i64, i64, i64) {
 fn accepted_receipt_quota_is_atomic_and_retries_cost_no_extra() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(STAGE).unwrap();
+    fn submit(
+        db: &mut Connection,
+        c: Credential,
+        p: Packet,
+        day: i64,
+        cycles: &[CycleSpec],
+    ) -> R<()> {
+        submit_with_policy(
+            db,
+            c,
+            p,
+            day,
+            cycles,
+            QuotaPolicy {
+                registrations: 100,
+                new_raids: 1000,
+                corrections: 1000,
+            },
+        )
+    }
     let day = 20818;
     for i in 0..10u32 {
         let count = if i == 9 { 99 } else { 100 };
@@ -3239,6 +3379,153 @@ fn accepted_receipt_quota_is_atomic_and_retries_cost_no_extra() {
     assert_eq!(receipt_counts(&db, day + 1), (2, 1, 1));
 }
 #[test]
+fn quota_config_can_only_lower_absolute_limits_and_replay_stays_free() {
+    for invalid in ["", "0", "-1", "5001", "NaN", " 1"] {
+        assert_eq!(
+            QuotaPolicy::bound(Some(invalid), MAX_DAILY_NEW_RAIDS),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+    assert_eq!(QuotaPolicy::bound(None, MAX_DAILY_NEW_RAIDS).unwrap(), 5000);
+    assert_eq!(
+        QuotaPolicy::bound(Some("1"), MAX_DAILY_NEW_RAIDS).unwrap(),
+        1
+    );
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(STAGE).unwrap();
+    let mut reg = Connection::open_in_memory().unwrap();
+    reg.execute_batch(ACTIVITY).unwrap();
+    let day = 20818;
+    let low = QuotaPolicy {
+        registrations: 1,
+        new_raids: 1,
+        corrections: 1,
+    };
+    for i in 1..=2 {
+        activity(&mut reg, cred(i), day, true, false).unwrap();
+        submit(
+            &mut db,
+            cred(i),
+            pilot_packet(i as u32, 1, day, 0),
+            day,
+            &[],
+        )
+        .unwrap();
+    }
+    activity_with_policy(&mut reg, cred(1), day, true, false, true, low).unwrap();
+    assert_eq!(
+        activity_with_policy(&mut reg, cred(3), day, true, false, true, low),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    submit_with_policy(&mut db, cred(1), pilot_packet(1, 1, day, 0), day, &[], low).unwrap();
+    assert_eq!(
+        submit_with_policy(&mut db, cred(2), pilot_packet(3, 1, day, 0), day, &[], low),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    submit_with_policy(&mut db, cred(1), pilot_packet(1, 2, day, 1), day, &[], low).unwrap();
+    assert_eq!(
+        submit_with_policy(&mut db, cred(2), pilot_packet(2, 2, day, 1), day, &[], low),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(receipt_counts(&db, day), (3, 2, 1));
+}
+#[test]
+fn absolute_quota_ceilings_match_schema_and_are_daily_not_lifetime() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(STAGE).unwrap();
+    let mut reg = Connection::open_in_memory().unwrap();
+    reg.execute_batch(ACTIVITY).unwrap();
+    let day = 20818;
+    for i in 1..=MAX_DAILY_REGISTRATIONS as u32 {
+        activity(&mut reg, synthetic_credential(i), day, true, false).unwrap();
+    }
+    let next = synthetic_credential(MAX_DAILY_REGISTRATIONS as u32 + 1);
+    assert_eq!(
+        activity(&mut reg, next, day, true, false),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    activity(&mut reg, next, day + 1, true, false).unwrap();
+    assert_eq!(
+        pilot_registry_state(&reg).unwrap(),
+        (MAX_DAILY_REGISTRATIONS + 1, -1)
+    );
+    for n in 0..MAX_DAILY_NEW_RAIDS as u32 / 100 {
+        submit(
+            &mut db,
+            synthetic_credential(n),
+            pilot_batch(n * 100 + 1, 100, 1, day),
+            day,
+            &[],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        receipt_counts(&db, day),
+        (MAX_DAILY_NEW_RAIDS, MAX_DAILY_NEW_RAIDS, 0)
+    );
+    assert_eq!(
+        submit(
+            &mut db,
+            synthetic_credential(1001),
+            pilot_packet(MAX_DAILY_NEW_RAIDS as u32 + 1, 1, day, 0),
+            day,
+            &[]
+        ),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    for n in 0..MAX_DAILY_CORRECTIONS as u32 / 100 {
+        submit(
+            &mut db,
+            synthetic_credential(n),
+            pilot_batch(n * 100 + 1, 100, 2, day),
+            day,
+            &[],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        receipt_counts(&db, day),
+        (
+            MAX_DAILY_NEW_RAIDS + MAX_DAILY_CORRECTIONS,
+            MAX_DAILY_NEW_RAIDS,
+            MAX_DAILY_CORRECTIONS
+        )
+    );
+    assert_eq!(
+        submit(
+            &mut db,
+            synthetic_credential(0),
+            pilot_packet(1, 3, day, 2),
+            day,
+            &[]
+        ),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    submit(
+        &mut db,
+        synthetic_credential(0),
+        pilot_packet(1, 2, day, 1),
+        day,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(totals(&db).0, MAX_DAILY_NEW_RAIDS);
+    assert!(
+        db.execute(
+            "UPDATE receipt_totals SET new_raids=?,accepted=accepted+1",
+            [MAX_DAILY_NEW_RAIDS + 1]
+        )
+        .is_err()
+    );
+    assert!(
+        reg.execute(
+            "UPDATE activity_daily SET new_registrations=? WHERE day=?",
+            params![MAX_DAILY_REGISTRATIONS + 1, day]
+        )
+        .is_err()
+    );
+}
+#[test]
 fn registration_bound_and_wrong_credential_are_fail_closed() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(ACTIVITY).unwrap();
@@ -3261,25 +3548,21 @@ fn registration_bound_and_wrong_credential_are_fail_closed() {
         activity_with_enrollment(&mut db, cred(2), day, true, false, false),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
-    for i in 2..=100 {
-        activity(&mut db, cred(i), day + (i % 3) as i64, true, false).unwrap();
+    for i in 2..=101 {
+        activity(&mut db, cred(i), day, true, false).unwrap();
     }
-    assert_eq!(pilot_registry_state(&db).unwrap(), (100, false));
+    assert_eq!(pilot_registry_state(&db).unwrap(), (101, -1));
     activity(&mut db, c, day + 3, true, false).unwrap();
+    assert_eq!(verify_registry(&db, cred(101)), Ok(()));
+    // Expiration removes temporary credentials, not the aggregate count.
+    // Re-registering after 90 idle days is a new registration, not a new person.
+    assert_eq!(expire_inactive(&db, day + 94).unwrap(), 101);
+    assert_eq!(pilot_registry_state(&db).unwrap(), (101, -1));
+    activity(&mut db, cred(1), day + 94, true, false).unwrap();
+    assert_eq!(pilot_registry_state(&db).unwrap(), (102, -1));
     assert_eq!(
-        activity(&mut db, cred(101), day + 3, true, false),
-        Err(StatusCode::CONFLICT)
-    );
-    assert_eq!(
-        verify_registry(&db, cred(101)),
-        Err(StatusCode::UNAUTHORIZED)
-    );
-    // Expiration removes temporary credentials, never reopens lifetime pilot admissions.
-    assert_eq!(expire_inactive(&db, day + 94).unwrap(), 100);
-    assert_eq!(pilot_registry_state(&db).unwrap(), (100, false));
-    assert_eq!(
-        activity(&mut db, cred(1), day + 94, true, false),
-        Err(StatusCode::CONFLICT)
+        activity(&mut db, cred(2), day + 93, true, false),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
     );
     // Inconsistent permanent admission scalar/count evidence is a fail-closed fault.
     db.execute("UPDATE activity_daily SET new_registrations=0", [])
@@ -3299,6 +3582,26 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
     std::fs::create_dir(&root).unwrap();
     let reg = root.join("activity.db");
     let stage = root.join("stage.db");
+    fn submit(
+        db: &mut Connection,
+        c: Credential,
+        p: Packet,
+        day: i64,
+        cycles: &[CycleSpec],
+    ) -> R<()> {
+        submit_with_policy(
+            db,
+            c,
+            p,
+            day,
+            cycles,
+            QuotaPolicy {
+                registrations: 100,
+                new_raids: 1000,
+                corrections: 1000,
+            },
+        )
+    }
     let day = 20818;
     {
         let mut r = Connection::open(&reg).unwrap();
@@ -3334,7 +3637,18 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
                 let mut r = Connection::open(p).unwrap();
                 r.busy_timeout(Duration::from_secs(10)).unwrap();
                 b.wait();
-                activity(&mut r, cred(id), day, true, false)
+                activity_with_policy(
+                    &mut r,
+                    cred(id),
+                    day,
+                    true,
+                    false,
+                    true,
+                    QuotaPolicy {
+                        registrations: 100,
+                        ..QuotaPolicy::maximum()
+                    },
+                )
             })
         })
         .collect();
@@ -3343,7 +3657,7 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
     assert_eq!(
         results
             .iter()
-            .filter(|r| **r == Err(StatusCode::CONFLICT))
+            .filter(|r| **r == Err(StatusCode::TOO_MANY_REQUESTS))
             .count(),
         1
     );
@@ -3370,14 +3684,25 @@ fn pilot_counters_survive_restart_and_concurrent_last_slot() {
         1
     );
     {
-        let r = Connection::open(&reg).unwrap();
+        let mut r = Connection::open(&reg).unwrap();
         let mut d = Connection::open(&stage).unwrap();
-        assert_eq!(pilot_registry_state(&r).unwrap(), (100, false));
+        assert_eq!(pilot_registry_state(&r).unwrap(), (100, -1));
         assert_eq!(receipt_counts(&d, day), (1000, 1000, 0));
         assert_eq!(totals(&d).0, 1000);
         restrict_recovered_pilot(&mut d, &r, (day + 1) * DAY).unwrap();
-        assert_eq!(pilot_registry_state(&r).unwrap(), (100, true));
+        assert_eq!(pilot_registry_state(&r).unwrap(), (100, day + 1));
         assert_eq!(receipt_guard_state(&d).unwrap(), (day + 1, day + 1));
+        assert_eq!(
+            activity(&mut r, cred(150), day, true, false),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(
+            activity(&mut r, cred(150), day + 1, true, false),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        activity(&mut r, cred(1), day + 1, true, false).unwrap();
+        activity(&mut r, cred(150), day + 2, true, false).unwrap();
+        assert_eq!(pilot_registry_state(&r).unwrap(), (101, day + 1));
         assert_eq!(
             submit(&mut d, cred(1), pilot_packet(1, 2, day, 1), day + 1, &[]),
             Err(StatusCode::TOO_MANY_REQUESTS)
@@ -3728,6 +4053,7 @@ async fn true_seasonal_http_and_physical_archive_proof() {
         store: None,
         trusted: Arc::new("x-real-ip".into()),
         proxy_key: None,
+        quota: QuotaPolicy::maximum(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4067,7 +4393,7 @@ fn compact_codec_and_week_carry_expire_event_ids_before_week() {
     }
     let redundant:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('cohort_totals','period_extra_cohort')",[],|r|r.get(0)).unwrap();
     assert_eq!(redundant, 0);
-    finalize(&mut db, day + 31).unwrap();
+    finalize(&mut db, day + GRACE + 1).unwrap();
     let stage: i64 = db
         .query_row("SELECT count(*) FROM staged_events", [], |r| r.get(0))
         .unwrap();
@@ -4082,7 +4408,7 @@ fn compact_codec_and_week_carry_expire_event_ids_before_week() {
             &mut db,
             cred(1),
             packet(1, 2, day, "customs", Some(5)),
-            day + 31,
+            day + GRACE + 1,
             &[]
         ),
         Err(StatusCode::GONE)
@@ -4092,7 +4418,7 @@ fn compact_codec_and_week_carry_expire_event_ids_before_week() {
         &mut db,
         cred(1),
         packet(11, 2, day + 1, "customs", Some(3)),
-        day + 31,
+        day + GRACE + 1,
         &[],
     )
     .unwrap();
@@ -4100,16 +4426,16 @@ fn compact_codec_and_week_carry_expire_event_ids_before_week() {
         &mut db,
         cred(1),
         packet(11, 2, day + 1, "customs", Some(3)),
-        day + 31,
+        day + GRACE + 1,
         &[],
     )
     .unwrap();
-    finalize(&mut db, day + 31).unwrap();
+    finalize(&mut db, day + GRACE + 1).unwrap();
     let carry: i64 = db
         .query_row("SELECT count(*) FROM week_pending", [], |r| r.get(0))
         .unwrap();
     assert_eq!(carry, 5);
-    finalize(&mut db, day + 37).unwrap();
+    finalize(&mut db, day + GRACE + 7).unwrap();
     let stage: i64 = db
         .query_row("SELECT count(*) FROM staged_events", [], |r| r.get(0))
         .unwrap();
@@ -4119,7 +4445,7 @@ fn compact_codec_and_week_carry_expire_event_ids_before_week() {
     let week:(i64,i64)=db.query_row("SELECT n,total_raids FROM privacy_counts WHERE kind='week' AND mode=1 AND map=2 AND role=1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!((stage, carry), (0, 0));
     assert_eq!(week, (5, 10));
-    archive_projection(&db, day + 37, 5).unwrap();
+    archive_projection(&db, day + GRACE + 7, 5).unwrap();
     let counts: (i64, i64) = db
         .query_row(
             "SELECT sum(raids),sum(kills) FROM archive.daily_totals",
@@ -4155,15 +4481,15 @@ fn mirrored_chunk_verified_before_purge_and_stale_restore_refused() {
         .unwrap();
     }
     // Stale synthetic snapshot from before the verified archive/purge.
-    finalize(&mut db, day + 37).unwrap();
+    finalize(&mut db, day + GRACE + 7).unwrap();
     let stale = root.join("stale.db");
     db.execute("VACUUM main INTO ?1", [stale.to_str().unwrap()])
         .unwrap();
-    let (first, proof) = prepare_archive_file(&mut db, day + 37, 5, &root).unwrap();
+    let (first, proof) = prepare_archive_file(&mut db, day + GRACE + 7, 5, &root).unwrap();
     assert_eq!(proof.through, day + 6);
     let interrupted = root.join(format!("pending-{}-{}.db", proof.first, proof.through));
     std::fs::rename(&first, &interrupted).unwrap();
-    let (same, again) = prepare_archive_file(&mut db, day + 44, 5, &root).unwrap();
+    let (same, again) = prepare_archive_file(&mut db, day + GRACE + 14, 5, &root).unwrap();
     assert_eq!(
         (same, again),
         (first.clone(), proof.clone()),
@@ -4253,13 +4579,13 @@ fn mirrored_chunk_verified_before_purge_and_stale_restore_refused() {
             &mut db,
             cred(i),
             packet(i + 10, 1, day + 7, "customs", Some(2)),
-            day + 37,
+            day + GRACE + 7,
             &[],
         )
         .unwrap();
     }
-    finalize(&mut db, day + 44).unwrap();
-    let (second, proof2) = prepare_archive_file(&mut db, day + 44, 5, &root).unwrap();
+    finalize(&mut db, day + GRACE + 14).unwrap();
+    let (second, proof2) = prepare_archive_file(&mut db, day + GRACE + 14, 5, &root).unwrap();
     assert_eq!(proof2.first, proof.through + 1);
     assert_eq!(proof2.through, day + 13);
     let copy2 = root.join("verified-2.db");
@@ -4426,12 +4752,12 @@ fn missing_corrupt_week_key_and_stored_slot_fail_closed() {
         &[],
     )
     .unwrap();
-    finalize(&mut carry_corrupt, monday + 31).unwrap();
+    finalize(&mut carry_corrupt, monday + GRACE + 1).unwrap();
     carry_corrupt
         .execute("UPDATE week_pending SET slot=zeroblob(32)", [])
         .unwrap();
     assert_eq!(
-        finalize(&mut carry_corrupt, monday + 37),
+        finalize(&mut carry_corrupt, monday + GRACE + 7),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
 }
@@ -4713,6 +5039,15 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
     else {
         return Router::new();
     };
+    let (intake, quota) = match QuotaPolicy::configured() {
+        Ok(quota) => (intake, quota),
+        // Bad intake configuration must not quietly raise limits or
+        // close the independently authorized private contact route.
+        Err(_) => (false, QuotaPolicy::maximum()),
+    };
+    if !intake && !privacy {
+        return Router::new();
+    }
     let trusted = Arc::new("x-real-ip".to_owned());
     let cycles = config
         .public_seasons(crate::now_ms())
@@ -4739,6 +5074,7 @@ pub(crate) fn router(config: crate::config::Config) -> Router {
             store: Some(Arc::new(store)),
             trusted,
             proxy_key: Some(proxy_key),
+            quota,
         },
         intake,
         privacy,
@@ -4867,6 +5203,7 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
         store: Some(Arc::new(store.clone())),
         trusted: Arc::new("x-real-ip".into()),
         proxy_key: Some([0xab; 32]),
+        quota: QuotaPolicy::maximum(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5063,13 +5400,17 @@ pub(super) fn restrict_recovered_pilot(
     now_ms: i64,
 ) -> R<()> {
     let today = now_ms.div_euclid(DAY);
-    let (admitted, _) = pilot_registry_state(registry)?;
+    let (total, blocked_registration) = pilot_registry_state(registry)?;
     let (floor, blocked) = receipt_guard_state(stage)?;
-    if today < floor || today < blocked {
+    if today < floor
+        || today < blocked
+        || today < blocked_registration
+        || today < last_activity_day(registry)?
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     // A latest authorized snapshot can still miss later acknowledged writes.
-    // Do not reopen admissions or today's mutation budget after total loss.
+    // Do not reopen today's enrollment/mutation budget after total loss.
     let tx = stage
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
@@ -5084,8 +5425,8 @@ pub(super) fn restrict_recovered_pilot(
     let tx = registry.unchecked_transaction().map_err(unavailable)?;
     if tx
         .execute(
-            "UPDATE pilot_registration SET closed=1 WHERE id=1 AND admitted=?1",
-            [admitted],
+            "UPDATE registration_guard SET blocked_through=?1 WHERE id=1 AND registrations_count=?2 AND blocked_through<=?1",
+            params![today,total],
         )
         .map_err(unavailable)?
         != 1
@@ -5127,7 +5468,7 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
     let carry: i64 = stage
         .query_row("SELECT count(*) FROM week_pending", [], |r| r.get(0))
         .map_err(unavailable)?;
-    let (admitted, closed) = pilot_registry_state(&registry)?;
+    let (total_registrations, registration_blocked_through) = pilot_registry_state(&registry)?;
     let (day_floor, blocked_through) = receipt_guard_state(&stage)?;
     let today = crate::now_ms().div_euclid(DAY);
     let (new_raids, corrections): (i64, i64) = stage
@@ -5139,9 +5480,17 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
         .optional()
         .map_err(unavailable)?
         .unwrap_or((0, 0));
+    let registrations_today: i64 = registry
+        .query_row(
+            "SELECT coalesce((SELECT new_registrations FROM activity_daily WHERE day=?1),0)",
+            [today],
+            |r| r.get(0),
+        )
+        .map_err(unavailable)?;
+    let quota = QuotaPolicy::configured()?;
     println!(
         "{}",
-        json!({"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":u.registration_stopped||closed||admitted>=PILOT_INSTALLATIONS,"receipt_stop":u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"pilot_admitted":admitted,"pilot_new_raids_today":new_raids,"pilot_corrections_today":corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
+        json!({"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":u.registration_stopped||today<=registration_blocked_through||today<last_activity_day(&registry)?||registrations_today>=quota.registrations,"receipt_stop":u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"registration_blocked_through_day":registration_blocked_through,"total_registrations":total_registrations,"registrations_today":registrations_today,"new_raids_today":new_raids,"corrections_today":corrections,"registration_daily_limit":quota.registrations,"new_raid_daily_limit":quota.new_raids,"correction_daily_limit":quota.corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
     );
     Ok(())
 }

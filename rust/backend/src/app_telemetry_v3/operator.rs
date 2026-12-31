@@ -1989,17 +1989,17 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
         submit(
             &mut st,
             cred(i),
-            packet(i, 1, today - 20, "customs", Some(2)),
+            packet(i, 1, today - GRACE + 2, "customs", Some(2)),
             today,
             &[],
         )
         .unwrap();
     }
-    let event_day = today - 20;
+    let event_day = today - GRACE + 2;
     let week_end = event_day + 6 - (event_day + 3) % 7;
-    let later = (week_end + 31) * DAY + now.rem_euclid(DAY);
+    let later = (week_end + GRACE + 1) * DAY + now.rem_euclid(DAY);
     finalize(&mut st, later.div_euclid(DAY)).unwrap();
-    // At week+33, even with maintenance-day still in date, a stale
+    // At week end + grace + 3, even with maintenance-day still in date, a stale
     // unmirrored exact candidate cannot be exported to refresh its lifetime.
     st.execute(
         "UPDATE continuity SET maintenance_day=?1",
@@ -2208,7 +2208,10 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     let restored_store = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();
     let st = local_open(&restored_store.stage()).unwrap();
     let rg = local_open(&restored_store.registry()).unwrap();
-    assert!(pilot_registry_state(&rg).unwrap().1);
+    assert_eq!(
+        pilot_registry_state(&rg).unwrap().1,
+        (later + 2).div_euclid(DAY)
+    );
     assert_eq!(
         receipt_guard_state(&st).unwrap().1,
         (later + 2).div_euclid(DAY)
