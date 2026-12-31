@@ -2093,7 +2093,7 @@ fn require_no_compact_sidecars(p: &Path) -> R<()> {
 fn require_compact_header(p: &Path) -> R<()> {
     super::gate::regular(p)?;
     let len = std::fs::metadata(p).map_err(unavailable)?.len();
-    if len < 100 || len > super::gate::CAP {
+    if !(100..=super::gate::CAP).contains(&len) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     require_no_compact_sidecars(p)?;
