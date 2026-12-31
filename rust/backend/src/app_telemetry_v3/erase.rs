@@ -81,6 +81,13 @@ pub(super) struct Pending {
     // Pending only. Scrubbed to zero in the same commit as redaction.
     expected_facts: i64,
     subject_commit: Option<[u8; 32]>,
+    scope_evidence: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeEvidence {
+    until_day: i64,
+    weeks: std::collections::BTreeMap<i64, i64>,
 }
 impl Pending {
     fn new(req: &EraseRequest) -> R<Self> {
@@ -94,6 +101,7 @@ impl Pending {
             base_digest: hex::<32>(&req.base_digest).ok_or(StatusCode::BAD_REQUEST)?,
             expected_facts: 0,
             subject_commit: None,
+            scope_evidence: None,
         })
     }
     pub(super) fn matches(&self, req: &EraseRequest) -> bool {
@@ -108,6 +116,7 @@ impl Pending {
             && self.base_digest == other.base_digest
             && self.expected_facts == other.expected_facts
             && self.subject_commit == other.subject_commit
+            && self.scope_evidence == other.scope_evidence
     }
     fn done(&self) -> bool {
         self.outcome().is_some()
@@ -132,6 +141,40 @@ impl Pending {
         copy.bind_subject(subject);
         self.subject_commit == copy.subject_commit
     }
+    fn scope(&self) -> R<ScopeEvidence> {
+        let raw = self
+            .scope_evidence
+            .as_deref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let s: ScopeEvidence = serde_json::from_str(raw).map_err(unavailable)?;
+        if raw.len() > 256
+            || !(0..=100_000).contains(&s.until_day)
+            || s.weeks.len() > 4
+            || s.weeks
+                .iter()
+                .any(|(&w, &n)| !(0..=100_000).contains(&w) || week_period(w).first != w || n <= 0)
+            || s.weeks.values().try_fold(0i64, |a, b| a.checked_add(*b))
+                != Some(self.expected_facts)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(s)
+    }
+    fn set_scope(&mut self, created: i64, counts: &rights::LinkedCounts) -> R<()> {
+        self.expected_facts = counts
+            .staged
+            .checked_add(counts.weekly)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        self.scope_evidence = Some(
+            serde_json::to_string(&ScopeEvidence {
+                until_day: created.div_euclid(DAY) + rights::CASE_DAYS,
+                weeks: counts.weeks.clone(),
+            })
+            .map_err(unavailable)?,
+        );
+        self.scope()?;
+        Ok(())
+    }
     pub(super) fn request(&self, store: [u8; 16]) -> EraseRequest {
         EraseRequest {
             operation: hex_string(&self.operation),
@@ -144,7 +187,7 @@ impl Pending {
 pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
     let v: Option<Pending> = db
         .query_row(
-            "SELECT phase,operation,base_serial,base_digest,expected_facts,subject_commit FROM erase_control WHERE id=1",
+            "SELECT phase,operation,base_serial,base_digest,expected_facts,subject_commit,scope_evidence FROM erase_control WHERE id=1",
             [],
             |r| {
                 Ok(Pending {
@@ -154,6 +197,7 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
                     base_digest: r.get(3)?,
                     expected_facts:r.get(4)?,
                     subject_commit:r.get(5)?,
+                    scope_evidence:r.get(6)?,
                 })
             },
         )
@@ -163,8 +207,11 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
         !matches!(p.phase, 1..=4)
             || !(1..100000).contains(&p.base_serial)
             || p.expected_facts < 0
-            || (p.done() && (p.expected_facts != 0 || p.subject_commit.is_some()))
-            || (!p.done() && p.subject_commit.is_none())
+            || (p.done()
+                && (p.expected_facts != 0
+                    || p.subject_commit.is_some()
+                    || p.scope_evidence.is_some()))
+            || (!p.done() && (p.subject_commit.is_none() || p.scope().is_err()))
     }) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -191,13 +238,14 @@ pub(super) fn snapshot_state(stage: &Connection, registry: &Connection) -> R<Opt
 }
 fn marker(tx: &Transaction<'_>, p: &Pending, registry: bool) -> R<()> {
     tx.execute(
-        "INSERT INTO erase_control VALUES(1,1,?1,?2,?3,?4,?5)",
+        "INSERT INTO erase_control VALUES(1,1,?1,?2,?3,?4,?5,?6)",
         params![
             p.operation.as_slice(),
             p.base_serial,
             p.base_digest.as_slice(),
             p.expected_facts,
-            p.subject_commit.as_ref().map(|x| x.as_slice())
+            p.subject_commit.as_ref().map(|x| x.as_slice()),
+            p.scope_evidence.as_deref()
         ],
     )
     .map_err(unavailable)?;
@@ -220,20 +268,31 @@ fn phase_done(
     registry: bool,
     outcome: EraseDisposition,
 ) -> R<()> {
-    if tx.execute("UPDATE erase_control SET phase=?5,expected_facts=0,subject_commit=NULL WHERE id=1 AND phase=1 AND operation=?1 AND base_serial=?2 AND base_digest=?3 AND expected_facts=?4 AND subject_commit=?6",params![p.operation.as_slice(),p.base_serial,p.base_digest.as_slice(),p.expected_facts,outcome.phase(),p.subject_commit.as_ref().map(|x|x.as_slice())]).map_err(unavailable)?!=1{
+    if tx.execute("UPDATE erase_control SET phase=?5,expected_facts=0,subject_commit=NULL,scope_evidence=NULL WHERE id=1 AND phase=1 AND operation=?1 AND base_serial=?2 AND base_digest=?3 AND expected_facts=?4 AND subject_commit=?6 AND scope_evidence=?7",params![p.operation.as_slice(),p.base_serial,p.base_digest.as_slice(),p.expected_facts,outcome.phase(),p.subject_commit.as_ref().map(|x|x.as_slice()),p.scope_evidence.as_deref()]).map_err(unavailable)?!=1{
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     bump(tx, registry)
 }
-fn mark_case_expired(db: &mut Connection, p: &Pending, registry: bool) -> R<()> {
+fn mark_indeterminate(
+    db: &mut Connection,
+    p: &Pending,
+    registry: bool,
+    outcome: EraseDisposition,
+) -> R<()> {
+    if outcome.successful()
+        || (p.outcome() == Some(EraseDisposition::CaseExpired)
+            && outcome != EraseDisposition::CaseExpired)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
     if state(&tx)?.as_ref() != Some(p) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if p.outcome() != Some(EraseDisposition::CaseExpired) {
-        if tx.execute("UPDATE erase_control SET phase=3,expected_facts=0,subject_commit=NULL WHERE id=1 AND operation=?1",[p.operation.as_slice()]).map_err(unavailable)?!=1{
+    if p.outcome() != Some(outcome) {
+        if tx.execute("UPDATE erase_control SET phase=?2,expected_facts=0,subject_commit=NULL,scope_evidence=NULL WHERE id=1 AND operation=?1",params![p.operation.as_slice(),outcome.phase()]).map_err(unavailable)?!=1{
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         bump(&tx, registry)?;
@@ -242,30 +301,53 @@ fn mark_case_expired(db: &mut Connection, p: &Pending, registry: bool) -> R<()> 
     checkpoint_secure(db)
 }
 type VerifiedCaseRow = (i64, i64, Option<i64>, Option<[u8; 16]>);
-fn verify_case(registry: &Connection, p: &Pending, now: i64) -> R<[u8; 16]> {
+fn verify_case(registry: &Connection, p: &Pending, now: i64) -> R<([u8; 16], i64)> {
+    let scope = if p.subject_commit.is_some() {
+        Some(p.scope()?)
+    } else {
+        None
+    };
+    let today = now.div_euclid(DAY);
+    let absent = if scope.as_ref().is_some_and(|s| today <= s.until_day) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::GONE
+    };
     let row:Option<VerifiedCaseRow>=registry.query_row("SELECT created_ms,challenge_expires_ms,confirmed_ms,credential_id FROM privacy_cases WHERE case_id=?1 AND purpose='erase'",[p.operation.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(unavailable)?;
     let Some((created, expires, Some(confirmed), Some(subject))) = row else {
-        return Err(StatusCode::GONE);
+        return Err(absent);
     };
-    // A changed case binding must not swap equal-count participants.
     if p.subject_commit.is_some() && !p.subject_matches(&subject) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if created <= rights::privacy_floor(registry)?
-        || created < 0
+    let until = created
+        .div_euclid(DAY)
+        .checked_add(rights::CASE_DAYS)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if created < 0
         || created.checked_add(DAY) != Some(expires)
         || confirmed < created
         || confirmed > expires
         || now < confirmed
-        || created.div_euclid(DAY) < now.div_euclid(DAY) - 7
+        || scope.as_ref().is_some_and(|s| s.until_day != until)
     {
+        return Err(if scope.is_some() {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::GONE
+        });
+    }
+    if today > until {
         return Err(StatusCode::GONE);
     }
-    let valid:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations WHERE credential_id=?1 AND length(hash)=32 AND coalesce(last_active,first_day) BETWEEN ?2 AND ?3)",params![subject.as_slice(),now.div_euclid(DAY)-90,now.div_euclid(DAY)],|r|r.get(0)).map_err(unavailable)?;
+    if created <= rights::privacy_floor(registry)? {
+        return Err(absent);
+    }
+    let valid:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations WHERE credential_id=?1 AND length(hash)=32 AND coalesce(last_active,first_day) BETWEEN ?2 AND ?3)",params![subject.as_slice(),today-90,today],|r|r.get(0)).map_err(unavailable)?;
     if !valid {
-        return Err(StatusCode::GONE);
+        return Err(absent);
     }
-    Ok(subject)
+    Ok((subject, created))
 }
 // The original valid proof and linked count were durably captured already.
 // A crash before writing the opaque request file must not create an unresolvable
@@ -293,13 +375,10 @@ pub(super) fn start_pair(
     // resume; otherwise normal TTL could silently hide an unfulfilled request.
     match (state(stage)?, state(registry)?) {
         (None, None) => {
-            let subject = verify_case(registry, &p, now)?;
+            let (subject, created) = verify_case(registry, &p, now)?;
             let counts = rights::linked_counts(stage, &subject)?;
             p.bind_subject(&subject);
-            p.expected_facts = counts
-                .staged
-                .checked_add(counts.weekly)
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            p.set_scope(created, &counts)?;
             let tx = registry
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(unavailable)?;
@@ -511,10 +590,65 @@ fn rebuild_day(tx: &Transaction<'_>, day: i64, removed: i64) -> R<()> {
     }
     Ok(())
 }
+fn verify_linkage(
+    stage: &Connection,
+    p: &Pending,
+    counts: &rights::LinkedCounts,
+    now: i64,
+    outcome: EraseDisposition,
+) -> R<()> {
+    let scope = p.scope()?;
+    if counts.weeks.keys().any(|w| !scope.weeks.contains_key(w)) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut lost = false;
+    for (&first, &expected) in &scope.weeks {
+        let actual = counts.weeks.get(&first).copied().unwrap_or(0);
+        if actual == expected {
+            continue;
+        }
+        let wp = week_period(first);
+        if outcome != EraseDisposition::LinkageExpired
+            || actual != 0
+            || now.div_euclid(DAY) <= wp.last + GRACE
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let row:Option<(i64,i64,[u8;32])>=stage.query_row("SELECT closed_on,facts,evidence FROM closed_periods WHERE kind='week' AND first_day=?1 AND last_day=?2",params![wp.first,wp.last],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(unavailable)?;
+        let Some((closed, facts, digest)) = row else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let total: i64 = stage
+            .query_row(
+                "SELECT coalesce(sum(raids),0) FROM daily_totals WHERE day BETWEEN ?1 AND ?2",
+                params![wp.first, wp.last],
+                |r| r.get(0),
+            )
+            .map_err(unavailable)?;
+        let still_key:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM period_keys WHERE kind='week' AND first_day=?1 AND last_day=?2)",params![wp.first,wp.last],|r|r.get(0)).map_err(unavailable)?;
+        if closed <= wp.last + GRACE
+            || closed > now.div_euclid(DAY)
+            || facts < expected
+            || facts != total
+            || still_key
+            || period_evidence_digest(stage, &wp)? != digest
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        lost = true;
+    }
+    if (outcome == EraseDisposition::LinkageExpired) != lost
+        || outcome == EraseDisposition::CaseExpired
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
 pub(super) fn redact_stage(
     stage: &mut Connection,
     p: &Pending,
     subject: &[u8; 16],
+    now: i64,
     outcome: EraseDisposition,
 ) -> R<()> {
     require_retention_safe(stage)?;
@@ -525,17 +659,10 @@ pub(super) fn redact_stage(
     // A linked day can move to weekly carry while intake is held. But if it
     // became impossible to identify a previously linked fact (weekly TTL or
     // corruption), cannot honestly certify it was erased: stay held, no archive.
-    let actual = old
-        .staged
-        .checked_add(old.weekly)
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !p.subject_matches(subject)
-        || (outcome == EraseDisposition::Erased && actual != p.expected_facts)
-        || (outcome == EraseDisposition::LinkageExpired && actual >= p.expected_facts)
-        || outcome == EraseDisposition::CaseExpired
-    {
+    if !p.subject_matches(subject) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    verify_linkage(stage, p, &old, now, outcome)?;
     stage
         .pragma_update(None, "secure_delete", "ON")
         .map_err(unavailable)?;
@@ -578,6 +705,10 @@ pub(super) fn redact_stage(
                 if n > 0 {
                     *days.entry(period.first).or_default() += n;
                     removed.staged += n;
+                    *removed
+                        .weeks
+                        .entry(week_period(period.first).first)
+                        .or_default() += n;
                 }
             }
             "week" if period.last == period.first + 6 => {
@@ -603,6 +734,9 @@ pub(super) fn redact_stage(
                     *days.entry(d).or_default() += c;
                 }
                 removed.weekly += n;
+                if n > 0 {
+                    *removed.weeks.entry(period.first).or_default() += n;
+                }
             }
             "quota" if period.first == period.last => {
                 let n: Option<i64> = tx
@@ -656,7 +790,7 @@ fn redact_registry(
     let tx = registry
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
-    if state(&tx)?.as_ref() != Some(p) || verify_case(&tx, p, now)? != *subject {
+    if state(&tx)?.as_ref() != Some(p) || verify_case(&tx, p, now)?.0 != *subject {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let until = now
@@ -713,27 +847,34 @@ fn preflight_apply(
         return Ok((a, b));
     }
     if b.done() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        // Both prior transactions already finished. A newly signed conservative
+        // disposition can only downgrade the exact operation, never create a
+        // new mutation or certify success from a failed result.
+        if outcome.successful()
+            || (a.outcome() == Some(EraseDisposition::CaseExpired)
+                || b.outcome() == Some(EraseDisposition::CaseExpired))
+                && outcome != EraseDisposition::CaseExpired
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        return Ok((a, b));
     }
     if outcome == EraseDisposition::CaseExpired {
         if verify_case(registry, &b, now) != Err(StatusCode::GONE) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     } else {
-        let subject = verify_case(registry, &b, now)?;
+        let (subject, _) = verify_case(registry, &b, now)?;
         let counts = rights::linked_counts(stage, &subject)?;
-        let actual = counts
-            .staged
-            .checked_add(counts.weekly)
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if !a.done() {
-            if !a.subject_matches(&subject)
-                || (outcome == EraseDisposition::Erased && actual != a.expected_facts)
-                || (outcome == EraseDisposition::LinkageExpired && actual >= a.expected_facts)
-            {
+            if !a.subject_matches(&subject) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-        } else if a.outcome() != Some(outcome) || counts != rights::LinkedCounts::default() {
+            verify_linkage(stage, &a, &counts, now, outcome)?;
+        } else if (a.outcome() != Some(outcome)
+            && (outcome.successful() || a.outcome() != Some(EraseDisposition::Erased)))
+            || counts != rights::LinkedCounts::default()
+        {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
@@ -752,16 +893,19 @@ fn apply_pair(
         checkpoint_secure(registry)?;
         return Ok(());
     }
-    if outcome == EraseDisposition::CaseExpired {
+    if b.done() || outcome == EraseDisposition::CaseExpired {
+        // Signed terminal downgrade or explicitly expired proof. No new mutation of linked facts.
         // Explicit owner-signed failure disposition. No additional target data
         // changes when the original verified binding is no longer available.
-        mark_case_expired(stage, &a, false)?;
-        mark_case_expired(registry, &b, true)?;
+        mark_indeterminate(stage, &a, false, outcome)?;
+        mark_indeterminate(registry, &b, true, outcome)?;
         return Ok(());
     }
-    let subject = verify_case(registry, &b, now)?;
+    let (subject, _) = verify_case(registry, &b, now)?;
     if !a.done() {
-        redact_stage(stage, &a, &subject, outcome)?;
+        redact_stage(stage, &a, &subject, now, outcome)?;
+    } else if a.outcome() != Some(outcome) {
+        mark_indeterminate(stage, &a, false, outcome)?;
     }
     checkpoint_secure(stage)?;
     redact_registry(registry, &b, &subject, now, outcome)?;
@@ -896,8 +1040,10 @@ pub(super) fn apply_verified(
     }
     // Validate the originally verified subject commitment before any source
     // raw-copy cleanup, not only before modifying the stage database.
-    let (_, rg) = preflight_apply(&stage, &registry, &fence.request, now, fence.disposition)?;
-    if !rg.done() {
+    let (st, rg) = preflight_apply(&stage, &registry, &fence.request, now, fence.disposition)?;
+    // A changed signed result also invalidates any already exported prior
+    // terminal bundle; never delete a fresh exact matching retry bundle.
+    if st.outcome() != Some(fence.disposition) || rg.outcome() != Some(fence.disposition) {
         operator::purge_source_old(store, &fence.request)?;
     }
     apply_pair(
@@ -956,8 +1102,9 @@ fn only_confirmed_erase_scope_can_start_and_partial_start_never_admits() {
     let req = req(case);
     // Simulate process loss after first registry transaction durably committed.
     let mut p = Pending::new(&req).unwrap();
-    p.expected_facts = 1;
     p.bind_subject(&cred(1).id);
+    p.set_scope(now, &rights::linked_counts(&st, &cred(1).id).unwrap())
+        .unwrap();
     let tx = rg.transaction().unwrap();
     marker(&tx, &p, true).unwrap();
     tx.commit().unwrap();
@@ -1017,18 +1164,53 @@ fn overdue_linked_fact_lost_to_weekly_ttl_cannot_be_reported_erased() {
     assert_eq!(p.expected_facts, 1);
     // Ordinary expiry is independent. A stalled request cannot retain raw
     // forever, and it also cannot turn an already lost mapping into success.
+    // Losing an individual staged row while its week is open is corruption,
+    // not evidence of ordinary week expiry.
+    assert_eq!(
+        verify_linkage(
+            &st,
+            &p,
+            &rights::LinkedCounts::default(),
+            now,
+            EraseDisposition::LinkageExpired
+        ),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
     finalize(&mut st, current + 1).unwrap();
     assert_eq!(
         rights::linked_counts(&st, &cred(1).id).unwrap(),
         rights::LinkedCounts::default()
     );
     assert_eq!(
-        redact_stage(&mut st, &p, &cred(1).id, EraseDisposition::Erased),
+        redact_stage(
+            &mut st,
+            &p,
+            &cred(1).id,
+            now + DAY + 2,
+            EraseDisposition::Erased
+        ),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
     assert!(require_idle(&st, &rg).is_err());
     assert!(snapshot_state(&st, &rg).is_err());
     assert_eq!(totals(&st).0, 1);
+    let tx = st.transaction().unwrap();
+    tx.execute(
+        "UPDATE closed_periods SET facts=facts+1 WHERE kind='week'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        verify_linkage(
+            &tx,
+            &p,
+            &rights::LinkedCounts::default(),
+            now + DAY + 2,
+            EraseDisposition::LinkageExpired
+        ),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    tx.rollback().unwrap();
     // When an independently signed owner disposition is available, the
     // missing linkage can only resolve as indeterminate, never erased.
     apply_pair(
@@ -1043,6 +1225,7 @@ fn overdue_linked_fact_lost_to_weekly_ttl_cannot_be_reported_erased() {
     assert_eq!(terminal.outcome(), Some(EraseDisposition::LinkageExpired));
     assert_eq!(terminal.expected_facts, 0);
     assert!(terminal.subject_commit.is_none());
+    assert!(terminal.scope_evidence.is_none());
     assert_eq!(totals(&st).0, 1); // unlinked candidate preserved; no individual guess
     assert_eq!(verify_registry(&rg, cred(1)), Err(StatusCode::UNAUTHORIZED));
 }
@@ -1140,6 +1323,30 @@ fn case_expiry_terminal_keeps_current_data_but_never_claims_erased() {
         ),
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
+    // A corrupted/prematurely missing proof cannot masquerade as natural expiry.
+    let op = hex::<16>(&req.operation).unwrap();
+    let tx = rg.transaction().unwrap();
+    tx.execute(
+        "UPDATE privacy_cases SET confirmed_ms=created_ms-1 WHERE case_id=?1",
+        [op.as_slice()],
+    )
+    .unwrap();
+    assert_eq!(
+        verify_case(&tx, &state(&st).unwrap().unwrap(), now + 3),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    tx.rollback().unwrap();
+    let tx = rg.transaction().unwrap();
+    tx.execute(
+        "DELETE FROM privacy_cases WHERE case_id=?1",
+        [op.as_slice()],
+    )
+    .unwrap();
+    assert_eq!(
+        verify_case(&tx, &state(&st).unwrap().unwrap(), now + 3),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    tx.rollback().unwrap();
     expire_inactive(&rg, day + 8).unwrap();
     assert_eq!(
         apply_pair(

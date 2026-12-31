@@ -274,8 +274,9 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    `app-v3-erase-begin <private-live-root> <case-id> <new-private-request-file>`.
    This verifies the actual confirmed case and durably holds intake, private
    proof mutations and archive preparation across both databases. It records
-   the count of still-linked facts and a temporary domain-separated commitment
-   to the verified subject, not their contents or a durable subject history.
+   the count of still-linked facts by original week, the original proof expiry
+   UTC day, and a temporary domain-separated commitment to the verified
+   subject, not their contents or a durable subject history.
    No target data is deleted before the independently signed hold. If the
    opaque request file was lost during an interrupted start, repeat the same
    case with a new private output path: the existing marker and commitment
@@ -321,13 +322,20 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    disposition using `app-v3-erase-indeterminate <vault> <anchor> <keydir>
    <case-id> <case_expired|linkage_expired> <new-private-permit>` while the
    independent hold is active, then run `app-v3-erase-apply` with that permit.
-   `case_expired` is permitted only for an actually unavailable original proof:
+   `case_expired` is permitted only after the actual original proof deadline,
+   not when a still-current proof is missing or malformed:
    it makes no additional erasure, preserves the current source (including any
    still lawfully retained temporary records) and may require a new verified
    request. `linkage_expired` is permitted only when fewer original facts
-   remain linkable than at begin and the original subject proof is still valid;
+   remain linkable than at begin because an objectively expired week has valid
+   closed-week evidence and no key, each surviving week retains its exact
+   original linked count, and the original subject proof is still valid;
    it removes only those still verified facts and does not modify any already
-   unlinked final aggregates. Neither is successful erasure. Binding corruption
+   unlinked final aggregates. Neither is successful erasure. If the original
+   permit had already been applied and its response was lost, a newly signed
+   indeterminate disposition can conservatively downgrade that exact terminal
+   operation without further data mutation or a return to older backups; it
+   can never upgrade a failed operation to success. Binding corruption
    or a separate sticky retention/integrity fault requires reviewed recovery,
    not a manual override; the terminal disposition cannot clear such a fault.
 6. Only after both DBs have the same terminal disposition and are checkpointed,

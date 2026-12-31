@@ -3,7 +3,7 @@
 use super::*;
 
 const CHALLENGE_MS: i64 = DAY;
-const CASE_DAYS: i64 = 7;
+pub(super) const CASE_DAYS: i64 = 7;
 const CASE_LIMIT: i64 = 128;
 const CASE_DOMAIN: &[u8] = b"TarkovStats-APP-v3-private-contact-case-v1\0";
 type ProofCaseRow = ([u8; 16], i64, i64, Option<Vec<u8>>);
@@ -243,6 +243,8 @@ pub(super) struct LinkedCounts {
     pub staged: i64,
     pub weekly: i64,
     pub receipt_days: i64,
+    #[serde(skip)]
+    pub weeks: std::collections::BTreeMap<i64, i64>,
 }
 pub(super) fn saved_slot(key: &[u8; 32], id: &[u8; 16]) -> [u8; 32] {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), id)
@@ -311,6 +313,7 @@ pub(super) fn linked_counts(stage: &Connection, id: &[u8; 16]) -> R<LinkedCounts
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
                     counts.staged += 1;
+                    *counts.weeks.entry(week_period(p.first).first).or_default() += 1;
                 }
             }
             "week" if p.last == p.first + 6 => {
@@ -331,6 +334,7 @@ pub(super) fn linked_counts(stage: &Connection, id: &[u8; 16]) -> R<LinkedCounts
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
                     counts.weekly += 1;
+                    *counts.weeks.entry(p.first).or_default() += 1;
                 }
             }
             "quota" if p.first == p.last => {
@@ -544,7 +548,8 @@ fn verified_scope_inspection_is_read_only_and_does_not_recreate_expired_keys() {
         LinkedCounts {
             staged: 1,
             weekly: 1,
-            receipt_days: 0
+            receipt_days: 0,
+            weeks: [(day, 2)].into()
         }
     );
     assert_eq!(
@@ -552,7 +557,8 @@ fn verified_scope_inspection_is_read_only_and_does_not_recreate_expired_keys() {
         LinkedCounts {
             staged: 1,
             weekly: 1,
-            receipt_days: 0
+            receipt_days: 0,
+            weeks: [(day, 2)].into()
         }
     );
     assert_eq!(

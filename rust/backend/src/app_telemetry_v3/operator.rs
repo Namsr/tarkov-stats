@@ -2826,7 +2826,14 @@ fn verified_temporary_erasure_independent_hold_crash_resume_and_restore() {
     let mut st = local_open(&store.stage()).unwrap();
     let mut rg = local_open(&store.registry()).unwrap();
     let p = erase::state(&st).unwrap().unwrap();
-    erase::redact_stage(&mut st, &p, &cred(1).id, erase::EraseDisposition::Erased).unwrap();
+    erase::redact_stage(
+        &mut st,
+        &p,
+        &cred(1).id,
+        at + 6,
+        erase::EraseDisposition::Erased,
+    )
+    .unwrap();
     assert_eq!(
         rights::linked_counts(&st, &cred(1).id).unwrap(),
         rights::LinkedCounts::default()
@@ -2967,6 +2974,13 @@ fn verified_temporary_erasure_independent_hold_crash_resume_and_restore() {
 
 #[test]
 fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
+    signed_indeterminate_fixture(false);
+}
+#[test]
+fn independently_signed_terminal_after_prior_success_converges_without_more_erasure() {
+    signed_indeterminate_fixture(true);
+}
+fn signed_indeterminate_fixture(completed_first: bool) {
     // All paths/keys/contributions are freshly generated synthetic fixtures.
     let mut nonce = [0u8; 16];
     SystemRandom::new().fill(&mut nonce).unwrap();
@@ -3037,31 +3051,44 @@ fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
     let held = base.join("hold.json");
     hold_inner(&req, &vault, &anchor, &held, &key, now + 6, true).unwrap();
     let held_bytes = gate::capped_read(&held, MAX_ANCHOR).unwrap();
-    // The usual case still exists initially: explicit failure disposition cannot
-    // be used to dodge a feasible verified erasure.
-    let wrong_permit = base.join("wrong-case-expired.json");
-    indeterminate_hold_inner(
-        &vault,
-        &anchor,
-        &wrong_permit,
-        &key,
-        (&req.operation, erase::EraseDisposition::CaseExpired),
-        now + 7,
-        true,
-    )
-    .unwrap();
-    let wrong_bytes = gate::capped_read(&wrong_permit, MAX_ANCHOR).unwrap();
-    assert!(erase::apply_verified(&store, &wrong_bytes, now + 8).is_err());
-    // Simulate ordinary proof expiration before raw-day eligibility expires.
-    let later = now + 8 * DAY;
-    let mut stage = local_open(&store.stage()).unwrap();
-    let registry = local_open(&store.registry()).unwrap();
-    finalize(&mut stage, later.div_euclid(DAY)).unwrap();
-    expire_inactive(&registry, later.div_euclid(DAY)).unwrap();
-    assert_eq!(totals(&stage).0, 2);
-    drop(stage);
-    drop(registry);
-    assert!(erase::apply_verified(&store, &held_bytes, later).is_err());
+    let (later, expected) = if completed_first {
+        // Source processed the original permit, but its result was lost before
+        // the owner's independent authority chose a conservative disposition.
+        let (_, result) = erase::apply_verified(&store, &held_bytes, now + 7).unwrap();
+        assert_eq!(result, erase::EraseDisposition::Erased);
+        let old_terminal = server.join("export-prior-terminal");
+        let old = export_inner(&store, &old_terminal, now + 8).unwrap();
+        assert_eq!(
+            old.erasure_disposition,
+            Some(erase::EraseDisposition::Erased)
+        );
+        (now + 9, 1)
+    } else {
+        // Case proof is still valid, so an indeterminate permit cannot dodge a feasible erasure.
+        let wrong_permit = base.join("wrong-case-expired.json");
+        indeterminate_hold_inner(
+            &vault,
+            &anchor,
+            &wrong_permit,
+            &key,
+            (&req.operation, erase::EraseDisposition::CaseExpired),
+            now + 7,
+            true,
+        )
+        .unwrap();
+        let wrong_bytes = gate::capped_read(&wrong_permit, MAX_ANCHOR).unwrap();
+        assert!(erase::apply_verified(&store, &wrong_bytes, now + 8).is_err());
+        let later = now + 8 * DAY;
+        let mut stage = local_open(&store.stage()).unwrap();
+        let registry = local_open(&store.registry()).unwrap();
+        finalize(&mut stage, later.div_euclid(DAY)).unwrap();
+        expire_inactive(&registry, later.div_euclid(DAY)).unwrap();
+        assert_eq!(totals(&stage).0, 2);
+        drop(stage);
+        drop(registry);
+        assert!(erase::apply_verified(&store, &held_bytes, later).is_err());
+        (later, 2)
+    };
     let refused = base.join("old-refused");
     assert!(restore_anchored(&vault, &anchor, &refused, public, later, true).is_err());
     assert!(!refused.exists());
@@ -3080,14 +3107,19 @@ fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
     let (_, outcome) = erase::apply_verified(&store, &failed_bytes, later + 2).unwrap();
     assert_eq!(outcome, erase::EraseDisposition::CaseExpired);
     assert!(!outcome.successful());
+    assert!(erase::apply_verified(&store, &held_bytes, later + 2).is_err());
     let stage = local_open(&store.stage()).unwrap();
     let registry = local_open(&store.registry()).unwrap();
     assert!(erase::require_idle(&stage, &registry).is_err());
-    assert_eq!(totals(&stage).0, 2);
-    assert!(verify_registry(&registry, cred(1)).is_ok());
+    assert_eq!(totals(&stage).0, expected);
+    assert_eq!(
+        verify_registry(&registry, cred(1)).is_ok(),
+        !completed_first
+    );
     drop(stage);
     drop(registry);
     assert!(!b1.exists() && !snapshot_path(&vault, 1).exists() && receipt_path(&vault, 1).exists());
+    assert!(!server.join("export-prior-terminal").exists());
     let b2 = server.join("export-failure-fresh");
     let m = export_inner(&store, &b2, later + 3).unwrap();
     assert_eq!(
@@ -3124,7 +3156,7 @@ fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
     let stage = local_open(&store.stage()).unwrap();
     let registry = local_open(&store.registry()).unwrap();
     erase::require_idle(&stage, &registry).unwrap();
-    assert_eq!(totals(&stage).0, 2);
+    assert_eq!(totals(&stage).0, expected);
     drop(stage);
     drop(registry);
     let restored = base.join("restored-fresh");
@@ -3133,8 +3165,11 @@ fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
     let stage = local_open(&restored_store.stage()).unwrap();
     let registry = local_open(&restored_store.registry()).unwrap();
     erase::require_idle(&stage, &registry).unwrap();
-    assert_eq!(totals(&stage).0, 2);
-    assert!(verify_registry(&registry, cred(1)).is_ok());
+    assert_eq!(totals(&stage).0, expected);
+    assert_eq!(
+        verify_registry(&registry, cred(1)).is_ok(),
+        !completed_first
+    );
     assert!(verify_registry(&registry, cred(2)).is_ok());
     assert!(!snapshot_path(&vault, 1).exists() && receipt_path(&vault, 1).exists());
     drop(stage);
