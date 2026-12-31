@@ -2163,23 +2163,37 @@ mod tests {
         {
             let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
             socket.write_all(format!("POST /api/app/v2/raids HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch}",batch.len()).as_bytes()).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let conn = Connection::open(&db).unwrap();
-                    conn.busy_timeout(Duration::from_millis(500)).unwrap();
-                    let n: i64 = conn
-                        .query_row("SELECT count(*) FROM raids", [], |row| row.get(0))
-                        .unwrap();
-                    if n == 1 {
-                        break;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                // Observe commitment through the actual API, not an extra raw
+                // SQLite connection contending with the server's writer.
+                for _ in 0..15 {
+                    let wire =
+                        call(addr, "GET", "/api/app/v2/stats?mode=pve", Some(&token), "").await;
+                    if wire.starts_with("HTTP/1.1 200") {
+                        let value: serde_json::Value =
+                            serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        if value["own"]["raids"] == 1 {
+                            return;
+                        }
+                    } else {
+                        status(&wire, 503);
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+                panic!("lost-ack packet was not committed within bounded API retries");
             })
             .await
             .unwrap();
             drop(socket);
         }
+        // The real API can be temporarily unavailable while the event is already
+        // committed. The outbox retries the exact same revision after backpressure.
+        let held = a.admission.clone().acquire_many_owned(32).await.unwrap();
+        status(
+            &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
+            503,
+        );
+        drop(held);
         status(
             &call(addr, "POST", "/api/app/v2/raids", Some(&token), &batch).await,
             204,
@@ -2190,6 +2204,18 @@ mod tests {
         );
         task.abort();
         let _ = task.await;
+        {
+            let conn = Connection::open(&db).unwrap();
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM raids", [], |row| row.get(0))
+                .unwrap();
+            let accepted: i64 = conn
+                .query_row("SELECT sum(accepted) FROM received_global", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!((n, accepted), (1, 1));
+        }
         let (addr, task) = start(App {
             limits: Arc::new(Mutex::new(Limits::new())),
             ..a
