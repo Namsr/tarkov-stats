@@ -211,11 +211,55 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
                 && (p.expected_facts != 0
                     || p.subject_commit.is_some()
                     || p.scope_evidence.is_some()))
-            || (!p.done() && (p.subject_commit.is_none() || p.scope().is_err()))
+            || (!p.done()
+                && (p.scope().is_err() || (p.subject_commit.is_none() && p.expected_facts != 0)))
     }) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(v)
+}
+/// Independent bounded privacy housekeeping: after the original verified proof
+/// window, retain only the opaque operation/base/deadline. The hold stays active
+/// and can never authorize erasure; case failure still needs an independent
+/// signed disposition and a fresh verified pair. Corrupt scope metadata is
+/// scrubbed to a deliberately invalid hold, never accepted as natural expiry.
+pub(super) fn expire_pending(db: &Connection, today: i64, registry: bool) -> R<()> {
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(unavailable)?;
+    let tx = db.unchecked_transaction().map_err(unavailable)?;
+    let (reduced, invalid) = match state(&tx) {
+        Ok(Some(p)) if !p.done() && p.subject_commit.is_some() && today > p.scope()?.until_day => {
+            let scope = ScopeEvidence {
+                until_day: p.scope()?.until_day,
+                weeks: Default::default(),
+            };
+            (
+                Some(serde_json::to_string(&scope).map_err(unavailable)?),
+                false,
+            )
+        }
+        Ok(_) => (None, false),
+        Err(_) => (Some(r#"{"until_day":-1,"weeks":{}}"#.to_owned()), true),
+    };
+    if let Some(reduced) = reduced {
+        let n=tx.execute("UPDATE erase_control SET expected_facts=0,subject_commit=NULL,scope_evidence=?1 WHERE id=1 AND phase=1 AND (subject_commit IS NOT NULL OR expected_facts<>0 OR scope_evidence<>?1)",[reduced]).map_err(unavailable)?;
+        if n > 0 {
+            bump(&tx, registry)?;
+        }
+    }
+    tx.commit().map_err(unavailable)?;
+    checkpoint_secure(db)?;
+    if invalid {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Ok(())
+    }
+}
+fn expire_pair_pending(stage: &Connection, registry: &Connection, today: i64) -> R<()> {
+    let st = expire_pending(stage, today, false);
+    let rg = expire_pending(registry, today, true);
+    st?;
+    rg
 }
 pub(crate) fn require_idle(stage: &Connection, registry: &Connection) -> R<()> {
     if state(stage)?.is_some() || state(registry)?.is_some() {
@@ -302,12 +346,19 @@ fn mark_indeterminate(
 }
 type VerifiedCaseRow = (i64, i64, Option<i64>, Option<[u8; 16]>);
 fn verify_case(registry: &Connection, p: &Pending, now: i64) -> R<([u8; 16], i64)> {
-    let scope = if p.subject_commit.is_some() {
+    let scope = if p.scope_evidence.is_some() {
         Some(p.scope()?)
     } else {
         None
     };
     let today = now.div_euclid(DAY);
+    if let Some(s) = scope.as_ref().filter(|_| p.subject_commit.is_none()) {
+        return Err(if today > s.until_day {
+            StatusCode::GONE
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        });
+    }
     let absent = if scope.as_ref().is_some_and(|s| today <= s.until_day) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -366,6 +417,7 @@ pub(super) fn start_pair(
     now: i64,
 ) -> R<()> {
     let mut p = Pending::new(req)?;
+    expire_pair_pending(stage, registry, now.div_euclid(DAY))?;
     require_retention_safe(stage)?;
     if pending_archive(stage)?.is_some() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -887,6 +939,7 @@ fn apply_pair(
     now: i64,
     outcome: EraseDisposition,
 ) -> R<()> {
+    expire_pair_pending(stage, registry, now.div_euclid(DAY))?;
     let (a, b) = preflight_apply(stage, registry, req, now, outcome)?;
     if a.outcome() == Some(outcome) && b.outcome() == Some(outcome) {
         checkpoint_secure(stage)?;
@@ -1033,6 +1086,7 @@ pub(super) fn apply_verified(
     }
     let mut stage = local_open(&store.stage())?;
     let mut registry = local_open(&store.registry())?;
+    expire_pair_pending(&stage, &registry, now.div_euclid(DAY))?;
     let previous = reconcile_receipt(store, &registry, &mut stage, now)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     if previous.digest != base.digest {
@@ -1115,8 +1169,15 @@ fn only_confirmed_erase_scope_can_start_and_partial_start_never_admits() {
     let later = now + 8 * DAY;
     start_pair(&mut st, &mut rg, &req, later).unwrap();
     start_pair(&mut st, &mut rg, &req, later).unwrap();
-    assert_eq!(state(&st).unwrap(), Some(p.clone()));
-    assert_eq!(state(&rg).unwrap(), Some(p));
+    let after = state(&st).unwrap().unwrap();
+    assert!(after.matches(&req));
+    assert_eq!(state(&rg).unwrap(), Some(after.clone()));
+    assert!(after.subject_commit.is_none());
+    assert_eq!(after.expected_facts, 0);
+    assert_eq!(
+        after.scope().unwrap().until_day,
+        p.scope().unwrap().until_day
+    );
     assert!(require_idle(&st, &rg).is_err());
     assert_eq!(totals(&st).0, 1);
     assert!(apply_pair(&mut st, &mut rg, &req, later, EraseDisposition::Erased).is_err());
@@ -1347,7 +1408,21 @@ fn case_expiry_terminal_keeps_current_data_but_never_claims_erased() {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
     tx.rollback().unwrap();
+    retention_pass(&mut st, &rg, day + 7).unwrap();
+    assert!(state(&st).unwrap().unwrap().subject_commit.is_some());
+    assert!(state(&rg).unwrap().unwrap().subject_commit.is_some());
+    // Independently scheduled halves, as if interrupted between databases.
+    retention_stage(&mut st, day + 8).unwrap();
+    let scrubbed = state(&st).unwrap().unwrap();
+    assert!(
+        scrubbed.subject_commit.is_none()
+            && scrubbed.expected_facts == 0
+            && scrubbed.scope().unwrap().weeks.is_empty()
+    );
+    assert!(require_idle(&st, &rg).is_err());
+    assert!(snapshot_state(&st, &rg).is_err());
     expire_inactive(&rg, day + 8).unwrap();
+    assert_eq!(state(&rg).unwrap(), Some(scrubbed));
     assert_eq!(
         apply_pair(
             &mut st,
@@ -1381,6 +1456,64 @@ fn case_expiry_terminal_keeps_current_data_but_never_claims_erased() {
     assert_eq!(totals(&st).0, 1);
     assert!(verify_registry(&rg, cred(1)).is_ok());
     assert!(state(&rg).unwrap().unwrap().subject_commit.is_none());
+}
+#[test]
+fn corrupt_pending_scope_is_scrubbed_but_never_reclassified_as_verified_expiry() {
+    let mut st = Connection::open_in_memory().unwrap();
+    let mut rg = Connection::open_in_memory().unwrap();
+    st.execute_batch(STAGE).unwrap();
+    rg.execute_batch(ACTIVITY).unwrap();
+    rg.execute(
+        "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+        [],
+    )
+    .unwrap();
+    let day = 20818;
+    let now = day * DAY + 100;
+    activity(&mut rg, cred(1), day, true, false).unwrap();
+    submit(
+        &mut st,
+        cred(1),
+        packet(1, 1, day, "customs", Some(1)),
+        day,
+        &[],
+    )
+    .unwrap();
+    let req = EraseRequest {
+        operation: rights::verified_synthetic_case(&mut rg, "erase", cred(1), now).unwrap(),
+        store_id: "11".repeat(16),
+        base_serial: 1,
+        base_digest: "22".repeat(32),
+    };
+    start_pair(&mut st, &mut rg, &req, now + 2).unwrap();
+    rg.execute(
+        "UPDATE erase_control SET scope_evidence='bad-json' WHERE id=1",
+        [],
+    )
+    .unwrap();
+    assert!(retention_pass(&mut st, &rg, day + 8).is_err());
+    for db in [&st, &rg] {
+        let fields: (i64, bool) = db
+            .query_row(
+                "SELECT expected_facts,subject_commit IS NULL FROM erase_control",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fields, (0, true));
+    }
+    assert!(state(&rg).is_err() && require_idle(&st, &rg).is_err());
+    assert!(
+        apply_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 8 * DAY,
+            EraseDisposition::CaseExpired
+        )
+        .is_err()
+    );
+    assert_eq!(totals(&st).0, 1);
 }
 #[test]
 fn inconsistent_retired_registration_never_admits_a_raid() {

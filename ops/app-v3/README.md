@@ -201,8 +201,9 @@ second same-serial export when a receipt has been signed but import is pending.
 ## Private contact verification (draft; separate release gate)
 
 The published privacy notice must identify the actual operator and a suitable,
-owner-confirmed confidential contact (the project currently links to the Email
-channel on <https://tarkovstats.online/about>). Confirm applicable law, lawful
+owner-confirmed confidential contact (the owner selected the existing official
+Email channel on <https://tarkovstats.online/about>; verify it remains suitable
+for private requests before enabling intake). Confirm applicable law, lawful
 basis, storage locations and notice/response obligations before enabling real
 collection. Do not instruct users to post credentials, raw logs or installation
 references in public Issues. This code is **not** a public access, correction,
@@ -322,6 +323,12 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    disposition using `app-v3-erase-indeterminate <vault> <anchor> <keydir>
    <case-id> <case_expired|linkage_expired> <new-private-permit>` while the
    independent hold is active, then run `app-v3-erase-apply` with that permit.
+   At the original proof deadline, independent retention removes the subject
+   commitment, count and weekly evidence from each pending database, leaving
+   only the opaque case operation, base receipt and deadline. Admission/restore
+   remains held; elapsed time alone cannot authorize redaction or completion.
+   A corrupted scope is scrubbed into a non-serving invalid hold rather than
+   silently accepted as ordinary expiry.
    `case_expired` is permitted only after the actual original proof deadline,
    not when a still-current proof is missing or malformed:
    it makes no additional erasure, preserves the current source (including any

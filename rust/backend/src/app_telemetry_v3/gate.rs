@@ -3,8 +3,8 @@
 use super::*;
 use ring::signature;
 use std::fs::{File, OpenOptions};
-pub(super) const STAGE_ID: i64 = 0x54415636;
-pub(super) const REGISTRY_ID: i64 = 0x54414336;
+pub(super) const STAGE_ID: i64 = 0x54415637;
+pub(super) const REGISTRY_ID: i64 = 0x54414337;
 pub(super) const CAP: u64 = 512 * 1024 * 1024;
 pub(super) const WARN: u64 = 256 * 1024 * 1024;
 const REGISTRATION_STOP: u64 = 320 * 1024 * 1024;
