@@ -107,6 +107,8 @@ INSERT INTO privacy_guard VALUES(1,-1);
 -- Short-lived, one-way anti-replay marker, not a retained registration or
 -- permanent identifier; only while an erased old raid could still be accepted.
 CREATE TABLE erased_credentials(tag BLOB PRIMARY KEY CHECK(length(tag)=32),until_day INTEGER NOT NULL CHECK(until_day>=0)) WITHOUT ROWID;
+-- Opaque local terminal receipt only through the original case window.
+CREATE TABLE erase_results(operation BLOB PRIMARY KEY CHECK(length(operation)=16),phase INTEGER NOT NULL CHECK(phase IN (2,3,4)),until_day INTEGER NOT NULL CHECK(until_day BETWEEN 0 AND 100000)) WITHOUT ROWID;
 CREATE TABLE privacy_cases(case_id BLOB PRIMARY KEY CHECK(length(case_id)=16),challenge_hash BLOB UNIQUE NOT NULL CHECK(length(challenge_hash)=32),purpose TEXT NOT NULL CHECK(purpose IN ('review','correction','revoke','erase')),created_ms INTEGER NOT NULL,challenge_expires_ms INTEGER NOT NULL,credential_id BLOB CHECK(credential_id IS NULL OR length(credential_id)=16),confirmed_ms INTEGER,CHECK((credential_id IS NULL)=(confirmed_ms IS NULL))) WITHOUT ROWID;
 ";
 #[derive(Deserialize, Serialize)]
@@ -5524,7 +5526,7 @@ fn recover_aggregate_state(
         .map_err(unavailable)?;
     let busy:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events) OR EXISTS(SELECT 1 FROM week_pending) OR EXISTS(SELECT 1 FROM period_keys) OR EXISTS(SELECT 1 FROM daily_totals) OR EXISTS(SELECT 1 FROM daily_extra) OR EXISTS(SELECT 1 FROM closed_periods) OR EXISTS(SELECT 1 FROM receipt_totals) OR EXISTS(SELECT 1 FROM receipt_quota) OR EXISTS(SELECT 1 FROM privacy_counts) OR EXISTS(SELECT 1 FROM extra_privacy) OR EXISTS(SELECT 1 FROM rank_hist) OR EXISTS(SELECT 1 FROM cycle_bounds) OR EXISTS(SELECT 1 FROM archive_prepared) OR EXISTS(SELECT 1 FROM erase_control)",[],|r|r.get(0)).map_err(unavailable)?;
     let clean_stage:bool=stage.query_row("SELECT (SELECT serial=0 AND digest IS NULL AND verified=-1 AND archive_cursor=-1 FROM ledger_control WHERE id=1) AND (SELECT seq=0 AND maintenance_day BETWEEN -1 AND ?1 FROM continuity WHERE id=1) AND (SELECT fault=0 FROM retention_fault WHERE id=1) AND (SELECT day=CASE WHEN (SELECT maintenance_day FROM continuity WHERE id=1)=-1 THEN -1 ELSE (SELECT maintenance_day FROM continuity WHERE id=1)-?2-1 END FROM sealed_watermark WHERE id=1) AND (SELECT day_floor=-1 AND blocked_through=-1 FROM receipt_guard WHERE id=1)",params![today,GRACE],|r|r.get(0)).map_err(unavailable)?;
-    let rg_busy:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations) OR EXISTS(SELECT 1 FROM activity_daily) OR EXISTS(SELECT 1 FROM privacy_cases) OR EXISTS(SELECT 1 FROM erased_credentials) OR EXISTS(SELECT 1 FROM erase_control) OR (SELECT registrations_count<>0 OR blocked_through<>-1 FROM registration_guard WHERE id=1) OR (SELECT invalid_through_ms<>-1 FROM privacy_guard WHERE id=1)",[],|r|r.get(0)).map_err(unavailable)?;
+    let rg_busy:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations) OR EXISTS(SELECT 1 FROM activity_daily) OR EXISTS(SELECT 1 FROM privacy_cases) OR EXISTS(SELECT 1 FROM erased_credentials) OR EXISTS(SELECT 1 FROM erase_control) OR EXISTS(SELECT 1 FROM erase_results) OR (SELECT registrations_count<>0 OR blocked_through<>-1 FROM registration_guard WHERE id=1) OR (SELECT invalid_through_ms<>-1 FROM privacy_guard WHERE id=1)",[],|r|r.get(0)).map_err(unavailable)?;
     if busy
         || rg_busy
         || !clean_stage

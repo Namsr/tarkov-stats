@@ -519,6 +519,7 @@ fn anchor_init_inner(
     separate_roots(&target, &vault_root)?;
     separate_roots(&target, &key_root)?;
     let _vault_guard = acquire_vault(vault)?;
+    recover_owner_publications(vault, None)?;
     let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
     if verify_vault_history(vault, public, now, None)?.is_some()
         || vault.join(ANCHOR_BINDING).exists()
@@ -575,6 +576,63 @@ fn names(dir: &Path) -> R<BTreeSet<String>> {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         })
         .collect()
+}
+// Interrupted atomic publications may leave a private random staging name,
+// including a second hard link to an immutable file already published. Remove
+// only exact generated temp names under the corresponding exclusive lock.
+fn remove_publication_temps(dir: &Path, owner: bool) -> R<()> {
+    let mut temps = Vec::new();
+    for name in names(dir)? {
+        if let Some(nonce) = name.strip_prefix(".pending-") {
+            if nonce.len() != 32
+                || !nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || temps.len() >= 128
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let path = dir.join(name);
+            gate::regular(&path)?;
+            if owner {
+                require_owner_encryption(&path)?;
+            }
+            let m = std::fs::symlink_metadata(&path).map_err(unavailable)?;
+            if m.len() > gate::CAP {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() > 2 {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+            temps.push(path);
+        }
+    }
+    if !temps.is_empty() {
+        for path in temps {
+            std::fs::remove_file(path).map_err(unavailable)?;
+        }
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+fn recover_owner_publications(vault: &Path, anchor: Option<&Path>) -> R<()> {
+    remove_publication_temps(vault, true)?;
+    for d in ["archives", "receipts", "manifests"] {
+        remove_publication_temps(&vault.join(d), true)?;
+    }
+    let incoming = vault.join("incoming");
+    for name in names(&incoming)? {
+        parse_serial(&name)?;
+        remove_publication_temps(&incoming.join(name), true)?;
+    }
+    if let Some(anchor) = anchor {
+        remove_publication_temps(anchor, true)?;
+    }
+    Ok(())
 }
 fn strict_names(dir: &Path, expected: &BTreeSet<String>) -> R<()> {
     if names(dir)? != *expected {
@@ -716,23 +774,35 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
     erase::require_idle(&st, &rg)?;
     let prior = reconcile_receipt(store, &rg, &mut st, now)?;
     let (lineage, cursor, _, _sealed) = store.identity(&rg, &st)?;
+    if let Some(p) = &prior {
+        finish_ack_tombstone(root, &p.receipt, p.digest)?;
+    }
     let current = export_dirs(root)?;
     if let Some(existing) = current.first() {
         if existing != dest {
             return Err(StatusCode::CONFLICT);
         }
-        let b = read_bundle(existing)?;
-        verify_bundle_files(existing, &b, false)?;
-        if b.manifest.store_id != hex_string(&lineage) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if !prior
-            .as_ref()
-            .is_some_and(|p| receipt_matches(&p.receipt, &b))
-        {
+        remove_publication_temps(existing, false)?;
+        if names(existing)?.contains("manifest.json") {
+            let b = read_bundle(existing)?;
+            if b.manifest.store_id != hex_string(&lineage) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if prior
+                .as_ref()
+                .is_some_and(|p| receipt_matches(&p.receipt, &b))
+            {
+                verify_bundle_files(existing, &b, false)?;
+                return Ok(b);
+            }
             prospective(&b, prior.as_ref(), now)?;
+            if names(existing)? == bundle_names(&b.manifest) {
+                verify_bundle_files(existing, &b, false)?;
+                return Ok(b);
+            }
+            // Manifest-first publication interrupted: reconstruct the exact
+            // current candidate below and verify every surviving file.
         }
-        return Ok(b);
     }
     let usage = store.precheck()?;
     require_retention_safe(&st)?;
@@ -795,8 +865,27 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    private_new_dir(dest)?;
-    // Never use VACUUM, stage/activity DB paths, or any raw snapshot here.
+    if current.is_empty() {
+        private_new_dir(dest)?;
+    }
+    let present = names(dest)?;
+    if !present.is_subset(&bundle_names(&b.manifest)) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if present.contains("manifest.json") && read_bundle(dest)?.bytes != b.bytes {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Manifest first binds a partially written export to the exact candidate.
+    // An old empty/chunk-only directory is resumed only at this exact sole
+    // requested destination against the verified native pending projection.
+    if let Some(c) = &b.manifest.new_chunk
+        && present.contains(&archive_name(c))
+    {
+        verify_archive(&dest.join(archive_name(c)), c, &b.manifest.store_id, false)?;
+    }
+    if !present.contains("manifest.json") {
+        fresh_file(&dest.join("manifest.json"), &b.bytes)?;
+    }
     if let (Some(c), Some(src)) = (&b.manifest.new_chunk, source) {
         copy_verified(
             &src,
@@ -804,7 +893,6 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Loaded> {
             hex::<32>(&c.sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         )?;
     }
-    fresh_file(&dest.join("manifest.json"), &b.bytes)?;
     verify_bundle_files(dest, &b, false)?;
     store.postcheck()?;
     Ok(b)
@@ -822,8 +910,45 @@ pub(super) fn gc_exports(root: &Path, _now: i64) -> R<()> {
     // Unknown/partial inventories (including legacy raw files) are never copied,
     // parsed as database data, or silently deleted by this operator.
     for d in export_dirs(root)? {
+        remove_publication_temps(&d, false)?;
+        let present = names(&d)?;
+        if present.is_empty() {
+            continue;
+        }
+        if !present.contains("manifest.json") {
+            // Legacy chunk-only interruption: inspect only a canonical archive
+            // filename; exact pending lineage is checked on explicit export.
+            if present.len() != 1 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let name = present
+                .iter()
+                .next()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let Some((a, b)) = name
+                .strip_prefix("sealed-")
+                .and_then(|n| n.strip_suffix(".db"))
+                .and_then(|n| n.split_once('-'))
+            else {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let first = a.parse::<i64>().map_err(unavailable)?;
+            let through = b.parse::<i64>().map_err(unavailable)?;
+            if first < 0
+                || through < first
+                || through > 1000000
+                || *name != format!("sealed-{first}-{through}.db")
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let proof = inspect_archive(&d.join(name))?;
+            if (proof.first, proof.through) != (first, through) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            continue;
+        }
         let b = read_bundle(&d)?;
-        verify_bundle_files(&d, &b, false)?;
+        verify_acknowledged_bundle(&d, &b)?;
     }
     Ok(())
 }
@@ -961,8 +1086,11 @@ fn verify_incoming_layout(
                     if len > gate::CAP {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
-                    if len > 0 {
-                        verify_archive(&file, c, &b.manifest.store_id, true)?;
+                    if len > 0
+                        && verify_archive(&file, c, &b.manifest.store_id, true).is_err()
+                        && !candidate.is_some_and(|expected| expected.digest == b.digest)
+                    {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
                 }
             }
@@ -1134,8 +1262,19 @@ fn reserve_incoming(vault: &Path, b: &Loaded) -> R<PathBuf> {
             gate::regular(&p)?;
             require_owner_encryption(&p)?;
             let len = std::fs::metadata(&p).map_err(unavailable)?.len();
-            if len > 0 {
-                verify_archive(&p, c, &b.manifest.store_id, true)?;
+            if len > gate::CAP {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if len == 0 || verify_archive(&p, c, &b.manifest.store_id, true).is_err() {
+                // Only exact next-serial candidate, already validated against
+                // anchored history by caller. Signed historical slots were
+                // verified in full before reserve_incoming is reachable.
+                // Unlink only this expected private duplicate; never truncate
+                // an existing inode that could alias another protected file.
+                std::fs::remove_file(&p).map_err(unavailable)?;
+                let f = create_private_file(&p)?;
+                require_owner_encryption(&p)?;
+                f.sync_all().map_err(unavailable)?;
             }
         }
     }
@@ -1155,6 +1294,7 @@ fn sign_anchored(
     }
     let _anchor_guard = acquire_anchor(vault, anchor)?;
     let _vault_guard = acquire_vault(vault)?;
+    recover_owner_publications(vault, Some(anchor))?;
     let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
     let incoming = gate::private_root(&vault.join("incoming"))?;
     let dir = gate::private_root(bundle)?;
@@ -1238,6 +1378,7 @@ fn sign_anchored(
 pub(crate) fn run_vault_incoming(vault: &Path, anchor: &Path, manifest: &Path) -> R<()> {
     let _anchor_guard = acquire_anchor(vault, anchor)?;
     let _vault_guard = acquire_vault(vault)?;
+    recover_owner_publications(vault, Some(anchor))?;
     require_owner_encryption(manifest)?;
     let b = load_manifest(gate::capped_read(manifest, MAX_MANIFEST)?)?;
     let public = vault_public(vault)?;
@@ -1275,6 +1416,7 @@ pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, anchor: &Path, keydi
 }
 pub(crate) fn run_vault_gc(vault: &Path) -> R<()> {
     let _guard = acquire_vault(vault)?;
+    recover_owner_publications(vault, None)?;
     // Aggregate-only archive history has no TTL. This verifies, never deletes.
     verify_vault_history(vault, vault_public(vault)?, crate::now_ms(), None)?;
     Ok(())
@@ -1337,36 +1479,90 @@ fn import_inner(store: &PilotStore, receipt_file: &Path, now: i64) -> R<()> {
 pub(crate) fn run_import_receipt(root: &Path, path: &Path) -> R<()> {
     import_inner(&PilotStore::open(root)?, path, crate::now_ms())
 }
+fn ack_tombstone(root: &Path, r: &Receipt, digest: [u8; 32]) -> PathBuf {
+    root.join(format!(
+        ".acknowledged-export-{}-{}",
+        r.serial,
+        hex_string(&digest)
+    ))
+}
+fn finish_ack_tombstone(root: &Path, r: &Receipt, digest: [u8; 32]) -> R<()> {
+    let p = ack_tombstone(root, r, digest);
+    // Only the exact digest-named directory created by the verified atomic
+    // cleanup rename is accepted, never an arbitrarily selected directory.
+    for name in names(root)? {
+        if name.starts_with(".acknowledged-export-") && root.join(name) != p {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    if !p.exists() {
+        return Ok(());
+    }
+    let p = gate::private_root(&p)?;
+    let present = names(&p)?;
+    if !present.is_empty() {
+        let b = read_bundle(&p)?;
+        if !receipt_matches(r, &b) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        verify_acknowledged_bundle(&p, &b)?;
+        if let Some(c) = &b.manifest.new_chunk
+            && present.contains(&archive_name(c))
+        {
+            std::fs::remove_file(p.join(archive_name(c))).map_err(unavailable)?;
+            sync_dir(&p)?;
+        }
+        std::fs::remove_file(p.join("manifest.json")).map_err(unavailable)?;
+        sync_dir(&p)?;
+    }
+    std::fs::remove_dir(&p).map_err(unavailable)?;
+    sync_dir(root)
+}
 fn clean_export_inner(store: &PilotStore, path: &Path, now: i64) -> R<()> {
     let _lease = store.acquire()?;
-    let p = gate::private_root(path)?;
-    let current = export_dirs(store.root())?;
-    if current.as_slice() != [p.clone()] {
+    let root = store.root();
+    if !path.is_absolute()
+        || std::fs::canonicalize(path.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
+            .map_err(unavailable)?
+            != root
+        || !path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .starts_with("export-")
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let b = read_bundle(&p)?;
+    let p = root.join(path.file_name().ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
+    let current = export_dirs(root)?;
     let ack = store
         .historical_receipt(now)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !receipt_matches(&ack.receipt, &b) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    verify_acknowledged_bundle(&p, &b)?;
     let mut st = local_open(&store.stage())?;
     let rg = local_open(&store.registry())?;
     erase::require_idle(&st, &rg)?;
     if !reconcile_receipt(store, &rg, &mut st, now)?.is_some_and(|v| v.digest == ack.digest) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if let Some(c) = &b.manifest.new_chunk
-        && names(&p)?.contains(&archive_name(c))
-    {
-        std::fs::remove_file(p.join(archive_name(c))).map_err(unavailable)?;
-        sync_dir(&p)?;
+    let tomb = ack_tombstone(root, &ack.receipt, ack.digest);
+    if current.is_empty() {
+        // Retry after rename but before removing the exact tombstone.
+        if !tomb.exists() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        return finish_ack_tombstone(root, &ack.receipt, ack.digest);
     }
-    std::fs::remove_file(p.join("manifest.json")).map_err(unavailable)?;
-    std::fs::remove_dir(&p).map_err(unavailable)?;
-    sync_dir(store.root())
+    if current.as_slice() != [p.clone()] || tomb.exists() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let b = read_bundle(&p)?;
+    if !receipt_matches(&ack.receipt, &b) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    verify_acknowledged_bundle(&p, &b)?;
+    std::fs::rename(&p, &tomb).map_err(unavailable)?;
+    sync_dir(root)?;
+    finish_ack_tombstone(root, &ack.receipt, ack.digest)
 }
 pub(crate) fn run_clean_export(root: &Path, path: &Path) -> R<()> {
     clean_export_inner(&PilotStore::open(root)?, path, crate::now_ms())
@@ -1396,6 +1592,7 @@ fn restore_anchored(
 ) -> R<()> {
     let _anchor_guard = acquire_anchor(vault, anchor)?;
     let _vault_guard = acquire_vault(vault)?;
+    recover_owner_publications(vault, Some(anchor))?;
     if !root.is_absolute() || root.file_name().is_none() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1700,6 +1897,13 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     .unwrap();
     let store = PilotStore::open_for_test_with_anchor(&server, anchor_id).unwrap();
     let b1 = server.join("export-first");
+    private_new_dir(&b1).unwrap(); // crash directly after mkdir
+    fresh_file(
+        &b1.join(".pending-11111111111111111111111111111111"),
+        b"partial manifest",
+    )
+    .unwrap();
+    assert!(gc_exports(&server, now).is_ok());
     let m1 = export_inner(&store, &b1, now).unwrap();
     assert_eq!(
         names(&b1).unwrap(),
@@ -1774,6 +1978,15 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     drop(rg);
     let b2 = server.join("export-second");
     let m2 = export_inner(&store, &b2, later).unwrap();
+    // Manifest-only and old chunk-only after interrupted publication both
+    // reconstruct from the exact native prepared projection.
+    let chunk_name = archive_name(m2.manifest.new_chunk.as_ref().unwrap());
+    std::fs::remove_file(b2.join(&chunk_name)).unwrap();
+    assert!(gc_exports(&server, later).is_ok());
+    assert_eq!(export_inner(&store, &b2, later).unwrap().digest, m2.digest);
+    std::fs::remove_file(b2.join("manifest.json")).unwrap();
+    assert!(gc_exports(&server, later).is_ok());
+    assert_eq!(export_inner(&store, &b2, later).unwrap().digest, m2.digest);
     let chunk = m2.manifest.new_chunk.as_ref().unwrap();
     assert_eq!(
         names(&b2).unwrap(),
@@ -1784,6 +1997,22 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     assert!(verify_bundle_files(&b2, &m2, false).is_err());
     assert!(gc_exports(&server, later).is_err());
     std::fs::remove_file(b2.join("stage.db")).unwrap();
+    let reserved = reserve_incoming(&vault, &m2).unwrap();
+    std::fs::write(
+        reserved.join(archive_name(chunk)),
+        b"interrupted projected transfer",
+    )
+    .unwrap();
+    assert!(verify_vault_history(&vault, public, later, Some(&m2)).is_ok());
+    assert!(verify_vault_history(&vault, public, later, None).is_err());
+    reserve_incoming(&vault, &m2).unwrap();
+    assert_eq!(
+        std::fs::metadata(reserved.join(archive_name(chunk)))
+            .unwrap()
+            .len(),
+        0
+    );
+    // Existing test transfer helper expects empty reservation.
     let inc2 = transfer_bundle(&b2, &vault).unwrap();
     let immutable = vault.join("archives").join(archive_name(chunk));
     copy_verified(
@@ -1794,6 +2023,21 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     .unwrap();
     write_exact(&manifest_path(&vault, 2), &m2.bytes).unwrap();
     assert!(verify_vault_history(&vault, public, later, None).is_err());
+    // Interrupted temp files in protected owner publication namespaces.
+    for dir in [
+        &vault,
+        &vault.join("archives"),
+        &vault.join("manifests"),
+        &vault.join("receipts"),
+        &inc2,
+        &anchor,
+    ] {
+        fresh_file(
+            &dir.join(".pending-22222222222222222222222222222222"),
+            b"interrupted synthetic publication",
+        )
+        .unwrap();
+    }
     let second = sign_anchored(&inc2, &vault, &anchor, &key, later + 1, true).unwrap();
     assert_eq!(second.receipt.serial, 2);
     assert_eq!(second.receipt.manifest_sha256, hex_string(&m2.digest));
@@ -1865,7 +2109,12 @@ fn aggregate_only_chain_ack_and_fresh_recovery() {
     // committed ACK retry is accepted and removes that known residual manifest.
     std::fs::remove_file(b2.join(archive_name(chunk))).unwrap();
     import_inner(&store, &vault.join("latest.anchored.json"), later + 4).unwrap();
+    // Crash after atomic cleanup rename and after final manifest removal.
+    let tomb = ack_tombstone(&server, &second.receipt, second.digest);
+    std::fs::rename(&b2, &tomb).unwrap();
+    std::fs::remove_file(tomb.join("manifest.json")).unwrap();
     clean_export_inner(&store, &b2, later + 4).unwrap();
+    assert!(!tomb.exists());
     let restored = base.join("recovery");
     restore_anchored(&vault, &anchor, &restored, public, later + 5, true).unwrap();
     let fresh = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();

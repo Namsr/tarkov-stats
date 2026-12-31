@@ -179,6 +179,88 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
     }
     Ok(v)
 }
+/// A prepared archive is immutable across a VPS-local erasure. Only raw
+/// facts strictly after its full-week endpoint may still be linked. Validate
+/// the prepared tuple and reject even an unrelated raw row/key in its range:
+/// that would be corrupt partial sealing, not evidence of disjointness.
+fn disjoint_prepared(stage: &Connection, now: i64) -> R<Option<Prepared>> {
+    let Some(p) = pending_archive(stage)? else {
+        return Ok(None);
+    };
+    let (store,cursor,sealed):([u8;16],i64,i64)=stage.query_row("SELECT store_id,closed_through,(SELECT day FROM sealed_watermark WHERE id=1) FROM archive_control WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(unavailable)?;
+    if p.0 != store
+        || cursor.checked_add(1) != Some(p.1)
+        || p.1 < 0
+        || p.2 < p.1
+        || p.2 > sealed
+        || p.2 > now.div_euclid(DAY) - GRACE - 1
+        || (p.2 + 4).rem_euclid(7) != 0
+        || p.3 < 5
+        || p.4 == [0; 32]
+        || p.5
+            .as_ref()
+            .is_some_and(|d| d.len() != 32 || d.iter().all(|v| *v == 0))
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let overlaps:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events WHERE day<=?1) OR EXISTS(SELECT 1 FROM week_pending WHERE day<=?1) OR EXISTS(SELECT 1 FROM period_keys WHERE kind<>'quota' AND last_day<=?1)",[p.2],|r|r.get(0)).map_err(unavailable)?;
+    if overlaps {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Some(p))
+}
+/// Registry-local opaque completion receipt. Retained only through the
+/// *original* proof's response deadline, never extended by retry. There is
+/// intentionally no credential, count, scope or archive/authority metadata.
+fn retained_result(
+    registry: &Connection,
+    op: &[u8; 16],
+    today: i64,
+) -> R<Option<EraseDisposition>> {
+    let row: Option<(i64, i64)> = registry
+        .query_row(
+            "SELECT phase,until_day FROM erase_results WHERE operation=?1",
+            [op.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(unavailable)?;
+    let Some((phase, until)) = row else {
+        return Ok(None);
+    };
+    let outcome = match phase {
+        2 => EraseDisposition::Erased,
+        3 => EraseDisposition::CaseExpired,
+        4 => EraseDisposition::LinkageExpired,
+        _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    if !(0..=100_000).contains(&until) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok((today <= until).then_some(outcome))
+}
+fn record_terminal_result(
+    tx: &Transaction<'_>,
+    p: &Pending,
+    now: i64,
+    outcome: EraseDisposition,
+) -> R<()> {
+    let until = p.scope()?.until_day;
+    if now.div_euclid(DAY) <= until {
+        // Insert once in the same commit as registry redaction/terminal state.
+        if tx
+            .execute(
+                "INSERT INTO erase_results VALUES(?1,?2,?3)",
+                params![p.operation.as_slice(), outcome.phase(), until],
+            )
+            .map_err(unavailable)?
+            != 1
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
 /// Independent bounded privacy housekeeping: after the original verified proof
 /// window, retain only the opaque operation/base/deadline. The hold stays active
 /// and can never authorize erasure; the protected local operator may finish
@@ -207,6 +289,14 @@ pub(super) fn expire_pending(db: &Connection, today: i64, registry: bool) -> R<(
         if n > 0 {
             bump(&tx, registry)?;
         }
+    }
+    if registry
+        && tx
+            .execute("DELETE FROM erase_results WHERE until_day<?1", [today])
+            .map_err(unavailable)?
+            > 0
+    {
+        bump(&tx, true)?;
     }
     tx.commit().map_err(unavailable)?;
     checkpoint_secure(db)?;
@@ -377,9 +467,7 @@ pub(super) fn start_pair(
     let mut p = Pending::new(req)?;
     expire_pair_pending(stage, registry, now.div_euclid(DAY))?;
     require_retention_safe(stage)?;
-    if pending_archive(stage)?.is_some() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    disjoint_prepared(stage, now)?;
     // Registry first: crash between the two transactions still blocks all
     // writes. Never replace the originally verified linked-fact count on
     // resume; otherwise normal TTL could silently hide an unfulfilled request.
@@ -662,9 +750,7 @@ pub(super) fn redact_stage(
     outcome: EraseDisposition,
 ) -> R<()> {
     require_retention_safe(stage)?;
-    if pending_archive(stage)?.is_some() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let prepared = disjoint_prepared(stage, now)?;
     let old = rights::linked_counts(stage, subject)?;
     // A linked day can move to weekly carry while intake is held. But if it
     // became impossible to identify a previously linked fact (weekly TTL or
@@ -679,7 +765,7 @@ pub(super) fn redact_stage(
     let tx = stage
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
-    if state(&tx)?.as_ref() != Some(p) {
+    if state(&tx)?.as_ref() != Some(p) || disjoint_prepared(&tx, now)? != prepared {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let periods = {
@@ -774,7 +860,13 @@ pub(super) fn redact_stage(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     for (day, n) in days {
+        if prepared.as_ref().is_some_and(|p| day <= p.2) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         rebuild_day(&tx, day, n)?;
+    }
+    if disjoint_prepared(&tx, now)? != prepared {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     phase_done(&tx, p, false, outcome)?;
     tx.commit().map_err(unavailable)?;
@@ -829,6 +921,7 @@ fn redact_registry(
     .map_err(unavailable)?;
     // Aggregate activity counts and all consumed receipt budgets are preserved.
     pilot_registry_state(&tx)?;
+    record_terminal_result(&tx, p, now, outcome)?;
     phase_done(&tx, p, true, outcome)?;
     tx.commit().map_err(unavailable)?;
     checkpoint_secure(registry)
@@ -841,9 +934,7 @@ fn preflight_apply(
     outcome: EraseDisposition,
 ) -> R<(Pending, Pending)> {
     require_retention_safe(stage)?;
-    if pending_archive(stage)?.is_some() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    disjoint_prepared(stage, now)?;
     let a = state(stage)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let b = state(registry)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     if !a.matches(req)
@@ -967,19 +1058,33 @@ fn finish_pair(
     clear_terminal_marker(stage, false, req, outcome)?;
     clear_terminal_marker(registry, true, req, outcome)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Advance {
+    FinishMarkers,
+    Replayed,
+}
 fn advance_local_pair(
     stage: &mut Connection,
     registry: &mut Connection,
     req: &EraseRequest,
     now: i64,
     outcome: EraseDisposition,
-) -> R<()> {
+) -> R<Advance> {
     expire_pair_pending(stage, registry, now.div_euclid(DAY))?;
-    require_retention_safe(stage)?;
-    if pending_archive(stage)?.is_some() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    let marker_state = (state(stage)?, state(registry)?);
+    if marker_state.0.is_none() && marker_state.1.is_none() {
+        let op = hex::<16>(&req.operation).ok_or(StatusCode::BAD_REQUEST)?;
+        if let Some(recorded) = retained_result(registry, &op, now.div_euclid(DAY))? {
+            return if recorded == outcome {
+                Ok(Advance::Replayed)
+            } else {
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            };
+        }
     }
-    match (state(stage)?, state(registry)?) {
+    require_retention_safe(stage)?;
+    disjoint_prepared(stage, now)?;
+    match marker_state {
         (None, None) => {
             // No pending local request: only a fresh verified `erase` case
             // can initiate. Failure/disposition commands never create holds.
@@ -991,13 +1096,15 @@ fn advance_local_pair(
         (None, Some(b)) if b.matches(req) && b.done() => {
             // Interrupted stage-first terminal marker cleanup. No mutation
             // of facts, registrations or quotas may be repeated.
-            return validate_finish(stage, registry, req, outcome);
+            validate_finish(stage, registry, req, outcome)?;
+            return Ok(Advance::FinishMarkers);
         }
         (None, Some(b)) if b.matches(req) => start_pair(stage, registry, req, now)?,
         (Some(a), Some(b)) if a.matches(req) && b.matches(req) => {}
         _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
     }
-    apply_pair(stage, registry, req, now, outcome)
+    apply_pair(stage, registry, req, now, outcome)?;
+    Ok(Advance::FinishMarkers)
 }
 fn enabled() -> bool {
     std::env::var("APP_V3_ERASURE_OPERATOR_ENABLED").as_deref() == Ok("1")
@@ -1019,14 +1126,26 @@ pub(crate) fn run_local_erase(root: &Path, case: &str, disposition: &str) -> R<(
     let now = crate::now_ms();
     let mut stage = local_open(&store.stage())?;
     let mut registry = local_open(&store.registry())?;
-    let (lineage, _, _, _) = store.identity(&registry, &stage)?;
+    let (lineage, cursor, last, sealed) = store.identity(&registry, &stage)?;
     let (st, rg) = (state(&stage)?, state(&registry)?);
     if st.as_ref().is_some_and(|p| p.operation != op)
         || rg.as_ref().is_some_and(|p| p.operation != op)
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if st.is_none() && rg.is_none() {
+    let idle = st.is_none() && rg.is_none();
+    if idle {
+        if let Some(recorded) = retained_result(&registry, &op, now.div_euclid(DAY))? {
+            if recorded != outcome {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            // Already completed; don't reconcile an archive or mutate facts.
+            println!(
+                "{}",
+                json!({"state":"local_erasure_finished","disposition":recorded})
+            );
+            return Ok(());
+        }
         if !outcome.successful() {
             return Err(StatusCode::GONE);
         }
@@ -1040,13 +1159,38 @@ pub(crate) fn run_local_erase(root: &Path, case: &str, disposition: &str) -> R<(
         })?;
         verify_case(&registry, &preliminary, now)?;
     }
-    // A prepared archive is never committed through this erasure path while
-    // either local marker exists. Before a new request only an already valid
-    // archive ACK may reconcile; an unacknowledged preparation still blocks.
-    if (st.is_some() || rg.is_some()) && pending_archive(&stage)?.is_some() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let prior = reconcile_receipt(&store, &registry, &mut stage, now)?;
+    // While an erasure marker exists, authority/cursor are frozen. Reading
+    // the historical receipt must not commit an archive or update its base.
+    let prior = if idle {
+        reconcile_receipt(&store, &registry, &mut stage, now)?
+    } else {
+        let p = store.historical_receipt(now)?;
+        let (serial, digest, verified_ms, ledger_cursor): (i64, Option<Vec<u8>>, i64, i64) = stage
+            .query_row(
+                "SELECT serial,digest,verified,archive_cursor FROM ledger_control WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(unavailable)?;
+        match &p {
+            Some(v)
+                if v.store == lineage
+                    && v.receipt.serial == serial
+                    && digest.as_deref() == Some(v.digest.as_slice())
+                    && v.receipt.verified_ms == verified_ms
+                    && v.receipt.archive_cursor == cursor
+                    && ledger_cursor == cursor
+                    && cursor <= sealed
+                    && v.last_archive_digest.as_ref().map(|d| d.as_slice()) == last.as_deref() => {}
+            None if serial == 0
+                && digest.is_none()
+                && verified_ms == -1
+                && ledger_cursor == -1
+                && cursor == -1 => {}
+            _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+        p
+    };
     let (base_serial, base_digest) = prior
         .as_ref()
         .map_or((0, [0; 32]), |v| (v.receipt.serial, v.digest));
@@ -1056,9 +1200,11 @@ pub(crate) fn run_local_erase(root: &Path, case: &str, disposition: &str) -> R<(
         base_serial,
         base_digest: hex_string(&base_digest),
     };
-    advance_local_pair(&mut stage, &mut registry, &req, now, outcome)?;
-    store.postcheck()?;
-    finish_pair(&mut stage, &mut registry, &req, outcome)?;
+    let progress = advance_local_pair(&mut stage, &mut registry, &req, now, outcome)?;
+    if progress == Advance::FinishMarkers {
+        store.postcheck()?;
+        finish_pair(&mut stage, &mut registry, &req, outcome)?;
+    }
     require_idle(&stage, &registry)?;
     // No case/credential identifiers are exported or written to public logs.
     println!(
@@ -1552,7 +1698,7 @@ fn local_erasure_genesis_partial_apply_and_half_cleared_terminal_are_recoverable
         Err(StatusCode::GONE)
     );
     require_idle(&st, &rg).unwrap();
-    // New erasure may not interrupt an unacknowledged archive preparation.
+    // A malformed preparation can never be treated as a disjoint archive.
     st.execute(
         "INSERT INTO archive_prepared VALUES(1,randomblob(16),0,?1,5,randomblob(32),NULL)",
         [day - 1],
@@ -1655,12 +1801,62 @@ fn local_erasure_genesis_partial_apply_and_half_cleared_terminal_are_recoverable
     advance_local_pair(&mut st, &mut rg, &req, now + 6, EraseDisposition::Erased).unwrap();
     finish_pair(&mut st, &mut rg, &req, EraseDisposition::Erased).unwrap();
     require_idle(&st, &rg).unwrap();
-    assert!(advance_local_pair(&mut st, &mut rg, &req, now + 7, EraseDisposition::Erased).is_err()); // no replay of consumed proof
+    assert_eq!(
+        advance_local_pair(&mut st, &mut rg, &req, now + 7, EraseDisposition::Erased),
+        Ok(Advance::Replayed)
+    ); // exact opaque completion, no new mutation
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 7,
+            EraseDisposition::CaseExpired
+        )
+        .is_err()
+    );
     assert_eq!(totals(&st), (1, 2, 1, 120));
     assert_eq!(receipt_counts(&st, day), receipt_before);
     assert_eq!(
         rights::linked_counts(&st, &cred(2).id).unwrap(),
         other_before
+    );
+    let op = hex::<16>(&req.operation).unwrap();
+    assert_eq!(
+        rg.query_row("SELECT count(*) FROM erase_results", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let until: i64 = rg
+        .query_row(
+            "SELECT until_day FROM erase_results WHERE operation=?1",
+            [op.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(until, day + rights::CASE_DAYS);
+    expire_pending(&rg, until, true).unwrap();
+    assert_eq!(
+        retained_result(&rg, &op, until).unwrap(),
+        Some(EraseDisposition::Erased)
+    );
+    expire_pending(&rg, until + 1, true).unwrap();
+    assert_eq!(
+        rg.query_row("SELECT count(*) FROM erase_results", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            (until + 1) * DAY,
+            EraseDisposition::Erased
+        )
+        .is_err()
     );
 }
 
@@ -1717,4 +1913,150 @@ fn local_expired_result_cannot_be_upgraded_before_or_after_cleanup() {
     assert!(advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::Erased).is_err());
     assert_eq!(totals(&st).0, 1);
     assert!(verify_registry(&rg, cred(1)).is_ok());
+}
+
+#[test]
+fn disjoint_prepared_archive_survives_newer_local_erasure_and_exact_ack() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).unwrap();
+    let root = std::env::temp_dir().join(format!("v3-erase-disjoint-{}", hex_string(&nonce)));
+    private_new_dir(&root).unwrap();
+    let mut st = Connection::open_in_memory().unwrap();
+    let mut rg = Connection::open_in_memory().unwrap();
+    st.execute_batch(STAGE).unwrap();
+    rg.execute_batch(ACTIVITY).unwrap();
+    let store: [u8; 16] = st
+        .query_row("SELECT store_id FROM archive_control WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    rg.execute(
+        "INSERT INTO registry_control VALUES(1,?1,0)",
+        [store.as_slice()],
+    )
+    .unwrap();
+    let old = week_period(20818).first;
+    let current = old + GRACE + 7;
+    let now = current * DAY + 100;
+    let signing = Ed25519KeyPair::from_seed_unchecked(&[83; 32]).unwrap();
+    let public = signing.public_key().as_ref().try_into().unwrap();
+    let verify = |r: super::super::gate::Receipt| {
+        let payload = serde_json::to_string(&r).unwrap();
+        let signature = hex_string(
+            signing
+                .sign(&super::super::gate::receipt_signing_bytes(&payload))
+                .as_ref(),
+        );
+        let bytes =
+            serde_json::to_vec(&super::super::gate::Envelope { payload, signature }).unwrap();
+        super::super::gate::verify_envelope(&bytes, public, now + 10).unwrap()
+    };
+    let bootstrap = verify(super::super::gate::Receipt {
+        version: 2,
+        store_id: hex_string(&store),
+        serial: 1,
+        previous_receipt_sha256: None,
+        verified_ms: now - 1,
+        manifest_sha256: "ab".repeat(32),
+        archive_cursor: -1,
+        archive_chain: vec![],
+    });
+    super::super::gate::record_receipt(&mut st, &bootstrap).unwrap();
+    for i in 1..=6u8 {
+        activity(&mut rg, cred(i), old, true, true).unwrap();
+        submit(
+            &mut st,
+            cred(i),
+            packet(i, 1, old, "customs", Some(1)),
+            old,
+            &[],
+        )
+        .unwrap();
+    }
+    finalize(&mut st, current).unwrap();
+    let (path, proof) = prepare_archive_file(&mut st, current, 5, &root).unwrap();
+    assert_eq!(proof.through, old + 6);
+    let prepared = pending_archive(&st).unwrap().unwrap();
+    let archive_bytes = std::fs::read(&path).unwrap();
+    for i in 1..=2u8 {
+        activity(&mut rg, cred(i), current, true, true).unwrap();
+        submit(
+            &mut st,
+            cred(i),
+            packet(i + 10, 1, current, "factory", Some(i as u32)),
+            current,
+            &[],
+        )
+        .unwrap();
+    }
+    // Any raw overlap, even for an unrelated subject, means corrupt partial
+    // sealing. Refuse before creating a marker or touching the archive.
+    let tx = st.transaction().unwrap();
+    tx.execute("UPDATE staged_events SET day=?1 WHERE event_id=(SELECT event_id FROM staged_events LIMIT 1)",[proof.through]).unwrap();
+    assert!(disjoint_prepared(&tx, now).is_err());
+    tx.rollback().unwrap();
+    let other = rights::linked_counts(&st, &cred(2).id).unwrap();
+    let budget = receipt_counts(&st, current);
+    let req = EraseRequest {
+        operation: rights::verified_synthetic_case(&mut rg, "erase", cred(1), now).unwrap(),
+        store_id: hex_string(&store),
+        base_serial: bootstrap.receipt.serial,
+        base_digest: hex_string(&bootstrap.digest),
+    };
+    assert_eq!(disjoint_prepared(&st, now).unwrap(), Some(prepared.clone()));
+    assert_eq!(
+        advance_local_pair(&mut st, &mut rg, &req, now + 2, EraseDisposition::Erased),
+        Ok(Advance::FinishMarkers)
+    );
+    assert!(require_idle(&st, &rg).is_err());
+    finish_pair(&mut st, &mut rg, &req, EraseDisposition::Erased).unwrap();
+    require_idle(&st, &rg).unwrap();
+    assert_eq!(pending_archive(&st).unwrap(), Some(prepared));
+    assert_eq!(std::fs::read(&path).unwrap(), archive_bytes);
+    assert_eq!(rights::linked_counts(&st, &cred(2).id).unwrap(), other);
+    assert_eq!(receipt_counts(&st, current), budget);
+    assert_eq!(totals(&st).0, 7); // six old immutable contributions and one newer other subject
+    // Recompute the exact old projection; the previous logical/file hashes
+    // and immutable range still verify after erasing only the newer subject.
+    let (same_path, same_proof) = prepare_archive_file(&mut st, current, 5, &root).unwrap();
+    assert_eq!(same_path, path);
+    assert_eq!(same_proof, proof);
+    let ack = verify(super::super::gate::Receipt {
+        version: 2,
+        store_id: hex_string(&store),
+        serial: 2,
+        previous_receipt_sha256: Some(hex_string(&bootstrap.digest)),
+        verified_ms: now + 5,
+        manifest_sha256: "cd".repeat(32),
+        archive_cursor: proof.through,
+        archive_chain: vec![super::super::gate::Chunk {
+            first: proof.first,
+            through: proof.through,
+            sha256: hex_string(&proof.digest),
+            logical_sha256: hex_string(&proof.logical),
+        }],
+    });
+    commit_prepared(&mut st, &proof, Some(&ack)).unwrap();
+    require_authoritative_archive(&st, &proof).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), archive_bytes);
+    assert_eq!(totals(&st), (1, 2, 1, 120));
+    assert_eq!(rights::linked_counts(&st, &cred(2).id).unwrap(), other);
+    assert_eq!(receipt_counts(&st, current), budget);
+    // Duplicate response remains available even after authority advances.
+    let mut after_req = req.clone();
+    after_req.base_serial = ack.receipt.serial;
+    after_req.base_digest = hex_string(&ack.digest);
+    assert_eq!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &after_req,
+            now + 6,
+            EraseDisposition::Erased
+        ),
+        Ok(Advance::Replayed)
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
