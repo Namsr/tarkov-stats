@@ -15,12 +15,13 @@ import uuid
 import zlib
 
 APP_ID = 0x54415032
+DRILL_ID = 0x54415044
 MIB = 1024**2
 GIB = 1024**3
 RESERVE = 5 * GIB
 BACKUP_RESERVE = GIB
 MAX_AGE = 30 * 3600
-TABLES = {"installations", "raids", "daily_facts", "counts", "global_daily",
+TABLES = {"store_identity", "installations", "raids", "daily_facts", "counts", "global_daily",
           "scope_counts", "received_daily", "received_global", "registration_daily"}
 
 
@@ -73,10 +74,22 @@ def database(path):
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         require(db.execute("PRAGMA application_id").fetchone()[0] == APP_ID and
-                db.execute("PRAGMA user_version").fetchone()[0] == 1, "wrong_database")
+                db.execute("PRAGMA user_version").fetchone()[0] == 2, "wrong_database")
         require(TABLES <= {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")},
                 "wrong_schema")
+        identity(db)
         yield db
+
+
+def identity(db):
+    row = db.execute("SELECT id FROM store_identity WHERE slot=1").fetchone()
+    require(row is not None and isinstance(row[0],bytes) and len(row[0])==16,"store_identity")
+    return row[0].hex()
+
+
+def store_id(path):
+    with database(path) as db:
+        return identity(db)
 
 
 def check_facts(db):
@@ -149,14 +162,29 @@ def digest(path):
     return h.hexdigest()
 
 
+def valid_manifest(meta):
+    keys={"format","store_id","started","verified","bytes","sha256","archive_bytes","archive_sha256","totals"}
+    require(type(meta) is dict and set(meta)==keys,"invalid_manifest")
+    for key in ("started","verified","bytes","archive_bytes"):
+        require(type(meta[key]) is int and meta[key]>0,"invalid_manifest")
+    for key,size in (("store_id",32),("sha256",64),("archive_sha256",64)):
+        value=meta[key]
+        require(isinstance(value,str) and len(value)==size and all(c in "0123456789abcdef" for c in value),"invalid_manifest")
+    counts=meta["totals"]
+    require(type(counts) is dict and set(counts)=={"installations","raids","daily_facts"} and
+            all(type(v) is int and v>=0 for v in counts.values()) and counts["daily_facts"]<=counts["raids"] and
+            (not counts["raids"] or counts["installations"]>0),"invalid_manifest")
+    require(meta["format"]==2 and meta["started"]<=meta["verified"]<=int(time.time()),"invalid_manifest")
+    return meta
+
+
 def manifest(folder):
     p = folder / "manifest.json"
     data = folder / "snapshot.db.gz"
     require(folder.is_dir() and not folder.is_symlink() and p.is_file() and not p.is_symlink()
             and p.stat().st_size <= 4096 and data.is_file() and not data.is_symlink(), "incomplete")
-    meta = json.loads(p.read_bytes())
-    require(meta["format"] == 1 and meta["bytes"] > 0 and meta["archive_bytes"] == data.stat().st_size
-            and 0 < meta["started"] <= meta["verified"] <= time.time()+60, "invalid_manifest")
+    meta = valid_manifest(json.loads(p.read_bytes()))
+    require(meta["archive_bytes"] == data.stat().st_size, "invalid_manifest")
     return meta
 
 
@@ -174,6 +202,7 @@ def unpack(folder, path, meta):
         os.fsync(out.fileno())
     require(size == meta["bytes"] and digest(path) == meta["sha256"], "snapshot_checksum")
     totals = verify(path)
+    require(store_id(path)==meta["store_id"],"store_lineage")
     require(totals == meta["totals"], "count_mismatch")
     return totals
 
@@ -191,7 +220,7 @@ def backup(dbfile, work, vault):
         with database(dbfile) as src:
             page = src.execute("PRAGMA page_size").fetchone()[0]
             need = page * src.execute("PRAGMA page_count").fetchone()[0]
-            enough(work, need + BACKUP_RESERVE)
+            enough(work, 3*need + BACKUP_RESERVE)
             enough(vault, need + need // 50 + BACKUP_RESERVE)
             def progress(status, left, total):
                 enough(work, left * page + BACKUP_RESERVE)
@@ -200,7 +229,13 @@ def backup(dbfile, work, vault):
             with contextlib.closing(sqlite3.connect(snapshot)) as dst:
                 src.backup(dst, pages=1024, progress=progress, sleep=0.1)
                 require(dst.execute("PRAGMA journal_mode=DELETE").fetchone()[0]=="delete", "wal")
+                # Online backup copies free pages. Rebuild only the private
+                # staged copy so new archives don't carry previously freed pages.
+                enough(work, 2*snapshot.stat().st_size + BACKUP_RESERVE)
+                dst.execute("PRAGMA secure_delete=ON")
+                dst.execute("VACUUM")
         totals = verify(snapshot)
+        lineage = store_id(snapshot)
         name = time.strftime("app-%Y%m%dT%H%M%SZ-", time.gmtime(started)) + uuid.uuid4().hex
         final = vault / name
         stage = vault / ("." + name)
@@ -215,7 +250,7 @@ def backup(dbfile, work, vault):
                         gz.write(chunk)
                 out.flush()
                 os.fsync(out.fileno())
-            meta = dict(format=1, started=started, bytes=snapshot.stat().st_size, sha256=digest(snapshot),
+            meta = dict(format=2, store_id=lineage, started=started, bytes=snapshot.stat().st_size, sha256=digest(snapshot),
                         archive_bytes=data.stat().st_size, archive_sha256=digest(data), totals=totals)
             snapshot.unlink()
             unpack(stage, snapshot, meta)
@@ -235,10 +270,13 @@ def reconcile_withdrawals(path, authority):
     # confirmed withdrawals and blocks after the selected snapshot. The restored
     # target is temporary and inaccessible to the server until this succeeds.
     require(path.resolve(strict=True) != authority.resolve(strict=True), "same_database")
+    private(authority.parent)
     verify(authority)
     with database(authority) as source, contextlib.closing(sqlite3.connect(path)) as target:
         source.execute("BEGIN")
+        require(identity(source)==identity(target),"store_lineage")
         target.execute("PRAGMA foreign_keys=ON")
+        target.execute("PRAGMA secure_delete=ON")
         with target:
             for ident, hashed, status in source.execute(
                     "SELECT id,hash,revoked FROM installations WHERE revoked IN (1,2)"):
@@ -256,10 +294,15 @@ def reconcile_withdrawals(path, authority):
                         target.execute("DELETE FROM raids WHERE install=?",(ident,))
                         target.execute("DELETE FROM received_daily WHERE install=?",(ident,))
                     target.execute("UPDATE installations SET revoked=? WHERE id=?",(status,ident))
+        enough(path.parent,2*path.stat().st_size+BACKUP_RESERVE)
+        target.execute("VACUUM")
     return verify(path)
 
 
-def restore(folder, target, withdrawals_from=None):
+def restore(folder, target, *, drill=False, withdrawals_from=None):
+    # No ambiguous default: verify a copy that cannot be served, OR recover with
+    # the explicit authoritative withdrawal source. Do not mix the two modes.
+    require(drill != (withdrawals_from is not None), "choose_drill_or_recovery")
     private(target.parent)
     meta = manifest(folder)
     for suffix in ("", "-wal", "-shm", "-journal"):
@@ -267,10 +310,19 @@ def restore(folder, target, withdrawals_from=None):
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         path = Path(tmp) / "restore.db"
         totals = unpack(folder, path, meta)
-        if withdrawals_from is not None:
+        if drill:
+            # Exact archive SHA and totals were already verified by unpack.
+            # Mark this copy deliberately incompatible with any live receiver.
+            with contextlib.closing(sqlite3.connect(path)) as copy:
+                copy.execute(f"PRAGMA application_id={DRILL_ID}")
+                copy.commit()
+            with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as copy:
+                require(copy.execute("PRAGMA application_id").fetchone()[0]==DRILL_ID and
+                        copy.execute("PRAGMA quick_check").fetchall()==[("ok",)], "drill_marker")
+        else:
             totals = reconcile_withdrawals(path, withdrawals_from)
-            with path.open("r+b") as f:
-                os.fsync(f.fileno())
+        with path.open("r+b") as f:
+            os.fsync(f.fileno())
         # Windows rename rejects an existing target. POSIX rename would replace it.
         if os.name == "nt":
             os.rename(path, target)
@@ -284,9 +336,13 @@ def health(path, vault, work, runtime=True):
     now = int(time.time())
     alerts = []
     m = {"checked_at": now}
+    lineage=None
+    shared=os.environ.get("APP_TELEMETRY_SHARED_DISK")=="1"
+    backup_reserve=BACKUP_RESERVE
     try:
         private(path.parent)
         with database(path) as db:
+            lineage=identity(db)
             day = now // 86400
             m["revisions_today"] = db.execute(
                 "SELECT coalesce((SELECT accepted FROM received_global WHERE day=?),0)", (day,)).fetchone()[0]
@@ -301,7 +357,9 @@ def health(path, vault, work, runtime=True):
         except FileNotFoundError:
             m["wal_bytes"] = 0
         m["free_bytes"] = shutil.disk_usage(path.parent).free
-        reserve = int(os.environ.get("APP_TELEMETRY_RESERVE_BYTES", RESERVE))
+        reserve = max(RESERVE,int(os.environ.get("APP_TELEMETRY_RESERVE_BYTES", RESERVE)))
+        if shared:
+            backup_reserve=reserve
         m["ingest_headroom_bytes"] = m["free_bytes"]-reserve-32*MIB
         if m["ingest_headroom_bytes"] < 2*GIB:
             alerts.append("reserve_reached" if m["ingest_headroom_bytes"] < 0 else "low_space")
@@ -315,12 +373,12 @@ def health(path, vault, work, runtime=True):
         m["work_free_bytes"] = shutil.disk_usage(work).free
         m["backup_free_bytes"] = shutil.disk_usage(vault).free
         if "page_bytes" in m:
-            if m["work_free_bytes"] < m["page_bytes"] + BACKUP_RESERVE:
+            if m["work_free_bytes"] < 3*m["page_bytes"] + backup_reserve:
                 alerts.append("scratch_full")
-            if m["backup_free_bytes"] < m["page_bytes"]*1.02 + BACKUP_RESERVE:
+            if m["backup_free_bytes"] < m["page_bytes"]*1.02 + backup_reserve:
                 alerts.append("backup_full")
         sets = sorted((p for p in vault.glob("app-*") if p.is_dir()), reverse=True)
-        if os.environ.get("APP_TELEMETRY_SHARED_DISK") == "1":
+        if shared:
             m["pending_uploads"] = len(sets)
             if sets:
                 manifest(sets[0])
@@ -330,9 +388,9 @@ def health(path, vault, work, runtime=True):
             if m.get("wal_bytes", 0) >= 64*MIB:
                 alerts.append("pilot_wal")
             receipt = path.with_name("pc-verified")
-            require(receipt.is_file() and not receipt.is_symlink(), "no_pc_backup")
-            meta = json.loads(receipt.read_bytes())
-            require(0 < meta["started"] <= meta["verified"] <= now+60,"bad_receipt")
+            require(receipt.is_file() and not receipt.is_symlink() and 0<receipt.stat().st_size<=4096, "no_pc_backup")
+            meta = valid_manifest(json.loads(receipt.read_bytes()))
+            require(meta["store_id"]==lineage and meta["bytes"]<=512*MIB and meta["archive_bytes"]<=520*MIB,"bad_receipt")
         else:
             require(sets, "missing")
             meta = manifest(sets[0])
@@ -371,15 +429,17 @@ def main():
     parser.add_argument("--work", type=Path)
     parser.add_argument("--set", dest="archive", type=Path)
     parser.add_argument("--target", type=Path)
-    parser.add_argument("--withdrawals-from", type=Path,
-                        help="authoritative quiescent APP database for recovery, not an ordinary backup drill")
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--drill", action="store_true", help="verify the copy and write an intentionally non-serving database")
+    recovery.add_argument("--withdrawals-from", type=Path,
+                          help="authoritative quiescent APP database for recovery, not an ordinary backup drill")
     parser.add_argument("--metrics", type=Path)
     parser.add_argument("--offline", action="store_true", help="skip web heartbeat in staging")
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "restore":
         require(args.archive and args.target, "need_set_and_fresh_target")
-        print(json.dumps(restore(args.archive, args.target, args.withdrawals_from)))
+        print(json.dumps(restore(args.archive, args.target, drill=args.drill, withdrawals_from=args.withdrawals_from)))
     elif args.action == "verify":
         require(args.db, "need_db")
         print(json.dumps(verify(args.db)))

@@ -1,0 +1,5 @@
+# TEMPLATE ONLY: apply to tarkovstats-app-health.service.d/90-shared-pilot.conf
+# after approving a shared-disk pilot; do not enable the timer from this file.
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkov-app/storage.py check --db /srv/tarkov-app/live/raids.db --work /srv/tarkov-app/stage --vault /srv/tarkov-app/pending --metrics /run/tarkov-app-health/app-storage.prom

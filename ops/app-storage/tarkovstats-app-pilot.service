@@ -6,6 +6,7 @@ Type=oneshot
 User=tarkov-web
 UMask=0077
 Environment=SQLITE_TMPDIR=/srv/tarkov-app/stage
+EnvironmentFile=/etc/tarkovstats-host/app-storage.env
 ExecStart=/usr/bin/python3 -I -B /usr/local/lib/tarkov-app/pilot.py backup
 ReadWritePaths=/srv/tarkov-app/live /srv/tarkov-app/stage /srv/tarkov-app/pending
 ProtectSystem=strict

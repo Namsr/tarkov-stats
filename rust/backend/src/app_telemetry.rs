@@ -119,6 +119,8 @@ const MAX_BODY: usize = 512 * 1024;
 const DAY: i64 = 86_400_000;
 const DB_ID: i64 = 0x54415032;
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS store_identity(slot INTEGER PRIMARY KEY CHECK(slot=1),id BLOB NOT NULL CHECK(length(id)=16));
+INSERT OR IGNORE INTO store_identity VALUES(1,randomblob(16));
 CREATE TABLE IF NOT EXISTS installations(id BLOB PRIMARY KEY,hash BLOB NOT NULL, revoked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS registration_daily(day INTEGER PRIMARY KEY, registrations INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS received_daily(install BLOB, day INTEGER, accepted INTEGER NOT NULL, PRIMARY KEY(install,day)) WITHOUT ROWID;
@@ -354,21 +356,87 @@ fn pilot_limit(db: &Connection, bytes: i64) -> R<()> {
     }
     Ok(())
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifiedReceipt {
+    format: u32,
+    store_id: String,
+    started: u64,
+    verified: u64,
+    bytes: u64,
+    archive_bytes: u64,
+    sha256: String,
+    archive_sha256: String,
+    totals: VerifiedTotals,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifiedTotals {
+    installations: u64,
+    raids: u64,
+    daily_facts: u64,
+}
+fn verify_pc_receipt(path: &Path, now: u64) -> R<[u8; 16]> {
+    use std::io::Read;
+    const MAX_RECEIPT: u64 = 4096;
+    let bad = StatusCode::SERVICE_UNAVAILABLE;
+    let meta = std::fs::symlink_metadata(path).map_err(unavailable)?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_RECEIPT {
+        return Err(bad);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut bytes = Vec::new();
+    opts.open(path)
+        .map_err(unavailable)?
+        .take(MAX_RECEIPT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unavailable)?;
+    if bytes.len() as u64 > MAX_RECEIPT {
+        return Err(bad);
+    }
+    let receipt: VerifiedReceipt = serde_json::from_slice(&bytes).map_err(unavailable)?;
+    if receipt.format != 2
+        || receipt.started == 0
+        || receipt.started > receipt.verified
+        || receipt.verified > now
+        || now - receipt.started > 48 * 3600
+        || !(1..=PILOT_MAX_BYTES as u64).contains(&receipt.bytes)
+        || !(1..=520 * 1024 * 1024).contains(&receipt.archive_bytes)
+        || hex::<32>(&receipt.sha256).is_none()
+        || hex::<32>(&receipt.archive_sha256).is_none()
+        || receipt.totals.daily_facts > receipt.totals.raids
+        || (receipt.totals.raids > 0 && receipt.totals.installations == 0)
+    {
+        return Err(bad);
+    }
+    hex::<16>(&receipt.store_id).ok_or(bad)
+}
+fn store_identity(db: &Connection) -> R<[u8; 16]> {
+    db.query_row("SELECT id FROM store_identity WHERE slot=1", [], |row| {
+        row.get(0)
+    })
+    .map_err(unavailable)
+}
 fn disk(a: &App) -> R<()> {
     if a.pilot {
         let receipt = a.db.with_file_name("pc-verified");
-        let age = std::fs::symlink_metadata(receipt)
-            .and_then(|m| {
-                if m.is_file() {
-                    m.modified()
-                } else {
-                    Err(std::io::ErrorKind::InvalidData.into())
-                }
-            })
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_err(unavailable)?
-            .elapsed()
-            .map_err(unavailable)?;
-        if age > Duration::from_secs(48 * 3600) {
+            .as_secs();
+        let backed_up = verify_pc_receipt(&receipt, now)?;
+        let db = Connection::open_with_flags(
+            &a.db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(unavailable)?;
+        if store_identity(&db)? != backed_up {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let mut wal = a.db.as_os_str().to_os_string();
@@ -411,7 +479,7 @@ fn create_db(path: &Path) -> R<()> {
         .map_err(unavailable)?;
     let t = db.transaction().map_err(unavailable)?;
     t.execute_batch(SCHEMA).map_err(unavailable)?;
-    t.pragma_update(None, "user_version", 1)
+    t.pragma_update(None, "user_version", 2)
         .map_err(unavailable)?;
     t.pragma_update(None, "application_id", DB_ID)
         .map_err(unavailable)?;
@@ -451,7 +519,10 @@ fn open(a: &App) -> R<Connection> {
     if a.pilot {
         pilot_limit(&db, PILOT_MAX_BYTES)?;
     }
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(unavailable)?;
     daily::migrate(&mut db)?;
+    store_identity(&db)?;
     db.pragma_update(None, "journal_mode", "WAL")
         .map_err(unavailable)?;
     db.pragma_update(None, "synchronous", "FULL")
@@ -1179,6 +1250,8 @@ async fn raids(
 // tombstone. Retain the verification hash so a retry is safe and the old key
 // cannot become active again. All fact and aggregate changes are atomic.
 fn revoke_installation(db: &mut Connection, c: Credential) -> R<()> {
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(unavailable)?;
     let tx = db.transaction().map_err(unavailable)?;
     verify_status(&tx, c, true)?;
     // Use the archive's install-first primary key and daily_facts' full key.
@@ -1327,7 +1400,8 @@ fn configured_router(
     let reserve = std::env::var("APP_TELEMETRY_RESERVE_BYTES")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(5 * 1024 * 1024 * 1024);
+        .unwrap_or(5 * 1024 * 1024 * 1024)
+        .max(5 * 1024 * 1024 * 1024);
     let a = App {
         db,
         config,
@@ -1761,9 +1835,20 @@ mod tests {
         let revised = report(&db, "pmc");
         assert_eq!(revised["xp"]["value"], 40.0);
         // Existing v2 archives must give the same result after a single upgrade.
-        db.execute_batch("DROP TABLE daily_facts; CREATE INDEX raids_slice ON raids(day,mode,map); PRAGMA user_version=0;").unwrap();
+        db.execute_batch("DROP TABLE daily_facts; DROP TABLE store_identity; CREATE INDEX raids_slice ON raids(day,mode,map); PRAGMA user_version=0;").unwrap();
         daily::migrate(&mut db).unwrap();
+        let identity = store_identity(&db).unwrap();
         daily::migrate(&mut db).unwrap();
+        assert_eq!(store_identity(&db).unwrap(), identity);
+        assert_eq!(report(&db, "pmc"), revised);
+        // A v1 projection already exists; only initialize its lineage, don't
+        // insert the same facts again or change history.
+        db.execute_batch("DROP TABLE store_identity; PRAGMA user_version=1;")
+            .unwrap();
+        daily::migrate(&mut db).unwrap();
+        let upgraded = store_identity(&db).unwrap();
+        daily::migrate(&mut db).unwrap();
+        assert_eq!(store_identity(&db).unwrap(), upgraded);
         assert_eq!(report(&db, "pmc"), revised);
         let mut extra = data(2, 1);
         extra.id = "ff".repeat(32);
@@ -2013,6 +2098,16 @@ mod tests {
         std::fs::remove_file(stale).unwrap();
         create_db(&db).unwrap();
         assert!(create_db(&db).is_err());
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "application_id", 0x54415044i64)
+                .unwrap();
+        }
+        assert!(open(&a).is_err());
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "application_id", DB_ID).unwrap();
+        }
         let (addr, task) = start(a.clone()).await;
         status(&call(addr, "GET", "/api/app/v2/stats", None, "").await, 401);
         status(
@@ -2325,11 +2420,60 @@ mod tests {
             ))
             .join("app.db");
         std::fs::create_dir(a.db.parent().unwrap()).unwrap();
+        create_db(&a.db).unwrap();
+        let store = {
+            let db = Connection::open(&a.db).unwrap();
+            store_identity(&db)
+                .unwrap()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
         assert_eq!(disk(&a), Err(StatusCode::SERVICE_UNAVAILABLE));
         let receipt = a.db.with_file_name("pc-verified");
-        std::fs::write(&receipt, b"synthetic").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let valid = json!({"format":2,"store_id":store,"started":now-1,"verified":now,"bytes":4096,"archive_bytes":100,
+            "sha256":"00".repeat(32),"archive_sha256":"01".repeat(32),
+            "totals":{"installations":0,"raids":0,"daily_facts":0}});
+        for malformed in [
+            b"".as_slice(),
+            b"synthetic".as_slice(),
+            b"{}".as_slice(),
+            &vec![b' '; 4097],
+        ] {
+            std::fs::write(&receipt, malformed).unwrap();
+            assert_eq!(disk(&a), Err(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        for (field, value) in [
+            ("started", json!(now - 48 * 3600 - 2)),
+            ("verified", json!(now + 1)),
+            ("archive_sha256", json!("bad")),
+            ("bytes", json!(0)),
+            ("archive_bytes", json!(999_999_999)),
+            ("format", json!(1)),
+            ("store_id", json!("00".repeat(16))),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            // Every rewrite has a fresh mtime, which must not authorize stale contents.
+            std::fs::write(&receipt, bad.to_string()).unwrap();
+            assert_eq!(disk(&a), Err(StatusCode::SERVICE_UNAVAILABLE), "{field}");
+        }
+        std::fs::write(&receipt, valid.to_string()).unwrap();
         disk(&a).unwrap();
+        #[cfg(unix)]
+        {
+            let target = receipt.with_file_name("real-receipt");
+            std::fs::rename(&receipt, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &receipt).unwrap();
+            assert_eq!(disk(&a), Err(StatusCode::SERVICE_UNAVAILABLE));
+            std::fs::remove_file(&target).unwrap();
+        }
         std::fs::remove_file(receipt).unwrap();
+        std::fs::remove_file(&a.db).unwrap();
         std::fs::remove_dir(a.db.parent().unwrap()).unwrap();
     }
 }

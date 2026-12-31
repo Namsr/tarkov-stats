@@ -1,4 +1,5 @@
 """Synthetic, disposable databases only. Run with python -I -B."""
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
@@ -29,7 +30,7 @@ class StorageTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript(schema)
         self.db.executescript(f"""PRAGMA application_id={ops.APP_ID};
-          PRAGMA user_version=1; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+          PRAGMA user_version=2; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
           INSERT INTO installations VALUES(zeroblob(16),zeroblob(32),1);
           INSERT INTO raids VALUES(zeroblob(16),zeroblob(32),1,1,1,1,'',1,1,0,2,1,zeroblob(32),X'00');
           INSERT INTO counts VALUES(zeroblob(16),1,1,1,'',1,1,1,0,2,1);
@@ -56,16 +57,22 @@ class StorageTests(unittest.TestCase):
         folder = self.snapshot()
         self.db.rollback()
         target = self.work/"new.db"
-        self.assertEqual(ops.restore(folder,target)["installations"],1)
-        with ops.database(target) as copy:
+        with self.assertRaisesRegex(ops.Invalid,"choose_drill_or_recovery"):
+            ops.restore(folder,target)
+        self.assertFalse(target.exists())
+        self.assertEqual(ops.restore(folder,target,drill=True)["installations"],1)
+        with self.assertRaisesRegex(ops.Invalid,"wrong_database"):
+            ops.verify(target)
+        with contextlib.closing(sqlite3.connect(target.as_uri()+"?mode=ro",uri=True)) as copy:
+            self.assertEqual(copy.execute("PRAGMA application_id").fetchone()[0],ops.DRILL_ID)
             self.assertEqual(copy.execute("SELECT revoked FROM installations").fetchone()[0],1)
         for file in (target,self.file):
             with self.assertRaisesRegex(ops.Invalid,"target_exists"):
-                ops.restore(folder,file)
+                ops.restore(folder,file,drill=True)
         fresh = self.work/"next.db"
         Path(str(fresh)+"-wal").touch()
         with self.assertRaisesRegex(ops.Invalid,"target_exists"):
-            ops.restore(folder,fresh)
+            ops.restore(folder,fresh,drill=True)
 
     def test_damaged_archive_never_published(self):
         folder = self.snapshot()
@@ -73,14 +80,20 @@ class StorageTests(unittest.TestCase):
         archive.write_bytes(b"X"+archive.read_bytes()[1:])
         target = self.work/"bad.db"
         with self.assertRaisesRegex(ops.Invalid,"checksum"):
-            ops.restore(folder,target)
+            ops.restore(folder,target,drill=True)
         self.assertFalse(target.exists())
 
     def test_restore_replays_withdrawal_without_erasing_other_installations(self):
         # The existing synthetic contribution is blocked, but not yet deleted.
         self.db.execute("INSERT INTO installations VALUES(?,?,0)",(b"a"*16,b"b"*32))
         self.db.commit()
+        marker=b"withdrawn-unique-fingerprint-123"
+        self.assertEqual(len(marker),32)
+        self.db.execute("UPDATE raids SET fingerprint=?",(marker,))
+        self.db.commit()
         folder=self.snapshot()
+        import gzip
+        self.assertIn(marker,gzip.decompress((folder/"snapshot.db.gz").read_bytes()))
         ident=bytes(16)
         self.db.execute("DELETE FROM daily_facts WHERE install=?",(ident,))
         self.db.execute("DELETE FROM counts WHERE install=?",(ident,))
@@ -90,20 +103,39 @@ class StorageTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(ops.verify(self.file)["raids"],0)
         target=self.work/"withdrawn.db"
-        self.assertEqual(ops.restore(folder,target,self.file),{"installations":3,"raids":0,"daily_facts":0})
+        self.assertEqual(ops.restore(folder,target,withdrawals_from=self.file),{"installations":3,"raids":0,"daily_facts":0})
+        self.assertNotIn(marker,target.read_bytes())
         with ops.database(target) as copy:
             self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(ident,)).fetchone()[0],2)
             self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(b"a"*16,)).fetchone()[0],0)
             self.assertEqual(copy.execute("SELECT revoked FROM installations WHERE id=?",(b"c"*16,)).fetchone()[0],2)
             self.assertEqual(copy.execute("SELECT count(*) FROM global_daily").fetchone()[0],0)
-        self.assertEqual(ops.restore(folder,self.work/"same-drill.db")["raids"],1)
+        self.assertEqual(ops.restore(folder,self.work/"same-drill.db",drill=True)["raids"],1)
         # A mismatched verification hash fails closed before publishing target.
         self.db.execute("UPDATE installations SET hash=? WHERE id=?",(b"e"*32,ident))
         self.db.commit()
         conflict=self.work/"conflict.db"
         with self.assertRaisesRegex(ops.Invalid,"withdrawal_identity_conflict"):
-            ops.restore(folder,conflict,self.file)
+            ops.restore(folder,conflict,withdrawals_from=self.file)
         self.assertFalse(conflict.exists())
+        self.db.execute("UPDATE store_identity SET id=randomblob(16)")
+        self.db.commit()
+        different=self.work/"other-store.db"
+        with self.assertRaisesRegex(ops.Invalid,"store_lineage"):
+            ops.restore(folder,different,withdrawals_from=self.file)
+        self.assertFalse(different.exists())
+
+    def test_snapshot_scrubs_previously_freed_pages(self):
+        import gzip
+        self.db.execute("PRAGMA secure_delete=OFF")
+        marker=b"never-publish-freed-app-private-bytes-4242"
+        self.db.execute("INSERT INTO raids SELECT install,randomblob(32),revision,day,map,mode,cycle,known_outcome,survived,killed,kills,known_kills,fingerprint,? FROM raids",(marker*4096,))
+        self.db.commit()
+        self.db.execute("DELETE FROM raids WHERE length(data)>10000")
+        self.db.commit()
+        self.assertIn(marker,self.db.serialize())
+        folder=self.snapshot()
+        self.assertNotIn(marker,gzip.decompress((folder/"snapshot.db.gz").read_bytes()))
 
     def test_snapshot_rejects_resurrected_withdrawal(self):
         self.db.execute("UPDATE installations SET revoked=2")

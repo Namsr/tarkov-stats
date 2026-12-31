@@ -31,6 +31,11 @@ unverified, client-reported sample.
   For internal audience counts, distinguish enrolled non-revoked installations
   from distinct installations with accepted contributions on a UTC day; do not
   count package download events as actual users.
+  The five-installation suppression is not an anonymity guarantee: Sybil
+  registrations and overlapping map/role/party filters can expose small cells
+  through differencing. Before real shared aggregate traffic, approve explicit
+  anti-abuse/privacy controls and test overlapping filter and Sybil attempts;
+  keep ingestion and aggregate routes disabled meanwhile.
 - Keep the APP ingress and SQLite writer limits independent of Night and the
   profile database. Run realistic 50k/day, burst and offline-backlog synthetic
   trials, check site time budgets and nightly runtime, and validate the low-space

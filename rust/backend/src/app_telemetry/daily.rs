@@ -255,10 +255,10 @@ pub(super) fn migrate(db: &mut Connection) -> R<()> {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(unavailable)?;
-    if version == 1 {
+    if version == 2 {
         return Ok(());
     }
-    if version != 0 {
+    if !matches!(version, 0 | 1) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let tx = db
@@ -267,14 +267,14 @@ pub(super) fn migrate(db: &mut Connection) -> R<()> {
     let version: i64 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(unavailable)?;
-    if version == 1 {
+    if version == 2 {
         return Ok(());
     }
-    if version != 0 {
+    if !matches!(version, 0 | 1) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     tx.execute_batch(SCHEMA).map_err(unavailable)?;
-    {
+    if version == 0 {
         let mut st = tx
             .prepare("SELECT install,id,revision,day,mode,map,cycle,data FROM raids")
             .map_err(unavailable)?;
@@ -305,7 +305,7 @@ pub(super) fn migrate(db: &mut Connection) -> R<()> {
             )?;
         }
     }
-    tx.execute_batch("DROP INDEX IF EXISTS raids_slice; PRAGMA user_version=1;")
+    tx.execute_batch("DROP INDEX IF EXISTS raids_slice; PRAGMA user_version=2;")
         .map_err(unavailable)?;
     tx.commit().map_err(unavailable)
 }

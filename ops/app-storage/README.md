@@ -27,8 +27,9 @@ the installation explicitly withdraws its contribution.
 Require authenticated encrypted transport, encryption at rest and independent
 immutable versions outside the web account's control. The vault must support
 POSIX ownership, rename and fsync. Verify the destination identity externally.
-Gzip and SHA-256 provide compression and corruption checks only. The archive
-includes installation verification hashes. Restrict access like the live DB.
+Gzip and SHA-256 provide compression and corruption checks only. The version-2 archive manifest binds a persistent random store identity, both
+SHA-256 digests, counts and snapshot start/verification time. Verify store lineage
+on receipt and recovery. The archive includes installation verification hashes. Restrict access like the live DB.
 Agree an external rotation policy before launch, for example seven daily, four
 weekly and three monthly versions. Budget conservatively for 15 full sets at
 12 GiB each plus filesystem overhead in year one. The tool never prunes sets.
@@ -73,14 +74,16 @@ export SQLITE_TMPDIR=/srv/tarkov-app-work/stage
 python3 -I -B "$tool" backup --db "$db" --work "$SQLITE_TMPDIR" --vault "$vault"
 python3 -I -B "$tool" check --offline --db "$db" --work "$SQLITE_TMPDIR" --vault "$vault"
 target=/srv/tarkov-app-recovery/drill/raids.db
-python3 -I -B "$tool" restore --set "$vault/${SET_NAME:?select verified set}" --target "$target"
-python3 -I -B "$tool" verify --db "$target"
+python3 -I -B "$tool" restore --drill --set "$vault/${SET_NAME:?select verified set}" --target "$target"
 ```
 
 The proposed schedule is 06:40 UTC daily with hourly retries up to three
 starts per 24 hours. Check for overlap with Night before enabling. SQLite online
-backup captures committed WAL changes. Publication follows a read-back,
-decompression, both SHA-256 checks, schema, quick_check, foreign keys, individual
+backup captures committed WAL changes. The private staged snapshot is rebuilt with SQLite VACUUM before publication,
+which requires scratch space for the staged DB and up to two additional DB sizes.
+This prevents publishing previously freed pages in new archives; no live VACUUM
+or physical erasure of old archives, WAL files or storage media is promised.
+Publication follows a read-back, decompression, both SHA-256 checks, schema, quick_check, foreign keys, individual
 facts and aggregate comparisons. Update the verifier alongside archive schema
 changes. Ignore hidden partial sets. Investigate failed jobs immediately.
 Repeat a separate recovery drill monthly from an immutable version.
@@ -89,8 +92,10 @@ On incident, stop APP traffic and writes, preserve the original database and
 sidecars, select the most recent trusted set and restore only to a new path.
 Compare counts and sampled summaries. Explicit withdrawal deletes all of that
 installation's live facts and rollups, retaining only an authenticated
-credential tombstone to prevent re-registration. A plain backup restore is
-ONLY a copy verification drill. For actual recovery, obtain a private verified
+credential tombstone to prevent re-registration. An explicit `--drill` restore is ONLY a copy verification drill: its
+archive hash and facts are verified before the resulting database is marked
+with a deliberately non-serving application ID. A restore without either
+`--drill` or `--withdrawals-from` is rejected. For actual recovery, obtain a private verified
 quiescent database that covers every confirmed withdrawal and block up to the
 service shutdown, and use:
 
@@ -101,7 +106,8 @@ python3 -I -B "$tool" restore --set "$vault/${SET_NAME:?}" --target "$target" \
 
 This applies both withdrawal tombstones and credential blocks while the restored
 file is still temporary, then verifies every fact and aggregate. Verify the
-source's provenance/completeness; never substitute an older snapshot for
+source's provenance/completeness (matching store identity is required but cannot
+prove coverage of more recent withdrawals); never substitute an older snapshot for
 missing withdrawal coverage. If unable to account for every confirmed deletion,
 keep ingestion disabled and do not serve recovered statistics. Before any
 real pilot, establish independent retention of withdrawal receipts/coverage
@@ -144,15 +150,22 @@ This exercise used local directories and did not measure remote throughput.
 Only on the shared-disk pilot set APP_TELEMETRY_SHARED_DISK=1 in both
 the probe environment file and the launcher's public web configuration.
 Use private live, stage and pending siblings below /srv/tarkov-app instead
-of the three dedicated mounts. Use the pilot backup service with pilot.py.
+of the three dedicated mounts. Use the pilot backup service with pilot.py. Apply the dedicated
+`90-shared-pilot-health.conf.example` health service override only for this
+pilot, so the probe reads those same paths. Use the same reserve in web and
+probe/backup environment; 5 GiB is the enforced minimum. Before activation,
+replace and rehearse the PC receiver with the current version-2 storage format
+and use `restore(..., drill=True)` for its verification; legacy synthetic
+version-1 receipts cannot authorize ingestion.
 Keep one pending snapshot until the receiving PC has checked both SHA-256
 values, restored the data to a new temporary database and verified aggregates.
 Acknowledge its exact manifest digest only after the verified copy is durable.
 Only the matching transit copy is removed. Retain all live history.
 
 Complete an initial off-host restore before enabling ingestion. Web writes
-return temporary failure with no PC receipt, after 48 hours without a fresh
-verified snapshot, at a WAL of 128 MiB, or below the site reserve. SQLite
+return temporary failure with missing, malformed or oversized PC receipt,
+after 48 hours from the verified snapshot start (receipt file mtime is not
+authoritative), at a WAL of 128 MiB, or below the site reserve. SQLite
 caps the main database at 512 MiB per connection. This excludes WAL and
 temporary files. Investigate at 400 MiB or a 64 MiB WAL. Expand in advance.
 The initial PC path is a recovery copy, not an immutable off-site vault.

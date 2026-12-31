@@ -28,8 +28,9 @@ def run(action, ack=None, root=ROOT):
                 ops.manifest(copies[0])
                 return copies[0].name
             # Reserve for SQLite sorts, uncompressed snapshot and staged gzip.
-            ops.enough(root, ops.RESERVE + 4 * MAX)
-            ops.BACKUP_RESERVE = ops.RESERVE
+            reserve=max(ops.RESERVE,int(os.environ.get("APP_TELEMETRY_RESERVE_BYTES",ops.RESERVE)))
+            ops.enough(root, reserve + 4 * MAX)
+            ops.BACKUP_RESERVE = reserve
             return ops.backup(live / "raids.db", work, vault).name
         ops.require(len(copies) == 1, "no_pending_snapshot")
         folder = copies[0]
