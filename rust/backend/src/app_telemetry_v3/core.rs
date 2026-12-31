@@ -4599,11 +4599,14 @@ fn expire_unbound_quarantine(store: &super::gate::PilotStore, now: i64) -> R<()>
 pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     let store = super::gate::PilotStore::open(root)?;
     let _lease = store.acquire()?;
+    let now = crate::now_ms();
+    // Remove expired temporary transport copies independently of website
+    // free space or a stale receipt; then assess whether new work may proceed.
+    operator::gc_exports(store.root(), now)?;
+    expire_unbound_quarantine(&store, now)?;
     let _ = store.maintenance_precheck()?;
     let mut stage = local_open(&store.stage())?;
     let registry = local_open(&store.registry())?;
-    let now = crate::now_ms();
-    expire_unbound_quarantine(&store, now)?;
     let today = now.div_euclid(DAY);
     reconcile_receipt(&store, &registry, &mut stage, now)?;
     // Bound a maintenance pass to the oldest due period/day. If backlog
@@ -4733,5 +4736,5 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
 mod operator;
 pub(crate) use operator::{
     run_clean_export, run_export, run_import_receipt, run_keygen, run_offhost_sign, run_restore,
-    run_vault_gc, run_vault_init,
+    run_vault_gc, run_vault_incoming, run_vault_init,
 };

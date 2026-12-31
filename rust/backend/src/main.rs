@@ -177,6 +177,7 @@ fn main() {
         let result=match command.as_ref(){
             "app-v3-keygen"=>Some(path(2).and_then(app_telemetry_v3::run_keygen)),
             "app-v3-vault-init"=>Some(path(2).and_then(|v|path(3).and_then(|k|app_telemetry_v3::run_vault_init(v,k)))),
+            "app-v3-vault-incoming"=>Some(path(2).and_then(|v|path(3).and_then(|m|app_telemetry_v3::run_vault_incoming(v,m)))),
             "app-v3-export"=>Some(path(2).and_then(|r|path(3).and_then(|d|app_telemetry_v3::run_export(r,d)))),
             "app-v3-offhost-sign"=>Some(path(2).and_then(|b|path(3).and_then(|v|path(4).and_then(|k|app_telemetry_v3::run_offhost_sign(b,v,k))))),
             "app-v3-import-receipt"=>Some(path(2).and_then(|r|path(3).and_then(|p|app_telemetry_v3::run_import_receipt(r,p)))),

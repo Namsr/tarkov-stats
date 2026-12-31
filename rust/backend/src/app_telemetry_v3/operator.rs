@@ -29,6 +29,123 @@ struct Bundle {
     archive_chain: Vec<Chunk>,
     new_chunk: Option<Chunk>,
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PendingMarker {
+    version: u32,
+    store_id: String,
+    serial: i64,
+    started_ms: i64,
+    expires_ms: i64,
+    new_chunk: Option<Chunk>,
+}
+const MARKER: &str = "PENDING.json";
+fn valid_chunk(c: &Chunk) -> bool {
+    c.first >= 0
+        && c.through >= c.first
+        && c.through <= 1000000
+        && hex::<32>(&c.sha256).is_some()
+        && hex::<32>(&c.logical_sha256).is_some()
+}
+fn marker_for(m: &Bundle) -> PendingMarker {
+    PendingMarker {
+        version: 1,
+        store_id: m.store_id.clone(),
+        serial: m.serial,
+        started_ms: m.started_ms,
+        expires_ms: m.started_ms.saturating_add(FRESH),
+        new_chunk: m.new_chunk.clone(),
+    }
+}
+fn validate_marker(m: &PendingMarker) -> R<()> {
+    if m.version != 1
+        || hex::<16>(&m.store_id).is_none()
+        || !(1..=100000).contains(&m.serial)
+        || m.started_ms <= 0
+        || m.started_ms.checked_add(FRESH) != Some(m.expires_ms)
+        || m.new_chunk.as_ref().is_some_and(|c| !valid_chunk(c))
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
+fn marker_bytes(m: &PendingMarker) -> R<Vec<u8>> {
+    validate_marker(m)?;
+    serde_json::to_vec(m).map_err(unavailable)
+}
+fn record_marker(dir: &Path, m: &PendingMarker) -> R<()> {
+    let path = dir.join(MARKER);
+    let bytes = marker_bytes(m)?;
+    if path.exists() {
+        if gate::capped_read(&path, MAX_MANIFEST)? != bytes {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    } else {
+        fresh_file(&path, &bytes)?;
+    }
+    Ok(())
+}
+fn read_marker(dir: &Path) -> R<PendingMarker> {
+    let m: PendingMarker =
+        serde_json::from_slice(&gate::capped_read(&dir.join(MARKER), MAX_MANIFEST)?)
+            .map_err(unavailable)?;
+    validate_marker(&m)?;
+    Ok(m)
+}
+fn require_marker(dir: &Path, m: &Bundle) -> R<()> {
+    if marker_bytes(&read_marker(dir)?)? != marker_bytes(&marker_for(m))? {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
+fn validate_manifest(m: &Bundle) -> R<()> {
+    validate_marker(&marker_for(m))?;
+    if m.version != 1
+        || (m.serial == 1) != m.previous_receipt_sha256.is_none()
+        || m.previous_receipt_sha256
+            .as_deref()
+            .is_some_and(|h| hex::<32>(h).is_none())
+        || m.stage_bytes == 0
+        || m.activity_bytes == 0
+        || m.stage_bytes
+            .checked_add(m.activity_bytes)
+            .is_none_or(|n| n > gate::CAP)
+        || hex::<32>(&m.stage_sha256).is_none()
+        || hex::<32>(&m.activity_sha256).is_none()
+        || m.stage_seq < 0
+        || m.registry_seq < 0
+        || m.stage_cursor < -1
+        || m.archive_cursor < m.stage_cursor
+        || m.sealed_through < m.archive_cursor
+        || m.sealed_through > m.started_ms.div_euclid(DAY)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut cursor = -1i64;
+    let mut stage_bound = m.stage_cursor == -1;
+    for c in &m.archive_chain {
+        if !valid_chunk(c) || cursor.checked_add(1) != Some(c.first) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        cursor = c.through;
+        stage_bound |= cursor == m.stage_cursor;
+    }
+    if cursor != m.archive_cursor
+        || !stage_bound
+        || match &m.new_chunk {
+            Some(c) => {
+                !m.archive_chain
+                    .last()
+                    .is_some_and(|last| same_chunk(c, last))
+                    || m.stage_cursor.checked_add(1) != Some(c.first)
+            }
+            None => m.stage_cursor != m.archive_cursor,
+        }
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
 fn same_chunk(a: &Chunk, b: &Chunk) -> bool {
     a.first == b.first
         && a.through == b.through
@@ -49,7 +166,12 @@ fn sync_dir(path: &Path) -> R<()> {
     let _ = path;
     Ok(())
 }
-fn fresh_file(path: &Path, bytes: &[u8]) -> R<()> {
+fn temp_name(parent: &Path) -> R<PathBuf> {
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
+    Ok(parent.join(format!(".pending-{}", hex_string(&nonce))))
+}
+fn create_private_file(path: &Path) -> R<std::fs::File> {
     let mut opt = std::fs::OpenOptions::new();
     opt.create_new(true).write(true);
     #[cfg(unix)]
@@ -57,18 +179,28 @@ fn fresh_file(path: &Path, bytes: &[u8]) -> R<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opt.mode(0o600);
     }
-    let mut f = opt.open(path).map_err(unavailable)?;
+    opt.open(path).map_err(unavailable)
+}
+fn write_temp(parent: &Path, bytes: &[u8]) -> R<PathBuf> {
+    let temp = temp_name(parent)?;
+    let mut f = create_private_file(&temp)?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
         .map_err(unavailable)?;
-    sync_dir(path.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
+    drop(f);
+    Ok(temp)
+}
+fn fresh_file(path: &Path, bytes: &[u8]) -> R<()> {
+    let parent = path.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let temp = write_temp(parent, bytes)?;
+    let published = std::fs::hard_link(&temp, path).map_err(unavailable);
+    std::fs::remove_file(&temp).map_err(unavailable)?;
+    published?;
+    sync_dir(parent)
 }
 fn atomic_replace(path: &Path, bytes: &[u8]) -> R<()> {
     let parent = path.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut nonce = [0u8; 16];
-    SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
-    let temp = parent.join(format!(".pending-{}", hex_string(&nonce)));
-    fresh_file(&temp, bytes)?;
+    let temp = write_temp(parent, bytes)?;
     std::fs::rename(&temp, path).map_err(unavailable)?;
     sync_dir(parent)
 }
@@ -78,41 +210,54 @@ fn ensure_dir(path: &Path) -> R<PathBuf> {
     }
     gate::private_root(path)
 }
+fn bounded_regular(path: &Path, size: Option<u64>) -> R<u64> {
+    gate::regular(path)?;
+    let n = std::fs::metadata(path).map_err(unavailable)?.len();
+    if n == 0 || n > gate::CAP || size.is_some_and(|s| s != n) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(n)
+}
 fn copy_verified(source: &Path, dest: &Path, expected: [u8; 32]) -> R<()> {
+    let n = bounded_regular(source, None)?;
     if digest_file(source)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     if dest.exists() {
-        if digest_file(dest)? != expected {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        return Ok(());
+        bounded_regular(dest, Some(n))?;
+        return if digest_file(dest)? == expected {
+            Ok(())
+        } else {
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        };
     }
+    let parent = dest.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let temp = temp_name(parent)?;
     let mut from = std::fs::File::open(source).map_err(unavailable)?;
-    let mut opt = std::fs::OpenOptions::new();
-    opt.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opt.mode(0o600);
-    }
-    let mut out = opt.open(dest).map_err(unavailable)?;
-    std::io::copy(&mut from, &mut out).map_err(unavailable)?;
+    let mut out = create_private_file(&temp)?;
+    let copied =
+        std::io::copy(&mut std::io::Read::take(&mut from, n + 1), &mut out).map_err(unavailable)?;
     out.sync_all().map_err(unavailable)?;
     drop(out);
-    if digest_file(dest)? != expected {
+    if copied != n || digest_file(&temp)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    sync_dir(dest.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
+    let publish = std::fs::hard_link(&temp, dest).map_err(unavailable);
+    std::fs::remove_file(&temp).map_err(unavailable)?;
+    publish?;
+    sync_dir(parent)
 }
 fn read_bundle(dir: &Path) -> R<Bundle> {
     let d = gate::private_root(dir)?;
-    serde_json::from_slice(&gate::capped_read(&d.join("manifest.json"), MAX_MANIFEST)?)
-        .map_err(unavailable)
+    let m: Bundle =
+        serde_json::from_slice(&gate::capped_read(&d.join("manifest.json"), MAX_MANIFEST)?)
+            .map_err(unavailable)?;
+    validate_manifest(&m)?;
+    Ok(m)
 }
 fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Connection> {
-    if digest_file(path)? != expected || std::fs::metadata(path).map_err(unavailable)?.len() != size
-    {
+    bounded_regular(path, Some(size))?;
+    if digest_file(path)? != expected {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let db = Connection::open_with_flags(
@@ -160,6 +305,7 @@ fn verify_database(path: &Path, expected: [u8; 32], size: u64, id: i64) -> R<Con
     Ok(db)
 }
 fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
+    validate_manifest(m)?;
     let lineage = hex::<16>(&m.store_id).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let stage_hash = hex::<32>(&m.stage_sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let activity_hash = hex::<32>(&m.activity_sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -175,13 +321,21 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
         m.activity_bytes,
         gate::REGISTRY_ID,
     )?;
-    let (store, cursor): ([u8; 16], i64) = st
+    let (store, cursor, last_digest): ([u8; 16], i64, Option<Vec<u8>>) = st
         .query_row(
-            "SELECT store_id,closed_through FROM archive_control",
+            "SELECT store_id,closed_through,last_digest FROM archive_control",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(unavailable)?;
+    let expected_digest = m
+        .archive_chain
+        .iter()
+        .find(|c| c.through == m.stage_cursor)
+        .map(|c| c.sha256.as_str());
+    if last_digest.as_ref().map(|d| hex_string(d)).as_deref() != expected_digest {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let rstore: [u8; 16] = rg
         .query_row("SELECT store_id FROM registry_control", [], |r| r.get(0))
         .map_err(unavailable)?;
@@ -320,7 +474,16 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let marker = PendingMarker {
+        version: 1,
+        store_id: hex_string(&lineage),
+        serial: prior.as_ref().map_or(1, |r| r.receipt.serial + 1),
+        started_ms: now,
+        expires_ms: now.saturating_add(FRESH),
+        new_chunk: new.clone(),
+    };
     private_new_dir(dest)?;
+    record_marker(dest, &marker)?;
     let stage = dest.join("stage.db");
     let activity = dest.join("activity.db");
     st.execute(
@@ -366,6 +529,7 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
         archive_chain: chain,
         new_chunk: new,
     };
+    require_marker(dest, &manifest)?;
     verify_bundle_files(dest, &manifest)?;
     fresh_file(
         &dest.join("manifest.json"),
@@ -405,7 +569,7 @@ pub(crate) fn run_keygen(dir: &Path) -> R<()> {
 pub(crate) fn run_vault_init(vault: &Path, keydir: &Path) -> R<()> {
     let key = read_key(keydir)?;
     private_new_dir(vault)?;
-    for d in ["archives", "receipts", "snapshots"] {
+    for d in ["archives", "receipts", "snapshots", "incoming"] {
         private_new_dir(&vault.join(d))?;
     }
     fresh_file(
@@ -425,11 +589,11 @@ fn receipt_path(vault: &Path, serial: i64) -> PathBuf {
 fn snapshot_path(vault: &Path, serial: i64) -> PathBuf {
     vault.join("snapshots").join(serial.to_string())
 }
-fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Verified>> {
+fn verify_receipt_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Verified>> {
     if vault_public(vault)? != public {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    for d in ["archives", "receipts", "snapshots"] {
+    for d in ["archives", "receipts", "snapshots", "incoming"] {
         gate::private_root(&vault.join(d))?;
     }
     // Immutable receipt filenames, not a mutable latest pointer, establish
@@ -442,12 +606,17 @@ fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Ve
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let name = entry.file_name();
+        let name_str = name.to_str().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        // A crash before publishing a receipt can leave only an unlinked temp.
+        if temp_filename(name_str) {
+            continue;
+        }
         let n = name
             .to_str()
             .and_then(|x| x.strip_suffix(".json"))
             .and_then(|x| x.parse::<i64>().ok())
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n <= 0 || n > 100000 {
+        if n <= 0 || n > 100000 || name_str != format!("{n}.json") {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         serials.push(n);
@@ -469,6 +638,9 @@ fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Ve
         now,
         false,
     )?;
+    if last.receipt.serial != last_serial {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let latest = vault.join("latest.receipt.json");
     if latest.exists() {
         let pointer = gate::verify_envelope_mode(
@@ -492,7 +664,7 @@ fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Ve
         }
     }
     let mut previous: Option<Verified> = None;
-    for serial in 1..=last.receipt.serial {
+    for serial in 1..=last_serial {
         let bytes = gate::capped_read(&receipt_path(vault, serial), MAX_MANIFEST)?;
         let v = gate::verify_envelope_mode(&bytes, public, now, false)?;
         if v.receipt.serial != serial
@@ -523,9 +695,17 @@ fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Ve
     if previous.as_ref().map(|x| x.digest) != Some(last.digest) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    Ok(Some(last))
+}
+fn verify_vault_history(vault: &Path, public: [u8; 32], now: i64) -> R<Option<Verified>> {
+    let Some(last) = verify_receipt_history(vault, public, now)? else {
+        return Ok(None);
+    };
     // Verify every immutable chunk in the trusted complete external history.
     for c in &last.receipt.archive_chain {
-        let proof = inspect_archive(&vault.join("archives").join(archive_name(c)))?;
+        let path = vault.join("archives").join(archive_name(c));
+        bounded_regular(&path, None)?;
+        let proof = inspect_archive(&path)?;
         if proof.store != last.store
             || proof.first != c.first
             || proof.through != c.through
@@ -573,40 +753,46 @@ fn acquire_vault(vault: &Path) -> R<std::fs::File> {
     f.try_lock().map_err(unavailable)?;
     Ok(f)
 }
-fn sign_inner(
-    bundle: &Path,
-    vault: &Path,
-    key: &Ed25519KeyPair,
-    now: i64,
-    protected: bool,
-) -> R<Verified> {
-    if !protected {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let m = read_bundle(bundle)?;
-    if m.started_ms <= 0 || now < m.started_ms || now > m.started_ms.saturating_add(FRESH) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    verify_bundle_files(bundle, &m)?;
-    let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
-    let _guard = acquire_vault(vault)?;
-    let prior = verify_vault_history(vault, public, now)?;
-    if let Some(p) = &prior {
-        if p.receipt.serial == m.serial && verify_receipt_bundle(&p.receipt, &m) {
-            atomic_replace(
-                &vault.join("latest.receipt.json"),
-                &gate::capped_read(&receipt_path(vault, p.receipt.serial), MAX_MANIFEST)?,
-            )?;
-            return Ok(p.clone());
+fn temp_filename(name: &str) -> bool {
+    name.strip_prefix(".pending-")
+        .is_some_and(|n| hex::<16>(n).is_some())
+}
+fn fresh_raw_dir(dir: &Path, m: &PendingMarker) -> R<PathBuf> {
+    let d = ensure_dir(dir)?;
+    record_marker(&d, m)?;
+    Ok(d)
+}
+fn write_manifest(dir: &Path, m: &Bundle) -> R<()> {
+    let p = dir.join("manifest.json");
+    let bytes = serde_json::to_vec(m).map_err(unavailable)?;
+    if p.exists() {
+        if gate::capped_read(&p, MAX_MANIFEST)? != bytes {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    } else {
+        fresh_file(&p, &bytes)?;
     }
-    if prior.as_ref().map_or(1, |x| x.receipt.serial + 1) != m.serial
-        || prior.as_ref().map(|x| hex_string(&x.digest)) != m.previous_receipt_sha256
+    Ok(())
+}
+fn verified_snapshot(vault: &Path, m: &Bundle) -> R<()> {
+    let snap = snapshot_path(vault, m.serial);
+    let saved = read_bundle(&snap)?;
+    require_marker(&snap, &saved)?;
+    if serde_json::to_vec(&saved).map_err(unavailable)?
+        != serde_json::to_vec(m).map_err(unavailable)?
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    verify_bundle_files(&snap, m)
+}
+fn prospective(m: &Bundle, prior: Option<&Verified>, now: i64) -> R<()> {
+    validate_manifest(m)?;
+    if prior.map_or(1, |x| x.receipt.serial + 1) != m.serial
+        || prior.map(|x| hex_string(&x.digest)) != m.previous_receipt_sha256
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let old_chain = prior
-        .as_ref()
         .map(|p| p.receipt.archive_chain.as_slice())
         .unwrap_or(&[]);
     if m.archive_chain.len() != old_chain.len() + usize::from(m.new_chunk.is_some())
@@ -617,11 +803,84 @@ fn sign_inner(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if let Some(c) = &m.new_chunk {
-        if !m.archive_chain.last().is_some_and(|x| same_chunk(x, c)) {
+    if let Some(p) = prior {
+        let r = &p.receipt;
+        if m.store_id != r.store_id
+            || m.started_ms < r.snapshot_started_ms
+            || now < r.verified_ms
+            || m.sealed_through < r.sealed_through
+            || m.stage_seq < r.stage_seq
+            || m.registry_seq < r.registry_seq
+            || m.stage_cursor != r.archive_cursor
+        {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    }
+    Ok(())
+}
+fn sign_inner(
+    bundle: &Path,
+    vault: &Path,
+    key: &Ed25519KeyPair,
+    now: i64,
+    protected: bool,
+) -> R<Verified> {
+    if !protected {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
+    let _guard = acquire_vault(vault)?;
+    gc_vault_inner(vault, public, now)?;
+    let m = read_bundle(bundle)?;
+    require_marker(bundle, &m)?;
+    if now < m.started_ms || now > m.started_ms.saturating_add(FRESH) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    verify_bundle_files(bundle, &m)?;
+    let prior = verify_vault_history(vault, public, now)?;
+    if let Some(p) = &prior {
+        if p.receipt.serial == m.serial && verify_receipt_bundle(&p.receipt, &m) {
+            // Reissue only while the independently verified paired raw snapshot actually exists.
+            verified_snapshot(vault, &m)?;
+            atomic_replace(
+                &vault.join("latest.receipt.json"),
+                &gate::capped_read(&receipt_path(vault, p.receipt.serial), MAX_MANIFEST)?,
+            )?;
+            return Ok(p.clone());
+        }
+    }
+    prospective(&m, prior.as_ref(), now)?;
+    // Validate the prospective signed receipt *before* any immutable archive,
+    // snapshot or authority publication. No malformed newer receipt can poison history.
+    let r = Receipt {
+        version: 1,
+        store_id: m.store_id.clone(),
+        serial: m.serial,
+        previous_receipt_sha256: m.previous_receipt_sha256.clone(),
+        snapshot_started_ms: m.started_ms,
+        verified_ms: now,
+        snapshot_expires_ms: m.started_ms + FRESH,
+        protected_temporary_vault: true,
+        stage_sha256: m.stage_sha256.clone(),
+        registry_sha256: m.activity_sha256.clone(),
+        stage_bytes: m.stage_bytes,
+        registry_bytes: m.activity_bytes,
+        stage_seq: m.stage_seq,
+        registry_seq: m.registry_seq,
+        sealed_through: m.sealed_through,
+        archive_cursor: m.archive_cursor,
+        archive_chain: m.archive_chain.clone(),
+    };
+    let payload = serde_json::to_string(&r).map_err(unavailable)?;
+    let signed = Envelope {
+        signature: hex_string(key.sign(&gate::receipt_signing_bytes(&payload)).as_ref()),
+        payload,
+    };
+    let bytes = serde_json::to_vec(&signed).map_err(unavailable)?;
+    gate::verify_envelope(&bytes, public, now)?;
+    if let Some(c) = &m.new_chunk {
         let source = bundle.join(archive_name(c));
+        bounded_regular(&source, None)?;
         let p = inspect_archive(&source)?;
         if hex_string(&p.store) != m.store_id
             || p.first != c.first
@@ -631,14 +890,14 @@ fn sign_inner(
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+        // This is identifier-free archive only, not a second raw snapshot.
         copy_verified(
             &source,
             &vault.join("archives").join(archive_name(c)),
             p.digest,
         )?;
     }
-    let snap = snapshot_path(vault, m.serial);
-    ensure_dir(&snap)?;
+    let snap = fresh_raw_dir(&snapshot_path(vault, m.serial), &marker_for(&m))?;
     for (name, digest) in [
         ("stage.db", &m.stage_sha256),
         ("activity.db", &m.activity_sha256),
@@ -649,106 +908,149 @@ fn sign_inner(
             hex::<32>(digest).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         )?;
     }
-    let manifest_bytes = serde_json::to_vec(&m).map_err(unavailable)?;
-    if snap.join("manifest.json").exists() {
-        if gate::capped_read(&snap.join("manifest.json"), MAX_MANIFEST)? != manifest_bytes {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-    } else {
-        fresh_file(&snap.join("manifest.json"), &manifest_bytes)?;
-    }
-    verify_bundle_files(&snap, &m)?;
-    let immutable = receipt_path(vault, m.serial);
-    let bytes = if immutable.exists() {
-        let bytes = gate::capped_read(&immutable, MAX_MANIFEST)?;
-        let v = gate::verify_envelope_mode(&bytes, public, now, false)?;
-        if !verify_receipt_bundle(&v.receipt, &m) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        bytes
-    } else {
-        let r = Receipt {
-            version: 1,
-            store_id: m.store_id.clone(),
-            serial: m.serial,
-            previous_receipt_sha256: m.previous_receipt_sha256.clone(),
-            snapshot_started_ms: m.started_ms,
-            verified_ms: now,
-            snapshot_expires_ms: m.started_ms + FRESH,
-            protected_temporary_vault: true,
-            stage_sha256: m.stage_sha256.clone(),
-            registry_sha256: m.activity_sha256.clone(),
-            stage_bytes: m.stage_bytes,
-            registry_bytes: m.activity_bytes,
-            stage_seq: m.stage_seq,
-            registry_seq: m.registry_seq,
-            sealed_through: m.sealed_through,
-            archive_cursor: m.archive_cursor,
-            archive_chain: m.archive_chain.clone(),
-        };
-        let payload = serde_json::to_string(&r).map_err(unavailable)?;
-        let signed = Envelope {
-            signature: hex_string(key.sign(&gate::receipt_signing_bytes(&payload)).as_ref()),
-            payload,
-        };
-        let bytes = serde_json::to_vec(&signed).map_err(unavailable)?;
-        // Validate before writing a signed artifact to the authority.
-        gate::verify_envelope(&bytes, public, now)?;
-        fresh_file(&immutable, &bytes)?;
-        bytes
-    };
+    write_manifest(&snap, &m)?;
+    verified_snapshot(vault, &m)?;
+    fresh_file(&receipt_path(vault, m.serial), &bytes)?;
     atomic_replace(&vault.join("latest.receipt.json"), &bytes)?;
-    let latest =
-        verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    gc_vault_inner(vault, public, now)?;
-    Ok(latest)
+    verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
-fn gc_vault_inner(vault: &Path, public: [u8; 32], now: i64) -> R<()> {
-    let Some(last) = verify_vault_history(vault, public, now)? else {
-        return Ok(());
-    };
-    let snapshots = gate::private_root(&vault.join("snapshots"))?;
-    for entry in std::fs::read_dir(&snapshots).map_err(unavailable)? {
-        let entry = entry.map_err(unavailable)?;
-        let serial: i64 = entry
-            .file_name()
-            .to_string_lossy()
-            .parse()
-            .map_err(unavailable)?;
-        if serial <= 0 || serial > last.receipt.serial {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+fn raw_cleanup(dir: &Path, m: &PendingMarker) -> R<()> {
+    let d = gate::private_root(dir)?;
+    let mut names = vec![
+        "stage.db".to_owned(),
+        "activity.db".to_owned(),
+        "manifest.json".to_owned(),
+    ];
+    if let Some(c) = &m.new_chunk {
+        names.push(archive_name(c));
+    }
+    // A power loss during VACUUM INTO may leave SQLite's exact sidecars.
+    for base in ["stage.db", "activity.db"] {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            names.push(format!("{base}{suffix}"));
         }
-        let r = gate::verify_envelope_mode(
-            &gate::capped_read(&receipt_path(vault, serial), MAX_MANIFEST)?,
-            public,
-            now,
-            false,
-        )?;
-        if now <= r.receipt.snapshot_expires_ms {
+    }
+    let mut unknown = false;
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(&d).map_err(unavailable)? {
+        let e = e.map_err(unavailable)?;
+        let name = e
+            .file_name()
+            .to_str()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .to_owned();
+        if !e.file_type().map_err(unavailable)?.is_file()
+            || !(name == MARKER || names.contains(&name) || temp_filename(&name))
+        {
+            unknown = true;
             continue;
         }
-        let path = gate::private_root(&entry.path())?;
-        if path.parent() != Some(snapshots.as_path()) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        if name != MARKER {
+            files.push(e.path());
         }
-        let allowed = ["stage.db", "activity.db", "manifest.json"];
-        for file in std::fs::read_dir(&path).map_err(unavailable)? {
-            let file = file.map_err(unavailable)?;
-            if !allowed.contains(&file.file_name().to_string_lossy().as_ref())
-                || !file.file_type().map_err(unavailable)?.is_file()
-            {
+    }
+    for p in files {
+        std::fs::remove_file(p).map_err(unavailable)?;
+    }
+    sync_dir(&d)?;
+    if unknown {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Marker survives interrupted cleanup; it is removed only after all known raw files.
+    std::fs::remove_file(d.join(MARKER)).map_err(unavailable)?;
+    std::fs::remove_dir(&d).map_err(unavailable)?;
+    sync_dir(d.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
+}
+fn raw_child(parent: &Path, path: &Path) -> R<PathBuf> {
+    let p = gate::private_root(path)?;
+    if p.parent() != Some(parent) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(p)
+}
+fn gc_raw_parent(parent: &Path, now: i64, export: bool) -> R<()> {
+    let root = gate::private_root(parent)?;
+    let mut bad = false;
+    for item in std::fs::read_dir(&root).map_err(unavailable)? {
+        let e = item.map_err(unavailable)?;
+        let name = e
+            .file_name()
+            .to_str()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .to_owned();
+        if export && !name.starts_with("export-") {
+            continue;
+        }
+        let result = (|| -> R<()> {
+            let d = raw_child(&root, &e.path())?;
+            if !d.join(MARKER).exists() {
+                // Marker-first guarantees no raw bytes before this point. Only an
+                // empty interrupted directory or private marker temp can be reclaimed.
+                let items = std::fs::read_dir(&d)
+                    .map_err(unavailable)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(unavailable)?;
+                if items.is_empty() {
+                    std::fs::remove_dir(&d).map_err(unavailable)?;
+                    return sync_dir(&root);
+                }
+                if items.iter().all(|e| {
+                    e.file_type().is_ok_and(|t| t.is_file())
+                        && e.file_name().to_str().is_some_and(temp_filename)
+                }) {
+                    for e in items {
+                        let modified = e
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .map_err(unavailable)?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(unavailable)?
+                            .as_millis() as i64;
+                        if now.saturating_sub(modified) <= FRESH {
+                            return Ok(());
+                        }
+                        std::fs::remove_file(e.path()).map_err(unavailable)?;
+                    }
+                    std::fs::remove_dir(&d).map_err(unavailable)?;
+                    return sync_dir(&root);
+                }
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-        }
-        for name in allowed {
-            let p = path.join(name);
-            if p.exists() {
-                std::fs::remove_file(p).map_err(unavailable)?;
+            let m = read_marker(&d)?;
+            if !export && name != m.serial.to_string() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
+            if now > m.expires_ms {
+                raw_cleanup(&d, &m)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            bad = true;
         }
-        std::fs::remove_dir(&path).map_err(unavailable)?;
-        sync_dir(&snapshots)?;
     }
+    if bad {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn gc_exports(root: &Path, now: i64) -> R<()> {
+    gc_raw_parent(root, now, true)
+}
+fn gc_vault_raw(vault: &Path, now: i64) -> R<()> {
+    let a = gc_raw_parent(&vault.join("snapshots"), now, false);
+    let b = gc_raw_parent(&vault.join("incoming"), now, false);
+    a?;
+    b
+}
+fn gc_vault_inner(vault: &Path, public: [u8; 32], now: i64) -> R<()> {
+    // Privacy expiry is independent of receipt/aggregate availability. Attempt
+    // both designated raw parents even if another directory/authority is corrupt.
+    let raw = gc_vault_raw(vault, now);
+    let authority = verify_vault_history(vault, public, now);
+    raw?;
+    authority?;
     Ok(())
 }
 fn import_inner(store: &PilotStore, receipt_file: &Path, now: i64) -> R<()> {
@@ -796,10 +1098,44 @@ pub(crate) fn run_export(root: &Path, dest: &Path) -> R<()> {
     );
     Ok(())
 }
+pub(crate) fn run_vault_incoming(vault: &Path, manifest: &Path) -> R<()> {
+    let _guard = acquire_vault(vault)?;
+    let now = crate::now_ms();
+    gc_vault_inner(vault, vault_public(vault)?, now)?;
+    let m: Bundle =
+        serde_json::from_slice(&gate::capped_read(manifest, MAX_MANIFEST)?).map_err(unavailable)?;
+    validate_manifest(&m)?;
+    if now < m.started_ms || now > m.started_ms.saturating_add(FRESH) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let prior = verify_vault_history(vault, vault_public(vault)?, now)?;
+    if !prior
+        .as_ref()
+        .is_some_and(|p| p.receipt.serial == m.serial && verify_receipt_bundle(&p.receipt, &m))
+    {
+        prospective(&m, prior.as_ref(), now)?;
+    }
+    let dest = fresh_raw_dir(
+        &vault.join("incoming").join(m.serial.to_string()),
+        &marker_for(&m),
+    )?;
+    write_manifest(&dest, &m)?;
+    println!(
+        "{}",
+        json!({"incoming_serial":m.serial,"expires_ms":m.started_ms+FRESH})
+    );
+    Ok(())
+}
 pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, keydir: &Path) -> R<()> {
+    let incoming = gate::private_root(&vault.join("incoming"))?;
+    let bundle = raw_child(&incoming, bundle)?;
+    let m = read_bundle(&bundle)?;
+    if bundle.file_name().and_then(|n| n.to_str()) != Some(m.serial.to_string().as_str()) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let key = read_key(keydir)?;
     let protected = std::env::var("APP_V3_VAULT_PROTECTED").as_deref() == Ok("1");
-    let r = sign_inner(bundle, vault, &key, crate::now_ms(), protected)?;
+    let r = sign_inner(&bundle, vault, &key, crate::now_ms(), protected)?;
     println!(
         "{}",
         json!({"verified_serial":r.receipt.serial,"archive_cursor":r.receipt.archive_cursor,"temporary_snapshot_expires_ms":r.receipt.snapshot_expires_ms})
@@ -811,7 +1147,12 @@ pub(crate) fn run_import_receipt(root: &Path, path: &Path) -> R<()> {
 }
 pub(crate) fn run_vault_gc(vault: &Path) -> R<()> {
     let _guard = acquire_vault(vault)?;
-    gc_vault_inner(vault, vault_public(vault)?, crate::now_ms())
+    let now = crate::now_ms();
+    let raw = gc_vault_raw(vault, now);
+    let authority = vault_public(vault).and_then(|public| verify_vault_history(vault, public, now));
+    raw?;
+    authority?;
+    Ok(())
 }
 pub(crate) fn run_clean_export(root: &Path, path: &Path) -> R<()> {
     let store = PilotStore::open(root)?;
@@ -826,38 +1167,17 @@ pub(crate) fn run_clean_export(root: &Path, path: &Path) -> R<()> {
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let m = read_bundle(&p)?;
+    let m = read_marker(&p)?;
     let now = crate::now_ms();
-    let ack = store
-        .historical_receipt(now)?
-        .is_some_and(|r| r.receipt.serial >= m.serial && r.receipt.store_id == m.store_id);
-    if !ack && now <= m.started_ms.saturating_add(FRESH) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let mut names = vec![
-        "stage.db".to_owned(),
-        "activity.db".to_owned(),
-        "manifest.json".to_owned(),
-    ];
-    if let Some(c) = m.new_chunk {
-        names.push(archive_name(&c));
-    }
-    for e in std::fs::read_dir(&p).map_err(unavailable)? {
-        let e = e.map_err(unavailable)?;
-        if !names.contains(&e.file_name().to_string_lossy().to_string())
-            || !e.file_type().map_err(unavailable)?.is_file()
-        {
+    if now <= m.expires_ms {
+        let ack = store
+            .historical_receipt(now)?
+            .is_some_and(|r| r.receipt.serial >= m.serial && r.receipt.store_id == m.store_id);
+        if !ack {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
-    for name in names {
-        let f = p.join(name);
-        if f.exists() {
-            std::fs::remove_file(f).map_err(unavailable)?;
-        }
-    }
-    std::fs::remove_dir(p).map_err(unavailable)?;
-    sync_dir(store.root())
+    raw_cleanup(&p, &m)
 }
 fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mode: bool) -> R<()> {
     let _guard = acquire_vault(vault)?;
@@ -868,6 +1188,7 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
     }
     let snap = snapshot_path(vault, latest.receipt.serial);
     let m = read_bundle(&snap)?;
+    require_marker(&snap, &m)?;
     if !verify_receipt_bundle(&latest.receipt, &m) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1016,7 +1337,39 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
             .serial,
         1
     );
-    let second = sign_inner(&b2, &vault, &key, later + 1, true).unwrap();
+    // A prospect with authentic predecessor but a regressed or different-store
+    // snapshot must be refused before writing immutable authority artifacts.
+    let prior = verify_vault_history(&vault, public, later + 1)
+        .unwrap()
+        .unwrap();
+    let mut regressed = m2.clone();
+    regressed.store_id = "aa".repeat(16);
+    assert!(prospective(&regressed, Some(&prior), later + 1).is_err());
+    regressed = m2.clone();
+    regressed.started_ms = prior.receipt.snapshot_started_ms - 1;
+    assert!(prospective(&regressed, Some(&prior), later + 1).is_err());
+    regressed = m2.clone();
+    regressed.stage_seq = -1;
+    assert!(prospective(&regressed, Some(&prior), later + 1).is_err());
+    assert!(!receipt_path(&vault, 2).exists());
+    // Simulate authorized manifest-first transport. The incoming staging
+    // directory has a durable expiry record before receiving any raw bytes.
+    let incoming = fresh_raw_dir(&vault.join("incoming").join("2"), &marker_for(&m2)).unwrap();
+    write_manifest(&incoming, &m2).unwrap();
+    for file in [
+        "stage.db".to_owned(),
+        "activity.db".to_owned(),
+        archive_name(m2.new_chunk.as_ref().unwrap()),
+    ] {
+        let source = b2.join(&file);
+        copy_verified(
+            &source,
+            &incoming.join(&file),
+            digest_file(&source).unwrap(),
+        )
+        .unwrap();
+    }
+    let second = sign_inner(&incoming, &vault, &key, later + 1, true).unwrap();
     assert_eq!(second.receipt.serial, 2);
     assert!(
         !snapshot_path(&vault, 1).exists(),
@@ -1044,6 +1397,21 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
             .serial,
         2
     );
+    // Copy an authentic earlier receipt under a higher filename while
+    // retaining a stale pointer: history must cover filename N, not payload N-1.
+    let second_bytes = gate::capped_read(&receipt_path(&vault, 2), MAX_MANIFEST).unwrap();
+    fresh_file(&receipt_path(&vault, 3), &second_bytes).unwrap();
+    assert!(verify_vault_history(&vault, public, later + 2).is_err());
+    std::fs::remove_file(receipt_path(&vault, 3)).unwrap();
+    // Latest raw backup corruption cannot permit an otherwise valid receipt reissue.
+    let activity = snapshot_path(&vault, 2).join("activity.db");
+    let original = std::fs::read(&activity).unwrap();
+    std::fs::remove_file(&activity).unwrap();
+    assert!(sign_inner(&b2, &vault, &key, later + 2, true).is_err());
+    fresh_file(&activity, b"synthetic corrupt").unwrap();
+    assert!(sign_inner(&b2, &vault, &key, later + 2, true).is_err());
+    std::fs::remove_file(&activity).unwrap();
+    fresh_file(&activity, &original).unwrap();
     let restored = base.join("restored");
     restore_inner(&vault, &restored, public, later + 2, true).unwrap();
     let restored_store = PilotStore::open_for_test(&restored).unwrap();
@@ -1072,6 +1440,47 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     assert_eq!(latest.receipt.serial, 2);
 
     let after = second.receipt.snapshot_expires_ms + 1;
+    // Incomplete unsent export and partially received/snapshotted next serial
+    // are expired by their durable marker even without a manifest/receipt.
+    let mut partial = marker_for(&m2);
+    partial.serial = 3;
+    partial.new_chunk = None;
+    let partial_snap = fresh_raw_dir(&snapshot_path(&vault, 3), &partial).unwrap();
+    let partial_in = fresh_raw_dir(&vault.join("incoming").join("3"), &partial).unwrap();
+    let partial_export = fresh_raw_dir(&server.join("export-partial"), &partial).unwrap();
+    for d in [&partial_snap, &partial_in, &partial_export] {
+        fresh_file(&d.join("stage.db"), b"synthetic incomplete raw bytes").unwrap();
+        fresh_file(&d.join("stage.db-journal"), b"synthetic interrupted SQLite").unwrap();
+    }
+    let archive_file = vault
+        .join("archives")
+        .join(archive_name(second.receipt.archive_chain.last().unwrap()));
+    let archive_bytes = std::fs::read(&archive_file).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&archive_file)
+        .unwrap()
+        .write_all(b"synthetic corruption")
+        .unwrap();
+    assert!(
+        gc_vault_inner(&vault, public, after).is_err(),
+        "corrupt durable archive still fails serving/restore closed"
+    );
+    assert!(
+        !partial_snap.exists()
+            && !partial_in.exists()
+            && !incoming.exists()
+            && !snapshot_path(&vault, 2).exists(),
+        "expiry independent of broken authority"
+    );
+    gc_exports(store.root(), after).unwrap();
+    assert!(!partial_export.exists());
+    assert!(
+        archive_file.is_file(),
+        "temporary expiry never removes permanent aggregate"
+    );
+    std::fs::remove_file(&archive_file).unwrap();
+    fresh_file(&archive_file, &archive_bytes).unwrap();
     gc_vault_inner(&vault, public, after).unwrap();
     assert!(!snapshot_path(&vault, 2).exists());
     let refused = base.join("refused-old-restore");
