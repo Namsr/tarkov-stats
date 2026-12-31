@@ -56,7 +56,7 @@ impl QuotaPolicy {
 }
 const PILOT_PER_KEY_RECEIPTS: i64 = 200;
 const STAGE: &str = "
-CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)));
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND subject_commit IS NOT NULL AND length(subject_commit)=32) OR (phase<>1 AND subject_commit IS NULL)));
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,facts INTEGER NOT NULL,evidence BLOB NOT NULL CHECK(length(evidence)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE sealed_watermark(id INTEGER PRIMARY KEY CHECK(id=1),day INTEGER NOT NULL);
@@ -93,7 +93,7 @@ CREATE TABLE extra_privacy(kind TEXT,first_day INTEGER,last_day INTEGER,mode INT
 CREATE TABLE rank_hist(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,value INTEGER,installations INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle,metric,value)) WITHOUT ROWID;
 ";
 const ACTIVITY: &str = "
-CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)));
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND subject_commit IS NOT NULL AND length(subject_commit)=32) OR (phase<>1 AND subject_commit IS NULL)));
 CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
 CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL CHECK(new_registrations BETWEEN 0 AND 1000),active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
@@ -3107,6 +3107,22 @@ async fn local_activity(
     }
     local_job(a, c, |r, _, c, day, _| activity(r, c, day, false, false)).await
 }
+fn ingest_raids(
+    registry: &mut Connection,
+    stage: &mut Connection,
+    c: Credential,
+    p: Packet,
+    day: i64,
+    cycles: &[CycleSpec],
+    quota: QuotaPolicy,
+) -> R<()> {
+    verify_registry(registry, c)?;
+    if erase::credential_retired(registry, &c.id, day)? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    submit_with_policy(stage, c, p, day, cycles, quota)?;
+    activity(registry, c, day, false, true)
+}
 async fn local_raids(
     State(a): State<LocalHttp>,
     Extension(c): Extension<Credential>,
@@ -3115,9 +3131,7 @@ async fn local_raids(
     let cycles = a.cycles.clone();
     let quota = a.quota;
     local_job(a, c, move |r, d, c, day, _| {
-        verify_registry(r, c)?;
-        submit_with_policy(d, c, p, day, &cycles, quota)?;
-        activity(r, c, day, false, true)
+        ingest_raids(r, d, c, p, day, &cycles, quota)
     })
     .await
 }
@@ -5868,8 +5882,8 @@ mod operator;
 mod rights;
 pub(crate) use erase::{run_apply as run_erase_apply, run_begin as run_erase_begin};
 pub(crate) use operator::{
-    run_anchor_init, run_clean_export, run_erase_hold, run_export, run_import_receipt, run_keygen,
-    run_offhost_sign, run_owner_protection_check, run_restore, run_restore_gc, run_vault_gc,
-    run_vault_incoming, run_vault_init,
+    run_anchor_init, run_clean_export, run_erase_hold, run_erase_indeterminate, run_export,
+    run_import_receipt, run_keygen, run_offhost_sign, run_owner_protection_check, run_restore,
+    run_restore_gc, run_vault_gc, run_vault_incoming, run_vault_init,
 };
 pub(crate) use rights::{run_privacy_case_status, run_privacy_issue};

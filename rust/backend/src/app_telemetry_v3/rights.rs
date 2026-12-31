@@ -119,7 +119,8 @@ fn prove(registry: &mut Connection, c: Credential, request: Confirm, now: i64) -
         return Err(StatusCode::UNAUTHORIZED);
     };
     let today = now.div_euclid(DAY);
-    if last > today
+    if erase::credential_retired(&tx, &c.id, today)?
+        || last > today
         || last < today - 90
         || hash.len() != 32
         || ring::constant_time::verify_slices_are_equal(&hash, &c.hash).is_err()

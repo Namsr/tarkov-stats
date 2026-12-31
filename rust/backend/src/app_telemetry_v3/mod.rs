@@ -594,8 +594,8 @@ mod core;
 mod gate;
 pub(crate) use core::{
     router, run_anchor_init, run_clean_export, run_erase_apply, run_erase_begin, run_erase_hold,
-    run_export, run_import_receipt, run_init, run_keygen, run_maintenance, run_offhost_sign,
-    run_owner_protection_check, run_privacy_case_status, run_privacy_issue, run_restore,
-    run_restore_gc, run_retention_only, run_status, run_vault_gc, run_vault_incoming,
+    run_erase_indeterminate, run_export, run_import_receipt, run_init, run_keygen, run_maintenance,
+    run_offhost_sign, run_owner_protection_check, run_privacy_case_status, run_privacy_issue,
+    run_restore, run_restore_gc, run_retention_only, run_status, run_vault_gc, run_vault_incoming,
     run_vault_init,
 };

@@ -32,6 +32,8 @@ struct Bundle {
     new_chunk: Option<Chunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     erasure: Option<erase::EraseRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erasure_disposition: Option<erase::EraseDisposition>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +148,9 @@ fn validate_manifest(m: &Bundle) -> R<()> {
             None => m.stage_cursor != m.archive_cursor,
         }
     {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if m.erasure.is_some() != m.erasure_disposition.is_some() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     if let Some(req) = &m.erasure
@@ -557,8 +562,8 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
         gate::REGISTRY_ID,
     )?;
     match (erase::snapshot_state(&st, &rg)?, &m.erasure) {
-        (None, None) => {}
-        (Some(p), Some(req)) if p.matches(req) => {}
+        (None, None) if m.erasure_disposition.is_none() => {}
+        (Some(p), Some(req)) if p.matches(req) && p.outcome() == m.erasure_disposition => {}
         _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
     }
     pilot_registry_state(&rg)?;
@@ -656,7 +661,9 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
     let rg = local_open(&store.registry())?;
     let prior = reconcile_receipt(store, &rg, &mut st, now)?;
     let (lineage, cursor, _, sealed) = store.identity(&rg, &st)?;
-    let erasure = erase::snapshot_state(&st, &rg)?.map(|p| p.request(lineage));
+    let terminal = erase::snapshot_state(&st, &rg)?;
+    let erasure = terminal.as_ref().map(|p| p.request(lineage));
+    let erasure_disposition = terminal.as_ref().and_then(|p| p.outcome());
     if let Some(req) = &erasure {
         if !prior.as_ref().is_some_and(|v| req.matches_base(v)) || pending_archive(&st)?.is_some() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -789,6 +796,7 @@ fn export_inner(store: &PilotStore, dest: &Path, now: i64) -> R<Bundle> {
         archive_chain: chain,
         new_chunk: new,
         erasure,
+        erasure_disposition,
     };
     require_marker(dest, &manifest)?;
     verify_bundle_files(dest, &manifest)?;
@@ -1157,12 +1165,16 @@ fn acquire_vault(vault: &Path) -> R<std::fs::File> {
 fn authorize_erase_bundle(state: &AnchorState, head: Option<&Verified>, m: &Bundle) -> R<()> {
     match (&state.erasure, &m.erasure) {
         (Some(f), Some(req))
-            if &f.request == req && f.held() && head.is_some_and(|v| req.matches_base(v)) =>
+            if &f.request == req
+                && m.erasure_disposition == Some(f.disposition)
+                && f.held()
+                && head.is_some_and(|v| req.matches_base(v)) =>
         {
             Ok(())
         }
         (Some(f), Some(req))
             if &f.request == req
+                && m.erasure_disposition == Some(f.disposition)
                 && !f.held()
                 && head.is_some_and(|v| {
                     v.receipt.serial == m.serial
@@ -1173,7 +1185,7 @@ fn authorize_erase_bundle(state: &AnchorState, head: Option<&Verified>, m: &Bund
             Ok(())
         }
         (Some(f), None) if f.held() => Err(StatusCode::SERVICE_UNAVAILABLE),
-        (_, None) => Ok(()),
+        (_, None) if m.erasure_disposition.is_none() => Ok(()),
         _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
@@ -1608,11 +1620,14 @@ fn hold_inner(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     match &state.erasure {
-        Some(f) if f.held() && &f.request != req => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Some(f) if f.held() && (&f.request != req || !f.disposition.successful()) => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         _ => {}
     }
     state.erasure = Some(erase::EraseFence {
         request: req.clone(),
+        disposition: erase::EraseDisposition::Erased,
         completed_digest: None,
     });
     let bytes = sign_anchor(&state, key)?;
@@ -1639,6 +1654,9 @@ pub(crate) fn run_erase_hold(
     request: &Path,
     out: &Path,
 ) -> R<()> {
+    if std::env::var("APP_V3_ERASURE_OPERATOR_ENABLED").as_deref() != Ok("1") {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     require_owner_encryption(request)?;
     let req: erase::EraseRequest =
         serde_json::from_slice(&gate::capped_read(request, 4096)?).map_err(unavailable)?;
@@ -1648,6 +1666,93 @@ pub(crate) fn run_erase_hold(
     println!(
         "{}",
         json!({"state":"independent_restore_hold","case_id":req.operation})
+    );
+    Ok(())
+}
+fn indeterminate_hold_inner(
+    vault: &Path,
+    anchor: &Path,
+    out: &Path,
+    key: &Ed25519KeyPair,
+    decision: (&str, erase::EraseDisposition),
+    now: i64,
+    protected: bool,
+) -> R<()> {
+    let (op, reason) = decision;
+    if !protected
+        || reason.successful()
+        || hex::<16>(op).is_none()
+        || !out.is_absolute()
+        || out.exists()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let parent = gate::private_root(out.parent().ok_or(StatusCode::BAD_REQUEST)?)?;
+    require_owner_encryption(&parent)?;
+    let _a = acquire_anchor(vault, anchor)?;
+    let _v = acquire_vault(vault)?;
+    let public: [u8; 32] = key.public_key().as_ref().try_into().map_err(unavailable)?;
+    let (mut state, head) = bound_anchor(vault, anchor, public, now)?;
+    let latest = verify_vault_history(vault, public, now)?;
+    let fence = state
+        .erasure
+        .as_mut()
+        .filter(|f| f.held() && f.request.operation == op)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !anchor_matches(head.as_ref(), latest.as_ref())
+        || !head.as_ref().is_some_and(|v| fence.request.matches_base(v))
+        || (fence.disposition == erase::EraseDisposition::CaseExpired
+            && reason != erase::EraseDisposition::CaseExpired)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    // Explicit, independently signed owner disposition. It cannot certify
+    // erasure and never reopens an old snapshot or advances the original head.
+    let req = fence.request.clone();
+    fence.disposition = reason;
+    let bytes = sign_anchor(&state, key)?;
+    atomic_replace(&anchor.join(ANCHOR_STATE), &bytes)?;
+    let (actual, actual_head) = bound_anchor(vault, anchor, public, now)?;
+    if actual.erasure != state.erasure || !anchor_matches(head.as_ref(), actual_head.as_ref()) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    atomic_replace(&vault.join("latest.anchored.json"), &bytes)?;
+    gc_vault_raw(vault, now)?;
+    purge_manifested_raw(&vault.join("snapshots"), &req, false, req.base_serial)?;
+    purge_manifested_raw(&vault.join("incoming"), &req, false, req.base_serial + 1)?;
+    fresh_file(out, &bytes)?;
+    require_owner_encryption(out)
+}
+pub(crate) fn run_erase_indeterminate(
+    vault: &Path,
+    anchor: &Path,
+    keydir: &Path,
+    case: &str,
+    reason: &str,
+    out: &Path,
+) -> R<()> {
+    if std::env::var("APP_V3_ERASURE_OPERATOR_ENABLED").as_deref() != Ok("1") {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let reason = match reason {
+        "case_expired" => erase::EraseDisposition::CaseExpired,
+        "linkage_expired" => erase::EraseDisposition::LinkageExpired,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let key = read_key(keydir)?;
+    let protected = std::env::var("APP_V3_VAULT_PROTECTED").as_deref() == Ok("1");
+    indeterminate_hold_inner(
+        vault,
+        anchor,
+        out,
+        &key,
+        (case, reason),
+        crate::now_ms(),
+        protected,
+    )?;
+    println!(
+        "{}",
+        json!({"state":"independent_indeterminate_hold","case_id":case,"disposition":reason})
     );
     Ok(())
 }
@@ -1862,7 +1967,7 @@ pub(crate) fn run_offhost_sign(bundle: &Path, vault: &Path, anchor: &Path, keydi
     let r = sign_anchored(&bundle, vault, anchor, &key, crate::now_ms(), protected)?;
     println!(
         "{}",
-        json!({"verified_serial":r.receipt.serial,"archive_cursor":r.receipt.archive_cursor,"temporary_snapshot_expires_ms":r.receipt.snapshot_expires_ms})
+        json!({"verified_serial":r.receipt.serial,"archive_cursor":r.receipt.archive_cursor,"temporary_snapshot_expires_ms":r.receipt.snapshot_expires_ms,"erasure_disposition":m.erasure_disposition})
     );
     Ok(())
 }
@@ -2702,6 +2807,7 @@ fn verified_temporary_erasure_independent_hold_crash_resume_and_restore() {
     let (mut state, _) = bound_anchor(&vault, &anchor, public, at + 5).unwrap();
     state.erasure = Some(erase::EraseFence {
         request: req.clone(),
+        disposition: erase::EraseDisposition::Erased,
         completed_digest: None,
     });
     let held_bytes = sign_anchor(&state, &key).unwrap();
@@ -2720,7 +2826,7 @@ fn verified_temporary_erasure_independent_hold_crash_resume_and_restore() {
     let mut st = local_open(&store.stage()).unwrap();
     let mut rg = local_open(&store.registry()).unwrap();
     let p = erase::state(&st).unwrap().unwrap();
-    erase::redact_stage(&mut st, &p, &cred(1).id).unwrap();
+    erase::redact_stage(&mut st, &p, &cred(1).id, erase::EraseDisposition::Erased).unwrap();
     assert_eq!(
         rights::linked_counts(&st, &cred(1).id).unwrap(),
         rights::LinkedCounts::default()
@@ -2839,6 +2945,202 @@ fn verified_temporary_erasure_independent_hold_crash_resume_and_restore() {
     drop(rstore);
     drop(store);
     // Remove only this fresh synthetic directory (no symlinks).
+    fn clean(base: &Path, p: &Path) {
+        let r = std::fs::canonicalize(p).unwrap();
+        assert!(r.starts_with(base));
+        for e in std::fs::read_dir(&r).unwrap() {
+            let e = e.unwrap();
+            let t = e.file_type().unwrap();
+            assert!(!t.is_symlink());
+            if t.is_dir() {
+                clean(base, &e.path());
+            } else {
+                assert!(t.is_file());
+                std::fs::remove_file(e.path()).unwrap();
+            }
+        }
+        std::fs::remove_dir(r).unwrap();
+    }
+    let safe = std::fs::canonicalize(&base).unwrap();
+    clean(&safe, &safe);
+}
+
+#[test]
+fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
+    // All paths/keys/contributions are freshly generated synthetic fixtures.
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).unwrap();
+    let base =
+        std::env::temp_dir().join(format!("v3-erasure-indeterminate-{}", hex_string(&nonce)));
+    private_new_dir(&base).unwrap();
+    let server = base.join("server");
+    let keys = base.join("keys");
+    let vault = base.join("vault");
+    let anchor = base.join("anchor");
+    run_init(&server).unwrap();
+    run_keygen(&keys).unwrap();
+    run_vault_init(&vault, &keys).unwrap();
+    let public_bytes = gate::capped_read(&keys.join("ledger.pub"), 128).unwrap();
+    fresh_file(&server.join("ledger.pub"), &public_bytes).unwrap();
+    let key = read_key(&keys).unwrap();
+    let public = vault_public(&vault).unwrap();
+    let now = crate::now_ms();
+    let today = now.div_euclid(DAY);
+    anchor_init_inner(&anchor, &vault, &keys, &key, now).unwrap();
+    let anchor_id = hex::<16>(
+        &bound_anchor(&vault, &anchor, public, now)
+            .unwrap()
+            .0
+            .anchor_id,
+    )
+    .unwrap();
+    let store = PilotStore::open_for_test_with_anchor(&server, anchor_id).unwrap();
+    let mut stage = local_open(&store.stage()).unwrap();
+    let mut registry = local_open(&store.registry()).unwrap();
+    activity(&mut registry, cred(1), today, true, true).unwrap();
+    submit(
+        &mut stage,
+        cred(1),
+        packet(1, 1, today, "customs", Some(1)),
+        today,
+        &[],
+    )
+    .unwrap();
+    drop(stage);
+    drop(registry);
+    let b1 = server.join("export-before");
+    export_inner(&store, &b1, now).unwrap();
+    let first = sign_anchored(&b1, &vault, &anchor, &key, now + 1, true).unwrap();
+    import_inner(&store, &vault.join("latest.anchored.json"), now + 2).unwrap();
+    let mut stage = local_open(&store.stage()).unwrap();
+    let mut registry = local_open(&store.registry()).unwrap();
+    // A later contribution MUST survive (otherwise old raw snapshot restored).
+    activity(&mut registry, cred(2), today, true, true).unwrap();
+    submit(
+        &mut stage,
+        cred(2),
+        packet(2, 1, today, "woods", Some(2)),
+        today,
+        &[],
+    )
+    .unwrap();
+    let case = rights::verified_synthetic_case(&mut registry, "erase", cred(1), now + 3).unwrap();
+    let req = erase::EraseRequest {
+        operation: case,
+        store_id: hex_string(&first.store),
+        base_serial: first.receipt.serial,
+        base_digest: hex_string(&first.digest),
+    };
+    erase::start_pair(&mut stage, &mut registry, &req, now + 5).unwrap();
+    drop(stage);
+    drop(registry);
+    let held = base.join("hold.json");
+    hold_inner(&req, &vault, &anchor, &held, &key, now + 6, true).unwrap();
+    let held_bytes = gate::capped_read(&held, MAX_ANCHOR).unwrap();
+    // The usual case still exists initially: explicit failure disposition cannot
+    // be used to dodge a feasible verified erasure.
+    let wrong_permit = base.join("wrong-case-expired.json");
+    indeterminate_hold_inner(
+        &vault,
+        &anchor,
+        &wrong_permit,
+        &key,
+        (&req.operation, erase::EraseDisposition::CaseExpired),
+        now + 7,
+        true,
+    )
+    .unwrap();
+    let wrong_bytes = gate::capped_read(&wrong_permit, MAX_ANCHOR).unwrap();
+    assert!(erase::apply_verified(&store, &wrong_bytes, now + 8).is_err());
+    // Simulate ordinary proof expiration before raw-day eligibility expires.
+    let later = now + 8 * DAY;
+    let mut stage = local_open(&store.stage()).unwrap();
+    let registry = local_open(&store.registry()).unwrap();
+    finalize(&mut stage, later.div_euclid(DAY)).unwrap();
+    expire_inactive(&registry, later.div_euclid(DAY)).unwrap();
+    assert_eq!(totals(&stage).0, 2);
+    drop(stage);
+    drop(registry);
+    assert!(erase::apply_verified(&store, &held_bytes, later).is_err());
+    let refused = base.join("old-refused");
+    assert!(restore_anchored(&vault, &anchor, &refused, public, later, true).is_err());
+    assert!(!refused.exists());
+    let failed_permit = base.join("terminal-indeterminate.json");
+    indeterminate_hold_inner(
+        &vault,
+        &anchor,
+        &failed_permit,
+        &key,
+        (&req.operation, erase::EraseDisposition::CaseExpired),
+        later + 1,
+        true,
+    )
+    .unwrap();
+    let failed_bytes = gate::capped_read(&failed_permit, MAX_ANCHOR).unwrap();
+    let (_, outcome) = erase::apply_verified(&store, &failed_bytes, later + 2).unwrap();
+    assert_eq!(outcome, erase::EraseDisposition::CaseExpired);
+    assert!(!outcome.successful());
+    let stage = local_open(&store.stage()).unwrap();
+    let registry = local_open(&store.registry()).unwrap();
+    assert!(erase::require_idle(&stage, &registry).is_err());
+    assert_eq!(totals(&stage).0, 2);
+    assert!(verify_registry(&registry, cred(1)).is_ok());
+    drop(stage);
+    drop(registry);
+    assert!(!b1.exists() && !snapshot_path(&vault, 1).exists() && receipt_path(&vault, 1).exists());
+    let b2 = server.join("export-failure-fresh");
+    let m = export_inner(&store, &b2, later + 3).unwrap();
+    assert_eq!(
+        m.erasure_disposition,
+        Some(erase::EraseDisposition::CaseExpired)
+    );
+    let (state, head) = bound_anchor(&vault, &anchor, public, later + 3).unwrap();
+    let mut falsely_completed = m.clone();
+    falsely_completed.erasure_disposition = Some(erase::EraseDisposition::Erased);
+    assert!(authorize_erase_bundle(&state, head.as_ref(), &falsely_completed).is_err());
+    let incoming = fresh_raw_dir(
+        &vault.join("incoming").join(m.serial.to_string()),
+        &marker_for(&m),
+    )
+    .unwrap();
+    for (name, digest) in [
+        ("stage.db", &m.stage_sha256),
+        ("activity.db", &m.activity_sha256),
+    ] {
+        copy_verified(
+            &b2.join(name),
+            &incoming.join(name),
+            hex::<32>(digest).unwrap(),
+        )
+        .unwrap();
+    }
+    write_manifest(&incoming, &m).unwrap();
+    let second = sign_anchored(&incoming, &vault, &anchor, &key, later + 4, true).unwrap();
+    assert_eq!(second.receipt.serial, 2);
+    let (done, _) = bound_anchor(&vault, &anchor, public, later + 4).unwrap();
+    let fence = done.erasure.unwrap();
+    assert!(!fence.held() && !fence.disposition.successful());
+    import_inner(&store, &vault.join("latest.anchored.json"), later + 5).unwrap();
+    let stage = local_open(&store.stage()).unwrap();
+    let registry = local_open(&store.registry()).unwrap();
+    erase::require_idle(&stage, &registry).unwrap();
+    assert_eq!(totals(&stage).0, 2);
+    drop(stage);
+    drop(registry);
+    let restored = base.join("restored-fresh");
+    restore_anchored(&vault, &anchor, &restored, public, later + 6, true).unwrap();
+    let restored_store = PilotStore::open_for_test_with_anchor(&restored, anchor_id).unwrap();
+    let stage = local_open(&restored_store.stage()).unwrap();
+    let registry = local_open(&restored_store.registry()).unwrap();
+    erase::require_idle(&stage, &registry).unwrap();
+    assert_eq!(totals(&stage).0, 2);
+    assert!(verify_registry(&registry, cred(1)).is_ok());
+    assert!(verify_registry(&registry, cred(2)).is_ok());
+    assert!(!snapshot_path(&vault, 1).exists() && receipt_path(&vault, 1).exists());
+    drop(stage);
+    drop(registry);
+    drop(restored_store);
+    drop(store);
     fn clean(base: &Path, p: &Path) {
         let r = std::fs::canonicalize(p).unwrap();
         assert!(r.starts_with(base));

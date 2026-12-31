@@ -211,6 +211,23 @@ fn main() {
                     })
                 })
             })),
+            "app-v3-erase-indeterminate" => Some(path(2).and_then(|v| {
+                let case = args
+                    .get(5)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                let reason = args
+                    .get(6)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                path(3).and_then(|a| {
+                    path(4).and_then(|k| {
+                        path(7).and_then(|out| {
+                            app_telemetry_v3::run_erase_indeterminate(v, a, k, case, reason, out)
+                        })
+                    })
+                })
+            })),
             "app-v3-erase-apply" => Some(path(2).and_then(|r| {
                 path(3).and_then(|permit| app_telemetry_v3::run_erase_apply(r, permit))
             })),

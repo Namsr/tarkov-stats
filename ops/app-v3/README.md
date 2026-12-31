@@ -266,15 +266,21 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    signed receipt on the VPS and independently anchored owner vault. No
    unresolved archive preparation, unknown raw copies or alternate live store.
    Use only the protected operator context with
-   `APP_V3_ERASURE_OPERATOR_ENABLED=1`; defaults remain OFF. The public APP
+   `APP_V3_ERASURE_OPERATOR_ENABLED=1` on both source and owner authority;
+   defaults remain OFF. The public APP
    deployment/receipt gates and local affirmative consent are unchanged.
 2. Issue an `erase` challenge with `app-v3-privacy-issue`, obtain the
    participant's explicit private proof, then run
    `app-v3-erase-begin <private-live-root> <case-id> <new-private-request-file>`.
    This verifies the actual confirmed case and durably holds intake, private
    proof mutations and archive preparation across both databases. It records
-   the count of still-linked facts as a temporary check, not their contents.
-   No target data is deleted before the independently signed hold.
+   the count of still-linked facts and a temporary domain-separated commitment
+   to the verified subject, not their contents or a durable subject history.
+   No target data is deleted before the independently signed hold. If the
+   opaque request file was lost during an interrupted start, repeat the same
+   case with a new private output path: the existing marker and commitment
+   are reused, even if the original proof has since expired; this cannot
+   start a fresh operation or authorize redaction.
 3. Transfer the opaque request file through the protected operator channel (no
    user tokens or raw personal data). On the independent owner authority run
    `app-v3-erase-hold <vault> <anchor> <keydir> <request> <new-private-permit>`.
@@ -290,7 +296,10 @@ still linkable; no attempt to reconstruct a subject after keys expire.
 4. Return only the signed hold permit (not the owner signing key), then run
    `app-v3-erase-apply <private-live-root> <signed-hold-permit>`. The exact
    verified operation, independent anchor identity and base receipt must match.
-   Known pre-hold export copies are cleaned using their validated markers.
+   The original subject commitment is rechecked before source raw-copy cleanup
+   and before each mutation; a wrong bound credential fails even if the linked
+   fact counts happen to match. Known pre-hold export copies are cleaned using
+   their validated markers.
    Only the authenticated installation's still-linked staged/weekly carry facts,
    relevant registration and proof mappings, and current per-key quota slots
    are removed. Affected daily totals and still-open-period evidence are rebuilt
@@ -306,11 +315,27 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    bounded automatic expiry remains independent; if a previously linked
    contribution lost its mapping before redaction, the count mismatch keeps
    intake/archive held rather than claiming success or guessing which aggregate
-   to alter. Investigate promptly through the lawful private process.
-6. Only after both DBs are redacted and checkpointed, make an exact scrubbed
+   to alter. If the confirmed case itself expires, the same conservative hold
+   continues. Investigate promptly through the lawful private process.
+   The protected owner can issue an explicitly signed terminal indeterminate
+   disposition using `app-v3-erase-indeterminate <vault> <anchor> <keydir>
+   <case-id> <case_expired|linkage_expired> <new-private-permit>` while the
+   independent hold is active, then run `app-v3-erase-apply` with that permit.
+   `case_expired` is permitted only for an actually unavailable original proof:
+   it makes no additional erasure, preserves the current source (including any
+   still lawfully retained temporary records) and may require a new verified
+   request. `linkage_expired` is permitted only when fewer original facts
+   remain linkable than at begin and the original subject proof is still valid;
+   it removes only those still verified facts and does not modify any already
+   unlinked final aggregates. Neither is successful erasure. Binding corruption
+   or a separate sticky retention/integrity fault requires reviewed recovery,
+   not a manual override; the terminal disposition cannot clear such a fault.
+6. Only after both DBs have the same terminal disposition and are checkpointed,
+   with the temporary subject commitment and original count scrubbed, make an exact
    replacement `app-v3-export`; use the normal protected
    `app-v3-vault-incoming` transfer and `app-v3-offhost-sign`. The external
-   signer refuses an ordinary/wrong-operation bundle or leftover prior raw
+   signer refuses an ordinary/wrong-operation or mismatched-disposition bundle
+   or leftover prior raw
    copies, verifies the clean paired snapshot and exact next receipt/unchanged
    archive chain, then atomically completes the independently signed fence.
    The same exact successor can recover an interrupted anchor update. Existing
@@ -318,18 +343,23 @@ still linkable; no attempt to reconstruct a subject after keys expire.
    possible; unknown copies can still block completion. Account for all
    designated restore quarantines/transport paths and no generic backups.
 7. Import the new anchored receipt using `app-v3-import-receipt`. Only the
-   exact completed erasure receipt clears the two durable hold markers. A
+   exact completed operation receipt and signed disposition clear the two durable
+   hold markers. A
    crash between markers still fails admission until the exact import resumes.
    A later restore uses the clean pair and reapplies ordinary retention and
-   conservative daily recovery guards. Confirm completion only after this
-   verification. During the temporary no-raw-recovery window, source local
+   conservative daily recovery guards. Never restore an old raw copy, including
+   when resolving an indeterminate outcome. Distinguish an actually completed
+   erasure from a failed/indeterminate outcome in the private response, and
+   confirm success only after the clean pair and exact signed result are
+   verified. During the temporary no-raw-recovery window, source local
    journals remain intact; APP receiving may be paused (potentially up to the
    prior raw snapshot's 48-hour expiry, longer if verification/authority is
    unavailable). Eligible unsent data retries from local outboxes, while any
    past the 14-day cutoff remains local.
 
 The synthetic two-host fixture exercises the exact code, including interrupted
-anchor/stage/registry steps, old-restore refusal and clean-pair restoration.
+anchor/stage/registry steps, old-restore refusal, subject rebinding, ordinary
+TTL/proof expiry, signed failed/indeterminate outcomes and clean-pair restoration.
 Independent hold covers the supported restore protocol, not arbitrary manual
 whole-host/hypervisor rollback outside that protocol. Recovered startup must
 require the current independent authority and no untracked raw snapshots.
