@@ -1,6 +1,8 @@
 mod achievement_tempo;
 pub mod achievements;
+#[cfg(test)]
 mod app_telemetry;
+mod app_telemetry_v3;
 pub mod arena;
 mod arena_batch;
 mod arena_capture;
@@ -168,6 +170,14 @@ mod regular_risk_reference_backfill;
 mod night_scope;
 
 fn main() {
+    if env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("app-v3-init")){
+        let args:Vec<_>=env::args_os().collect();
+        if args.len()!=3 || app_telemetry_v3::run_init(std::path::Path::new(&args[2])).is_err(){
+            eprintln!("APP v3 init refused; requires fresh dedicated private directory");std::process::exit(2);
+        }
+        return;
+    }
+
     if night_scope::validate().is_err() {
         eprintln!("offseason requires explicitly disabled Seasonal without a cycle ID");
         std::process::exit(2);
@@ -1037,7 +1047,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(donation_payment::router());
-    let app = app.merge(app_telemetry::router(config.clone()));
+    let app = app.merge(app_telemetry_v3::router(config.clone()));
     let favorites_capture = favorites::capture_drain();
     let favorites_write = seasonal_capture_drain::Drain::new();
     let app = app.merge(auth_entry::router(

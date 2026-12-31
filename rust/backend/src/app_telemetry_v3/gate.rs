@@ -1,0 +1,500 @@
+//! Explicit preactivation gates, private storage and signed off-host receipt.
+//! No receipt is minted by the web process. Legacy v2 is never mounted.
+use super::*;
+use ring::signature;
+use std::fs::{File, OpenOptions};
+pub(super) const STAGE_ID: i64 = 0x54415633;
+pub(super) const REGISTRY_ID: i64 = 0x54414333;
+pub(super) const CAP: u64 = 512 * 1024 * 1024;
+pub(super) const WARN: u64 = 400 * 1024 * 1024;
+pub(super) const RESERVE: u64 = 5 * 1024 * 1024 * 1024;
+const HEADROOM: u64 = 64 * 1024 * 1024;
+const GROWTH: u64 = 16 * 1024 * 1024;
+const MAX_RECEIPT: usize = 1024 * 1024;
+const FRESH_MS: i64 = 48 * 60 * 60 * 1000;
+const DOMAIN: &[u8] = b"TarkovStats-APP-v3-offhost-receipt-v1\0";
+
+pub(super) fn enabled() -> bool {
+    std::env::var("APP_ANONYMOUS_V3_ENABLED").as_deref() == Ok("1")
+        && std::env::var("APP_ANONYMOUS_V3_PILOT_APPROVED").as_deref() == Ok("1")
+        && std::env::var("APP_V3_PROXY_VERIFIED").as_deref() == Ok("1")
+}
+fn private_root(root: &Path) -> R<PathBuf> {
+    if !root.is_absolute() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let metadata = std::fs::symlink_metadata(root).map_err(unavailable)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    std::fs::canonicalize(root).map_err(unavailable)
+}
+fn regular(path: &Path) -> R<()> {
+    let m = std::fs::symlink_metadata(path).map_err(unavailable)?;
+    if !m.is_file() || m.file_type().is_symlink() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
+pub(super) fn create_store(root: &Path) -> R<(PathBuf, PathBuf)> {
+    if !root.is_absolute() || root.exists() || root.file_name().is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let parent = root.parent().ok_or(StatusCode::BAD_REQUEST)?;
+    if !parent.is_dir() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(root).map_err(unavailable)?;
+    let root = private_root(root)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(root.join("writer.lock"))
+        .map_err(unavailable)?;
+    Ok((root.join("activity.db"), root.join("stage.db")))
+}
+fn capped_read(path: &Path, max: usize) -> R<Vec<u8>> {
+    use std::io::Read;
+    regular(path)?;
+    if std::fs::metadata(path).map_err(unavailable)?.len() > max as u64 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut out = Vec::new();
+    File::open(path)
+        .map_err(unavailable)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(unavailable)?;
+    if out.len() > max {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(out)
+}
+pub(super) fn receipt_signing_bytes(payload: &str) -> Vec<u8> {
+    let mut signed = DOMAIN.to_vec();
+    signed.extend_from_slice(payload.as_bytes());
+    signed
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Chunk {
+    pub first: i64,
+    pub through: i64,
+    pub sha256: String,
+    pub logical_sha256: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    pub version: u32,
+    pub store_id: String,
+    pub serial: i64,
+    pub snapshot_started_ms: i64,
+    pub verified_ms: i64,
+    pub stage_sha256: String,
+    pub registry_sha256: String,
+    pub stage_bytes: u64,
+    pub registry_bytes: u64,
+    pub sealed_through: i64,
+    pub archive_cursor: i64,
+    pub archive_chain: Vec<Chunk>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    pub payload: String,
+    pub signature: String,
+}
+#[derive(Clone)]
+pub(super) struct Verified {
+    pub receipt: Receipt,
+    pub digest: [u8; 32],
+    pub store: [u8; 16],
+    pub last_archive_digest: Option<[u8; 32]>,
+}
+pub(super) fn verify_envelope(bytes: &[u8], public: [u8; 32], now: i64) -> R<Verified> {
+    if bytes.len() > MAX_RECEIPT {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(unavailable)?;
+    let sig = hex::<64>(&envelope.signature).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    signature::UnparsedPublicKey::new(&signature::ED25519, public)
+        .verify(&receipt_signing_bytes(&envelope.payload), &sig)
+        .map_err(unavailable)?;
+    let r: Receipt = serde_json::from_str(&envelope.payload).map_err(unavailable)?;
+    let store = hex::<16>(&r.store_id).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if r.version != 1
+        || r.serial <= 0
+        || r.snapshot_started_ms <= 0
+        || r.verified_ms < r.snapshot_started_ms
+        || r.verified_ms > now
+        || now.saturating_sub(r.snapshot_started_ms) > FRESH_MS
+        || r.stage_bytes == 0
+        || r.registry_bytes == 0
+        || r.stage_bytes > CAP
+        || r.registry_bytes > CAP
+        || hex::<32>(&r.stage_sha256).is_none()
+        || hex::<32>(&r.registry_sha256).is_none()
+        || r.sealed_through < r.archive_cursor
+        || r.sealed_through > now.div_euclid(DAY)
+        || r.archive_cursor < -1
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut next = 0i64;
+    let mut last = None;
+    for chunk in &r.archive_chain {
+        let d = hex::<32>(&chunk.sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if hex::<32>(&chunk.logical_sha256).is_none()
+            || chunk.first != next
+            || chunk.through < chunk.first
+            || (chunk.through + 4).rem_euclid(7) != 0
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        next = chunk
+            .through
+            .checked_add(1)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        last = Some(d);
+    }
+    if r.archive_cursor != next - 1 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Verified {
+        receipt: r,
+        digest: Sha256::digest(bytes).into(),
+        store,
+        last_archive_digest: last,
+    })
+}
+#[derive(Clone)]
+pub(super) struct PilotStore {
+    root: PathBuf,
+    public: [u8; 32],
+    cap: u64,
+    reserve: u64,
+    headroom: u64,
+}
+#[derive(Debug)]
+pub(super) struct Usage {
+    pub bytes: u64,
+    pub available: u64,
+    pub warning: bool,
+}
+impl PilotStore {
+    pub(super) fn configured() -> R<Self> {
+        if std::env::var_os("APP_TELEMETRY_DB").is_some()
+            || std::env::var("APP_DESKTOP_AUTH_ENABLED").as_deref() == Ok("1")
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let root = PathBuf::from(
+            std::env::var_os("APP_V3_STORAGE_ROOT").ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        );
+        Self::open(&root)
+    }
+    pub(super) fn open(root: &Path) -> R<Self> {
+        let root = private_root(root)?;
+        for name in ["stage.db", "activity.db", "writer.lock", "ledger.pub"] {
+            regular(&root.join(name))?;
+        }
+        let public_utf8 = capped_read(&root.join("ledger.pub"), 128)?;
+        let public = hex::<32>(
+            std::str::from_utf8(&public_utf8)
+                .map_err(unavailable)?
+                .trim(),
+        )
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok(Self {
+            root,
+            public,
+            cap: CAP,
+            reserve: RESERVE,
+            headroom: HEADROOM,
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn open_for_test(root: &Path) -> R<Self> {
+        let mut s = Self::open(root)?;
+        s.cap = 32 * 1024 * 1024;
+        s.reserve = 0;
+        s.headroom = 2 * 1024 * 1024;
+        Ok(s)
+    }
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+    pub(super) fn registry(&self) -> PathBuf {
+        self.root.join("activity.db")
+    }
+    pub(super) fn stage(&self) -> PathBuf {
+        self.root.join("stage.db")
+    }
+    pub(super) fn acquire(&self) -> R<File> {
+        let p = self.root.join("writer.lock");
+        regular(&p)?;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p)
+            .map_err(unavailable)?;
+        f.try_lock().map_err(unavailable)?;
+        Ok(f)
+    }
+    pub(super) fn usage(&self) -> R<Usage> {
+        let bytes = tree_bytes(&self.root)?;
+        let available = free_space(&self.root).map_err(unavailable)?;
+        Ok(Usage {
+            bytes,
+            available,
+            warning: bytes >= WARN,
+        })
+    }
+    pub(super) fn precheck(&self) -> R<Usage> {
+        let u = self.usage()?;
+        if u.bytes.saturating_add(self.headroom) > self.cap
+            || u.available < self.reserve.saturating_add(self.headroom)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(u)
+    }
+    pub(super) fn postcheck(&self) -> R<()> {
+        let u = self.usage()?;
+        if u.bytes > self.cap || u.available < self.reserve {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(())
+    }
+    pub(super) fn receipt(&self, now: i64) -> R<Verified> {
+        verify_envelope(
+            &capped_read(&self.root.join("receipt.json"), MAX_RECEIPT)?,
+            self.public,
+            now,
+        )
+    }
+    pub(super) fn identity(
+        &self,
+        registry: &Connection,
+        stage: &Connection,
+    ) -> R<([u8; 16], i64, Option<Vec<u8>>, i64)> {
+        if stage
+            .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+            .map_err(unavailable)?
+            != STAGE_ID
+            || registry
+                .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+                .map_err(unavailable)?
+                != REGISTRY_ID
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let (store, cursor, digest): ([u8; 16], i64, Option<Vec<u8>>) = stage
+            .query_row(
+                "SELECT store_id,closed_through,last_digest FROM archive_control WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(unavailable)?;
+        let rstore: [u8; 16] = registry
+            .query_row(
+                "SELECT store_id FROM registry_control WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(unavailable)?;
+        let sealed: i64 = stage
+            .query_row("SELECT day FROM sealed_watermark WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(unavailable)?;
+        if rstore != store || cursor > sealed || (cursor == -1) != digest.is_none() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok((store, cursor, digest, sealed))
+    }
+    pub(super) fn admit(
+        &self,
+        registry: &mut Connection,
+        stage: &mut Connection,
+        now: i64,
+    ) -> R<()> {
+        let u = self.precheck()?;
+        let verified = self.receipt(now)?;
+        let (store, cursor, last, sealed) = self.identity(registry, stage)?;
+        if store != verified.store
+            || cursor != verified.receipt.archive_cursor
+            || sealed < verified.receipt.sealed_through
+            || last.as_deref() != verified.last_archive_digest.as_ref().map(|x| x.as_slice())
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        // Persist monotonic receipt serial/digest; same serial cannot be
+        // replaced by alternate signed payload, even when still fresh.
+        let tx = stage
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let (serial, digest): (i64, Option<Vec<u8>>) = tx
+            .query_row(
+                "SELECT serial,digest FROM ledger_control WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(unavailable)?;
+        if verified.receipt.serial < serial
+            || verified.receipt.serial == serial
+                && digest.as_deref() != Some(verified.digest.as_slice())
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if verified.receipt.serial > serial {
+            if tx
+                .execute(
+                    "UPDATE ledger_control SET serial=?1,digest=?2 WHERE id=1 AND serial=?3",
+                    params![verified.receipt.serial, verified.digest.as_slice(), serial],
+                )
+                .map_err(unavailable)?
+                != 1
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        tx.commit().map_err(unavailable)?;
+        // Conservative bounded pager growth and WAL reserve. The host cap
+        // includes all files under this private root. No unbounded admissions;
+        // the production load test must validate margin under worst payload.
+        let grow = GROWTH.min(
+            self.cap
+                .saturating_sub(u.bytes)
+                .saturating_sub(self.headroom / 2),
+        );
+        for db in [&*registry, &*stage] {
+            let pages: i64 = db
+                .pragma_query_value(None, "page_count", |r| r.get(0))
+                .map_err(unavailable)?;
+            let bytes: i64 = db
+                .pragma_query_value(None, "page_size", |r| r.get(0))
+                .map_err(unavailable)?;
+            if pages <= 0 || bytes <= 0 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let max = pages.saturating_add((grow / bytes as u64) as i64);
+            db.pragma_update(None, "max_page_count", max)
+                .map_err(unavailable)?;
+            db.pragma_update(None, "wal_autocheckpoint", 256)
+                .map_err(unavailable)?;
+            db.pragma_update(None, "journal_size_limit", 8 * 1024 * 1024i64)
+                .map_err(unavailable)?;
+            db.pragma_update(None, "cache_size", -4096i64)
+                .map_err(unavailable)?;
+        }
+        Ok(())
+    }
+}
+fn tree_bytes(root: &Path) -> R<u64> {
+    let mut stack = vec![(root.to_path_buf(), 0u8)];
+    let mut bytes = 0u64;
+    let mut entries = 0u32;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 5 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for e in std::fs::read_dir(dir).map_err(unavailable)? {
+            let e = e.map_err(unavailable)?;
+            entries = entries.saturating_add(1);
+            if entries > 20000 {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let m = std::fs::symlink_metadata(e.path()).map_err(unavailable)?;
+            if m.file_type().is_symlink() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if m.is_file() {
+                bytes = bytes
+                    .checked_add(m.len())
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            } else if m.is_dir() {
+                stack.push((e.path(), depth + 1));
+            } else {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
+    Ok(bytes)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::KeyPair;
+    fn receipt(now: i64) -> Receipt {
+        Receipt {
+            version: 1,
+            store_id: "01".repeat(16),
+            serial: 1,
+            snapshot_started_ms: now - 1000,
+            verified_ms: now - 1,
+            stage_sha256: "02".repeat(32),
+            registry_sha256: "03".repeat(32),
+            stage_bytes: 8192,
+            registry_bytes: 4096,
+            sealed_through: -1,
+            archive_cursor: -1,
+            archive_chain: vec![],
+        }
+    }
+    #[test]
+    fn signed_receipt_freshness_lineage_and_contiguous_ranges() {
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let sign = |r: Receipt| {
+            let payload = serde_json::to_string(&r).unwrap();
+            let signature = key
+                .sign(&receipt_signing_bytes(&payload))
+                .as_ref()
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>();
+            serde_json::to_vec(&Envelope { payload, signature }).unwrap()
+        };
+        let now = crate::now_ms();
+        let good = sign(receipt(now));
+        assert!(verify_envelope(&good, public, now).is_ok());
+        let mut stale = receipt(now);
+        stale.snapshot_started_ms = now - FRESH_MS - 1;
+        assert!(verify_envelope(&sign(stale), public, now).is_err());
+        let mut changed = serde_json::from_slice::<Envelope>(&good).unwrap();
+        changed.payload = changed.payload.replace("\"serial\":1", "\"serial\":2");
+        assert!(verify_envelope(&serde_json::to_vec(&changed).unwrap(), public, now).is_err());
+        let mut gap = receipt(now);
+        gap.sealed_through = 3;
+        gap.archive_cursor = 3;
+        gap.archive_chain.push(Chunk {
+            first: 1,
+            through: 3,
+            sha256: "04".repeat(32),
+            logical_sha256: "05".repeat(32),
+        });
+        assert!(verify_envelope(&sign(gap), public, now).is_err());
+        let mut future = receipt(now);
+        future.verified_ms = now + 1;
+        assert!(verify_envelope(&sign(future), public, now).is_err());
+    }
+}
