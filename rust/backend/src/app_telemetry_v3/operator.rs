@@ -342,6 +342,14 @@ fn verify_bundle_files(dir: &Path, m: &Bundle) -> R<()> {
     let stage_seq: i64 = st
         .query_row("SELECT seq FROM continuity", [], |r| r.get(0))
         .map_err(unavailable)?;
+    let fault: i64 = st
+        .query_row("SELECT fault FROM retention_fault WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(unavailable)?;
+    if fault != 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let registry_seq: i64 = rg
         .query_row("SELECT seq FROM registry_control", [], |r| r.get(0))
         .map_err(unavailable)?;
@@ -915,15 +923,50 @@ fn sign_inner(
     verify_vault_history(vault, public, now)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 fn raw_cleanup(dir: &Path, m: &PendingMarker) -> R<()> {
+    clean_raw(dir, Some(m), false)
+}
+fn clean_raw(dir: &Path, m: Option<&PendingMarker>, restore: bool) -> R<()> {
     let d = gate::private_root(dir)?;
     let mut names = vec![
         "stage.db".to_owned(),
         "activity.db".to_owned(),
         "manifest.json".to_owned(),
     ];
-    if let Some(c) = &m.new_chunk {
+    if let Some(c) = m.and_then(|m| m.new_chunk.as_ref()) {
         names.push(archive_name(c));
     }
+    if restore {
+        names.extend(
+            ["writer.lock", "ledger.pub", "receipt.json"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+    let archive_cleanup = (|| -> R<()> {
+        if !restore {
+            return Ok(());
+        }
+        let archive = d.join("archives");
+        if archive.exists() {
+            let archive = raw_child(&d, &archive)?;
+            if let Some(c) = m.and_then(|m| m.new_chunk.as_ref()) {
+                let path = archive.join(archive_name(c));
+                if path.exists() {
+                    gate::regular(&path)?;
+                    std::fs::remove_file(path).map_err(unavailable)?;
+                }
+            }
+            if std::fs::read_dir(&archive)
+                .map_err(unavailable)?
+                .next()
+                .is_some()
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            std::fs::remove_dir(&archive).map_err(unavailable)?;
+        }
+        Ok(())
+    })();
     // A power loss during VACUUM INTO may leave SQLite's exact sidecars.
     for base in ["stage.db", "activity.db"] {
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -953,7 +996,10 @@ fn raw_cleanup(dir: &Path, m: &PendingMarker) -> R<()> {
         std::fs::remove_file(p).map_err(unavailable)?;
     }
     sync_dir(&d)?;
-    if unknown {
+    if unknown || m.is_none() || archive_cleanup.is_err() {
+        // With missing/invalid expiry proof, known temporary raw files are
+        // discarded immediately. Preserve the suspicious marker/unknown
+        // entries and alarm. No authority may reuse this untrusted copy.
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     // Marker survives interrupted cleanup; it is removed only after all known raw files.
@@ -983,6 +1029,14 @@ fn gc_raw_parent(parent: &Path, now: i64, export: bool) -> R<()> {
         }
         let result = (|| -> R<()> {
             let d = raw_child(&root, &e.path())?;
+            if !export
+                && !name
+                    .parse::<i64>()
+                    .ok()
+                    .is_some_and(|n| (1..=100000).contains(&n) && n.to_string() == name)
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
             if !d.join(MARKER).exists() {
                 // Marker-first guarantees no raw bytes before this point. Only an
                 // empty interrupted directory or private marker temp can be reclaimed.
@@ -1014,11 +1068,14 @@ fn gc_raw_parent(parent: &Path, now: i64, export: bool) -> R<()> {
                     std::fs::remove_dir(&d).map_err(unavailable)?;
                     return sync_dir(&root);
                 }
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                return clean_raw(&d, None, false);
             }
-            let m = read_marker(&d)?;
+            let m = match read_marker(&d) {
+                Ok(m) => m,
+                Err(_) => return clean_raw(&d, None, false),
+            };
             if !export && name != m.serial.to_string() {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                return clean_raw(&d, None, false);
             }
             if now > m.expires_ms {
                 raw_cleanup(&d, &m)?;
@@ -1179,6 +1236,95 @@ pub(crate) fn run_clean_export(root: &Path, path: &Path) -> R<()> {
     }
     raw_cleanup(&p, &m)
 }
+fn acquire_restore_parent(parent: &Path) -> R<std::fs::File> {
+    let parent = gate::private_root(parent)?;
+    let path = parent.join("restore.lock");
+    if !path.exists() {
+        fresh_file(&path, b"")?;
+    }
+    gate::regular(&path)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(unavailable)?;
+    f.try_lock().map_err(unavailable)?;
+    Ok(f)
+}
+fn restore_filename(name: &str) -> bool {
+    name.strip_prefix("restore-pending-")
+        .is_some_and(|n| hex::<16>(n).is_some())
+}
+fn gc_restore_parent(parent: &Path, now: i64) -> R<()> {
+    let parent = gate::private_root(parent)?;
+    let mut bad = false;
+    for e in std::fs::read_dir(&parent).map_err(unavailable)? {
+        let e = e.map_err(unavailable)?;
+        if !e.file_name().to_str().is_some_and(restore_filename) {
+            continue;
+        }
+        let result = (|| -> R<()> {
+            let d = raw_child(&parent, &e.path())?;
+            let m = match read_marker(&d) {
+                Ok(m) => m,
+                Err(_) => {
+                    let entries = std::fs::read_dir(&d)
+                        .map_err(unavailable)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(unavailable)?;
+                    if !d.join(MARKER).exists()
+                        && entries.iter().all(|e| {
+                            e.file_type().is_ok_and(|t| t.is_file())
+                                && e.file_name().to_str().is_some_and(temp_filename)
+                        })
+                    {
+                        for e in entries {
+                            std::fs::remove_file(e.path()).map_err(unavailable)?;
+                        }
+                        std::fs::remove_dir(&d).map_err(unavailable)?;
+                        return sync_dir(&parent);
+                    }
+                    return clean_raw(&d, None, true);
+                }
+            };
+            if now > m.expires_ms {
+                clean_raw(&d, Some(&m), true)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            bad = true;
+        }
+    }
+    if bad {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Ok(())
+    }
+}
+pub(crate) fn run_restore_gc(root: &Path) -> R<()> {
+    // Only the dedicated private restore namespace and the explicitly named
+    // target are eligible. No recursive deletion of arbitrary directories.
+    let parent = gate::private_root(root.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
+    let _guard = acquire_restore_parent(&parent)?;
+    let now = crate::now_ms();
+    let pending = gc_restore_parent(&parent, now);
+    let promoted = (|| -> R<()> {
+        if root.exists() && root.join(MARKER).exists() {
+            let d = raw_child(&parent, root)?;
+            let m = match read_marker(&d) {
+                Ok(m) => m,
+                Err(_) => return clean_raw(&d, None, true),
+            };
+            if now > m.expires_ms {
+                clean_raw(&d, Some(&m), true)?;
+            }
+        }
+        Ok(())
+    })();
+    pending?;
+    promoted
+}
 fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mode: bool) -> R<()> {
     let _guard = acquire_vault(vault)?;
     let latest =
@@ -1193,7 +1339,34 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     verify_bundle_files(&snap, &m)?;
-    let (registry, stage) = gate::create_store(root)?;
+    if !root.is_absolute() || root.exists() || root.file_name().is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let parent = gate::private_root(root.parent().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)?;
+    let _parent_guard = acquire_restore_parent(&parent)?;
+    gc_restore_parent(&parent, now)?;
+    if !test_mode {
+        let archive_bytes = if let Some(c) = &m.new_chunk {
+            bounded_regular(&vault.join("archives").join(archive_name(c)), None)?
+        } else {
+            0
+        };
+        gate::PilotStore::restore_volume(
+            &parent,
+            public,
+            m.stage_bytes
+                .saturating_add(m.activity_bytes)
+                .saturating_add(archive_bytes),
+        )?;
+    }
+    let mut nonce = [0u8; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
+    let q = parent.join(format!("restore-pending-{}", hex_string(&nonce)));
+    private_new_dir(&q)?;
+    record_marker(&q, &marker_for(&m))?;
+    fresh_file(&q.join("writer.lock"), b"")?;
+    let registry = q.join("activity.db");
+    let stage = q.join("stage.db");
     copy_verified(
         &snap.join("stage.db"),
         &stage,
@@ -1204,20 +1377,20 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
         &registry,
         hex::<32>(&m.activity_sha256).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
     )?;
-    fresh_file(&root.join("ledger.pub"), hex_string(&public).as_bytes())?;
+    fresh_file(&q.join("ledger.pub"), hex_string(&public).as_bytes())?;
     let store = {
         #[cfg(test)]
         {
             if test_mode {
-                PilotStore::open_for_test(root)?
+                PilotStore::open_for_test(&q)?
             } else {
-                PilotStore::open(root)?
+                PilotStore::open(&q)?
             }
         }
         #[cfg(not(test))]
         {
             let _ = test_mode;
-            PilotStore::open(root)?
+            PilotStore::open(&q)?
         }
     };
     if let Some(c) = m.new_chunk {
@@ -1241,14 +1414,30 @@ fn restore_inner(vault: &Path, root: &Path, public: [u8; 32], now: i64, test_mod
     let mut st = local_open(&store.stage())?;
     let rg = local_open(&store.registry())?;
     // Retention is recomputed at actual restore date, not the snapshot date.
-    finalize(&mut st, now.div_euclid(DAY))?;
-    expire_inactive(&rg, now.div_euclid(DAY))?;
+    retention_pass(&mut st, &rg, now.div_euclid(DAY))?;
     store.identity(&rg, &st)?;
     let (ss, rs) = store.continuity(&rg, &st)?;
     if ss < latest.receipt.stage_seq || rs < latest.receipt.registry_seq {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     store.postcheck()?;
+    checkpoint_secure(&st)?;
+    checkpoint_secure(&rg)?;
+    drop(st);
+    drop(rg);
+    drop(_lease);
+    drop(store);
+    // Keep marker until *after* atomic same-volume promotion. If a power
+    // loss lands between rename and marker removal, configured ingress
+    // refuses the marked target and the explicit restore-GC sees it.
+    if root.exists() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    sync_dir(&q)?;
+    std::fs::rename(&q, root).map_err(unavailable)?;
+    sync_dir(&parent)?;
+    std::fs::remove_file(root.join(MARKER)).map_err(unavailable)?;
+    sync_dir(root)?;
     Ok(())
 }
 pub(crate) fn run_restore(vault: &Path, root: &Path, public_hex: &str) -> R<()> {
@@ -1412,6 +1601,20 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     assert!(sign_inner(&b2, &vault, &key, later + 2, true).is_err());
     std::fs::remove_file(&activity).unwrap();
     fresh_file(&activity, &original).unwrap();
+    let mut abandoned = marker_for(&m2);
+    abandoned.started_ms = later - FRESH - 1;
+    abandoned.expires_ms = later - 1;
+    let abandoned_restore = base.join(format!("restore-pending-{}", "ab".repeat(16)));
+    private_new_dir(&abandoned_restore).unwrap();
+    record_marker(&abandoned_restore, &abandoned).unwrap();
+    fresh_file(
+        &abandoned_restore.join("activity.db"),
+        b"synthetic aborted restore",
+    )
+    .unwrap();
+    fresh_file(&abandoned_restore.join("writer.lock"), b"").unwrap();
+    gc_restore_parent(&base, later + 2).unwrap();
+    assert!(!abandoned_restore.exists());
     let restored = base.join("restored");
     restore_inner(&vault, &restored, public, later + 2, true).unwrap();
     let restored_store = PilotStore::open_for_test(&restored).unwrap();
@@ -1475,6 +1678,12 @@ fn offhost_operator_end_to_end_signed_chunks_restore_and_expiry() {
     );
     gc_exports(store.root(), after).unwrap();
     assert!(!partial_export.exists());
+    let invalid = server.join("export-marker-corrupt");
+    private_new_dir(&invalid).unwrap();
+    fresh_file(&invalid.join(MARKER), b"broken marker").unwrap();
+    fresh_file(&invalid.join("activity.db"), b"synthetic untrusted raw").unwrap();
+    assert!(gc_exports(store.root(), after).is_err());
+    assert!(!invalid.join("activity.db").exists() && invalid.join(MARKER).exists());
     assert!(
         archive_file.is_file(),
         "temporary expiry never removes permanent aggregate"

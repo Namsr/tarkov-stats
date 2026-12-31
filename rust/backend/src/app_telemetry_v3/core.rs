@@ -21,6 +21,10 @@ CREATE TABLE ledger_control(id INTEGER PRIMARY KEY CHECK(id=1),serial INTEGER NO
 INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1,-1,-1,0,0);
 CREATE TABLE continuity(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL,maintenance_day INTEGER NOT NULL);
 INSERT INTO continuity VALUES(1,0,-1);
+-- Sticky fault: a corrupted due period was discarded for privacy, never
+-- permit its incomplete candidate projection to reach the durable archive.
+CREATE TABLE retention_fault(id INTEGER PRIMARY KEY CHECK(id=1),fault INTEGER NOT NULL CHECK(fault IN (0,1)));
+INSERT INTO retention_fault VALUES(1,0);
 CREATE TABLE archive_prepared(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL,first_day INTEGER NOT NULL,through_day INTEGER NOT NULL,k INTEGER NOT NULL,logical_digest BLOB NOT NULL,file_digest BLOB);
 CREATE TABLE cycle_bounds(id TEXT PRIMARY KEY,first_day INTEGER NOT NULL,last_day INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE privacy_counts(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,n INTEGER NOT NULL,largest_raids INTEGER NOT NULL,total_raids INTEGER NOT NULL,out_n INTEGER NOT NULL,max_out INTEGER NOT NULL,max_surv INTEGER NOT NULL,max_killed INTEGER NOT NULL,kills_n INTEGER NOT NULL,max_kills INTEGER NOT NULL,sec_n INTEGER NOT NULL,max_sec INTEGER NOT NULL,xp_n INTEGER NOT NULL,max_xp INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle)) WITHOUT ROWID;
@@ -1193,6 +1197,90 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
     }
     Ok(())
 }
+// Expiry is independent of backup/receipt availability. Corrupt temporary
+// period metadata must not retain expired identifiers indefinitely. If normal
+// authenticated materialization fails and old rows/keys remain, discard only
+// the expired temporary material, persist a sticky fault, and refuse archive
+// publish/intake. Never delete existing durable anonymous archive files.
+fn retention_pass(stage: &mut Connection, registry: &Connection, today: i64) -> R<()> {
+    let registry_result = expire_inactive(registry, today);
+    let stage_result = retention_stage(stage, today);
+    registry_result?;
+    stage_result
+}
+fn retention_stage(stage: &mut Connection, today: i64) -> R<()> {
+    let sealed = finalize(stage, today);
+    if sealed.is_err() {
+        let tx = stage
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
+        let n=tx.execute("DELETE FROM staged_events WHERE day<?1",[today-GRACE]).map_err(unavailable)?
+            +tx.execute("DELETE FROM week_pending WHERE day+6-((day+3)%7)<?1",[today-GRACE]).map_err(unavailable)?
+            +tx.execute("DELETE FROM receipt_quota WHERE day<?1",[today]).map_err(unavailable)?
+            +tx.execute("DELETE FROM period_keys WHERE (kind='quota' AND last_day<?1) OR (kind<>'quota' AND last_day<?2)",params![today,today-GRACE]).map_err(unavailable)?;
+        if n > 0 {
+            tx.execute("UPDATE retention_fault SET fault=1 WHERE id=1", [])
+                .map_err(unavailable)?;
+            tx.execute("UPDATE continuity SET seq=seq+1 WHERE id=1", [])
+                .map_err(unavailable)?;
+            tx.execute(
+                "UPDATE sealed_watermark SET day=max(day,?1) WHERE id=1",
+                [today - GRACE - 1],
+            )
+            .map_err(unavailable)?;
+        }
+        tx.commit().map_err(unavailable)?;
+        checkpoint_secure(stage)?;
+    }
+    sealed
+}
+#[test]
+fn raw_expiry_on_corrupt_period_is_sticky_and_registry_is_independent() {
+    let mut stage = Connection::open_in_memory().unwrap();
+    let mut registry = Connection::open_in_memory().unwrap();
+    stage.execute_batch(STAGE).unwrap();
+    registry.execute_batch(ACTIVITY).unwrap();
+    registry
+        .execute(
+            "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+            [],
+        )
+        .unwrap();
+    let today = 20818;
+    activity(&mut registry, cred(1), today - 100, true, false).unwrap();
+    submit(
+        &mut stage,
+        cred(1),
+        packet(1, 1, today - 30, "customs", Some(1)),
+        today,
+        &[],
+    )
+    .unwrap();
+    submit(
+        &mut stage,
+        cred(2),
+        packet(2, 1, today, "customs", Some(2)),
+        today,
+        &[],
+    )
+    .unwrap();
+    stage
+        .execute(
+            "UPDATE period_keys SET secret=randomblob(32) WHERE kind='day' AND first_day=?1",
+            [today - 30],
+        )
+        .unwrap();
+    assert!(retention_pass(&mut stage, &registry, today + 1).is_err());
+    let counts:(i64,i64,i64)=stage.query_row("SELECT (SELECT count(*) FROM staged_events WHERE day<?1),(SELECT count(*) FROM staged_events),(SELECT fault FROM retention_fault)",[today-GRACE+1],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (0, 1, 1));
+    assert!(require_retention_safe(&stage).is_err());
+    let n: i64 = registry
+        .query_row("SELECT count(*) FROM registrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    // Exact aggregate candidate is not represented as a successful durable
+    // projection after this corruption; live gate remains sticky closed.
+}
 // Deliberately separate registry connection, has no events/cohort/tokens.
 #[allow(deprecated)]
 fn activity(
@@ -1991,6 +2079,17 @@ fn prepare_archive_file(
     }
     result
 }
+fn require_retention_safe(db: &Connection) -> R<()> {
+    let fault: i64 = db
+        .query_row("SELECT fault FROM retention_fault WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(unavailable)?;
+    if fault != 0 {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
+}
 fn prepare_archive_inner(
     db: &mut Connection,
     today: i64,
@@ -2000,6 +2099,7 @@ fn prepare_archive_inner(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
+    require_retention_safe(&tx)?;
     let pending = pending_archive(&tx)?;
     let (projection_today, projection_k) = pending
         .as_ref()
@@ -2201,6 +2301,7 @@ fn commit_prepared(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(unavailable)?;
+    require_retention_safe(&tx)?;
     let (store, cursor): ([u8; 16], i64) = tx
         .query_row(
             "SELECT store_id,closed_through FROM archive_control WHERE id=1",
@@ -4596,31 +4697,63 @@ fn expire_unbound_quarantine(store: &super::gate::PilotStore, now: i64) -> R<()>
     }
     Ok(())
 }
+fn retention_on_root(root: &Path, now: i64) -> R<()> {
+    // The operator's dedicated private root only; no generic database cleanup.
+    // This path does not trust a stale receipt, reserve or proxy configuration.
+    let root = super::gate::private_root(root)?;
+    if root.join("PENDING.json").exists() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let lock = root.join("writer.lock");
+    super::gate::regular(&lock)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)
+        .map_err(unavailable)?;
+    f.try_lock().map_err(unavailable)?;
+    let source_gc = operator::gc_exports(&root, now);
+    let open_checked = |name: &str, app: i64| -> R<Connection> {
+        let p = root.join(name);
+        super::gate::regular(&p)?;
+        let db = local_open(&p)?;
+        if db
+            .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+            .map_err(unavailable)?
+            != app
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(db)
+    };
+    let today = now.div_euclid(DAY);
+    // Each DB is attempted independently, even if the other is corrupted.
+    let rg = open_checked("activity.db", super::gate::REGISTRY_ID)
+        .and_then(|db| expire_inactive(&db, today).map(|_| ()));
+    let st = open_checked("stage.db", super::gate::STAGE_ID)
+        .and_then(|mut db| retention_stage(&mut db, today));
+    source_gc?;
+    rg?;
+    st
+}
+pub(crate) fn run_retention_only(root: &Path) -> R<()> {
+    retention_on_root(root, crate::now_ms())
+}
 pub(crate) fn run_maintenance(root: &Path) -> R<()> {
+    let now = crate::now_ms();
+    // Privacy pass precedes and is independent of every admission/authority
+    // check. Any fault still stops subsequent archival publication.
+    retention_on_root(root, now)?;
     let store = super::gate::PilotStore::open(root)?;
     let _lease = store.acquire()?;
-    let now = crate::now_ms();
-    // Remove expired temporary transport copies independently of website
-    // free space or a stale receipt; then assess whether new work may proceed.
-    operator::gc_exports(store.root(), now)?;
     expire_unbound_quarantine(&store, now)?;
     let _ = store.maintenance_precheck()?;
     let mut stage = local_open(&store.stage())?;
     let registry = local_open(&store.registry())?;
     let today = now.div_euclid(DAY);
+    require_retention_safe(&stage)?;
     reconcile_receipt(&store, &registry, &mut stage, now)?;
-    // Bound a maintenance pass to the oldest due period/day. If backlog
-    // remains, admission is fail-closed until subsequent passes catch up.
-    let due: Option<i64> = stage
-        .query_row(
-            "SELECT min(last_day) FROM period_keys WHERE kind<>'quota' AND last_day<?1",
-            [today - GRACE],
-            |r| r.get(0),
-        )
-        .map_err(unavailable)?;
-    let effective = due.map_or(today, |d| today.min(d + GRACE + 1));
-    finalize(&mut stage, effective)?;
-    expire_inactive(&registry, today)?;
+    let effective = today;
     let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
     let through = sealed - (sealed + 4).rem_euclid(7);
     let candidate: bool = stage
@@ -4736,5 +4869,5 @@ fn actual_v3_client_shape_rejects_retired_fields_and_bounds_work() {
 mod operator;
 pub(crate) use operator::{
     run_clean_export, run_export, run_import_receipt, run_keygen, run_offhost_sign, run_restore,
-    run_vault_gc, run_vault_incoming, run_vault_init,
+    run_restore_gc, run_vault_gc, run_vault_incoming, run_vault_init,
 };

@@ -243,7 +243,45 @@ impl PilotStore {
         let root = PathBuf::from(
             std::env::var_os("APP_V3_STORAGE_ROOT").ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         );
+        if root.join("PENDING.json").exists()
+            || root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("restore-pending-"))
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         Self::open(&root)
+    }
+    pub(super) fn restore_volume(parent: &Path, public: [u8; 32], bytes: u64) -> R<()> {
+        let pinned = std::env::var("APP_V3_LEDGER_PUBLIC_KEY")
+            .ok()
+            .and_then(|v| hex::<32>(&v))
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let reserve = PathBuf::from(
+            std::env::var_os("APP_V3_WEBSITE_RESERVE_PATH")
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        );
+        if pinned != public
+            || !reserve.is_absolute()
+            || !reserve.is_dir()
+            || volume_total(parent)? > CAP
+            || volume_total(parent)? < HEADROOM
+            || free_space(parent).map_err(unavailable)? < bytes.saturating_add(HEADROOM)
+            || free_space(&reserve).map_err(unavailable)? < RESERVE
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(parent).map_err(unavailable)?.dev()
+                == std::fs::metadata(&reserve).map_err(unavailable)?.dev()
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        Ok(())
     }
     pub(super) fn open(root: &Path) -> R<Self> {
         let public = std::env::var("APP_V3_LEDGER_PUBLIC_KEY")
@@ -447,7 +485,12 @@ impl PilotStore {
                 r.get::<_, i64>(0)
             })
             .map_err(unavailable)?;
-        if st < 0 || rg < 0 {
+        let fault: i64 = stage
+            .query_row("SELECT fault FROM retention_fault WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(unavailable)?;
+        if st < 0 || rg < 0 || fault != 0 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Ok((st, rg))
