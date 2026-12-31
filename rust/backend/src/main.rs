@@ -1257,6 +1257,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
         if site_entry_enabled {
             router = router
+                .route(
+                    "/app",
+                    get(ui::desktop_app::page)
+                        .options(http::options)
+                        .fallback(http::method_not_allowed),
+                )
+                .route("/app/", any(http::trailing))
+                .route("/app/media/{name}", get(ui::desktop_app::media))
                 .route("/favicon.ico", get(ui::site_entry::brand_asset))
                 .route("/icon.svg", get(ui::site_entry::brand_asset))
                 .route("/tarkovstats-logo.svg", get(ui::site_entry::brand_asset))

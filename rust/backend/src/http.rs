@@ -398,6 +398,8 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
             | "/api/auth/me/"
             | "/api/favorites/"
     );
+    // The product tour is hosted at a fixed GitHub attachment; only this page needs media off-origin.
+    let app_tour = request.uri().path() == "/app";
     let operator_status = matches!(
         request.uri().path(),
         "/api/operator/seasonal/status"
@@ -417,6 +419,13 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
         if dev { " 'unsafe-eval'" } else { "" },
         if dev { " ws:" } else { "" }
     );
+    let csp = if app_tour {
+        format!(
+            "{csp}; media-src 'self' https://github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b https://github-production-user-asset-6210df.s3.amazonaws.com"
+        )
+    } else {
+        csp
+    };
     for (key, value) in [
         ("content-security-policy", csp.as_str()),
         ("x-frame-options", "DENY"),

@@ -12,6 +12,9 @@ pub mod shell;
 #[cfg(any(feature = "ssr", feature = "hydrate"))]
 pub mod app;
 
+#[cfg(feature = "ssr")]
+mod desktop_app;
+
 #[cfg(any(feature = "ssr", feature = "hydrate"))]
 mod about;
 

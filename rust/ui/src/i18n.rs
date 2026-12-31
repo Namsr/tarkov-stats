@@ -29,6 +29,7 @@ pub(crate) enum DocumentMessages {
     Arena,
     About,
     Leaderboard,
+    DesktopApp,
 }
 
 #[cfg(feature = "ssr")]
@@ -51,6 +52,7 @@ impl DocumentMessages {
             return true;
         }
         match self {
+            Self::DesktopApp => false, // Only the shared shell hydrates.
             Self::About => family == Some("about"),
             // Preview metric labels and rating notes are also supplied by the
             // Rust API. Keep their families, not just literals in the TSX.
@@ -74,7 +76,7 @@ impl DocumentMessages {
 pub(crate) fn document_messages(lang: Lang, set: DocumentMessages) -> &'static str {
     use std::{collections::BTreeMap, sync::OnceLock};
 
-    static CACHE: [[OnceLock<String>; 4]; 2] = [const { [const { OnceLock::new() }; 4] }; 2];
+    static CACHE: [[OnceLock<String>; 5]; 2] = [const { [const { OnceLock::new() }; 5] }; 2];
     CACHE[lang as usize][set as usize].get_or_init(|| {
         let entries: BTreeMap<_, _> = MESSAGES["en"]
             .iter()
