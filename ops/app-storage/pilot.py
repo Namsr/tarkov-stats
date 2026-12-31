@@ -23,9 +23,10 @@ def run(action, ack=None, root=ROOT):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         copies = list(vault.glob("app-*"))
         ops.require(len(copies) <= 1, "unexpected_copies")
+        lineage=ops.store_id(live/"raids.db")
         if action == "backup":
             if copies:
-                ops.manifest(copies[0])
+                ops.require(ops.manifest(copies[0])["store_id"]==lineage,"store_lineage")
                 return copies[0].name
             # Reserve for SQLite sorts, uncompressed snapshot and staged gzip.
             reserve=max(ops.RESERVE,int(os.environ.get("APP_TELEMETRY_RESERVE_BYTES",ops.RESERVE)))
@@ -35,6 +36,7 @@ def run(action, ack=None, root=ROOT):
         ops.require(len(copies) == 1, "no_pending_snapshot")
         folder = copies[0]
         meta = ops.manifest(folder)
+        ops.require(meta["store_id"]==lineage,"store_lineage")
         if action == "manifest":
             return json.dumps({"name": folder.name, "manifest": meta})
         ops.require(action == "ack" and ack == ops.digest(folder / "manifest.json"),

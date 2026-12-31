@@ -173,6 +173,19 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(m["pending_uploads"],1)
             self.assertEqual(m["db_limit_bytes"],512*ops.MIB)
 
+    def test_wrong_store_snapshot_and_pending_are_never_healthy(self):
+        folder=self.snapshot()
+        original=ops.manifest(folder)
+        (self.live/"pc-verified").write_text(json.dumps(original))
+        wrong=dict(original,store_id="ab"*16)
+        if wrong["store_id"]==original["store_id"]:
+            wrong["store_id"]="cd"*16
+        (folder/"manifest.json").write_text(json.dumps(wrong))
+        with patch.dict(ops.os.environ,APP_TELEMETRY_SHARED_DISK="0"):
+            self.assertIn("backup_unavailable",ops.health(self.file,self.vault,self.work,False)[1])
+        with patch.dict(ops.os.environ,APP_TELEMETRY_SHARED_DISK="1"):
+            self.assertIn("backup_unavailable",ops.health(self.file,self.vault,self.work,False)[1])
+
     def test_monitoring(self):
         def read():
             return ops.health(self.file,self.vault,self.work)

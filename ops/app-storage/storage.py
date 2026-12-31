@@ -381,7 +381,7 @@ def health(path, vault, work, runtime=True):
         if shared:
             m["pending_uploads"] = len(sets)
             if sets:
-                manifest(sets[0])
+                require(manifest(sets[0])["store_id"]==lineage,"store_lineage")
             m["db_limit_bytes"] = 512*MIB
             if m.get("page_bytes", 0) >= 400*MIB:
                 alerts.append("expand_app_disk")
@@ -394,6 +394,7 @@ def health(path, vault, work, runtime=True):
         else:
             require(sets, "missing")
             meta = manifest(sets[0])
+            require(meta["store_id"]==lineage,"store_lineage")
         m["backup_age_seconds"] = now - meta["started"]
         m["backup_bytes"] = meta["archive_bytes"]
         if m["backup_age_seconds"] > MAX_AGE:
