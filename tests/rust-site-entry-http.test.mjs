@@ -80,7 +80,7 @@ test("opt-in Rust site entry serves original brand files and localized document-
     assert.match(response.headers["content-security-policy"],/; media-src 'self' https:\/\/github\.com\/user-attachments\/assets\//);
     const html=response.body.toString("utf8"), main=html.split('<main class="app-landing">')[1].split('</main>')[0];
     assert.ok(html.includes('lang="'+lang+'"') && html.includes("<title>Tarkov Stats App</title>"));
-    const nav=html.split('<nav class="site-header__nav"')[1].split("</nav>")[0];
+    const nav=html.match(/<nav\b[^>]*\bclass="site-header__nav"[^>]*>([\s\S]*?)<\/nav>/)[1];
     const links=[...nav.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>/g)].map(m=>m[1]);
     assert.deepEqual(links.flatMap((v,i)=>v==="/leaderboard"?[links[i+1]]:[]),["/app","/app"]);
     assert.ok(main.includes(download) && main.includes(metric) && main.includes("5800X3D"));
