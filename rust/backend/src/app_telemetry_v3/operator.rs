@@ -2980,6 +2980,7 @@ fn signed_indeterminate_case_expiry_reopens_only_fresh_pair_not_old_restore() {
 fn independently_signed_terminal_after_prior_success_converges_without_more_erasure() {
     signed_indeterminate_fixture(true);
 }
+#[cfg(test)]
 fn signed_indeterminate_fixture(completed_first: bool) {
     // All paths/keys/contributions are freshly generated synthetic fixtures.
     let mut nonce = [0u8; 16];
