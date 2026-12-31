@@ -56,15 +56,15 @@ impl QuotaPolicy {
 }
 const PILOT_PER_KEY_RECEIPTS: i64 = 200;
 const STAGE: &str = "
-CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND ((subject_commit IS NOT NULL AND length(subject_commit)=32) OR (subject_commit IS NULL AND expected_facts=0))) OR (phase<>1 AND subject_commit IS NULL)),scope_evidence TEXT CHECK((phase=1 AND scope_evidence IS NOT NULL AND length(scope_evidence)<=256) OR (phase<>1 AND scope_evidence IS NULL)));
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>=0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND ((subject_commit IS NOT NULL AND length(subject_commit)=32) OR (subject_commit IS NULL AND expected_facts=0))) OR (phase<>1 AND subject_commit IS NULL)),scope_evidence TEXT CHECK((phase=1 AND scope_evidence IS NOT NULL AND length(scope_evidence)<=256) OR (phase<>1 AND scope_evidence IS NULL)));
 CREATE TABLE period_keys(kind TEXT,first_day INTEGER,last_day INTEGER,secret BLOB NOT NULL CHECK(length(secret)=32),key_digest BLOB NOT NULL CHECK(length(key_digest)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE closed_periods(kind TEXT,first_day INTEGER,last_day INTEGER,closed_on INTEGER NOT NULL,facts INTEGER NOT NULL,evidence BLOB NOT NULL CHECK(length(evidence)=32),PRIMARY KEY(kind,first_day,last_day)) WITHOUT ROWID;
 CREATE TABLE sealed_watermark(id INTEGER PRIMARY KEY CHECK(id=1),day INTEGER NOT NULL);
 INSERT INTO sealed_watermark VALUES(1,-1);
 CREATE TABLE archive_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),closed_through INTEGER NOT NULL,last_digest BLOB,last_first INTEGER);
 INSERT INTO archive_control VALUES(1,randomblob(16),-1,NULL,NULL);
-CREATE TABLE ledger_control(id INTEGER PRIMARY KEY CHECK(id=1),serial INTEGER NOT NULL,digest BLOB,started INTEGER NOT NULL,verified INTEGER NOT NULL,sealed INTEGER NOT NULL,archive_cursor INTEGER NOT NULL,stage_seq INTEGER NOT NULL,registry_seq INTEGER NOT NULL);
-INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1,-1,-1,0,0);
+CREATE TABLE ledger_control(id INTEGER PRIMARY KEY CHECK(id=1),serial INTEGER NOT NULL,digest BLOB,verified INTEGER NOT NULL,archive_cursor INTEGER NOT NULL);
+INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1);
 CREATE TABLE continuity(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL,maintenance_day INTEGER NOT NULL);
 INSERT INTO continuity VALUES(1,0,-1);
 -- Sticky fault: a corrupted due period was discarded for privacy, never
@@ -93,7 +93,7 @@ CREATE TABLE extra_privacy(kind TEXT,first_day INTEGER,last_day INTEGER,mode INT
 CREATE TABLE rank_hist(kind TEXT,first_day INTEGER,last_day INTEGER,mode INTEGER,map INTEGER,role INTEGER,cycle TEXT,metric TEXT,value INTEGER,installations INTEGER NOT NULL,PRIMARY KEY(kind,first_day,last_day,mode,map,role,cycle,metric,value)) WITHOUT ROWID;
 ";
 const ACTIVITY: &str = "
-CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND ((subject_commit IS NOT NULL AND length(subject_commit)=32) OR (subject_commit IS NULL AND expected_facts=0))) OR (phase<>1 AND subject_commit IS NULL)),scope_evidence TEXT CHECK((phase=1 AND scope_evidence IS NOT NULL AND length(scope_evidence)<=256) OR (phase<>1 AND scope_evidence IS NULL)));
+CREATE TABLE erase_control(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL CHECK(phase IN (1,2,3,4)),operation BLOB NOT NULL CHECK(length(operation)=16),base_serial INTEGER NOT NULL CHECK(base_serial>=0),base_digest BLOB NOT NULL CHECK(length(base_digest)=32),expected_facts INTEGER NOT NULL CHECK(expected_facts>=0 AND (phase=1 OR expected_facts=0)),subject_commit BLOB CHECK((phase=1 AND ((subject_commit IS NOT NULL AND length(subject_commit)=32) OR (subject_commit IS NULL AND expected_facts=0))) OR (phase<>1 AND subject_commit IS NULL)),scope_evidence TEXT CHECK((phase=1 AND scope_evidence IS NOT NULL AND length(scope_evidence)<=256) OR (phase<>1 AND scope_evidence IS NULL)));
 CREATE TABLE registry_control(id INTEGER PRIMARY KEY CHECK(id=1),store_id BLOB NOT NULL CHECK(length(store_id)=16),seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE registrations(credential_id BLOB PRIMARY KEY,hash BLOB NOT NULL,first_day INTEGER NOT NULL,last_active INTEGER,last_upload INTEGER) WITHOUT ROWID;
 CREATE TABLE activity_daily(day INTEGER PRIMARY KEY,new_registrations INTEGER NOT NULL CHECK(new_registrations BETWEEN 0 AND 1000),active_installations INTEGER NOT NULL,uploading_installations INTEGER NOT NULL);
@@ -1348,6 +1348,7 @@ fn finalize(db: &mut Connection, today: i64) -> R<()> {
 // authenticated materialization fails and old rows/keys remain, discard only
 // the expired temporary material, persist a sticky fault, and refuse archive
 // publish/intake. Never delete existing durable anonymous archive files.
+#[cfg(test)]
 fn retention_pass(stage: &mut Connection, registry: &Connection, today: i64) -> R<()> {
     let registry_result = expire_inactive(registry, today);
     let stage_result = retention_stage(stage, today);
@@ -2415,7 +2416,7 @@ fn inspect_archive(p: &Path) -> R<ArchiveProof> {
         .map_err(unavailable)?;
     if first < 0
         || through < first
-        || (through + 4).rem_euclid(7) != 0
+        || through.checked_add(4).is_none_or(|x| x.rem_euclid(7) != 0)
         || k < 5
         || policy != 1
         || a.query_row("SELECT count(*) FROM metadata", [], |r| r.get::<_, i64>(0))
@@ -3229,6 +3230,81 @@ async fn anonymous_v3_external_loopback() {
         .unwrap();
 }
 
+/// Explicit test-binary-only guards for a real dedicated synthetic filesystem.
+/// Never a production operator subcommand or a production web route.
+#[cfg(all(test, unix))]
+fn actual_qa_root() -> PathBuf {
+    assert_eq!(std::env::var("APP_V3_ACTUAL_QA").as_deref(), Ok("1"));
+    for name in [
+        "APP_ANONYMOUS_V3_ENABLED",
+        "APP_ANONYMOUS_V3_PILOT_APPROVED",
+        "APP_V3_PROXY_VERIFIED",
+        "APP_V3_PRIVACY_CONTACT_ENABLED",
+        "APP_V3_ERASURE_OPERATOR_ENABLED",
+    ] {
+        assert_ne!(
+            std::env::var(name).as_deref(),
+            Ok("1"),
+            "real rollout must stay OFF"
+        );
+    }
+    let root =
+        PathBuf::from(std::env::var_os("APP_V3_ACTUAL_QA_ROOT").expect("explicit synthetic root"));
+    assert_eq!(root, Path::new("/srv/tarkov-app-v3/synthetic"));
+    assert_eq!(
+        super::gate::private_root(&root).expect("private synthetic root"),
+        root
+    );
+    root
+}
+#[cfg(all(test, unix))]
+#[tokio::test]
+#[ignore = "actual dedicated VPS synthetic proof, no public or production router"]
+async fn actual_dedicated_synthetic_loopback() {
+    let root = actual_qa_root();
+    let store = super::gate::PilotStore::open(&root).expect("actual cap and pinned authority");
+    let proxy =
+        hex::<32>(&std::env::var("APP_V3_SYNTHETIC_PROXY_KEY").expect("fresh synthetic proxy key"))
+            .expect("bounded synthetic auth");
+    let control = root.join("qa-loopback-control");
+    private_new_dir(&control).unwrap();
+    {
+        let _lease = store.acquire().unwrap();
+        let st = local_open(&store.stage()).unwrap();
+        let mut rg = local_open(&store.registry()).unwrap();
+        store.identity(&rg, &st).unwrap();
+        erase::require_idle(&st, &rg).unwrap();
+        let cases = rights::synthetic_cases(&mut rg).unwrap();
+        operator::fresh_file(
+            &control.join("synthetic-cases.json"),
+            &serde_json::to_vec(&cases).unwrap(),
+        )
+        .unwrap();
+    }
+    let state = LocalHttp {
+        registry: store.registry(),
+        aggregate: store.stage(),
+        gate: Arc::new(Semaphore::new(1)),
+        cycles: Arc::new(Vec::new()),
+        store: Some(Arc::new(store)),
+        trusted: Arc::new("x-real-ip".into()),
+        proxy_key: Some(proxy),
+        quota: QuotaPolicy::maximum(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    operator::fresh_file(&control.join("url.txt"), url.as_bytes()).unwrap();
+    println!("V3_ACTUAL_SYNTHETIC_READY {url}");
+    axum::serve(listener, local_routes(state, true, true))
+        .with_graceful_shutdown(async move {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(600) && !control.join("stop").exists() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap();
+}
 #[test]
 fn malformed_private_payload_and_cutoff_fail_closed() {
     let mut db = Connection::open_in_memory().unwrap();
@@ -5269,35 +5345,20 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             assert_eq!(response.split("\r\n\r\n").nth(1), Some(""));
         }
     }
-    let receipt = |serial: i64, previous_receipt_sha256: Option<String>| {
+    let receipt = |nonce: u8| {
         let db = local_open(&store.stage()).unwrap();
         let lineage: [u8; 16] = db
             .query_row("SELECT store_id FROM archive_control", [], |r| r.get(0))
             .unwrap();
-        let (stage_seq, registry_seq) = store
-            .continuity(&local_open(&store.registry()).unwrap(), &db)
-            .unwrap();
-        let sealed: i64 = db
-            .query_row("SELECT day FROM sealed_watermark", [], |r| r.get(0))
-            .unwrap();
         drop(db);
         let now = crate::now_ms();
         let r = super::gate::Receipt {
-            version: 1,
+            version: 2,
             store_id: hx(&lineage),
-            serial,
-            previous_receipt_sha256,
-            snapshot_expires_ms: now - 1000 + 48 * 60 * 60 * 1000,
-            protected_temporary_vault: true,
-            snapshot_started_ms: now - 1000,
+            serial: 1,
+            previous_receipt_sha256: None,
             verified_ms: now - 1,
-            stage_sha256: hx(&digest_file(&store.stage()).unwrap()),
-            registry_sha256: hx(&digest_file(&store.registry()).unwrap()),
-            stage_bytes: std::fs::metadata(store.stage()).unwrap().len(),
-            registry_bytes: std::fs::metadata(store.registry()).unwrap().len(),
-            sealed_through: sealed,
-            stage_seq,
-            registry_seq,
+            manifest_sha256: hx(&[nonce; 32]),
             archive_cursor: -1,
             archive_chain: vec![],
         };
@@ -5307,11 +5368,10 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             .as_ref());
         let raw = serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap();
         let state = super::gate::AnchorState {
-            version: 1,
+            version: 2,
             public_key: hx(key.public_key().as_ref()),
             anchor_id: "ad".repeat(16),
             receipt: Some(String::from_utf8(raw.clone()).unwrap()),
-            erasure: None,
         };
         let payload = serde_json::to_string(&state).unwrap();
         let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
@@ -5337,16 +5397,15 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
     }
-    let (raw_valid, valid) = receipt(1, None);
+    let (raw_valid, valid) = receipt(1);
     std::fs::write(root.join("receipt.json"), &raw_valid).unwrap();
     call(addr, "/api/app/v3/register", json!({"version":3}), 503).await;
     // A genuine signature but wrong independent anchor ID is refused too.
     let bad_anchor = super::gate::AnchorState {
-        version: 1,
+        version: 2,
         public_key: hx(key.public_key().as_ref()),
         anchor_id: "bc".repeat(16),
         receipt: Some(String::from_utf8(raw_valid.clone()).unwrap()),
-        erasure: None,
     };
     let payload = serde_json::to_string(&bad_anchor).unwrap();
     let signature = hx(key.sign(&super::gate::anchor_message(&payload)).as_ref());
@@ -5376,18 +5435,19 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     call(addr, "/api/app/v2/raids", body.clone(), 404).await;
     call(addr, "/api/app/v3/stats", json!({}), 404).await;
     call(addr, "/api/app/v3/raids?secret=x", body, 400).await;
-    let (_, different) = receipt(1, None);
+    let (_, different) = receipt(2);
     std::fs::write(root.join("receipt.json"), different).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
-    let (_, second) = receipt(2, Some(hx(&Sha256::digest(&raw_valid))));
-    std::fs::write(root.join("receipt.json"), &second).unwrap();
+    std::fs::write(root.join("receipt.json"), &valid).unwrap();
     let held = store.acquire().unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
     drop(held);
     call(addr, "/api/app/v3/activity", json!({"version":3}), 204).await;
-    std::fs::write(root.join("receipt.json"), valid).unwrap();
+    // A conflicting same-serial signature stays rejected after legitimate retry.
+    let (_, conflict) = receipt(3);
+    std::fs::write(root.join("receipt.json"), conflict).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
-    std::fs::write(root.join("receipt.json"), second).unwrap();
+    std::fs::write(root.join("receipt.json"), valid).unwrap();
     let full = root.join("synthetic-full");
     std::fs::File::create(&full)
         .unwrap()
@@ -5396,14 +5456,15 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
     std::fs::remove_file(full).unwrap();
     call(addr, "/api/app/v3/activity", json!({"version":3}), 204).await;
-    // A same-store older restored database with otherwise identical cursor
-    // must not satisfy the latest signed receipt's continuity counters.
+    // Aggregate authority no longer signs raw continuity counters. Invalid
+    // local counters and stale maintenance must still refuse ordinary ingress;
+    // sanctioned recovery is tested separately and never reads older raw DBs.
     {
         let db = local_open(&store.stage()).unwrap();
         let seq: i64 = db
             .query_row("SELECT seq FROM continuity", [], |r| r.get(0))
             .unwrap();
-        db.execute("UPDATE continuity SET seq=0", []).unwrap();
+        db.execute("UPDATE continuity SET seq=-1", []).unwrap();
         drop(db);
         call(addr, "/api/app/v3/activity", json!({"version":3}), 503).await;
         let db = local_open(&store.stage()).unwrap();
@@ -5431,6 +5492,182 @@ async fn guarded_receiver_requires_signed_receipt_lock_quota_and_monotonic_seria
     std::fs::remove_dir(root).unwrap();
 }
 
+/// Authorized recovery from the latest *projected aggregate-only* archive.
+/// Both databases must be newly initialized and empty: never restore an old raw
+/// stage/registry or attempt to reconstruct a previously linked contributor.
+/// All logical raid dates through the recovery UTC day are closed forever.
+fn recover_aggregate_state(
+    stage: &mut Connection,
+    registry: &mut Connection,
+    verified: &super::gate::Verified,
+    now: i64,
+) -> R<()> {
+    let today = now.div_euclid(DAY);
+    if stage
+        .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+        .map_err(unavailable)?
+        != super::gate::STAGE_ID
+        || registry
+            .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+            .map_err(unavailable)?
+            != super::gate::REGISTRY_ID
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let sr:([u8;16],bool)=stage.query_row("SELECT store_id,closed_through=-1 AND last_digest IS NULL AND last_first IS NULL FROM archive_control WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(unavailable)?;
+    let rr: ([u8; 16], i64) = registry
+        .query_row(
+            "SELECT store_id,seq FROM registry_control WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(unavailable)?;
+    let busy:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM staged_events) OR EXISTS(SELECT 1 FROM week_pending) OR EXISTS(SELECT 1 FROM period_keys) OR EXISTS(SELECT 1 FROM daily_totals) OR EXISTS(SELECT 1 FROM daily_extra) OR EXISTS(SELECT 1 FROM closed_periods) OR EXISTS(SELECT 1 FROM receipt_totals) OR EXISTS(SELECT 1 FROM receipt_quota) OR EXISTS(SELECT 1 FROM privacy_counts) OR EXISTS(SELECT 1 FROM extra_privacy) OR EXISTS(SELECT 1 FROM rank_hist) OR EXISTS(SELECT 1 FROM cycle_bounds) OR EXISTS(SELECT 1 FROM archive_prepared) OR EXISTS(SELECT 1 FROM erase_control)",[],|r|r.get(0)).map_err(unavailable)?;
+    let clean_stage:bool=stage.query_row("SELECT (SELECT serial=0 AND digest IS NULL AND verified=-1 AND archive_cursor=-1 FROM ledger_control WHERE id=1) AND (SELECT seq=0 AND maintenance_day BETWEEN -1 AND ?1 FROM continuity WHERE id=1) AND (SELECT fault=0 FROM retention_fault WHERE id=1) AND (SELECT day=CASE WHEN (SELECT maintenance_day FROM continuity WHERE id=1)=-1 THEN -1 ELSE (SELECT maintenance_day FROM continuity WHERE id=1)-?2-1 END FROM sealed_watermark WHERE id=1) AND (SELECT day_floor=-1 AND blocked_through=-1 FROM receipt_guard WHERE id=1)",params![today,GRACE],|r|r.get(0)).map_err(unavailable)?;
+    let rg_busy:bool=registry.query_row("SELECT EXISTS(SELECT 1 FROM registrations) OR EXISTS(SELECT 1 FROM activity_daily) OR EXISTS(SELECT 1 FROM privacy_cases) OR EXISTS(SELECT 1 FROM erased_credentials) OR EXISTS(SELECT 1 FROM erase_control) OR (SELECT registrations_count<>0 OR blocked_through<>-1 FROM registration_guard WHERE id=1) OR (SELECT invalid_through_ms<>-1 FROM privacy_guard WHERE id=1)",[],|r|r.get(0)).map_err(unavailable)?;
+    if busy
+        || rg_busy
+        || !clean_stage
+        || !sr.1
+        || sr.0 != rr.0
+        || rr.1 != 0
+        || verified.receipt.archive_cursor > today - GRACE - 1
+        || verified.receipt.verified_ms > now
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let tx = stage
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    let first = verified.receipt.archive_chain.last().map(|x| x.first);
+    if tx.execute("UPDATE archive_control SET store_id=?1,closed_through=?2,last_digest=?3,last_first=?4 WHERE id=1 AND closed_through=-1",params![verified.store.as_slice(),verified.receipt.archive_cursor,verified.last_archive_digest.as_ref().map(|x|x.as_slice()),first]).map_err(unavailable)?!=1
+       ||tx.execute("UPDATE ledger_control SET serial=?1,digest=?2,verified=?3,archive_cursor=?4 WHERE id=1 AND serial=0",params![verified.receipt.serial,verified.digest.as_slice(),verified.receipt.verified_ms,verified.receipt.archive_cursor]).map_err(unavailable)?!=1
+       ||tx.execute("UPDATE sealed_watermark SET day=?1 WHERE id=1",[today]).map_err(unavailable)?!=1
+       ||tx.execute("UPDATE continuity SET seq=seq+1,maintenance_day=?1 WHERE id=1",[today]).map_err(unavailable)?!=1 {
+          return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    tx.commit().map_err(unavailable)?;
+    let tx = registry
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    if tx
+        .execute(
+            "UPDATE registry_control SET store_id=?1,seq=seq+1 WHERE id=1",
+            [verified.store.as_slice()],
+        )
+        .map_err(unavailable)?
+        != 1
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    tx.commit().map_err(unavailable)?;
+    restrict_recovered_pilot(stage, registry, now)?;
+    checkpoint_secure(stage)?;
+    checkpoint_secure(registry)
+}
+#[test]
+fn aggregate_only_recovery_closes_old_logical_dates_and_never_adopts_raw_state() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let key = Ed25519KeyPair::from_seed_unchecked(&[81; 32]).unwrap();
+    let public = key.public_key().as_ref().try_into().unwrap();
+    let now = crate::now_ms();
+    let today = now.div_euclid(DAY);
+    let r = super::gate::Receipt {
+        version: 2,
+        store_id: "12".repeat(16),
+        serial: 1,
+        previous_receipt_sha256: None,
+        verified_ms: now - 1,
+        manifest_sha256: "ab".repeat(32),
+        archive_cursor: -1,
+        archive_chain: vec![],
+    };
+    let payload = serde_json::to_string(&r).unwrap();
+    let signature = hex_string(
+        key.sign(&super::gate::receipt_signing_bytes(&payload))
+            .as_ref(),
+    );
+    let bytes = serde_json::to_vec(&super::gate::Envelope { payload, signature }).unwrap();
+    let verified = super::gate::verify_envelope(&bytes, public, now).unwrap();
+    let mut stage = Connection::open_in_memory().unwrap();
+    stage.execute_batch(STAGE).unwrap();
+    let mut registry = Connection::open_in_memory().unwrap();
+    registry.execute_batch(ACTIVITY).unwrap();
+    let fresh: Vec<u8> = stage
+        .query_row("SELECT store_id FROM archive_control", [], |r| r.get(0))
+        .unwrap();
+    registry
+        .execute("INSERT INTO registry_control VALUES(1,?1,0)", [fresh])
+        .unwrap();
+    stage
+        .pragma_update(None, "application_id", super::gate::STAGE_ID)
+        .unwrap();
+    registry
+        .pragma_update(None, "application_id", super::gate::REGISTRY_ID)
+        .unwrap();
+    stage
+        .execute("UPDATE retention_fault SET fault=1", [])
+        .unwrap();
+    assert!(recover_aggregate_state(&mut stage, &mut registry, &verified, now).is_err());
+    stage
+        .execute("UPDATE retention_fault SET fault=0", [])
+        .unwrap();
+    stage
+        .execute("INSERT INTO cycle_bounds VALUES('synthetic',1,2)", [])
+        .unwrap();
+    assert!(recover_aggregate_state(&mut stage, &mut registry, &verified, now).is_err());
+    stage.execute("DELETE FROM cycle_bounds", []).unwrap();
+    recover_aggregate_state(&mut stage, &mut registry, &verified, now).unwrap();
+    assert_eq!(
+        registry
+            .query_row("SELECT count(*) FROM registrations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        stage
+            .query_row("SELECT day FROM sealed_watermark", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        today
+    );
+    assert_eq!(
+        activity(&mut registry, cred(1), today, true, false),
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    activity(&mut registry, cred(1), today + 1, true, false).unwrap();
+    assert_eq!(
+        submit(
+            &mut stage,
+            cred(1),
+            packet(1, 1, today, "customs", Some(1)),
+            today + 1,
+            &[]
+        ),
+        Err(StatusCode::GONE)
+    );
+    let mut mixed = packet(2, 1, today + 1, "customs", Some(1));
+    mixed
+        .raids
+        .extend(packet(3, 1, today, "customs", Some(3)).raids);
+    assert_eq!(
+        submit(&mut stage, cred(1), mixed, today + 1, &[]),
+        Err(StatusCode::GONE)
+    );
+    assert_eq!(totals(&stage).0, 0);
+    submit(
+        &mut stage,
+        cred(1),
+        packet(2, 1, today + 1, "customs", Some(1)),
+        today + 1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(totals(&stage).0, 1);
+    assert!(recover_aggregate_state(&mut stage, &mut registry, &verified, now + DAY).is_err());
+    assert_eq!(totals(&stage).0, 1);
+}
 pub(super) fn restrict_recovered_pilot(
     stage: &mut Connection,
     registry: &Connection,
@@ -5446,7 +5683,7 @@ pub(super) fn restrict_recovered_pilot(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    // A latest authorized snapshot can still miss later acknowledged writes.
+    // A permanent aggregate recovery does not preserve temporary intake writes.
     // Do not reopen today's enrollment/mutation budget after total loss.
     let tx = stage
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -5470,9 +5707,8 @@ pub(super) fn restrict_recovered_pilot(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    // Restoring an older snapshot cannot reopen a consumed privacy challenge.
-    // Invalidate prior proofs conservatively without deleting the data they
-    // concern. The person can explicitly obtain a fresh private case.
+    // A fresh raw store cannot reopen an earlier privacy challenge. Preserve
+    // the conservative time floor and require an explicitly fresh case.
     rights::privacy_floor(&tx)?;
     // Same-day clock rollback must not allow a proof from a later timestamp
     // in the restored image to become valid again when the clock catches up.
@@ -5498,7 +5734,14 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
     let u = store.usage()?;
     let registry = local_open(&store.registry())?;
     let stage = local_open(&store.stage())?;
-    let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
+    let (lineage, cursor, last, sealed) = store.identity(&registry, &stage)?;
+    let authority_ready = store.historical_receipt(crate::now_ms()).is_ok_and(|r| {
+        r.is_some_and(|v| {
+            v.store == lineage
+                && v.receipt.archive_cursor == cursor
+                && v.last_archive_digest.as_ref().map(|x| x.as_slice()) == last.as_deref()
+        })
+    });
     let staged: i64 = stage
         .query_row("SELECT count(*) FROM staged_events", [], |r| r.get(0))
         .map_err(unavailable)?;
@@ -5528,7 +5771,7 @@ pub(crate) fn run_status(root: &Path) -> R<()> {
     let erase_pending = erase::state(&stage)?.is_some() || erase::state(&registry)?.is_some();
     println!(
         "{}",
-        json!({"erase_pending":erase_pending,"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":erase_pending||u.registration_stopped||today<=registration_blocked_through||today<last_activity_day(&registry)?||registrations_today>=quota.registrations,"receipt_stop":erase_pending||u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"registration_blocked_through_day":registration_blocked_through,"total_registrations":total_registrations,"registrations_today":registrations_today,"new_raids_today":new_raids,"corrections_today":corrections,"registration_daily_limit":quota.registrations,"new_raid_daily_limit":quota.new_raids,"correction_daily_limit":quota.corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
+        json!({"aggregate_authority_ready":authority_ready,"erase_pending":erase_pending,"bytes":u.bytes,"used_bytes":u.used,"available_bytes":u.available,"warning":u.warning,"registration_stop":!authority_ready||erase_pending||u.registration_stopped||today<=registration_blocked_through||today<last_activity_day(&registry)?||registrations_today>=quota.registrations,"receipt_stop":!authority_ready||erase_pending||u.receipt_stopped||today<day_floor,"mutation_blocked_through_day":blocked_through,"registration_blocked_through_day":registration_blocked_through,"total_registrations":total_registrations,"registrations_today":registrations_today,"new_raids_today":new_raids,"corrections_today":corrections,"registration_daily_limit":quota.registrations,"new_raid_daily_limit":quota.new_raids,"correction_daily_limit":quota.corrections,"archive_cursor":cursor,"sealed_through":sealed,"staged":staged,"weekly_pending":carry})
     );
     Ok(())
 }
@@ -5608,11 +5851,8 @@ fn reconcile_receipt(
         }
         return Ok(None);
     };
-    let (stage_seq, registry_seq) = store.continuity(registry, stage)?;
-    if stage_seq < verified.receipt.stage_seq || registry_seq < verified.receipt.registry_seq {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    if lineage != verified.store || verified.receipt.sealed_through > sealed {
+    store.continuity(registry, stage)?;
+    if lineage != verified.store || verified.receipt.archive_cursor > sealed {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     if verified.receipt.archive_cursor == cursor {
@@ -5765,7 +6005,10 @@ pub(crate) fn run_maintenance(root: &Path) -> R<()> {
     let today = now.div_euclid(DAY);
     require_retention_safe(&stage)?;
     erase::require_idle(&stage, &registry)?;
-    reconcile_receipt(&store, &registry, &mut stage, now)?;
+    // Bootstrap the permanent archive authority first. Retention already ran.
+    if reconcile_receipt(&store, &registry, &mut stage, now)?.is_none() {
+        return Ok(());
+    }
     let effective = today;
     let (_, cursor, _, sealed) = store.identity(&registry, &stage)?;
     let through = sealed - (sealed + 4).rem_euclid(7);
@@ -5884,10 +6127,10 @@ pub(super) mod erase;
 mod operator;
 #[path = "rights.rs"]
 mod rights;
-pub(crate) use erase::{run_apply as run_erase_apply, run_begin as run_erase_begin};
+pub(crate) use erase::run_local_erase;
 pub(crate) use operator::{
-    run_anchor_init, run_clean_export, run_erase_hold, run_erase_indeterminate, run_export,
-    run_import_receipt, run_keygen, run_offhost_sign, run_owner_protection_check, run_restore,
-    run_restore_gc, run_vault_gc, run_vault_incoming, run_vault_init,
+    run_anchor_init, run_clean_export, run_export, run_import_receipt, run_keygen,
+    run_offhost_sign, run_owner_protection_check, run_restore, run_vault_gc, run_vault_incoming,
+    run_vault_init,
 };
 pub(crate) use rights::{run_privacy_case_status, run_privacy_issue};

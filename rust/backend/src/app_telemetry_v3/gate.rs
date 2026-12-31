@@ -3,8 +3,8 @@
 use super::*;
 use ring::signature;
 use std::fs::{File, OpenOptions};
-pub(super) const STAGE_ID: i64 = 0x54415637;
-pub(super) const REGISTRY_ID: i64 = 0x54414337;
+pub(super) const STAGE_ID: i64 = 0x54415638;
+pub(super) const REGISTRY_ID: i64 = 0x54414338;
 pub(super) const CAP: u64 = 512 * 1024 * 1024;
 pub(super) const WARN: u64 = 256 * 1024 * 1024;
 const REGISTRATION_STOP: u64 = 320 * 1024 * 1024;
@@ -26,9 +26,8 @@ const HEADROOM: u64 = 64 * 1024 * 1024;
 const GROWTH: u64 = 16 * 1024 * 1024;
 const MAX_RECEIPT: usize = 1024 * 1024;
 pub(super) const MAX_ANCHOR: usize = MAX_RECEIPT * 3;
-const ANCHOR_DOMAIN: &[u8] = b"TarkovStats-APP-v3-independent-anchor-v1\0";
-const FRESH_MS: i64 = 48 * 60 * 60 * 1000;
-const DOMAIN: &[u8] = b"TarkovStats-APP-v3-offhost-receipt-v1\0";
+const ANCHOR_DOMAIN: &[u8] = b"TarkovStats-APP-v3-aggregate-anchor-v2\0";
+const DOMAIN: &[u8] = b"TarkovStats-APP-v3-aggregate-receipt-v2\0";
 
 pub(super) fn enabled() -> bool {
     std::env::var("APP_ANONYMOUS_V3_ENABLED").as_deref() == Ok("1")
@@ -132,17 +131,8 @@ pub(super) struct Receipt {
     pub store_id: String,
     pub serial: i64,
     pub previous_receipt_sha256: Option<String>,
-    pub snapshot_expires_ms: i64,
-    pub protected_temporary_vault: bool,
-    pub snapshot_started_ms: i64,
     pub verified_ms: i64,
-    pub stage_sha256: String,
-    pub registry_sha256: String,
-    pub stage_bytes: u64,
-    pub registry_bytes: u64,
-    pub sealed_through: i64,
-    pub stage_seq: i64,
-    pub registry_seq: i64,
+    pub manifest_sha256: String,
     pub archive_cursor: i64,
     pub archive_chain: Vec<Chunk>,
 }
@@ -166,7 +156,7 @@ pub(super) fn verify_envelope_mode(
     bytes: &[u8],
     public: [u8; 32],
     now: i64,
-    fresh: bool,
+    _fresh: bool,
 ) -> R<Verified> {
     if bytes.len() > MAX_RECEIPT {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -178,30 +168,20 @@ pub(super) fn verify_envelope_mode(
         .map_err(unavailable)?;
     let r: Receipt = serde_json::from_str(&envelope.payload).map_err(unavailable)?;
     let store = hex::<16>(&r.store_id).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if r.version != 1
-        || r.serial <= 0
-        || r.snapshot_started_ms <= 0
-        || r.verified_ms < r.snapshot_started_ms
+    // Only operational aggregate chain metadata leaves the source. No raw
+    // snapshot hash, credential, row count, stage/registry DB, or expiry.
+    if r.version != 2
+        || !(1..100_000).contains(&r.serial)
+        || r.verified_ms <= 0
         || r.verified_ms > now
-        || r.snapshot_expires_ms != r.snapshot_started_ms.saturating_add(FRESH_MS)
-        || r.verified_ms > r.snapshot_expires_ms
-        || fresh && now > r.snapshot_expires_ms
-        || !r.protected_temporary_vault
+        || hex::<32>(&r.manifest_sha256).is_none()
         || (r.serial == 1) != r.previous_receipt_sha256.is_none()
         || r.previous_receipt_sha256
             .as_deref()
             .is_some_and(|x| hex::<32>(x).is_none())
-        || r.stage_bytes == 0
-        || r.registry_bytes == 0
-        || r.stage_bytes > CAP
-        || r.registry_bytes > CAP
-        || hex::<32>(&r.stage_sha256).is_none()
-        || hex::<32>(&r.registry_sha256).is_none()
-        || r.sealed_through < r.archive_cursor
-        || r.sealed_through > now.div_euclid(DAY)
         || r.archive_cursor < -1
-        || r.stage_seq < 0
-        || r.registry_seq < 0
+        || r.archive_cursor > now.div_euclid(DAY) - super::core::GRACE - 1
+        || usize::try_from(r.serial).ok() != r.archive_chain.len().checked_add(1)
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -243,8 +223,6 @@ pub(super) struct AnchorState {
     pub public_key: String,
     pub anchor_id: String,
     pub receipt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub erasure: Option<super::core::erase::EraseFence>,
 }
 pub(super) fn anchor_message(payload: &str) -> Vec<u8> {
     let mut bytes = ANCHOR_DOMAIN.to_vec();
@@ -266,7 +244,7 @@ pub(super) fn verify_anchor_state(
         .verify(&anchor_message(&envelope.payload), &sig)
         .map_err(unavailable)?;
     let state: AnchorState = serde_json::from_str(&envelope.payload).map_err(unavailable)?;
-    if state.version != 1
+    if state.version != 2
         || hex::<32>(&state.public_key) != Some(public)
         || hex::<16>(&state.anchor_id).is_none()
     {
@@ -277,13 +255,6 @@ pub(super) fn verify_anchor_state(
         .as_ref()
         .map(|r| verify_envelope_mode(r.as_bytes(), public, now, fresh))
         .transpose()?;
-    if state
-        .erasure
-        .as_ref()
-        .is_some_and(|f| !f.valid_for(head.as_ref()))
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     Ok((state, head))
 }
 #[derive(Clone)]
@@ -544,10 +515,7 @@ impl PilotStore {
         Ok((anchor, receipt))
     }
     pub(super) fn verify_transport(&self, bytes: &[u8], now: i64, fresh: bool) -> R<Verified> {
-        let (anchor, receipt) = self.verify_anchor_transport(bytes, now, fresh)?;
-        if anchor.erasure.as_ref().is_some_and(|f| f.held()) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
+        let (_, receipt) = self.verify_anchor_transport(bytes, now, fresh)?;
         receipt.ok_or(StatusCode::SERVICE_UNAVAILABLE)
     }
     pub(super) fn receipt(&self, now: i64) -> R<Verified> {
@@ -649,21 +617,16 @@ impl PilotStore {
         let (store, cursor, last, sealed) = self.identity(registry, stage)?;
         if store != verified.store
             || cursor != verified.receipt.archive_cursor
-            || sealed < verified.receipt.sealed_through
             || last.as_deref() != verified.last_archive_digest.as_ref().map(|x| x.as_slice())
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let (st, rg) = self.continuity(registry, stage)?;
+        self.continuity(registry, stage)?;
         let today = now.div_euclid(DAY);
         let maintenance: i64 = stage
             .query_row("SELECT maintenance_day FROM continuity", [], |r| r.get(0))
             .map_err(unavailable)?;
-        if st < verified.receipt.stage_seq
-            || rg < verified.receipt.registry_seq
-            || maintenance < today - 1
-            || verified.receipt.sealed_through < today - super::core::GRACE - 3
-        {
+        if maintenance < today - 1 || sealed < today - super::core::GRACE - 2 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let late_archive:bool=stage.query_row("SELECT EXISTS(SELECT 1 FROM closed_periods WHERE kind='week' AND facts>0 AND last_day>?1 AND closed_on<?2)",params![cursor,today-2],|r|r.get(0)).map_err(unavailable)?;
@@ -714,14 +677,14 @@ pub(super) fn check_and_record_receipt(
     tx: &rusqlite::Transaction<'_>,
     verified: &Verified,
 ) -> R<()> {
-    let (serial,digest,started,verified_at,sealed,cursor,stage_seq,registry_seq):(i64,Option<Vec<u8>>,i64,i64,i64,i64,i64,i64)=tx.query_row("SELECT serial,digest,started,verified,sealed,archive_cursor,stage_seq,registry_seq FROM ledger_control WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).map_err(unavailable)?;
-    if verified.receipt.snapshot_started_ms < started
-        || verified.receipt.verified_ms < verified_at
-        || verified.receipt.sealed_through < sealed
-        || verified.receipt.archive_cursor < cursor
-        || verified.receipt.stage_seq < stage_seq
-        || verified.receipt.registry_seq < registry_seq
-    {
+    let (serial, digest, verified_at, cursor): (i64, Option<Vec<u8>>, i64, i64) = tx
+        .query_row(
+            "SELECT serial,digest,verified,archive_cursor FROM ledger_control WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(unavailable)?;
+    if verified.receipt.verified_ms < verified_at || verified.receipt.archive_cursor < cursor {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let next = verified.receipt.serial;
@@ -734,19 +697,13 @@ pub(super) fn check_and_record_receipt(
             .previous_receipt_sha256
             .as_deref()
             .and_then(hex::<32>);
-        if next != serial + 1 || previous.as_ref().map(|x| x.as_slice()) != digest.as_deref() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        if tx
-            .execute(
-                "UPDATE ledger_control SET serial=?1,digest=?2,started=?3,verified=?4,sealed=?5,archive_cursor=?6,stage_seq=?7,registry_seq=?8 WHERE id=1 AND serial=?9",
-                params![next,verified.digest.as_slice(),verified.receipt.snapshot_started_ms,verified.receipt.verified_ms,verified.receipt.sealed_through,verified.receipt.archive_cursor,verified.receipt.stage_seq,verified.receipt.registry_seq,serial],
-            )
-            .map_err(unavailable)?
-            != 1
+        if next != serial + 1
+            || previous.as_ref().map(|x| x.as_slice()) != digest.as_deref()
+            || serial > 0 && verified.receipt.archive_cursor <= cursor
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+        if tx.execute("UPDATE ledger_control SET serial=?1,digest=?2,verified=?3,archive_cursor=?4 WHERE id=1 AND serial=?5",params![next,verified.digest.as_slice(),verified.receipt.verified_ms,verified.receipt.archive_cursor,serial]).map_err(unavailable)?!=1 {return Err(StatusCode::SERVICE_UNAVAILABLE);}
     }
     Ok(())
 }
@@ -806,146 +763,131 @@ mod tests {
     use ring::signature::KeyPair;
     fn receipt(now: i64) -> Receipt {
         Receipt {
-            version: 1,
+            version: 2,
             store_id: "01".repeat(16),
             serial: 1,
             previous_receipt_sha256: None,
-            snapshot_expires_ms: now - 1000 + FRESH_MS,
-            protected_temporary_vault: true,
-            snapshot_started_ms: now - 1000,
             verified_ms: now - 1,
-            stage_sha256: "02".repeat(32),
-            registry_sha256: "03".repeat(32),
-            stage_bytes: 8192,
-            registry_bytes: 4096,
-            sealed_through: -1,
-            stage_seq: 0,
-            registry_seq: 0,
+            manifest_sha256: "03".repeat(32),
             archive_cursor: -1,
             archive_chain: vec![],
         }
     }
-    #[test]
-    fn signed_receipt_freshness_lineage_and_contiguous_ranges() {
-        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let sign = |r: Receipt| {
-            let payload = serde_json::to_string(&r).unwrap();
-            let signature = key
-                .sign(&receipt_signing_bytes(&payload))
-                .as_ref()
-                .iter()
-                .map(|x| format!("{x:02x}"))
-                .collect::<String>();
-            serde_json::to_vec(&Envelope { payload, signature }).unwrap()
-        };
-        let now = crate::now_ms();
-        let good = sign(receipt(now));
-        assert!(verify_envelope(&good, public, now).is_ok());
-        let mut stale = receipt(now);
-        stale.snapshot_started_ms = now - FRESH_MS - 1;
-        assert!(verify_envelope(&sign(stale), public, now).is_err());
-        let mut changed = serde_json::from_slice::<Envelope>(&good).unwrap();
-        changed.payload = changed.payload.replace("\"serial\":1", "\"serial\":2");
-        assert!(verify_envelope(&serde_json::to_vec(&changed).unwrap(), public, now).is_err());
-        let mut gap = receipt(now);
-        gap.sealed_through = 3;
-        gap.archive_cursor = 3;
-        gap.archive_chain.push(Chunk {
-            first: 1,
-            through: 3,
-            sha256: "04".repeat(32),
-            logical_sha256: "05".repeat(32),
-        });
-        assert!(verify_envelope(&sign(gap), public, now).is_err());
-        let mut future = receipt(now);
-        future.verified_ms = now + 1;
-        assert!(verify_envelope(&sign(future), public, now).is_err());
+    fn sign(key: &signature::Ed25519KeyPair, r: &Receipt) -> Vec<u8> {
+        let payload = serde_json::to_string(r).unwrap();
+        let signature = key
+            .sign(&receipt_signing_bytes(&payload))
+            .as_ref()
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>();
+        serde_json::to_vec(&Envelope { payload, signature }).unwrap()
     }
-    #[test]
-    fn signed_next_serial_cannot_regress_any_persisted_receipt_field() {
-        use ring::signature::KeyPair;
-        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
-        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let sign = |r: Receipt| {
-            let payload = serde_json::to_string(&r).unwrap();
-            let signature = key
-                .sign(&receipt_signing_bytes(&payload))
-                .as_ref()
-                .iter()
-                .map(|x| format!("{x:02x}"))
-                .collect::<String>();
-            serde_json::to_vec(&Envelope { payload, signature }).unwrap()
-        };
-        let now = crate::now_ms();
-        let mut r = receipt(now);
-        r.sealed_through = now.div_euclid(DAY) - 31;
-        r.stage_seq = 10;
-        r.registry_seq = 20;
-        r.archive_cursor = 3;
-        r.archive_chain = vec![Chunk {
+    fn next(r: &Receipt, previous: &Verified) -> Receipt {
+        let mut n = r.clone();
+        n.serial = 2;
+        n.previous_receipt_sha256 =
+            Some(previous.digest.iter().map(|x| format!("{x:02x}")).collect());
+        n.archive_cursor = 3;
+        n.archive_chain.push(Chunk {
             first: 0,
             through: 3,
             sha256: "04".repeat(32),
             logical_sha256: "05".repeat(32),
-        }];
-        let first = verify_envelope(&sign(r.clone()), public, now).unwrap();
-        let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE ledger_control(id INTEGER PRIMARY KEY,serial INTEGER,digest BLOB,started INTEGER,verified INTEGER,sealed INTEGER,archive_cursor INTEGER,stage_seq INTEGER,registry_seq INTEGER);INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1,-1,-1,0,0);").unwrap();
-        record_receipt(&mut db, &first).unwrap();
-        let observed:(i64,i64,i64,i64,i64,i64,i64)=db.query_row("SELECT serial,started,verified,sealed,archive_cursor,stage_seq,registry_seq FROM ledger_control",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).unwrap();
-        assert_eq!(
-            observed,
-            (
-                1,
-                r.snapshot_started_ms,
-                r.verified_ms,
-                r.sealed_through,
-                3,
-                10,
-                20
+        });
+        n
+    }
+    #[test]
+    fn signed_aggregate_receipt_never_carries_raw_metadata_and_validates_ranges() {
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = key.public_key().as_ref().try_into().unwrap();
+        let now = crate::now_ms();
+        let r = receipt(now);
+        let good = sign(&key, &r);
+        let v = verify_envelope(&good, public, now).unwrap();
+        // Unlike a raw temporary snapshot, a durable archive receipt is valid years later.
+        assert!(verify_envelope(&good, public, now + 365 * DAY).is_ok());
+        let mut changed = serde_json::from_slice::<Envelope>(&good).unwrap();
+        changed.payload = changed.payload.replace("\"serial\":1", "\"serial\":2");
+        assert!(verify_envelope(&serde_json::to_vec(&changed).unwrap(), public, now).is_err());
+        let mut old = serde_json::to_value(&r).unwrap();
+        old["stage_sha256"] = json!("00".repeat(32));
+        let payload = serde_json::to_string(&old).unwrap();
+        let sig = key
+            .sign(&receipt_signing_bytes(&payload))
+            .as_ref()
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>();
+        assert!(
+            verify_envelope(
+                &serde_json::to_vec(&Envelope {
+                    payload,
+                    signature: sig
+                })
+                .unwrap(),
+                public,
+                now
             )
+            .is_err()
         );
-        let next = |f: fn(&mut Receipt)| {
-            let mut n = r.clone();
-            n.serial = 2;
-            n.previous_receipt_sha256 =
-                Some(first.digest.iter().map(|b| format!("{b:02x}")).collect());
-            f(&mut n);
-            verify_envelope(&sign(n), public, now).unwrap()
-        };
-        for change in [
-            (|r: &mut Receipt| {
-                r.snapshot_started_ms -= 1;
-                r.snapshot_expires_ms -= 1;
-            }) as fn(&mut Receipt),
-            |r| r.verified_ms -= 1,
-            |r| r.sealed_through -= 1,
-            |r| r.stage_seq -= 1,
-            |r| r.registry_seq -= 1,
-            |r| {
-                r.archive_cursor = -1;
-                r.archive_chain.clear();
-            },
-            |r| r.serial = 3,
-        ] {
-            assert_eq!(
-                record_receipt(&mut db, &next(change)),
-                Err(StatusCode::SERVICE_UNAVAILABLE)
-            );
-            let serial: i64 = db
-                .query_row("SELECT serial FROM ledger_control", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(serial, 1);
-        }
-        let good = next(|_| {});
+        let mut gap = next(&r, &v);
+        gap.archive_chain[0].first = 1;
+        assert!(verify_envelope(&sign(&key, &gap), public, now).is_err());
+        let mut future = r.clone();
+        future.verified_ms = now + 1;
+        assert!(verify_envelope(&sign(&key, &future), public, now).is_err());
+        let mut skipped = next(&r, &v);
+        skipped.serial = 3;
+        assert!(verify_envelope(&sign(&key, &skipped), public, now).is_err());
+        assert!(verify_envelope(&sign(&key, &next(&r, &v)), public, now).is_ok());
+    }
+    #[test]
+    fn signed_next_archive_cannot_regress_or_reissue_same_cursor() {
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let public = key.public_key().as_ref().try_into().unwrap();
+        let now = crate::now_ms();
+        let r = receipt(now);
+        let first = verify_envelope(&sign(&key, &r), public, now).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE ledger_control(id INTEGER PRIMARY KEY,serial INTEGER,digest BLOB,verified INTEGER,archive_cursor INTEGER);INSERT INTO ledger_control VALUES(1,0,NULL,-1,-1);").unwrap();
+        record_receipt(&mut db, &first).unwrap();
+        let mut n = next(&r, &first);
+        n.verified_ms -= 1;
+        let wrong = verify_envelope(&sign(&key, &n), public, now).unwrap();
+        assert_eq!(
+            record_receipt(&mut db, &wrong),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        n = next(&r, &first);
+        n.previous_receipt_sha256 = Some("11".repeat(32));
+        let wrong = verify_envelope(&sign(&key, &n), public, now).unwrap();
+        assert_eq!(
+            record_receipt(&mut db, &wrong),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        n = next(&r, &first);
+        let good = verify_envelope(&sign(&key, &n), public, now).unwrap();
+        record_receipt(&mut db, &good).unwrap();
         record_receipt(&mut db, &good).unwrap();
         assert_eq!(
-            db.query_row("SELECT serial FROM ledger_control", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            2
+            record_receipt(&mut db, &first),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
         );
+        n.manifest_sha256 = "99".repeat(32);
+        let equivocation = verify_envelope(&sign(&key, &n), public, now).unwrap();
+        assert_eq!(
+            record_receipt(&mut db, &equivocation),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let observed: (i64, i64) = db
+            .query_row(
+                "SELECT serial,archive_cursor FROM ledger_control",
+                [],
+                |q| Ok((q.get(0)?, q.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observed, (2, 3));
     }
 }
 

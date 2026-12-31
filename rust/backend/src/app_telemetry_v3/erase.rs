@@ -1,12 +1,12 @@
 //! Verified temporary-data erasure. No HTTP deletion API. The protected
-//! operator holds intake, obtains an independently signed restore fence,
-//! removes only still-linkable contributions and waits for a verified clean pair.
-use super::super::gate::{self, AnchorState, PilotStore, Verified};
+//! operator holds VPS-local intake/archival, removes only still-linkable
+//! contributions, and checkpoints both local databases. Neither the request
+//! nor temporary data leaves the VPS or enters the permanent archive.
+use super::super::gate::PilotStore;
 use super::*;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EraseRequest {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EraseRequest {
     pub operation: String,
     pub store_id: String,
     pub base_serial: i64,
@@ -16,14 +16,9 @@ impl EraseRequest {
     pub(super) fn valid(&self) -> bool {
         hex::<16>(&self.operation).is_some()
             && hex::<16>(&self.store_id).is_some()
-            && (1..100000).contains(&self.base_serial)
-            && hex::<32>(&self.base_digest).is_some()
-    }
-    pub(super) fn matches_base(&self, v: &Verified) -> bool {
-        self.valid()
-            && self.store_id == hex_string(&v.store)
-            && self.base_serial == v.receipt.serial
-            && self.base_digest == hex_string(&v.digest)
+            && (0..100000).contains(&self.base_serial)
+            && hex::<32>(&self.base_digest)
+                .is_some_and(|d| (self.base_serial == 0) == (d == [0; 32]))
     }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -43,33 +38,6 @@ impl EraseDisposition {
     }
     pub(super) fn successful(self) -> bool {
         self == Self::Erased
-    }
-}
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EraseFence {
-    pub request: EraseRequest,
-    pub disposition: EraseDisposition,
-    pub completed_digest: Option<String>,
-}
-impl EraseFence {
-    pub(crate) fn valid_for(&self, head: Option<&Verified>) -> bool {
-        let Some(head) = head else { return false };
-        if !self.request.valid() || self.request.store_id != hex_string(&head.store) {
-            return false;
-        }
-        match &self.completed_digest {
-            None => self.request.matches_base(head),
-            Some(d) => {
-                hex::<32>(d).is_some()
-                    && head.receipt.serial > self.request.base_serial
-                    && (head.receipt.serial > self.request.base_serial + 1
-                        || d == &hex_string(&head.digest))
-            }
-        }
-    }
-    pub(crate) fn held(&self) -> bool {
-        self.completed_digest.is_none()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,14 +143,6 @@ impl Pending {
         self.scope()?;
         Ok(())
     }
-    pub(super) fn request(&self, store: [u8; 16]) -> EraseRequest {
-        EraseRequest {
-            operation: hex_string(&self.operation),
-            store_id: hex_string(&store),
-            base_serial: self.base_serial,
-            base_digest: hex_string(&self.base_digest),
-        }
-    }
 }
 pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
     let v: Option<Pending> = db
@@ -205,7 +165,8 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
         .map_err(unavailable)?;
     if v.as_ref().is_some_and(|p| {
         !matches!(p.phase, 1..=4)
-            || !(1..100000).contains(&p.base_serial)
+            || !(0..100000).contains(&p.base_serial)
+            || ((p.base_serial == 0) != (p.base_digest == [0; 32]))
             || p.expected_facts < 0
             || (p.done()
                 && (p.expected_facts != 0
@@ -220,8 +181,8 @@ pub(super) fn state(db: &Connection) -> R<Option<Pending>> {
 }
 /// Independent bounded privacy housekeeping: after the original verified proof
 /// window, retain only the opaque operation/base/deadline. The hold stays active
-/// and can never authorize erasure; case failure still needs an independent
-/// signed disposition and a fresh verified pair. Corrupt scope metadata is
+/// and can never authorize erasure; the protected local operator may finish
+/// only the objectively expired proof as an indeterminate outcome. Corrupt scope metadata is
 /// scrubbed to a deliberately invalid hold, never accepted as natural expiry.
 pub(super) fn expire_pending(db: &Connection, today: i64, registry: bool) -> R<()> {
     db.pragma_update(None, "secure_delete", "ON")
@@ -267,8 +228,8 @@ pub(crate) fn require_idle(stage: &Connection, registry: &Connection) -> R<()> {
     }
     Ok(())
 }
-/// A bundle may be normal or a completed redaction pair. Never export a
-/// partial or mismatched two-database transaction.
+/// Test observation only: a paired terminal disposition must agree exactly.
+#[cfg(test)]
 pub(super) fn snapshot_state(stage: &Connection, registry: &Connection) -> R<Option<Pending>> {
     match (state(stage)?, state(registry)?) {
         (None, None) => Ok(None),
@@ -323,10 +284,7 @@ fn mark_indeterminate(
     registry: bool,
     outcome: EraseDisposition,
 ) -> R<()> {
-    if outcome.successful()
-        || (p.outcome() == Some(EraseDisposition::CaseExpired)
-            && outcome != EraseDisposition::CaseExpired)
-    {
+    if outcome != EraseDisposition::CaseExpired {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let tx = db
@@ -401,9 +359,9 @@ fn verify_case(registry: &Connection, p: &Pending, now: i64) -> R<([u8; 16], i64
     Ok((subject, created))
 }
 // The original valid proof and linked count were durably captured already.
-// A crash before writing the opaque request file must not create an unresolvable
-// hold when the proof expires. Reissue only that same operation/commitment;
-// actual redaction still requires a valid fresh check or a signed failure.
+// A crash between local markers must not create an unresolvable hold when
+// the proof expires. Resume only that same operation/commitment; actual
+// redaction still requires a valid fresh check or objective local failure.
 fn resume_start(registry: &Connection, p: &Pending, now: i64) -> R<()> {
     match verify_case(registry, p, now) {
         Ok(_) | Err(StatusCode::GONE) => Ok(()),
@@ -899,17 +857,9 @@ fn preflight_apply(
         return Ok((a, b));
     }
     if b.done() {
-        // Both prior transactions already finished. A newly signed conservative
-        // disposition can only downgrade the exact operation, never create a
-        // new mutation or certify success from a failed result.
-        if outcome.successful()
-            || (a.outcome() == Some(EraseDisposition::CaseExpired)
-                || b.outcome() == Some(EraseDisposition::CaseExpired))
-                && outcome != EraseDisposition::CaseExpired
-        {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        return Ok((a, b));
+        // Both prior transactions are terminal. Only the exact recorded
+        // disposition can be retried; no local operator can relabel a result.
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     if outcome == EraseDisposition::CaseExpired {
         if verify_case(registry, &b, now) != Err(StatusCode::GONE) {
@@ -923,10 +873,7 @@ fn preflight_apply(
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             verify_linkage(stage, &a, &counts, now, outcome)?;
-        } else if (a.outcome() != Some(outcome)
-            && (outcome.successful() || a.outcome() != Some(EraseDisposition::Erased)))
-            || counts != rights::LinkedCounts::default()
-        {
+        } else if a.outcome() != Some(outcome) || counts != rights::LinkedCounts::default() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
@@ -946,10 +893,9 @@ fn apply_pair(
         checkpoint_secure(registry)?;
         return Ok(());
     }
-    if b.done() || outcome == EraseDisposition::CaseExpired {
-        // Signed terminal downgrade or explicitly expired proof. No new mutation of linked facts.
-        // Explicit owner-signed failure disposition. No additional target data
-        // changes when the original verified binding is no longer available.
+    if outcome == EraseDisposition::CaseExpired {
+        // Actual expiration of the originally verified proof. No further
+        // target-data mutations after its binding is no longer available.
         mark_indeterminate(stage, &a, false, outcome)?;
         mark_indeterminate(registry, &b, true, outcome)?;
         return Ok(());
@@ -957,158 +903,169 @@ fn apply_pair(
     let (subject, _) = verify_case(registry, &b, now)?;
     if !a.done() {
         redact_stage(stage, &a, &subject, now, outcome)?;
-    } else if a.outcome() != Some(outcome) {
-        mark_indeterminate(stage, &a, false, outcome)?;
     }
     checkpoint_secure(stage)?;
     redact_registry(registry, &b, &subject, now, outcome)?;
     checkpoint_secure(registry)
 }
-pub(super) fn validate_finish(
+fn validate_finish(
     stage: &Connection,
     registry: &Connection,
-    anchor: &AnchorState,
-    v: &Verified,
+    req: &EraseRequest,
+    outcome: EraseDisposition,
 ) -> R<()> {
     let a = state(stage)?;
     let b = state(registry)?;
-    if a.is_none() && b.is_none() {
-        return Ok(());
+    let exact = |p: &Pending| p.matches(req) && p.outcome() == Some(outcome);
+    match (a, b) {
+        (Some(a), Some(b)) if exact(&a) && exact(&b) && a.same_operation(&b) => Ok(()),
+        // Markers are removed stage-first, only after both exact terminal
+        // states were verified. A crash can therefore leave registry terminal
+        // alone. The reverse order is impossible and must fail closed.
+        (None, Some(b)) if exact(&b) => Ok(()),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
-    let f = anchor
-        .erasure
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if f.held()
-        || !f.valid_for(Some(v))
-        || v.receipt.serial != f.request.base_serial + 1
-        || a.as_ref()
-            .is_some_and(|p| p.outcome() != Some(f.disposition) || !p.matches(&f.request))
-        || b.as_ref()
-            .is_some_and(|p| p.outcome() != Some(f.disposition) || !p.matches(&f.request))
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    Ok(())
 }
-pub(super) fn finish_pair(
+fn clear_terminal_marker(
+    db: &mut Connection,
+    is_registry: bool,
+    req: &EraseRequest,
+    outcome: EraseDisposition,
+) -> R<()> {
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(unavailable)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(unavailable)?;
+    if let Some(p) = state(&tx)? {
+        if !p.matches(req) || p.outcome() != Some(outcome) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if tx
+            .execute("DELETE FROM erase_control WHERE id=1", [])
+            .map_err(unavailable)?
+            != 1
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        bump(&tx, is_registry)?;
+    }
+    tx.commit().map_err(unavailable)?;
+    checkpoint_secure(db)
+}
+fn finish_pair(
     stage: &mut Connection,
     registry: &mut Connection,
-    anchor: &AnchorState,
-    v: &Verified,
+    req: &EraseRequest,
+    outcome: EraseDisposition,
 ) -> R<()> {
-    validate_finish(stage, registry, anchor, v)?;
-    // Either crash intermediate (one marker remains) still blocks intake.
-    for (db, registry) in [(stage, false), (registry, true)] {
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(unavailable)?;
-        if state(&tx)?.is_some() {
-            if tx
-                .execute("DELETE FROM erase_control WHERE id=1", [])
-                .map_err(unavailable)?
-                != 1
-            {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            bump(&tx, registry)?;
-        }
-        tx.commit().map_err(unavailable)?;
-        checkpoint_secure(db)?;
+    validate_finish(stage, registry, req, outcome)?;
+    // Checkpoint both terminal states before clearing either marker. If a
+    // process is interrupted between deletions, registry still blocks intake.
+    checkpoint_secure(stage)?;
+    checkpoint_secure(registry)?;
+    clear_terminal_marker(stage, false, req, outcome)?;
+    clear_terminal_marker(registry, true, req, outcome)
+}
+fn advance_local_pair(
+    stage: &mut Connection,
+    registry: &mut Connection,
+    req: &EraseRequest,
+    now: i64,
+    outcome: EraseDisposition,
+) -> R<()> {
+    expire_pair_pending(stage, registry, now.div_euclid(DAY))?;
+    require_retention_safe(stage)?;
+    if pending_archive(stage)?.is_some() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok(())
+    match (state(stage)?, state(registry)?) {
+        (None, None) => {
+            // No pending local request: only a fresh verified `erase` case
+            // can initiate. Failure/disposition commands never create holds.
+            if !outcome.successful() {
+                return Err(StatusCode::GONE);
+            }
+            start_pair(stage, registry, req, now)?;
+        }
+        (None, Some(b)) if b.matches(req) && b.done() => {
+            // Interrupted stage-first terminal marker cleanup. No mutation
+            // of facts, registrations or quotas may be repeated.
+            return validate_finish(stage, registry, req, outcome);
+        }
+        (None, Some(b)) if b.matches(req) => start_pair(stage, registry, req, now)?,
+        (Some(a), Some(b)) if a.matches(req) && b.matches(req) => {}
+        _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+    apply_pair(stage, registry, req, now, outcome)
 }
 fn enabled() -> bool {
     std::env::var("APP_V3_ERASURE_OPERATOR_ENABLED").as_deref() == Ok("1")
 }
-pub(crate) fn run_begin(root: &Path, case: &str, out: &Path) -> R<()> {
-    if !enabled() || !out.is_absolute() {
+pub(crate) fn run_local_erase(root: &Path, case: &str, disposition: &str) -> R<()> {
+    if !enabled() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let op = hex::<16>(case).ok_or(StatusCode::BAD_REQUEST)?;
-    let parent = gate::private_root(out.parent().ok_or(StatusCode::BAD_REQUEST)?)?;
-    operator::require_owner_encryption(&parent)?;
-    if out.exists() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let outcome = match disposition {
+        "erase" => EraseDisposition::Erased,
+        "case_expired" => EraseDisposition::CaseExpired,
+        "linkage_expired" => EraseDisposition::LinkageExpired,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let store = PilotStore::open(root)?;
     let _lease = store.acquire()?;
     store.maintenance_precheck()?;
     let now = crate::now_ms();
     let mut stage = local_open(&store.stage())?;
     let mut registry = local_open(&store.registry())?;
-    let prior = reconcile_receipt(&store, &registry, &mut stage, now)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let (lineage, _, _, _) = store.identity(&registry, &stage)?;
+    let (st, rg) = (state(&stage)?, state(&registry)?);
+    if st.as_ref().is_some_and(|p| p.operation != op)
+        || rg.as_ref().is_some_and(|p| p.operation != op)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if st.is_none() && rg.is_none() {
+        if !outcome.successful() {
+            return Err(StatusCode::GONE);
+        }
+        // Confirm the real case before even reconciling an archive ACK.
+        // start_pair rechecks it later against the actual authority base.
+        let preliminary = Pending::new(&EraseRequest {
+            operation: hex_string(&op),
+            store_id: hex_string(&lineage),
+            base_serial: 0,
+            base_digest: hex_string(&[0; 32]),
+        })?;
+        verify_case(&registry, &preliminary, now)?;
+    }
+    // A prepared archive is never committed through this erasure path while
+    // either local marker exists. Before a new request only an already valid
+    // archive ACK may reconcile; an unacknowledged preparation still blocks.
+    if (st.is_some() || rg.is_some()) && pending_archive(&stage)?.is_some() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let prior = reconcile_receipt(&store, &registry, &mut stage, now)?;
+    let (base_serial, base_digest) = prior
+        .as_ref()
+        .map_or((0, [0; 32]), |v| (v.receipt.serial, v.digest));
     let req = EraseRequest {
         operation: hex_string(&op),
-        store_id: hex_string(&prior.store),
-        base_serial: prior.receipt.serial,
-        base_digest: hex_string(&prior.digest),
+        store_id: hex_string(&lineage),
+        base_serial,
+        base_digest: hex_string(&base_digest),
     };
-    start_pair(&mut stage, &mut registry, &req, now)?;
-    operator::fresh_file(out, &serde_json::to_vec(&req).map_err(unavailable)?)?;
-    operator::require_owner_encryption(out)?;
-    println!(
-        "{}",
-        json!({"case_id":case,"state":"pending_independent_restore_hold"})
-    );
-    Ok(())
-}
-pub(crate) fn run_apply(root: &Path, permit: &Path) -> R<()> {
-    if !enabled() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let store = PilotStore::open(root)?;
-    let bytes = gate::capped_read(permit, gate::MAX_ANCHOR)?;
-    let (case, outcome) = apply_verified(&store, &bytes, crate::now_ms())?;
-    println!(
-        "{}",
-        json!({"case_id":case,"state":if outcome.successful(){"redacted_hold_pending_clean_backup"}else{"indeterminate_hold_pending_clean_backup"},"disposition":outcome})
-    );
-    Ok(())
-}
-pub(super) fn apply_verified(
-    store: &PilotStore,
-    bytes: &[u8],
-    now: i64,
-) -> R<(String, EraseDisposition)> {
-    let _lease = store.acquire()?;
-    store.maintenance_precheck()?;
-    let (anchor, base) = store.verify_anchor_transport(bytes, now, false)?;
-    let fence = anchor
-        .erasure
-        .as_ref()
-        .filter(|f| f.held())
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let base = base.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !fence.request.matches_base(&base) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let mut stage = local_open(&store.stage())?;
-    let mut registry = local_open(&store.registry())?;
-    expire_pair_pending(&stage, &registry, now.div_euclid(DAY))?;
-    let previous = reconcile_receipt(store, &registry, &mut stage, now)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if previous.digest != base.digest {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    // Validate the originally verified subject commitment before any source
-    // raw-copy cleanup, not only before modifying the stage database.
-    let (st, rg) = preflight_apply(&stage, &registry, &fence.request, now, fence.disposition)?;
-    // A changed signed result also invalidates any already exported prior
-    // terminal bundle; never delete a fresh exact matching retry bundle.
-    if st.outcome() != Some(fence.disposition) || rg.outcome() != Some(fence.disposition) {
-        operator::purge_source_old(store, &fence.request)?;
-    }
-    apply_pair(
-        &mut stage,
-        &mut registry,
-        &fence.request,
-        now,
-        fence.disposition,
-    )?;
+    advance_local_pair(&mut stage, &mut registry, &req, now, outcome)?;
     store.postcheck()?;
-    Ok((fence.request.operation.clone(), fence.disposition))
+    finish_pair(&mut stage, &mut registry, &req, outcome)?;
+    require_idle(&stage, &registry)?;
+    // No case/credential identifiers are exported or written to public logs.
+    println!(
+        "{}",
+        json!({"state":"local_erasure_finished","disposition":outcome})
+    );
+    Ok(())
 }
 
 #[test]
@@ -1164,8 +1121,8 @@ fn only_confirmed_erase_scope_can_start_and_partial_start_never_admits() {
     tx.commit().unwrap();
     assert!(require_idle(&st, &rg).is_err());
     assert!(snapshot_state(&st, &rg).is_err());
-    // The operator lost the request file and the original proof expired
-    // before recovering the partial start. Only recreate the identical hold.
+    // The process lost the first local marker completion and the proof
+    // expired before recovery. Only recreate the identical hold.
     let later = now + 8 * DAY;
     start_pair(&mut st, &mut rg, &req, later).unwrap();
     start_pair(&mut st, &mut rg, &req, later).unwrap();
@@ -1272,8 +1229,8 @@ fn overdue_linked_fact_lost_to_weekly_ttl_cannot_be_reported_erased() {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     );
     tx.rollback().unwrap();
-    // When an independently signed owner disposition is available, the
-    // missing linkage can only resolve as indeterminate, never erased.
+    // The verified local operator can conclude objective linkage expiry
+    // only as indeterminate, never as successful erasure.
     apply_pair(
         &mut st,
         &mut rg,
@@ -1542,4 +1499,222 @@ fn inconsistent_retired_registration_never_admits_a_raid() {
     );
     assert_eq!(totals(&st).0, 0);
     assert_eq!(receipt_counts(&st, day), (0, 0, 0));
+}
+
+#[test]
+fn local_erasure_genesis_partial_apply_and_half_cleared_terminal_are_recoverable() {
+    let mut st = Connection::open_in_memory().unwrap();
+    let mut rg = Connection::open_in_memory().unwrap();
+    st.execute_batch(STAGE).unwrap();
+    rg.execute_batch(ACTIVITY).unwrap();
+    rg.execute(
+        "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+        [],
+    )
+    .unwrap();
+    let day = 20818;
+    let now = day * DAY + 100;
+    for i in 1..=2 {
+        activity(&mut rg, cred(i), day, true, true).unwrap();
+        submit(
+            &mut st,
+            cred(i),
+            packet(i, 1, day, "customs", Some(i as u32)),
+            day,
+            &[],
+        )
+        .unwrap();
+    }
+    let op = rights::verified_synthetic_case(&mut rg, "erase", cred(1), now).unwrap();
+    let req = EraseRequest {
+        operation: op,
+        store_id: "11".repeat(16),
+        base_serial: 0,
+        base_digest: "00".repeat(32),
+    };
+    assert!(req.valid());
+    let mut wrong_base = req.clone();
+    wrong_base.base_digest = "22".repeat(32);
+    assert!(!wrong_base.valid());
+    let mut wrong_op = req.clone();
+    wrong_op.operation = "ff".repeat(16);
+    let activity_before:(i64,i64,i64) = rg.query_row("SELECT new_registrations,active_installations,uploading_installations FROM activity_daily WHERE day=?1",[day],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap();
+    let other_before = rights::linked_counts(&st, &cred(2).id).unwrap();
+    let receipt_before = receipt_counts(&st, day);
+    assert_eq!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 2,
+            EraseDisposition::CaseExpired
+        ),
+        Err(StatusCode::GONE)
+    );
+    require_idle(&st, &rg).unwrap();
+    // New erasure may not interrupt an unacknowledged archive preparation.
+    st.execute(
+        "INSERT INTO archive_prepared VALUES(1,randomblob(16),0,?1,5,randomblob(32),NULL)",
+        [day - 1],
+    )
+    .unwrap();
+    assert!(advance_local_pair(&mut st, &mut rg, &req, now + 2, EraseDisposition::Erased).is_err());
+    require_idle(&st, &rg).unwrap();
+    assert_eq!(totals(&st).0, 2);
+    // Test-only cleanup of the dummy preparation (no real archive file exists).
+    st.execute("DELETE FROM archive_prepared WHERE id=1", [])
+        .unwrap();
+    start_pair(&mut st, &mut rg, &req, now + 2).unwrap();
+    let p = state(&st).unwrap().unwrap();
+    // Exact phase-one stage commit lands, process dies before registry commit.
+    redact_stage(&mut st, &p, &cred(1).id, now + 3, EraseDisposition::Erased).unwrap();
+    assert!(require_idle(&st, &rg).is_err());
+    assert_eq!(totals(&st).0, 1);
+    assert!(verify_registry(&rg, cred(1)).is_ok());
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &wrong_op,
+            now + 4,
+            EraseDisposition::Erased
+        )
+        .is_err()
+    );
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 4,
+            EraseDisposition::LinkageExpired
+        )
+        .is_err()
+    );
+    advance_local_pair(&mut st, &mut rg, &req, now + 4, EraseDisposition::Erased).unwrap();
+    assert!(verify_registry(&rg, cred(1)).is_err());
+    assert!(verify_registry(&rg, cred(2)).is_ok());
+    assert_eq!(
+        rights::linked_counts(&st, &cred(2).id).unwrap(),
+        other_before
+    );
+    assert_eq!(totals(&st), (1, 2, 1, 120));
+    assert_eq!(receipt_counts(&st, day), receipt_before);
+    assert_eq!(rg.query_row("SELECT new_registrations,active_installations,uploading_installations FROM activity_daily WHERE day=?1",[day],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap(), activity_before);
+    assert!(credential_retired(&rg, &cred(1).id, day + GRACE).unwrap());
+    assert!(!credential_retired(&rg, &cred(1).id, day + GRACE + 1).unwrap());
+    let terminal = snapshot_state(&st, &rg).unwrap().unwrap();
+    assert_eq!(terminal.outcome(), Some(EraseDisposition::Erased));
+    assert!(terminal.subject_commit.is_none() && terminal.scope_evidence.is_none());
+    // A second exact advance only observes/checkpoints the same result.
+    advance_local_pair(&mut st, &mut rg, &req, now + 5, EraseDisposition::Erased).unwrap();
+    assert_eq!(receipt_counts(&st, day), receipt_before);
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 5,
+            EraseDisposition::CaseExpired
+        )
+        .is_err()
+    );
+    // A registry-first missing terminal is not a valid crash outcome.
+    let tx = rg.transaction().unwrap();
+    tx.execute("DELETE FROM erase_control WHERE id=1", [])
+        .unwrap();
+    assert!(validate_finish(&st, &tx, &req, EraseDisposition::Erased).is_err());
+    tx.rollback().unwrap();
+    // Exact terminal cleanup stage-first, then crash before registry clear.
+    validate_finish(&st, &rg, &req, EraseDisposition::Erased).unwrap();
+    checkpoint_secure(&st).unwrap();
+    checkpoint_secure(&rg).unwrap();
+    clear_terminal_marker(&mut st, false, &req, EraseDisposition::Erased).unwrap();
+    assert!(state(&st).unwrap().is_none());
+    assert!(require_idle(&st, &rg).is_err());
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &wrong_op,
+            now + 6,
+            EraseDisposition::Erased
+        )
+        .is_err()
+    );
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 6,
+            EraseDisposition::CaseExpired
+        )
+        .is_err()
+    );
+    advance_local_pair(&mut st, &mut rg, &req, now + 6, EraseDisposition::Erased).unwrap();
+    finish_pair(&mut st, &mut rg, &req, EraseDisposition::Erased).unwrap();
+    require_idle(&st, &rg).unwrap();
+    assert!(advance_local_pair(&mut st, &mut rg, &req, now + 7, EraseDisposition::Erased).is_err()); // no replay of consumed proof
+    assert_eq!(totals(&st), (1, 2, 1, 120));
+    assert_eq!(receipt_counts(&st, day), receipt_before);
+    assert_eq!(
+        rights::linked_counts(&st, &cred(2).id).unwrap(),
+        other_before
+    );
+}
+
+#[test]
+fn local_expired_result_cannot_be_upgraded_before_or_after_cleanup() {
+    let mut st = Connection::open_in_memory().unwrap();
+    let mut rg = Connection::open_in_memory().unwrap();
+    st.execute_batch(STAGE).unwrap();
+    rg.execute_batch(ACTIVITY).unwrap();
+    rg.execute(
+        "INSERT INTO registry_control VALUES(1,randomblob(16),0)",
+        [],
+    )
+    .unwrap();
+    let day = 20818;
+    let now = day * DAY + 100;
+    activity(&mut rg, cred(1), day, true, false).unwrap();
+    submit(
+        &mut st,
+        cred(1),
+        packet(1, 1, day, "customs", Some(1)),
+        day,
+        &[],
+    )
+    .unwrap();
+    let req = EraseRequest {
+        operation: rights::verified_synthetic_case(&mut rg, "erase", cred(1), now).unwrap(),
+        store_id: "11".repeat(16),
+        base_serial: 1,
+        base_digest: "22".repeat(32),
+    };
+    start_pair(&mut st, &mut rg, &req, now + 2).unwrap();
+    assert!(
+        advance_local_pair(
+            &mut st,
+            &mut rg,
+            &req,
+            now + 3,
+            EraseDisposition::CaseExpired
+        )
+        .is_err()
+    );
+    let later = now + 8 * DAY;
+    retention_pass(&mut st, &rg, day + 8).unwrap();
+    advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::CaseExpired).unwrap();
+    assert!(advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::Erased).is_err());
+    validate_finish(&st, &rg, &req, EraseDisposition::CaseExpired).unwrap();
+    clear_terminal_marker(&mut st, false, &req, EraseDisposition::CaseExpired).unwrap();
+    assert!(require_idle(&st, &rg).is_err());
+    assert!(advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::Erased).is_err());
+    advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::CaseExpired).unwrap();
+    finish_pair(&mut st, &mut rg, &req, EraseDisposition::CaseExpired).unwrap();
+    require_idle(&st, &rg).unwrap();
+    assert!(advance_local_pair(&mut st, &mut rg, &req, later, EraseDisposition::Erased).is_err());
+    assert_eq!(totals(&st).0, 1);
+    assert!(verify_registry(&rg, cred(1)).is_ok());
 }
