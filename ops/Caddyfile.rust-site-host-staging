@@ -178,6 +178,7 @@
 	# Match path segments, including decoded escapes, without blocking .well-known.
 	@privateFiles path_regexp privateFiles (?i)(^|/)(\.env([./_-]|$)|\.(git|svn|hg|aws|ssh|terraform)(/|$)|wp-config\.php($|[./])|terraform\.tfstate($|[./])|docker-compose[^/]*\.ya?ml$)
 
+	@appV3 path /api/app/v3 /api/app/v3/*
 	@privateAdmission path /internal/profile-admission /internal/profile-admission/* /__health /__health/*
 	@challenge path /__profile-check
 	@admitProfile {
@@ -205,6 +206,17 @@
 			Cache-Control no-store
 		}
 		respond @emptyProfile `{"error":"Invalid account ID. Paste a numeric id or a tarkov.dev profile link."}` 400
+		# APP v3 uses a dedicated authenticated proxy hop. This branch is
+		# terminal, so the unrelated 256 KB body cap remains unchanged.
+		handle @appV3 {
+			request_body {
+				max_size 524288
+			}
+			reverse_proxy 127.0.0.1:{$TARKOVSTATS_HOST_STAGE_RUST_PORT:38081} {
+				import native_host_upstream 32
+				header_up X-App-V3-Proxy {env.APP_V3_PROXY_KEY}
+			}
+		}
 		request_body @matchPhoto {
 			max_size 14MB
 		}

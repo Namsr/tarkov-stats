@@ -22,6 +22,9 @@ TAG, COOKIE, PRIVATE_QS, CLIENT_HEADER = (
     "fixture-private-proxy-tag", "fixture-private-cookie", "fixture-private-query", "fixture-client-assertion",
 )
 HSTS = "max-age=31536000; includeSubDomains"
+APP_PROXY_TAG = "fixture-app-v3-proxy-key"
+APP_AUTH_TAG = "fixture-app-v3-bearer"
+
 
 
 @contextmanager
@@ -109,6 +112,7 @@ def main(binary, work):
             "TARKOVSTATS_HOST_STAGE_ADMISSION_PORT": str(admission), "TARKOVSTATS_HOST_STAGE_RUST_PORT": str(web),
             "TARKOVSTATS_HOST_STAGE_HTTP_PORT": str(http_port), "TARKOVSTATS_HOST_STAGE_HTTPS_PORT": str(https_port),
             "TARKOVSTATS_HOST_STAGE_PROXY_TAG": TAG,
+            "APP_V3_PROXY_KEY": APP_PROXY_TAG,
         }
         trust_bundle = work / "fixture-trust.pem"
         for zone, names in (("RU", HOSTS[:2]), ("ONLINE", HOSTS[2:])):
@@ -133,7 +137,7 @@ def main(binary, work):
             ).stdout
 
         adapted = adapt("Caddyfile.rust-site-host-staging")
-        assert TAG.encode() not in adapted
+        assert TAG.encode() not in adapted and APP_PROXY_TAG.encode() not in adapted
         config = json.loads(adapted)
         http_cfg = config["apps"]["http"]
         assert config["admin"] == {"disabled": True, "config": {"persist": False}}
@@ -153,7 +157,7 @@ def main(binary, work):
             f"127.0.0.1:{web}", f"127.0.0.1:{admission}",
         }
         assert {p["health_checks"]["passive"]["unhealthy_request_count"] for p in proxies if "health_checks" in p} == {8, 16, 32}
-        assert {o["max_size"] for o in objects(config) if o.get("handler") == "request_body"} == {8000, 256000, 14000000}
+        assert {o["max_size"] for o in objects(config) if o.get("handler") == "request_body"} == {8000, 256000, 524288, 14000000}
         # Adapted graph itself disables automatic certificate management and
         # contains only the explicitly provisioned per-zone TLS pairs.
         assert all(s["automatic_https"] == {"disable": True} for s in http_cfg["servers"].values())
@@ -246,6 +250,17 @@ def main(binary, work):
             assert "X-Forwarded-Uri" not in sent and "X-Forwarded-Method" not in sent
 
         host = HOSTS[0]
+        for host in HOSTS:
+            forged={"X-App-V3-Proxy":CLIENT_HEADER,"X-Real-IP":CLIENT_HEADER,"Authorization":"Bearer "+APP_AUTH_TAG}
+            status,_,_=request(host,"/api/app/v3/raids?fixture="+PRIVATE_QS,method="POST",body=b"x"*300_000,**forged)
+            assert status==200
+            method,target,sent=state["web"][-1]
+            assert method=="POST" and target.startswith("/api/app/v3/raids")
+            assert sent["X-App-V3-Proxy"]==APP_PROXY_TAG and sent["X-Real-Ip"]=="127.0.0.1"
+            before=len(state["web"])
+            assert request(host,"/api/app/v3/raids",method="POST",body=b"x"*524_289,**forged)[0]==413
+            assert len(state["web"])==before
+        host=HOSTS[0]
         assert request(host, "/api/axis-league/match-submission", method="POST", body=b"x" * 300_000)[0] == 200
         for path, size in (("/api/unrelated", 256_001), ("/__profile-check", 8_001)):
             before = (len(state["web"]), len(state["admission"]))
@@ -280,7 +295,7 @@ def main(binary, work):
         stop()
         output = logs.read_text()
         assert "profile_access_v1" in output
-        for secret in (TAG, COOKIE, PRIVATE_QS, CLIENT_HEADER):
+        for secret in (TAG, COOKIE, PRIVATE_QS, CLIENT_HEADER,APP_PROXY_TAG,APP_AUTH_TAG):
             assert secret not in output, "Caddy retained synthetic credential or query text"
 
 

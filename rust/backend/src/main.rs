@@ -1,6 +1,8 @@
 mod achievement_tempo;
 pub mod achievements;
+#[cfg(test)]
 mod app_telemetry;
+mod app_telemetry_v3;
 pub mod arena;
 mod arena_batch;
 mod arena_capture;
@@ -168,6 +170,137 @@ mod regular_risk_reference_backfill;
 mod night_scope;
 
 fn main() {
+    if let Some(command) = env::args_os().nth(1) {
+        let command = command.to_string_lossy();
+        let args: Vec<_> = env::args_os().collect();
+        let path = |i: usize| {
+            args.get(i)
+                .map(std::path::Path::new)
+                .ok_or(axum::http::StatusCode::BAD_REQUEST)
+        };
+        let result = match command.as_ref() {
+            "app-v3-keygen" => Some(path(2).and_then(app_telemetry_v3::run_keygen)),
+            "app-v3-privacy-issue" => Some(path(2).and_then(|r| {
+                let purpose = args
+                    .get(3)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                path(4).and_then(|out| app_telemetry_v3::run_privacy_issue(r, purpose, out))
+            })),
+            "app-v3-privacy-case-status" => Some(path(2).and_then(|r| {
+                let case = args
+                    .get(3)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                app_telemetry_v3::run_privacy_case_status(r, case)
+            })),
+            "app-v3-erase-local" => Some(path(2).and_then(|r| {
+                let case = args
+                    .get(3)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                let disposition = args
+                    .get(4)
+                    .and_then(|s| s.to_str())
+                    .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+                app_telemetry_v3::run_local_erase(r, case, disposition)
+            })),
+            // Obsolete RAW export/recovery operator protocol is never available.
+            "app-v3-erase-begin"
+            | "app-v3-erase-hold"
+            | "app-v3-erase-indeterminate"
+            | "app-v3-erase-apply"
+            | "app-v3-restore-gc" => Some(Err(axum::http::StatusCode::BAD_REQUEST)),
+            "app-v3-vault-init" => Some(
+                path(2).and_then(|v| path(3).and_then(|k| app_telemetry_v3::run_vault_init(v, k))),
+            ),
+            "app-v3-owner-protection-check" => {
+                Some(path(2).and_then(app_telemetry_v3::run_owner_protection_check))
+            }
+            "app-v3-anchor-init" => Some(path(2).and_then(|a| {
+                path(3)
+                    .and_then(|v| path(4).and_then(|k| app_telemetry_v3::run_anchor_init(a, v, k)))
+            })),
+            "app-v3-vault-incoming" => Some(path(2).and_then(|v| {
+                path(3).and_then(|a| {
+                    path(4).and_then(|m| app_telemetry_v3::run_vault_incoming(v, a, m))
+                })
+            })),
+            "app-v3-export" => {
+                Some(path(2).and_then(|r| path(3).and_then(|d| app_telemetry_v3::run_export(r, d))))
+            }
+            "app-v3-offhost-sign" => Some(path(2).and_then(|b| {
+                path(3).and_then(|v| {
+                    path(4).and_then(|a| {
+                        path(5).and_then(|k| app_telemetry_v3::run_offhost_sign(b, v, a, k))
+                    })
+                })
+            })),
+            "app-v3-import-receipt" => Some(
+                path(2)
+                    .and_then(|r| path(3).and_then(|p| app_telemetry_v3::run_import_receipt(r, p))),
+            ),
+            "app-v3-vault-gc" => Some(path(2).and_then(app_telemetry_v3::run_vault_gc)),
+            "app-v3-clean-export" => Some(
+                path(2)
+                    .and_then(|r| path(3).and_then(|p| app_telemetry_v3::run_clean_export(r, p))),
+            ),
+            "app-v3-retention-only" => Some(path(2).and_then(app_telemetry_v3::run_retention_only)),
+            "app-v3-restore" => Some(path(2).and_then(|v| {
+                path(3).and_then(|a| {
+                    path(4).and_then(|r| {
+                        args.get(5)
+                            .and_then(|x| x.to_str())
+                            .ok_or(axum::http::StatusCode::BAD_REQUEST)
+                            .and_then(|k| app_telemetry_v3::run_restore(v, a, r, k))
+                    })
+                })
+            })),
+            _ if command.starts_with("app-v3-")
+                && !matches!(
+                    command.as_ref(),
+                    "app-v3-maintain" | "app-v3-status" | "app-v3-init"
+                ) =>
+            {
+                Some(Err(axum::http::StatusCode::BAD_REQUEST))
+            }
+            _ => None,
+        };
+        if let Some(result) = result {
+            if result.is_err() {
+                eprintln!("APP v3 operator command refused");
+                std::process::exit(2);
+            }
+            return;
+        }
+    }
+    if let Some(command) = env::args_os().nth(1)
+        && (command == "app-v3-maintain" || command == "app-v3-status")
+    {
+        let args: Vec<_> = env::args_os().collect();
+        let result = if args.len() != 3 {
+            Err(axum::http::StatusCode::BAD_REQUEST)
+        } else if command == "app-v3-maintain" {
+            app_telemetry_v3::run_maintenance(std::path::Path::new(&args[2]))
+        } else {
+            app_telemetry_v3::run_status(std::path::Path::new(&args[2]))
+        };
+        if result.is_err() {
+            eprintln!("APP v3 maintenance/status refused");
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("app-v3-init")) {
+        let args: Vec<_> = env::args_os().collect();
+        if args.len() != 3 || app_telemetry_v3::run_init(std::path::Path::new(&args[2])).is_err() {
+            eprintln!("APP v3 init refused; requires fresh dedicated private directory");
+            std::process::exit(2);
+        }
+        return;
+    }
+
     if night_scope::validate().is_err() {
         eprintln!("offseason requires explicitly disabled Seasonal without a cycle ID");
         std::process::exit(2);
@@ -1037,7 +1170,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         app
     };
     let app = app.merge(donation_payment::router());
-    let app = app.merge(app_telemetry::router(config.clone()));
+    let app = app.merge(app_telemetry_v3::router(config.clone()));
     let favorites_capture = favorites::capture_drain();
     let favorites_write = seasonal_capture_drain::Drain::new();
     let app = app.merge(auth_entry::router(
