@@ -84,6 +84,7 @@ test("opt-in Rust site entry serves original brand files and localized document-
     const links=[...nav.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>/g)].map(m=>m[1]);
     assert.deepEqual(links.flatMap((v,i)=>v==="/leaderboard"?[links[i+1]]:[]),["/app","/app"]);
     assert.ok(main.includes(download) && main.includes(metric) && main.includes("5800X3D"));
+    for (const note of (lang==="ru" ? ["по желанию","без цифровой подписи"] : ["choose to share","installer is unsigned"])) assert.ok(main.includes(note),note);
     const video=main.match(/<video\b[^>]*>/)[0];
     assert.match(video,/\bcontrols\b/); assert.match(video,/preload="none"/);
     assert.doesNotMatch(video,/\bautoplay\b/);
