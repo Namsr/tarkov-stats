@@ -233,7 +233,7 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueClass {
     Interactive,
-    ArenaBatch,
+    Normal,
 }
 
 struct Job {
@@ -250,13 +250,16 @@ impl Job {
             && matches!(Kind::from_job(&self.args), Some(Kind::StoredRegularProfile))
     }
 }
-// Dispatch single requests ahead of Arena batch subrequests, but guarantee the
-// batch FIFO a turn every third dispatch whenever both classes have work.
-// The one shared worker, eight permits, deadlines and cache keys stay unchanged.
+// Only explicitly marked single Arena/stored-profile reads may bypass normal
+// work. Normal jobs (including batch and expensive population computations)
+// retain their shared FIFO. An old normal head is not overtaken, and normal
+// work gets a turn every third dispatch while both classes have work.
+// Age is evaluated at dispatch, not a bound for an already running job.
+const NORMAL_BYPASS_AGE: Duration = Duration::from_millis(500);
 #[derive(Default)]
 struct PendingJobs {
     interactive: VecDeque<Job>,
-    batch: VecDeque<Job>,
+    normal: VecDeque<Job>,
     consecutive_interactive: usize,
 }
 
@@ -264,17 +267,25 @@ impl PendingJobs {
     fn push(&mut self, job: Job) {
         match job.class {
             QueueClass::Interactive => self.interactive.push_back(job),
-            QueueClass::ArenaBatch => self.batch.push_back(job),
+            QueueClass::Normal => self.normal.push_back(job),
         }
     }
 
-    fn pop(&mut self) -> Option<Job> {
-        if self.batch.is_empty() {
+    fn pop(&mut self, now: Instant) -> Option<Job> {
+        let older_normal = self
+            .normal
+            .front()
+            .zip(self.interactive.front())
+            .is_some_and(|(normal, high)| {
+                normal.queued <= high.queued
+                    && now.saturating_duration_since(normal.queued) >= NORMAL_BYPASS_AGE
+            });
+        if self.normal.is_empty() {
             self.consecutive_interactive = 0;
             self.interactive.pop_front()
-        } else if self.interactive.is_empty() || self.consecutive_interactive >= 2 {
+        } else if self.interactive.is_empty() || older_normal || self.consecutive_interactive >= 2 {
             self.consecutive_interactive = 0;
-            self.batch.pop_front()
+            self.normal.pop_front()
         } else {
             self.consecutive_interactive += 1;
             self.interactive.pop_front()
@@ -282,7 +293,7 @@ impl PendingJobs {
     }
 
     fn is_empty(&self) -> bool {
-        self.interactive.is_empty() && self.batch.is_empty()
+        self.interactive.is_empty() && self.normal.is_empty()
     }
 }
 
@@ -448,7 +459,7 @@ impl Worker {
                 if *stopped.borrow() {
                     break;
                 }
-                let Some(job) = pending.pop() else {
+                let Some(job) = pending.pop(Instant::now()) else {
                     continue;
                 };
                 // The optional profile overview can stop waiting before
@@ -503,7 +514,7 @@ impl Worker {
             if let Some(child) = session {
                 child.stop().await;
             }
-            while let Some(job) = pending.pop() {
+            while let Some(job) = pending.pop(Instant::now()) {
                 let _ = job
                     .reply
                     .send(Err(Failure::new("stopped", "Cohort worker stopped")));
@@ -527,7 +538,7 @@ impl Worker {
         self.slots.available_permits() == WORKER_JOB_SLOTS
     }
     pub async fn compute(&self, args: Value) -> Result<Computed, Failure> {
-        self.compute_scheduled(args, QueueClass::Interactive).await
+        self.compute_scheduled(args, QueueClass::Normal).await
     }
 
     pub(crate) async fn compute_scheduled(
@@ -621,13 +632,13 @@ mod tests {
         let queued = Instant::now();
         let mut pending = PendingJobs::default();
         for (id, class) in [
-            (1, QueueClass::ArenaBatch),
-            (2, QueueClass::ArenaBatch),
+            (1, QueueClass::Normal),
+            (2, QueueClass::Normal),
             (3, QueueClass::Interactive),
             (4, QueueClass::Interactive),
             (5, QueueClass::Interactive),
             (6, QueueClass::Interactive),
-            (7, QueueClass::ArenaBatch),
+            (7, QueueClass::Normal),
             (8, QueueClass::Interactive),
         ] {
             let (reply, _answer) = oneshot::channel();
@@ -642,12 +653,57 @@ mod tests {
         }
         assert!(slots.clone().try_acquire_owned().is_err());
         let mut order = Vec::new();
-        while let Some(job) = pending.pop() {
+        while let Some(job) = pending.pop(queued) {
             order.push(job.args.as_u64().unwrap());
         }
         assert_eq!(order, [3, 4, 1, 5, 6, 2, 8, 7]);
         assert_eq!(slots.available_permits(), WORKER_JOB_SLOTS);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn old_normal_work_is_not_overtaken_and_long_generic_jobs_stay_normal() {
+        let slots = Arc::new(Semaphore::new(WORKER_JOB_SLOTS));
+        let queued = Instant::now();
+        let mut pending = PendingJobs::default();
+        for (kind, class, age_ms, budget_ms) in [
+            (
+                "arena",
+                QueueClass::Normal,
+                0,
+                Kind::ArenaCohort.deadline_ms(),
+            ),
+            (
+                "persistent_average",
+                QueueClass::Normal,
+                100,
+                Kind::PersistentAverage.deadline_ms(),
+            ),
+            (
+                "arena",
+                QueueClass::Interactive,
+                200,
+                Kind::ArenaCohort.deadline_ms(),
+            ),
+        ] {
+            let (reply, _answer) = oneshot::channel();
+            let at = queued + Duration::from_millis(age_ms);
+            pending.push(Job {
+                args: json!({"kind":kind}),
+                class,
+                queued: at,
+                deadline: at + Duration::from_millis(budget_ms),
+                reply,
+                _permit: slots.clone().try_acquire_owned().unwrap(),
+            });
+        }
+        let dispatch = queued + Duration::from_secs(2);
+        let first = pending.pop(dispatch).unwrap();
+        assert_eq!(first.args["kind"], "arena");
+        assert!(first.class == QueueClass::Normal);
+        let second = pending.pop(dispatch).unwrap();
+        assert_eq!(second.args["kind"], "persistent_average");
+        assert!(pending.pop(dispatch).unwrap().class == QueueClass::Interactive);
     }
 
     #[tokio::test]

@@ -163,7 +163,7 @@ impl Cache {
         args: Value,
         now: i64,
     ) -> Result<Loaded, Failure> {
-        self.load_scheduled(key, fallback, args, now, QueueClass::Interactive)
+        self.load_scheduled(key, fallback, args, now, QueueClass::Normal)
             .await
     }
 

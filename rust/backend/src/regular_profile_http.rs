@@ -110,7 +110,10 @@ impl Service {
     async fn stored(&self, aid: i64) -> Result<Option<Value>, &'static str> {
         let result = self
             .worker
-            .compute(json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}))
+            .compute_scheduled(
+                json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}),
+                crate::compute::QueueClass::Interactive,
+            )
             .await
             .map_err(|error| error.reason)?
             .value;
@@ -457,7 +460,7 @@ impl Service {
             }
             Upstream::Missing => Reply {
                 status: StatusCode::NOT_FOUND,
-                data: json!({"error":"Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet — open it there once to cache it, then retry.","identity":identity}),
+                data: json!({"error":"Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet вЂ” open it there once to cache it, then retry.","identity":identity}),
                 public: false,
                 source: "upstream",
             },

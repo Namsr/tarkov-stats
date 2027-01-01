@@ -138,7 +138,7 @@ async fn comparison(
         mode,
         statistic,
         version,
-        crate::compute::QueueClass::ArenaBatch,
+        crate::compute::QueueClass::Normal,
     )
     .await
     .ok()?;
@@ -183,7 +183,7 @@ async fn comparison(
             query.fallback_key(),
             job,
             crate::now_ms(),
-            crate::compute::QueueClass::ArenaBatch,
+            crate::compute::QueueClass::Normal,
         )
         .await
     {
