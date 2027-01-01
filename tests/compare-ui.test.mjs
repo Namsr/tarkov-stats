@@ -297,7 +297,7 @@ test("compare refreshes one selected slot directly and preserves its last good s
     source.indexOf("const refresh = useCallback"),
     source.indexOf("return { state, refresh }"),
   );
-  assert.match(refresh, /if \(captureStatus\(body\) === "refresh_failed"\) throw new Error[\s\S]*const adapted = adaptComparisonProfile/);
+  assert.match(refresh, /if \(captureStatus\(body\) === "refresh_failed" \|\| record\(body\)\?\.refreshFailed === true\) \{\s*throw new Error[\s\S]*const adapted = adaptComparisonProfile/);
   assert.match(refresh, /const adapted = adaptComparisonProfile[\s\S]*setState\(/);
   assert.match(source, /previous\.updatedAt !== next\.updatedAt \|\| previous\.profileSnapshot !== next\.profileSnapshot/);
   assert.match(source, /current\.scopeKey === scopeKey && current\.aid === aid/);
