@@ -91,7 +91,7 @@ test("opt-in Rust site entry serves original brand files and localized document-
     assert.ok(main.includes('src="'+movie+'"') && main.includes('href="'+movie+'"'));
     const actions=main.split('<div class="app-actions">')[1].split('</div>')[0];
     const buttons=[...actions.matchAll(/<a\b[^>]*\bhref="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)];
-    assert.deepEqual(buttons.map(m=>m[1]),[repo+"/releases/download/v0.6.2/TarkovStatsSetup.exe",repo]);
+    assert.deepEqual(buttons.map(m=>m[1]),[repo+"/releases/latest/download/TarkovStatsSetup.exe",repo]);
     assert.deepEqual(buttons.map(m=>m[2].replace(/<[^>]*>/g,"").trim()),[download,github]);
     assert.match(buttons[1][2],/<svg\b[^>]*aria-hidden="true"/);
   }

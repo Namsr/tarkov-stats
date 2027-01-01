@@ -5,7 +5,7 @@ const VIDEO: &str =
     "https://github.com/user-attachments/assets/3744b08c-524d-4108-893e-a0e6db07776b";
 const REPOSITORY: &str = "https://github.com/Namsr/tarkov-stats-app";
 const SETUP: &str =
-    "https://github.com/Namsr/tarkov-stats-app/releases/download/v0.6.2/TarkovStatsSetup.exe";
+    "https://github.com/Namsr/tarkov-stats-app/releases/latest/download/TarkovStatsSetup.exe";
 
 pub(crate) fn page(lang: Lang) -> impl IntoView {
     let screenshot = |path: &'static str, title: String, caption: String, alt: String| {
