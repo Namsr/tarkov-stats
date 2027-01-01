@@ -7,7 +7,13 @@ use crate::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap, env, error::Error, fs::File, io::Read, path::Path, time::Duration,
+    collections::HashMap,
+    env,
+    error::Error,
+    fs::File,
+    io::Read,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -143,18 +149,25 @@ pub(crate) fn enrich(view: &mut Value, baseline: &Value, metadata: &Value, maste
 pub(crate) async fn local_persistent(storage: &Storage, mode: &str, view: &mut Value) {
     persistent(storage, None, mode, view).await;
 }
+#[derive(Default)]
+pub(crate) struct EnrichmentPhases {
+    pub(crate) baseline: Option<u64>,
+    pub(crate) metadata: Option<u64>,
+    pub(crate) mastery: Option<u64>,
+}
 pub(crate) async fn persistent(
     storage: &Storage,
     source: Option<&reference::Reference>,
     mode: &str,
     view: &mut Value,
-) {
+) -> EnrichmentPhases {
+    let mut phases = EnrichmentPhases::default();
     // There is nothing to decorate in this snapshot. In particular, do not
     // wait on a cold reference fetch just to produce empty collection arrays.
     let empty = |items: &Value| items.as_array().is_some_and(Vec::is_empty);
     if empty(&view["achievements"]["items"]) && empty(&view["mastering"]["items"]) {
         enrich(view, &Value::Null, &Value::Null, &[]);
-        return;
+        return phases;
     }
     let get_reference = async {
         if let Some(source) = source {
@@ -173,10 +186,22 @@ pub(crate) async fn persistent(
     let (baseline, metadata) = if empty(&view["achievements"]["items"]) {
         (Value::Null, std::sync::Arc::default())
     } else {
-        let (baseline, metadata) = tokio::join!(
-            storage.achievement_baseline(mode.into(), crate::now_ms()),
-            get_reference
+        let ((baseline, baseline_ms), (metadata, metadata_ms)) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let value = storage
+                    .achievement_baseline(mode.into(), crate::now_ms())
+                    .await;
+                (value, started.elapsed().as_millis() as u64)
+            },
+            async {
+                let started = Instant::now();
+                let value = get_reference.await;
+                (value, started.elapsed().as_millis() as u64)
+            }
         );
+        phases.baseline = Some(baseline_ms);
+        phases.metadata = Some(metadata_ms);
         (
             baseline.and_then(|result| result.value).unwrap_or_default(),
             metadata,
@@ -187,13 +212,17 @@ pub(crate) async fn persistent(
         .is_some_and(|items| !items.is_empty())
     {
         let path = crate::tracked_pve_http::configured_path(&["ACHIEVEMENTS_CACHE_DIR"], "/data");
-        tokio::task::spawn_blocking(move || mastery_reference::local(&path))
+        let started = Instant::now();
+        let result = tokio::task::spawn_blocking(move || mastery_reference::local(&path))
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        phases.mastery = Some(started.elapsed().as_millis() as u64);
+        result
     } else {
         Vec::new()
     };
     enrich(view, &baseline, &metadata, &master);
+    phases
 }
 
 pub(crate) async fn seasonal(

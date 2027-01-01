@@ -133,8 +133,8 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
     events.exec("PRAGMA busy_timeout=1000");
     await until(() => events.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
       AND mode='regular' AND aid=2100 AND status=200 AND source='stored'
-      AND store_read_ms>=0 AND queue_ms>=0 AND worker_ms>=0 AND risk_ms>=0 AND metadata_ms>=0
-      AND profile_ms IS NULL`).get(), "stored profile timings survive analytics persistence");
+      AND store_read_ms>=0 AND queue_ms>=0 AND worker_ms>=0 AND risk_ms>=0
+      AND profile_ms IS NULL AND metadata_ms IS NULL AND baseline_ms IS NULL AND mastery_ms IS NULL`).get(), "stored profile timings survive analytics persistence");
     await until(() => events.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
       AND mode='regular' AND aid=2100 AND status=503 AND error_code='regular_snapshot_unavailable'`).get(),
       "failed stored profile reads retain the failure code");
@@ -198,12 +198,23 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       assert.deepEqual(masteryOnly.data.viewModel.mastering.items,
         [{ id: "training-synthetic", progress: 20, weapon: "training-synthetic", level: 2 }]);
       assert.ok(!calls.includes("json.tarkov.dev:443"));
+      assert.match(masteryOnly.headers.get("server-timing"), /mastery;dur=\d+/);
+      assert.doesNotMatch(masteryOnly.headers.get("server-timing"), /(?:baseline|metadata);dur=/);
+      const eventDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
+      try {
+        eventDb.exec("PRAGMA busy_timeout=1000");
+        await until(() => eventDb.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
+          AND mode='regular' AND aid=2100 AND status=200 AND source='stored'
+          AND mastery_ms>=0 AND metadata_ms IS NULL AND baseline_ms IS NULL`).get(), "mastery-only telemetry records only actual work");
+      } finally { eventDb.close(); }
     } finally { update.run(stored); }
 
     const nonempty = await request(app, 2101);
     assert.equal(nonempty.status, 200);
     assert.equal(nonempty.data.viewModel.achievements.items[0].id, "first_raid");
     assert.ok(calls.includes("json.tarkov.dev:443"));
+    assert.match(nonempty.headers.get("server-timing"), /baseline;dur=\d+/);
+    assert.match(nonempty.headers.get("server-timing"), /metadata;dur=\d+/);
   });
 
   await t.test("cold profile and comparison share only concurrent canonical Regular reads", async (st) => {

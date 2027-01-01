@@ -523,13 +523,22 @@ impl Service {
             risk,
         });
         let enrichment_started = Instant::now();
-        profile_enrichment::persistent(
+        let enrichment = profile_enrichment::persistent(
             &self.app.storage,
             Some(&self.references),
             "regular",
             &mut result["viewModel"],
         )
         .await;
+        for (total, current) in [
+            (&mut phases.baseline, enrichment.baseline),
+            (&mut phases.metadata, enrichment.metadata),
+            (&mut phases.mastery, enrichment.mastery),
+        ] {
+            if let Some(ms) = current {
+                *total = Some(total.unwrap_or(0).saturating_add(ms));
+            }
+        }
         // Includes baseline/reference/mastery lookups and decoration, not the
         // upstream request or worker. Sum when a failed refresh renders twice.
         phases.enrichment = Some(

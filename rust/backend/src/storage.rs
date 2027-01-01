@@ -439,7 +439,7 @@ impl State {
         if operation == "player_search" {
             db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,nickname,mode,outcome,status,source,failure_stage,error_code,latency_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),text("nickname"),mode,text("outcome"),number("status"),text("source"),text("failure_stage"),text("error_code"),number("total_ms")])?;
         } else {
-            db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,mode,cycle_id,outcome,status,source,cache,storage,failure_stage,error_code,latency_ms,cohort_ms,queue_ms,worker_ms,request_id,averages_ms,store_open_ms,baseline_ms,metadata_ms,store_read_ms,profile_ms,risk_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),mode,text("cycle"),text("outcome"),number("status"),text("source"),text("cache"),text("storage"),text("failure_stage"),text("error_code"),number("total_ms"),number("cohort_ms"),number("queue_ms"),number("worker_ms"),text("request_id"),number("averages_ms"),number("store_open_ms"),number("baseline_ms"),number("metadata_ms"),number("store_read_ms"),number("profile_ms"),number("risk_ms")])?;
+            db.prepare_cached("INSERT INTO request_events(occurred_at,host,operation,aid,mode,cycle_id,outcome,status,source,cache,storage,failure_stage,error_code,latency_ms,cohort_ms,queue_ms,worker_ms,request_id,averages_ms,store_open_ms,baseline_ms,metadata_ms,mastery_ms,store_read_ms,profile_ms,risk_ms)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![number("at"),text("host"),operation,number("aid"),mode,text("cycle"),text("outcome"),number("status"),text("source"),text("cache"),text("storage"),text("failure_stage"),text("error_code"),number("total_ms"),number("cohort_ms"),number("queue_ms"),number("worker_ms"),text("request_id"),number("averages_ms"),number("store_open_ms"),number("baseline_ms"),number("metadata_ms"),number("mastery_ms"),number("store_read_ms"),number("profile_ms"),number("risk_ms")])?;
         }
         Ok(())
     }
@@ -802,12 +802,24 @@ mod tests {
             row,
             ("average".into(), "arena".into(), "tarkovstats.ru".into(), 7)
         );
-        state.event(&serde_json::json!({"at":300,"operation":"player_profile","mode":"regular","outcome":"success","status":200,"total_ms":42,"store_read_ms":34,"queue_ms":30,"worker_ms":4,"risk_ms":0,"metadata_ms":2})).unwrap();
-        let row: (i64, i64, i64, i64, i64, Option<i64>) = db.query_row(
-            "SELECT store_read_ms,queue_ms,worker_ms,risk_ms,metadata_ms,profile_ms FROM request_events WHERE occurred_at=300",
-            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        state.event(&serde_json::json!({"at":300,"operation":"player_profile","mode":"regular","outcome":"success","status":200,"total_ms":42,"store_read_ms":34,"queue_ms":30,"worker_ms":4,"risk_ms":0,"mastery_ms":2})).unwrap();
+        let row: [Option<i64>; 8] = db.query_row(
+            "SELECT store_read_ms,queue_ms,worker_ms,risk_ms,mastery_ms,profile_ms,baseline_ms,metadata_ms FROM request_events WHERE occurred_at=300",
+            [], |r| Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?]),
         ).unwrap();
-        assert_eq!(row, (34, 30, 4, 0, 2, None));
+        assert_eq!(
+            row,
+            [
+                Some(34),
+                Some(30),
+                Some(4),
+                Some(0),
+                Some(2),
+                None,
+                None,
+                None
+            ]
+        );
         let path = state.analytics_path.clone();
         drop(state);
         drop(db);
