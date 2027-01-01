@@ -168,11 +168,20 @@ pub(crate) async fn persistent(
             .map(|(entries, _)| std::sync::Arc::new(entries))
             .unwrap_or_default()
     };
-    let (baseline, metadata) = tokio::join!(
-        storage.achievement_baseline(mode.into(), crate::now_ms()),
-        get_reference
-    );
-    let baseline = baseline.and_then(|result| result.value).unwrap_or_default();
+    // Mastery reference is independent of achievement counts/catalogue. A
+    // mastery-only profile must not wait on a cold achievements network fetch.
+    let (baseline, metadata) = if empty(&view["achievements"]["items"]) {
+        (Value::Null, std::sync::Arc::default())
+    } else {
+        let (baseline, metadata) = tokio::join!(
+            storage.achievement_baseline(mode.into(), crate::now_ms()),
+            get_reference
+        );
+        (
+            baseline.and_then(|result| result.value).unwrap_or_default(),
+            metadata,
+        )
+    };
     let master = if view["mastering"]["items"]
         .as_array()
         .is_some_and(|items| !items.is_empty())

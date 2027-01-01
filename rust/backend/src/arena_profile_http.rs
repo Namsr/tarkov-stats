@@ -431,7 +431,10 @@ fn unavailable(aid: i64) -> Reply {
 pub(crate) struct Phases {
     pub(crate) store: Option<u64>,
     pub(crate) profile: Option<u64>,
-    risk: Option<u64>,
+    pub(crate) risk: Option<u64>,
+    pub(crate) store_queue: Option<u64>,
+    pub(crate) store_worker: Option<u64>,
+    pub(crate) enrichment: Option<u64>,
     pub(crate) seasonal_cycle: Option<String>,
     pub(crate) failure: Option<(&'static str, &'static str)>,
 }
@@ -621,6 +624,7 @@ async fn respond(
         "host":headers.get("x-forwarded-host").or_else(||headers.get("host")).and_then(|host|host.to_str().ok()).and_then(arena::normalized_host),
         "aid":aid,"force":force,"source":reply.source,
         "store_read_ms":phases.store,"risk_ms":phases.risk,"profile_ms":phases.profile,
+        "queue_ms":phases.store_queue,"worker_ms":phases.store_worker,"metadata_ms":phases.enrichment,
         "cache":if reply.source=="stored"{"hit"}else{"miss"},"outcome":outcome,"status":reply.status.as_u16(),"total_ms":total});
     if mode == "seasonal" {
         event["cycle"] = json!(phases.seasonal_cycle);
@@ -652,6 +656,9 @@ async fn respond(
         ("storeread", phases.store),
         ("profile", phases.profile),
         ("risk", phases.risk),
+        ("storequeue", phases.store_queue),
+        ("storeworker", phases.store_worker),
+        ("enrichment", phases.enrichment),
         ("total", Some(total)),
     ]
     .into_iter()
