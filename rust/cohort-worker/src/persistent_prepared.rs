@@ -2,7 +2,10 @@
 //! Reuse only within an unchanged SQLite read snapshot and the same active
 //! cutoff membership. The owner is looked up with identical eligibility and
 //! removed before producing the normal sorted result.
-use super::{Bounds, Input, METRICS, Mode, Population, VectorBudget, eligibility, projection};
+use super::{
+    Bounds, Input, MAX_VECTOR_BYTES, MEMORY_LIMIT_ERROR, METRICS, Mode, Population, VectorBudget,
+    eligibility, projection,
+};
 use rusqlite::{Connection, params_from_iter};
 
 const MIB: usize = 1024 * 1024;
@@ -79,6 +82,12 @@ struct Prepared {
     first_expiry: Option<f64>,
 }
 impl Prepared {
+    fn capacity_bytes(&self) -> usize {
+        (self.hours.capacity()
+            + self.raids.capacity()
+            + self.metrics.iter().map(Vec::capacity).sum::<usize>())
+            * size_of::<f64>()
+    }
     fn read(
         db: &Connection,
         input: &Input,
@@ -203,12 +212,18 @@ impl Prepared {
             max: sorted[last],
         }))
     }
-    fn without(sorted: &[f64], value: Option<f64>) -> Result<Vec<f64>, String> {
+    fn without(
+        sorted: &[f64],
+        value: Option<f64>,
+        budget: &mut VectorBudget,
+    ) -> Result<Vec<f64>, String> {
         let remove = Self::removed(sorted, value)?;
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(sorted.len() - usize::from(remove.is_some()))
-            .map_err(|_| "prepared result allocation failed")?;
+        reserve(
+            &mut values,
+            sorted.len() - usize::from(remove.is_some()),
+            budget,
+        )?;
         if let Some(i) = remove {
             values.extend_from_slice(&sorted[..i]);
             values.extend_from_slice(&sorted[i + 1..]);
@@ -222,9 +237,11 @@ impl Prepared {
         db: &Connection,
         input: &Input,
         cutoff: i64,
+        limit: usize,
     ) -> Result<Population, String> {
         let target = Self::target(db, input, cutoff)?;
         let mut population = Population::empty();
+        let mut budget = VectorBudget { used: 0, limit };
         population.n = self
             .hours
             .len()
@@ -233,8 +250,11 @@ impl Prepared {
         population.hours = Self::axis(&self.hours, target.as_ref().map(|p| p.hours))?;
         population.raids = Self::axis(&self.raids, target.as_ref().map(|p| p.raids))?;
         for i in 0..METRICS.len() {
-            population.values[i] =
-                Self::without(&self.metrics[i], target.as_ref().and_then(|p| p.metrics[i]))?;
+            population.values[i] = Self::without(
+                &self.metrics[i],
+                target.as_ref().and_then(|p| p.metrics[i]),
+                &mut budget,
+            )?;
         }
         population.sorted = true;
         Ok(population)
@@ -257,6 +277,7 @@ impl Slot {
         input: &Input,
         cutoff: i64,
         limit: usize,
+        other_held: usize,
     ) -> Option<Population> {
         let version: i64 = match db.pragma_query_value(None, "data_version", |row| row.get(0)) {
             Ok(v) => v,
@@ -294,12 +315,27 @@ impl Slot {
                     self.prepared = Some(p);
                     self.rejected = None;
                 }
-                Err(_) => self.rejected = Some(hint.bytes()),
+                // Persistent hysteresis is only for a proven size failure.
+                // Invalid data, I/O or transient allocation failures may be
+                // fixed by the very next snapshot without any size change.
+                Err(error)
+                    if error == MEMORY_LIMIT_ERROR
+                        || error == "prepared population exceeds budget" =>
+                {
+                    self.rejected = Some(hint.bytes())
+                }
+                Err(_) => self.rejected = None,
             }
         }
-        self.prepared
-            .as_ref()
-            .and_then(|p| p.population(db, input, cutoff).ok())
+        self.prepared.as_ref().and_then(|p| {
+            p.population(
+                db,
+                input,
+                cutoff,
+                MAX_VECTOR_BYTES - other_held - p.capacity_bytes(),
+            )
+            .ok()
+        })
     }
 }
 
@@ -308,6 +344,30 @@ pub(super) struct Cache {
     slots: [Slot; 3],
 }
 impl Cache {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|s| s.prepared.as_ref())
+            .map(Prepared::capacity_bytes)
+            .sum()
+    }
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+    pub(super) fn before_job(&mut self, kind: &str) {
+        if !matches!(
+            kind,
+            "persistent"
+                | "persistent_snapshot"
+                | "stored_pvp_snapshot_v2"
+                | "nickname_index"
+                | "nickname_index_batch"
+                | "seasonal_achievement_baseline"
+                | "native_worker_contract"
+        ) {
+            self.clear();
+        }
+    }
     fn index(input: &Input) -> usize {
         if input.mode == Mode::Regular {
             0
@@ -324,7 +384,12 @@ impl Cache {
         cutoff: i64,
     ) -> Option<Population> {
         let i = Self::index(input);
-        self.slots[i].read(db, input, cutoff, LIMITS[i])
+        let other_held = self.capacity_bytes()
+            - self.slots[i]
+                .prepared
+                .as_ref()
+                .map_or(0, Prepared::capacity_bytes);
+        self.slots[i].read(db, input, cutoff, LIMITS[i], other_held)
     }
     pub(super) fn observe(&mut self, input: &Input, population: &Population) {
         self.slots[Self::index(input)].estimate = Some(Estimate::from_population(population));
@@ -461,7 +526,7 @@ mod tests {
         let hint = Estimate::from_population(&before);
         assert!(Prepared::read(&db, &q, 100, hint, 16).is_err());
         let prepared = Prepared::read(&db, &q, 100, hint, LIMITS[1]).unwrap();
-        assert!(prepared.population(&db, &q, 100).is_err());
+        assert!(prepared.population(&db, &q, 100, MAX_VECTOR_BYTES).is_err());
         let mut cache = Cache::default();
         let expected = compute_at(&mut db, &q, 100, None).unwrap();
         for _ in 0..5 {
@@ -470,5 +535,62 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn repaired_same_size_snapshot_can_prepare_and_pressure_releases_all_capacity() {
+        let mut db = db();
+        let mut cache = Cache::default();
+        let q = input("regular", false, false, 1);
+        // Timestamp is only needed by the prepared cutoff tracking, not by
+        // legacy metric materialization. A malformed timestamp is recoverable.
+        db.execute(
+            "UPDATE players SET profile_updated_at=1e999 WHERE aid=4",
+            [],
+        )
+        .unwrap();
+        for _ in 0..5 {
+            compute_at(&mut db, &q, 100, Some(&mut cache)).unwrap();
+        }
+        assert!(cache.slots[0].prepared.is_none());
+        assert!(cache.slots[0].rejected.is_none());
+        db.execute("UPDATE players SET profile_updated_at=104 WHERE aid=4", [])
+            .unwrap();
+        for (mode, recent) in [("regular", false), ("pve", false), ("pve", true)] {
+            let q = input(mode, recent, false, 1);
+            for _ in 0..4 {
+                assert_eq!(
+                    compute_at(&mut db, &q, 100, Some(&mut cache)).unwrap(),
+                    compute_at(&mut db, &q, 100, None).unwrap()
+                );
+            }
+        }
+        assert!(cache.slots.iter().all(|slot| slot.prepared.is_some()));
+        let held = cache.capacity_bytes();
+        assert!(held > 0);
+        assert!(held <= LIMITS.iter().sum());
+        cache.before_job("stored_pvp_snapshot_v2");
+        assert_eq!(cache.capacity_bytes(), held);
+        let expected = read_population(&db, &q, 100, None).unwrap();
+        let actual = super::super::read_with_cache_budget_limit(
+            &db,
+            &q,
+            100,
+            None,
+            Some(&mut cache),
+            held + 8,
+        )
+        .unwrap();
+        assert_eq!(
+            result(&q, 30, actual, "population", None),
+            result(&q, 30, expected, "population", None)
+        );
+        assert_eq!(cache.capacity_bytes(), 0);
+        for _ in 0..4 {
+            compute_at(&mut db, &q, 100, Some(&mut cache)).unwrap();
+        }
+        assert!(cache.capacity_bytes() > 0);
+        cache.before_job("seasonal_average");
+        assert_eq!(cache.capacity_bytes(), 0);
     }
 }

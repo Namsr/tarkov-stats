@@ -304,11 +304,22 @@ fn projection(mode: Mode) -> String {
     )
 }
 
+#[cfg(test)]
 fn read_population(
     db: &Connection,
     input: &Input,
     cutoff: i64,
     percent: Option<u32>,
+) -> Result<Population, String> {
+    read_population_limited(db, input, cutoff, percent, MAX_VECTOR_BYTES)
+}
+
+fn read_population_limited(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    limit: usize,
 ) -> Result<Population, String> {
     let (table, index) = input.mode.source();
     let (eligible, mut parameters) = eligibility(input, cutoff);
@@ -333,10 +344,7 @@ fn read_population(
         .query(rusqlite::params_from_iter(parameters))
         .map_err(|e| e.to_string())?;
     let mut population = Population::empty();
-    let mut budget = VectorBudget {
-        used: 0,
-        limit: MAX_VECTOR_BYTES,
-    };
+    let mut budget = VectorBudget { used: 0, limit };
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let hours = row.get::<_, f64>(0).map_err(|e| e.to_string())?;
         let raids = row.get::<_, f64>(1).map_err(|e| e.to_string())?;
@@ -358,6 +366,42 @@ fn read_population(
         }
     }
     Ok(population)
+}
+
+fn read_with_cache_budget(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    cache: Option<&mut persistent_prepared::Cache>,
+) -> Result<Population, String> {
+    read_with_cache_budget_limit(db, input, cutoff, percent, cache, MAX_VECTOR_BYTES)
+}
+
+fn read_with_cache_budget_limit(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    cache: Option<&mut persistent_prepared::Cache>,
+    limit: usize,
+) -> Result<Population, String> {
+    let Some(cache) = cache else {
+        return read_population_limited(db, input, cutoff, percent, limit);
+    };
+    let held = cache.capacity_bytes();
+    let result = read_population_limited(db, input, cutoff, percent, limit.saturating_sub(held));
+    // Keep the previous legacy capacity available even for large matches or
+    // unusual fallback populations. The failed scan has released its vectors.
+    if held > 0
+        && result
+            .as_ref()
+            .is_err_and(|e| e == MEMORY_LIMIT_ERROR || e == "Cohort exceeds available memory")
+    {
+        cache.clear();
+        return read_population_limited(db, input, cutoff, percent, limit);
+    }
+    result
 }
 
 enum Window {
@@ -637,7 +681,8 @@ fn compute_at(
     // straight to that interval and use its rows instead of classifying a
     // prefix of the 30% window and then reading the same peers again.
     let smallest = Some(PERCENTAGES[0]);
-    let narrow = read_population(&transaction, input, cutoff, smallest)?;
+    let narrow =
+        read_with_cache_budget(&transaction, input, cutoff, smallest, cache.as_deref_mut())?;
     let (percent, population) = if narrow.n >= TARGET {
         (smallest, narrow)
     } else {
@@ -650,14 +695,20 @@ fn compute_at(
             {
                 prepared
             } else {
-                let cold = read_population(&transaction, input, cutoff, None)?;
+                let cold = read_with_cache_budget(
+                    &transaction,
+                    input,
+                    cutoff,
+                    None,
+                    cache.as_deref_mut(),
+                )?;
                 if let Some(cache) = cache {
                     cache.observe(input, &cold);
                 }
                 cold
             }
         } else {
-            read_population(&transaction, input, cutoff, percent)?
+            read_with_cache_budget(&transaction, input, cutoff, percent, cache)?
         };
         (percent, population)
     };
@@ -821,6 +872,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         if job.kind == "average_metrics" {
             metric_series_job(&mut job)?;
         }
+        // Other vector-using algorithms retain their full existing budget.
+        // Do not cool these slots for the ordinary bounded owner/read jobs.
+        databases.fallback.before_job(&job.kind);
         let job = &job;
         match job.kind.as_str() {
             "native_worker_contract" if job.args.len() == 1 && job.args[0].as_u64() == Some(1) => {
