@@ -460,7 +460,7 @@ impl Service {
             }
             Upstream::Missing => Reply {
                 status: StatusCode::NOT_FOUND,
-                data: json!({"error":"Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet вЂ” open it there once to cache it, then retry.","identity":identity}),
+                data: json!({"error":"Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet — open it there once to cache it, then retry.","identity":identity}),
                 public: false,
                 source: "upstream",
             },
