@@ -197,12 +197,13 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
         status = "good";
         const runner = await start({
           NODE_ENV: "test", RUST_PVE_SYNC_TEST_ORIGIN: "http://127.0.0.1:" + source.address().port,
-          RUST_SEASONAL_PROFILE_API_ENABLED: "false",
+          RUST_SEASONAL_PROFILE_API_ENABLED: "false", RUST_REGULAR_PROFILE_API_ENABLED: "true",
         });
         const before = saved();
         version = before.profile_updated_at + 3000;
         name = "PvE refresh admitted before shutdown";
         pending = new Promise(resolve => { paused = resolve; });
+        let forced = Promise.resolve([]);
         try {
           const callsBefore = calls.length;
           const stale = await request(runner, coldAid, "&refresh=1");
@@ -212,6 +213,25 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
             () => calls.slice(callsBefore).some(call => call.path === "/pve/9900.json" && call.search),
             "the admitted refresh started using the held loopback origin",
           );
+          // Unlike the detached refresh above, these requests cannot admit a capture
+          // until their newer upstream replies arrive, after the drain has closed.
+          const cases = [
+            { mode: "regular", aid: 2100, path: "/profile/2100.json", savedName: "synthetic-owner" },
+            { mode: "pve", aid: 414, path: "/pve/414.json", savedName: stored.nickname },
+          ];
+          forced = Promise.allSettled(cases.map(async ({ mode, aid, savedName }) => {
+            const response = await fetch(runner.base + route + `?mode=${mode}&aid=${aid}&refresh=1&wait=1`,
+              { signal: AbortSignal.timeout(6000) });
+            const body = await response.json();
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get("cache-control"), "no-store");
+            assert.equal(body.identity.mode, mode);
+            assert.equal(body.stats.nickname, savedName);
+            assert.equal(body.capture.status, "refresh_failed");
+          }));
+          await waitForCondition(() => cases.every(({ path }) =>
+            calls.slice(callsBefore).some(call => call.path === path && call.search)),
+          "both manual refreshes reached the held loopback origin");
           const exit = once(runner.child, "close");
           assert.equal(runner.child.kill("SIGTERM"), true);
           const port = Number(new URL(runner.base).port);
@@ -229,6 +249,9 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
           assert.ok(closed, "listener closes while the profile response is still withheld");
           paused();
           pending = null;
+          for (const result of await forced) {
+            if (result.status === "rejected") throw result.reason;
+          }
           assert.deepEqual(await Promise.race([exit, sleep(2500, null, { ref: false })]), [0, null], runner.logs());
           assert.equal(saved()?.profile_updated_at, version);
           assert.equal(saved()?.nickname, name);
@@ -239,6 +262,7 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
           assert.deepEqual(scopeEvent, [{ event: "persistent_profile_capture_drain_v1", drained: true, incomplete: 0 }]);
         } finally {
           if (pending) { paused(); pending = null; }
+          await forced;
         }
       }
     } finally { source.closeAllConnections(); source.close(); }

@@ -77,8 +77,17 @@ export function getCachedPlayerProfileResponse<T>(url: string): PlayerProfileJso
   return cached.response as PlayerProfileJsonResponse<T>;
 }
 
+function canPublishProfileResponse(response: PlayerProfileJsonResponse<unknown>): boolean {
+  // A degraded refresh is useful to the caller, but it is not a successful
+  // publication: it must neither replace last-good nor suppress pending reads.
+  const body = response.body as {
+    capture?: { status?: unknown } | null;
+    refreshFailed?: unknown;
+  } | null;
+  return response.ok && body?.capture?.status !== "refresh_failed" && body?.refreshFailed !== true;
+}
+
 function cacheResponse(key: string, response: PlayerProfileJsonResponse<unknown>): void {
-  if (!response.ok) return;
   if (responseCache.size >= CACHE_MAX && !responseCache.has(key)) {
     responseCache.delete(responseCache.keys().next().value as string);
   }
@@ -195,7 +204,7 @@ export function loadPlayerProfileResponse<T>(
   const ticket = { requestClass: waits ? 2 : options.force ? 1 : 0, superseded: false };
   pending.add(ticket);
   const network = fetched.then(parseProfileResponse).then((response) => {
-    if (response.ok && !controller.signal.aborted && !ticket.superseded) {
+    if (canPublishProfileResponse(response) && !controller.signal.aborted && !ticket.superseded) {
       cacheResponse(key, response);
       // Set iteration is insertion order. Equal-class requests started later
       // still get to publish; weaker overlapping reads cannot overwrite this.
