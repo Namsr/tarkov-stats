@@ -78,6 +78,10 @@ fn assemble(bytes: Vec<u8>, limit: usize, coding: WireCoding) -> Result<Vec<u8>>
     }
 }
 
+pub(crate) fn profile_bytes(headers: &HeaderMap, bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+    assemble(bytes, limit, wire_coding(headers, true)?)
+}
+
 fn response(status: StatusCode, headers: &HeaderMap, data: Vec<u8>) -> Result<Response> {
     let mut builder = axum::http::Response::builder().status(status);
     for key in [ETAG, LAST_MODIFIED] {

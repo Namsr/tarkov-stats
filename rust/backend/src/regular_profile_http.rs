@@ -448,7 +448,9 @@ impl Service {
                 )
             }
             Upstream::Missing | Upstream::Unavailable if saved.is_some() => {
-                self.saved_reply(aid, saved.as_ref().unwrap(), force).await
+                let mut reply = self.saved_reply(aid, saved.as_ref().unwrap(), force).await;
+                reply.data["capture"]["status"] = json!("refresh_failed");
+                reply
             }
             Upstream::Missing => Reply {
                 status: StatusCode::NOT_FOUND,
@@ -658,8 +660,11 @@ impl Service {
                 .await
             }
             _ if saved.is_some() => {
-                self.saved_pve(aid, saved.as_ref().unwrap(), force, allow_stale)
-                    .await
+                let mut reply = self
+                    .saved_pve(aid, saved.as_ref().unwrap(), force, allow_stale)
+                    .await;
+                reply.data["capture"]["status"] = json!("refresh_failed");
+                reply
             }
             Upstream::Missing => {
                 let mut data = json!({"code":"mode_profile_unavailable","error":"Profile mode is not available in the public cache"});

@@ -8,7 +8,7 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCohortFixture, rustCohortBinary, seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
-import { startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
+import { sendProfile, startRustBackend, startTsGetAdapter } from "./fixtures/rust-seasonal-http.mjs";
 import { isUncachedRegularProfile } from "../lib/client-profile-request.ts";
 
 registerHooks({ resolve(specifier, context, nextResolve) {
@@ -265,7 +265,7 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       const id = Number(url.pathname.split("/").at(-1).split(".")[0]);
       const raw = sample(status === "wrong-id" ? id + 1 : id, updated, name);
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify(raw));
+      sendProfile(req, res, raw);
     });
     try {
       await new Promise(resolve => source.listen(0, "127.0.0.1", resolve));
@@ -326,7 +326,10 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9910, "regular"), true);
       assert.equal(isUncachedRegularProfile(missing.status, missing.data.identity, 9911, "regular"), false);
       assert.equal(missing.headers.get("cache-control"), "no-store");
-      assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
+      const missingFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(missingFallback.data.stats.nickname, name);
+      assert.equal(missingFallback.data.capture.status, "refresh_failed");
+      assert.equal(missingFallback.headers.get("cache-control"), "no-store");
       status = "wrong-id";
       assert.equal((await request(pilot, 9911)).status, 502);
       assert.equal(progress.prepare("SELECT 1 FROM progression_snapshots WHERE aid=9911").get(), undefined);
@@ -334,7 +337,10 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
       const failed = await request(pilot, 9912);
       assert.equal(failed.status, 502);
       assert.equal(isUncachedRegularProfile(failed.status, failed.data.identity, 9912, "regular"), false);
-      assert.equal((await request(pilot, coldAid, "&refresh=1&wait=1")).data.stats.nickname, name);
+      const errorFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(errorFallback.data.stats.nickname, name);
+      assert.equal(errorFallback.data.capture.status, "refresh_failed");
+      assert.equal(errorFallback.headers.get("cache-control"), "no-store");
       status = "good";
       const recovered = await request(pilot, 9910, "&refresh=1&wait=1");
       assert.equal(recovered.status, 200);

@@ -284,6 +284,7 @@ test("forced refresh keeps a stored Seasonal snapshot when the upstream payload 
     },
   );
 
+  assert.equal(fallback.ok && fallback.refreshFailed, true);
   assert.equal(fallback.ok, true);
   assert.equal(fallback.ok && fallback.capture.status, "stored");
   assert.equal(fallback.ok && fallback.profile.profileUpdatedAt, first.ok && first.profile.profileUpdatedAt);

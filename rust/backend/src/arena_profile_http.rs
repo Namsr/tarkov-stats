@@ -391,7 +391,7 @@ fn legacy_reply(old: &Legacy, aid: i64, force: bool) -> Reply {
     Reply::success(
         json!({"profile":null,"stats":old.stats,"achievementIds":old.achievement_ids,
       "arena":null,"arenaStatus":"legacy_incomplete","risk":null,"identity":identity(aid),"profileUpdatedAt":version,
-      "capture":{"inserted":false,"status":"legacy_incomplete"},
+      "capture":{"inserted":false,"status":if force { "refresh_failed" } else { "legacy_incomplete" }},
       "freshness":{"fetchedAt":old.fetched,"profileUpdatedAt":version}}),
         !force,
         "stored",
@@ -485,7 +485,7 @@ async fn profile(
                 let started = Instant::now();
                 let risk = compute_risk(state, aid, revision(arena)).await;
                 phases.risk = Some(elapsed(started));
-                return normalized(arena, &Value::Null, risk, aid, "stored", !force);
+                return normalized(arena, &Value::Null, risk, aid, "refresh_failed", false);
             }
             if let Some(old) = saved.legacy.as_ref() {
                 return legacy_reply(old, aid, force);

@@ -26,6 +26,7 @@ export interface SeasonalProfileDependencies {
 export type SeasonalProfileResult =
   | {
       ok: true;
+      refreshFailed?: true;
       profile: SeasonalProfile;
       capture: { inserted: boolean; status: string };
     }
@@ -128,7 +129,7 @@ export async function resolveSeasonalProfile(
     payload = await dependencies.fetchPayload(input);
   } catch (error) {
     const fallback = await storedResult();
-    if (fallback) return fallback;
+    if (fallback) return input.force ? { ...fallback, refreshFailed: true } : fallback;
     const status = typeof error === "object" && error !== null &&
       Number((error as { status?: unknown }).status) === 404 ? 404 : 502;
     return { ok: false, status, error: status === 404 ? "Seasonal profile not found" : "Failed to fetch Seasonal profile" };
@@ -137,7 +138,7 @@ export async function resolveSeasonalProfile(
   const validated = dependencies.validatePayload(payload, cycle);
   if (!validated.ok) {
     const fallback = await storedResult();
-    if (fallback) return fallback;
+    if (fallback) return input.force ? { ...fallback, refreshFailed: true } : fallback;
     const status = validated.code === "no_completed_raids" ? 404 : 502;
     return { ok: false, status, ...(status === 404 ? { noRaids: true } : {}), error: "Invalid Seasonal profile payload" };
   }

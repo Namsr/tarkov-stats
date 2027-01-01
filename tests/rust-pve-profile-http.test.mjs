@@ -10,7 +10,7 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCohortFixture, rustCohortBinary, seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
-import { startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+import { sendProfile, startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "next/server") return { shortCircuit: true,
@@ -117,14 +117,14 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
       const id = Number(url.pathname.split("/").at(-1).split(".")[0]);
       const access = status === "old-skill" ? 1500000000 : Math.floor(recent / 1000);
       res.setHeader("Content-Type","application/json");
-      res.end(JSON.stringify({ aid:id, updated:version,
+      sendProfile(req, res, { aid:id, updated:version,
         info:{ nickname:name, side:"Usec", experience:30400 },
         skills:{Common:[{Id:"Endurance",Progress:5,LastAccess:access}]},
         achievements:{zed:1710000000},
         pmcStats:{eft:{totalInGameTime:540000,overAllCounters:{Items:[
           {Key:["Sessions","Pmc"],Value:500},{Key:["Deaths"],Value:100},
           {Key:["KilledPmc"],Value:80},{Key:["Kills"],Value:120},{Key:["ExitStatus","Survived","Pmc"],Value:350},
-        ]}}},scavStats:{eft:{overAllCounters:{Items:[]}}} }));
+        ]}}},scavStats:{eft:{overAllCounters:{Items:[]}}} });
     });
     try {
       await new Promise(resolve => source.listen(0,"127.0.0.1",resolve));
@@ -182,10 +182,16 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
       assert.equal(missing.status,404);
       assert.equal(missing.data.code,"mode_profile_unavailable");
       assert.equal(missing.data.profileSummary.nickname,"Only Regular");
-      assert.equal((await request(pilot,coldAid,"&refresh=1&wait=1")).data.stats.nickname,name);
+      const missingFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(missingFallback.data.stats.nickname, name);
+      assert.equal(missingFallback.data.capture.status, "refresh_failed");
+      assert.equal(missingFallback.headers.get("cache-control"), "no-store");
       status="error";
       assert.equal((await request(pilot,9903)).status,503);
-      assert.equal((await request(pilot,coldAid,"&refresh=1&wait=1")).data.stats.nickname,name);
+      const errorFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(errorFallback.data.stats.nickname, name);
+      assert.equal(errorFallback.data.capture.status, "refresh_failed");
+      assert.equal(errorFallback.headers.get("cache-control"), "no-store");
 
       if (process.platform !== "win32") {
         status = "good";
