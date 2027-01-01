@@ -522,6 +522,18 @@ jobs:
           RUST_BACKEND_BIN: ${{ github.workspace }}/rust/backend/target/debug/tarkov-backend
           PVE_SYNC_HTTP_FIXTURE: '1'
         run: node --experimental-strip-types --experimental-sqlite --test tests/rust-seasonal-profile-errors.test.mjs
+      - name: Verify native profile refresh and fallback across all game modes
+        if: needs.scope.outputs.full == 'true'
+        run: |
+          # The debug fixture must exercise real HTTP without any external upstream.
+          sudo unshare --net -- sh -ec '
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --init-groups --reset-env /usr/bin/env \
+              RUST_BACKEND_BIN="$4" PVE_SYNC_HTTP_FIXTURE=1 "$3" \
+              --experimental-strip-types --experimental-sqlite --test --test-concurrency=1 \
+              tests/rust-regular-profile-http.test.mjs tests/rust-pve-profile-http.test.mjs \
+              tests/rust-arena-profile-http.test.mjs tests/rust-seasonal-profile-http.test.mjs
+          ' sh "$(id -u)" "$(id -g)" "$(command -v node)" "$PWD/rust/backend/target/debug/tarkov-backend"
       - name: Verify live UNTAR publication with the host coordinator and loopback-only upstream
         if: needs.scope.outputs.full == 'true'
         run: |

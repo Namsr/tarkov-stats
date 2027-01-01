@@ -194,6 +194,51 @@ test("failed refreshes preserve the last-good response and non-2xx responses are
   assert.equal(getCachedPlayerProfileResponse(missingUrl), null);
 });
 
+test("200 refresh failures keep last-good across all modes and allow recovery", async () => {
+  for (const [index, mode] of ["regular", "pve", "arena", "seasonal"].entries()) {
+    const url = `/api/player/profile?aid=${9900200 + index}&mode=${mode}` +
+      (mode === "seasonal" ? "&cycle=test" : "");
+    const marker = mode === "seasonal" ? { refreshFailed: true } : { capture: { status: "refresh_failed" } };
+    const previous = { profileUpdatedAt: 200, stats: { nickname: "Last good" } };
+    const fallback = { profileUpdatedAt: 100, stats: { nickname: "Older" }, ...marker };
+    await loadPlayerProfileResponse(url, { request: async () => Response.json(previous) });
+    const degraded = await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+      force: true, request: async () => Response.json(fallback),
+    });
+    // The marker still reaches the refresh UI; only cache publication is blocked.
+    assert.equal(degraded.status, 200);
+    assert.deepEqual(degraded.body, fallback);
+    assert.deepEqual((await loadPlayerProfileResponse(url, {
+      request: async () => assert.fail("ordinary read should use last-good cache"),
+    })).body, previous);
+    const recovered = { profileUpdatedAt: 300, stats: { nickname: "Recovered" } };
+    await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+      force: true, request: async () => Response.json(recovered),
+    });
+    assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, recovered);
+  }
+});
+
+test("200 refresh failures without last-good do not block an overlapping ordinary success", async () => {
+  for (const [index, marker] of [
+    { capture: { status: "refresh_failed" } },
+    { refreshFailed: true },
+  ].entries()) {
+    const url = `/api/player/profile?aid=${9900210 + index}&mode=${index === 0 ? "pve" : "seasonal&cycle=test"}`;
+    let release!: (response: Response) => void;
+    const pending = loadPlayerProfileResponse(url, { request: () => new Promise(resolve => { release = resolve; }) });
+    const degraded = await loadPlayerProfileResponse(url + "&refresh=1&wait=1", {
+      force: true, request: async () => Response.json({ profileUpdatedAt: 100, ...marker }),
+    });
+    assert.equal(degraded.status, 200);
+    assert.equal(getCachedPlayerProfileResponse(url), null);
+    const good = { profileUpdatedAt: 200 };
+    release(Response.json(good));
+    assert.deepEqual((await pending).body, good);
+    assert.deepEqual(getCachedPlayerProfileResponse(url)?.body, good);
+  }
+});
+
 test("a consumer attaching after the last warmer aborts starts a fresh request", async () => {
   const url = "/api/player/profile?aid=9000009&mode=arena";
   const controller = new AbortController();

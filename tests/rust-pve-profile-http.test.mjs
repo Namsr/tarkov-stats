@@ -10,7 +10,7 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCohortFixture, rustCohortBinary, seedRouteOwners } from "./fixtures/rust-cohort-data.mjs";
-import { startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+import { sendProfile, startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "next/server") return { shortCircuit: true,
@@ -117,14 +117,14 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
       const id = Number(url.pathname.split("/").at(-1).split(".")[0]);
       const access = status === "old-skill" ? 1500000000 : Math.floor(recent / 1000);
       res.setHeader("Content-Type","application/json");
-      res.end(JSON.stringify({ aid:id, updated:version,
+      sendProfile(req, res, { aid:id, updated:version,
         info:{ nickname:name, side:"Usec", experience:30400 },
         skills:{Common:[{Id:"Endurance",Progress:5,LastAccess:access}]},
         achievements:{zed:1710000000},
         pmcStats:{eft:{totalInGameTime:540000,overAllCounters:{Items:[
           {Key:["Sessions","Pmc"],Value:500},{Key:["Deaths"],Value:100},
           {Key:["KilledPmc"],Value:80},{Key:["Kills"],Value:120},{Key:["ExitStatus","Survived","Pmc"],Value:350},
-        ]}}},scavStats:{eft:{overAllCounters:{Items:[]}}} }));
+        ]}}},scavStats:{eft:{overAllCounters:{Items:[]}}} });
     });
     try {
       await new Promise(resolve => source.listen(0,"127.0.0.1",resolve));
@@ -182,21 +182,28 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
       assert.equal(missing.status,404);
       assert.equal(missing.data.code,"mode_profile_unavailable");
       assert.equal(missing.data.profileSummary.nickname,"Only Regular");
-      assert.equal((await request(pilot,coldAid,"&refresh=1&wait=1")).data.stats.nickname,name);
+      const missingFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(missingFallback.data.stats.nickname, name);
+      assert.equal(missingFallback.data.capture.status, "refresh_failed");
+      assert.equal(missingFallback.headers.get("cache-control"), "no-store");
       status="error";
       assert.equal((await request(pilot,9903)).status,503);
-      assert.equal((await request(pilot,coldAid,"&refresh=1&wait=1")).data.stats.nickname,name);
+      const errorFallback = await request(pilot, coldAid, "&refresh=1&wait=1");
+      assert.equal(errorFallback.data.stats.nickname, name);
+      assert.equal(errorFallback.data.capture.status, "refresh_failed");
+      assert.equal(errorFallback.headers.get("cache-control"), "no-store");
 
       if (process.platform !== "win32") {
         status = "good";
         const runner = await start({
           NODE_ENV: "test", RUST_PVE_SYNC_TEST_ORIGIN: "http://127.0.0.1:" + source.address().port,
-          RUST_SEASONAL_PROFILE_API_ENABLED: "false",
+          RUST_SEASONAL_PROFILE_API_ENABLED: "false", RUST_REGULAR_PROFILE_API_ENABLED: "true",
         });
         const before = saved();
         version = before.profile_updated_at + 3000;
         name = "PvE refresh admitted before shutdown";
         pending = new Promise(resolve => { paused = resolve; });
+        let forced = Promise.resolve([]);
         try {
           const callsBefore = calls.length;
           const stale = await request(runner, coldAid, "&refresh=1");
@@ -206,6 +213,25 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
             () => calls.slice(callsBefore).some(call => call.path === "/pve/9900.json" && call.search),
             "the admitted refresh started using the held loopback origin",
           );
+          // Unlike the detached refresh above, these requests cannot admit a capture
+          // until their newer upstream replies arrive, after the drain has closed.
+          const cases = [
+            { mode: "regular", aid: 2100, path: "/profile/2100.json", savedName: "synthetic-owner" },
+            { mode: "pve", aid: 414, path: "/pve/414.json", savedName: stored.nickname },
+          ];
+          forced = Promise.allSettled(cases.map(async ({ mode, aid, savedName }) => {
+            const response = await fetch(runner.base + route + `?mode=${mode}&aid=${aid}&refresh=1&wait=1`,
+              { signal: AbortSignal.timeout(6000) });
+            const body = await response.json();
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get("cache-control"), "no-store");
+            assert.equal(body.identity.mode, mode);
+            assert.equal(body.stats.nickname, savedName);
+            assert.equal(body.capture.status, "refresh_failed");
+          }));
+          await waitForCondition(() => cases.every(({ path }) =>
+            calls.slice(callsBefore).some(call => call.path === path && call.search)),
+          "both manual refreshes reached the held loopback origin");
           const exit = once(runner.child, "close");
           assert.equal(runner.child.kill("SIGTERM"), true);
           const port = Number(new URL(runner.base).port);
@@ -223,6 +249,9 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
           assert.ok(closed, "listener closes while the profile response is still withheld");
           paused();
           pending = null;
+          for (const result of await forced) {
+            if (result.status === "rejected") throw result.reason;
+          }
           assert.deepEqual(await Promise.race([exit, sleep(2500, null, { ref: false })]), [0, null], runner.logs());
           assert.equal(saved()?.profile_updated_at, version);
           assert.equal(saved()?.nickname, name);
@@ -233,6 +262,7 @@ test("native PvE HTTP profile keeps its legacy DTO, mode isolation, capture rule
           assert.deepEqual(scopeEvent, [{ event: "persistent_profile_capture_drain_v1", drained: true, incomplete: 0 }]);
         } finally {
           if (pending) { paused(); pending = null; }
+          await forced;
         }
       }
     } finally { source.closeAllConnections(); source.close(); }

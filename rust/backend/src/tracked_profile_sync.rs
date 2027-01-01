@@ -150,7 +150,8 @@ async fn fetch_inner(
     }
     let mut request = client
         .get(url)
-        .header(reqwest::header::ACCEPT, "application/json");
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip");
     if force {
         request = request.header(
             reqwest::header::CACHE_CONTROL,
@@ -205,6 +206,8 @@ async fn body_classified(
         }
         bytes.extend_from_slice(&chunk);
     }
+    let bytes = crate::night_ranges::profile_bytes(response.headers(), bytes, MAX_JSON)
+        .map_err(ReadError::Other)?;
     let raw = serde_json::from_slice::<Box<RawValue>>(&bytes)
         .map_err(|_| ReadError::Other("public profile returned invalid JSON"))?;
     Ok(Profile::Found(raw))

@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { createSeasonalPopulationFixture, SEASONAL_TEST_CYCLE } from "./fixtures/rust-seasonal-population-data.mjs";
-import { startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+import { sendProfile, startRustBackend, startTsGetAdapter, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
 registerHooks({resolve(specifier,context,nextResolve) {
   if(specifier==="next/server") return { shortCircuit:true,
@@ -138,7 +138,7 @@ test("native profile HTTP serves the active Seasonal path with storage parity, c
       }
       if(mode==="invalid")delete payload.pmcStats;
       res.setHeader("Content-Type","application/json");
-      res.end(JSON.stringify(payload));
+      sendProfile(req, res, payload);
     });
     try {
       await new Promise(resolve=>source.listen(0,"127.0.0.1",resolve));

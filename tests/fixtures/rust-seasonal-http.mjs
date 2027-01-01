@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -5,6 +6,15 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+
+// Simulate the origin serving identity on cold reads and gzip on refresh.
+export function sendProfile(req, res, profile) {
+  const json = JSON.stringify(profile);
+  if (!new URL(req.url, "http://127.0.0.1").searchParams.has("v")) return res.end(json);
+  if (req.headers["accept-encoding"] !== "gzip") return res.writeHead(406).end();
+  res.setHeader("Content-Encoding", "gzip");
+  res.end(gzipSync(json));
+}
 
 export function rustBackendBinary() {
   return process.env.RUST_BACKEND_BIN || resolve("rust/backend/target/release",

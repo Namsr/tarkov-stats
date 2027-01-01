@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import { createArenaSeasonalFixture, ARENA_TEST_MODES } from "./fixtures/rust-arena-seasonal-data.mjs";
 import { rustCohortBinary } from "./fixtures/rust-cohort-data.mjs";
-import { startRustBackend, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
+import { sendProfile, startRustBackend, waitForCondition } from "./fixtures/rust-seasonal-http.mjs";
 
 function observedAfterWriter(read) {
   try { return read(); }
@@ -138,7 +138,7 @@ test("native Arena player profile preserves the public mode-specific contract", 
       if(policy==="hold")await paused;
       if(policy==="offline"){res.writeHead(503).end();return;}
       if(policy==="missing"){res.writeHead(404).end();return;}
-      res.end(JSON.stringify(raw(aid)));
+      sendProfile(req, res, raw(aid));
     });
     await new Promise((ok,reject)=>{mirror.once("error",reject);mirror.listen(0,"127.0.0.1",ok);});
     st.after(()=>{release?.();mirror.closeAllConnections();mirror.close();});
@@ -186,6 +186,9 @@ test("native Arena player profile preserves the public mode-specific contract", 
     assert.equal(degraded.headers.get("cache-control"),"no-store");
     assert.equal((await get(app,query(8105))).status,503);
     policy="missing";
+    const absent=await get(app,query(savedAid,"&refresh=1&wait=1"));
+    assert.equal(absent.data.capture.status,"refresh_failed");
+    assert.equal(absent.data.arena.nickname,"New Arena");
     const missing=await get(app,query(8105));
     assert.equal(missing.status,404);
     assert.equal(missing.data.code,"mode_profile_unavailable");

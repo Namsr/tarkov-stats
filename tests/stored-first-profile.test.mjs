@@ -46,7 +46,7 @@ test("regular profile route answers a forced refresh from the store and re-fetch
   assert.match(storedPath, /getProgressionStore\("regular"\)/);
   assert.match(storedPath, /await progressionStore\.latest\(aid\)/);
   assert.match(storedPath, /profile: null/);
-  assert.match(storedPath, /capture: \{ inserted: false, status: "stored" \}/);
+  assert.match(storedPath, /capture: \{ inserted: false, status: force && waitForUpstream \? "refresh_failed" : "stored" \}/);
   assert.match(storedPath, /after\(\(\) => refreshStoredRegularProfile\(aid\)\)/);
   assert.match(storedPath, /needsPvpStatsParserRefresh\(snapshot\.stats\)/);
   assert.doesNotMatch(storedPath, /await getPublicProfile/);

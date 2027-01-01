@@ -257,7 +257,9 @@ function useComparisonProfile(
       );
       if (!active()) return "unchanged";
       if (!ok) throw new Error(t("compare.profileLoadError", { mode: modeLabel }));
-      if (captureStatus(body) === "refresh_failed") throw new Error(t("player.refreshStatus.error"));
+      if (captureStatus(body) === "refresh_failed" || record(body)?.refreshFailed === true) {
+        throw new Error(t("player.refreshStatus.error"));
+      }
       const adapted = adaptComparisonProfile(scope, aid, body) as AnyComparisonProfile | null;
       if (!adapted) throw new Error(t("compare.profileLoadError", { mode: modeLabel }));
       const next = storedProfile(adapted, body);

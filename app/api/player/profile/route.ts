@@ -338,7 +338,7 @@ async function arenaProfileResponse(input: {
       risk: null,
       identity: { aid, mode: "arena", cycleId },
       profileUpdatedAt: Number(snapshot.stats.profileUpdatedAt) || null,
-      capture: { inserted: false, status: "legacy_incomplete" },
+      capture: { inserted: false, status: force ? "refresh_failed" : "legacy_incomplete" },
       freshness: {
         fetchedAt: snapshot.capturedAt,
         profileUpdatedAt: Number(snapshot.stats.profileUpdatedAt) || null,
@@ -369,6 +369,7 @@ async function arenaProfileResponse(input: {
       profile = fetched.profile;
       fetchedUpstream = true;
       source = fetched.fromCache || fetched.fromEdgeCache ? "cache" : "upstream";
+      if (!profile && stored) capture.status = "refresh_failed";
       if (profile) {
         await persistArenaProfile(profile);
         const rereadStarted = timing.now();
@@ -622,6 +623,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
             profile: { ...result.profile, seasonalStats: result.profile.seasonalStats },
             archived,
             capture: result.capture,
+            refreshFailed: result.refreshFailed,
             identity: { aid, mode, cycleId },
             risk: publicRisk,
             comparisonStats: buildSeasonalComparisonStats(result.profile),
@@ -722,7 +724,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
         const response = await pveResponse({
           ...snapshot,
           capturedAt: null,
-          capture: { inserted: false, status: "stored" },
+          capture: { inserted: false, status: force && waitForUpstream ? "refresh_failed" : "stored" },
         });
         timing.setRequestContext({ nickname: snapshot.stats.nickname });
         timing.finish({
@@ -963,7 +965,7 @@ async function handleGet(request: NextRequest, timing: ReturnType<typeof createR
       identity: { aid, mode: "regular", cycleId },
       risk: publicRisk,
       comparisonStats: buildPersistentComparisonStats(snapshot.stats),
-      capture: { inserted: false, status: "stored" },
+      capture: { inserted: false, status: force && waitForUpstream ? "refresh_failed" : "stored" },
       freshness: viewModel.freshness,
       viewModel,
     }, { headers: profileHeaders });

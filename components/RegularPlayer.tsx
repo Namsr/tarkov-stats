@@ -69,6 +69,7 @@ interface ProfileCollectionsViewModel {
 }
 
 interface RegularProfileResponse {
+  capture?: { status?: string };
   retryAfter?: number;
   code?: string;
   error?: string;
@@ -268,6 +269,7 @@ function LegacyPlayer({
           throw new Error(t("player.loadError"));
         }
 
+        if (data.capture?.status === "refresh_failed") throw new Error(t("player.refreshStatus.error"));
         const updatedAt = data.profileUpdatedAt ?? data.stats.profileUpdatedAt ?? null;
         const changed =
           !previousStats ||

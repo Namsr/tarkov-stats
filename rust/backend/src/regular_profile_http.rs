@@ -36,6 +36,11 @@ enum CaptureAdmission {
     Closing,
 }
 
+fn refresh_failed(mut stored: Reply) -> Reply {
+    stored.data["capture"]["status"] = json!("refresh_failed");
+    stored
+}
+
 struct CaptureSlot {
     service: Arc<Service>,
     key: ScheduleKey,
@@ -430,7 +435,7 @@ impl Service {
                     CaptureAdmission::Closing | CaptureAdmission::AtCapacity
                 ) {
                     if let Some(old) = saved.as_ref() {
-                        return self.saved_reply(aid, old, force).await;
+                        return refresh_failed(self.saved_reply(aid, old, force).await);
                     }
                     return Reply {
                         status: StatusCode::SERVICE_UNAVAILABLE,
@@ -448,7 +453,7 @@ impl Service {
                 )
             }
             Upstream::Missing | Upstream::Unavailable if saved.is_some() => {
-                self.saved_reply(aid, saved.as_ref().unwrap(), force).await
+                refresh_failed(self.saved_reply(aid, saved.as_ref().unwrap(), force).await)
             }
             Upstream::Missing => Reply {
                 status: StatusCode::NOT_FOUND,
@@ -625,7 +630,9 @@ impl Service {
                         CaptureAdmission::Queued => "queued",
                         CaptureAdmission::AtCapacity | CaptureAdmission::Closing => {
                             if let Some(saved) = saved.as_ref() {
-                                return self.saved_pve(aid, saved, force, allow_stale).await;
+                                return refresh_failed(
+                                    self.saved_pve(aid, saved, force, allow_stale).await,
+                                );
                             }
                             phases.failure = Some(("storage", "pve_capture_unavailable"));
                             return unavailable();
@@ -657,10 +664,10 @@ impl Service {
                 )
                 .await
             }
-            _ if saved.is_some() => {
+            _ if saved.is_some() => refresh_failed(
                 self.saved_pve(aid, saved.as_ref().unwrap(), force, allow_stale)
-                    .await
-            }
+                    .await,
+            ),
             Upstream::Missing => {
                 let mut data = json!({"code":"mode_profile_unavailable","error":"Profile mode is not available in the public cache"});
                 let Ok(Ok(permit)) = tokio::time::timeout(
