@@ -102,12 +102,12 @@ impl Service {
         })
     }
 
-    async fn stored(&self, aid: i64) -> Result<Option<Value>, ()> {
+    async fn stored(&self, aid: i64) -> Result<Option<Value>, &'static str> {
         let result = self
             .worker
             .compute(json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}))
             .await
-            .map_err(|_| ())?
+            .map_err(|error| error.reason)?
             .value;
         if result.is_null() {
             return Ok(None);
@@ -116,7 +116,7 @@ impl Service {
             && result["mode"] == "regular"
             && result["stats"]["nickname"].is_string())
         .then_some(Some(result))
-        .ok_or(())
+        .ok_or("protocol")
     }
 
     async fn load(&self, mode: Mode, aid: i64, force: bool) -> Upstream {
@@ -369,7 +369,13 @@ impl Service {
         phases.store = Some(storage_started.elapsed().as_millis() as u64);
         let saved = match stored {
             Ok(saved) => saved,
-            Err(()) => {
+            Err(reason) => {
+                phases.failure = Some(match reason {
+                    "queue_full" => ("compute", "regular_snapshot_queue_full"),
+                    "deadline" => ("compute", "regular_snapshot_deadline"),
+                    "protocol" => ("compute", "regular_snapshot_protocol"),
+                    _ => ("storage", "regular_snapshot_unavailable"),
+                });
                 return Reply {
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     data: json!({"error":"Stored profile unavailable","identity":identity}),
@@ -578,6 +584,7 @@ impl Service {
         let stored = self.stored_pve(aid).await;
         phases.store = Some(started.elapsed().as_millis() as u64);
         let Ok(saved) = stored else {
+            phases.failure = Some(("storage", "pve_storage_read"));
             return unavailable();
         };
         if let Some(saved) = saved.as_ref().filter(|_| !(force && wait)) {
@@ -601,6 +608,7 @@ impl Service {
                     return self.saved_pve(aid, saved, force, allow_stale).await;
                 }
                 let Ok(source) = ProfileSource::from_wire(&loaded.source, &loaded.aids) else {
+                    phases.failure = Some(("upstream", "pve_invalid_source"));
                     return unavailable();
                 };
                 let mut stats = loaded.parsed["stats"].clone();
@@ -619,12 +627,16 @@ impl Service {
                             if let Some(saved) = saved.as_ref() {
                                 return self.saved_pve(aid, saved, force, allow_stale).await;
                             }
+                            phases.failure = Some(("storage", "pve_capture_unavailable"));
                             return unavailable();
                         }
                     },
                     Some("skipped_before_cutoff") => "skipped_before_cutoff",
                     Some("skipped_missing_skill_date") => "skipped_missing_skill_date",
-                    _ => return unavailable(),
+                    _ => {
+                        phases.failure = Some(("upstream", "pve_invalid_decision"));
+                        return unavailable();
+                    }
                 };
                 let captured_at = if capture == "queued" {
                     json!(now_ms())
@@ -680,7 +692,10 @@ impl Service {
                     source: "upstream",
                 }
             }
-            Upstream::Unavailable => unavailable(),
+            Upstream::Unavailable => {
+                phases.failure = Some(("upstream", "pve_upstream_unavailable"));
+                unavailable()
+            }
         }
     }
 

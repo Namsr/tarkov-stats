@@ -24,7 +24,10 @@ const METRICS: [&str; 5] = [
 const PARSER_VERSION: i64 = 5;
 const COLUMNS: &str =
     "hours, games_count, kd_ratio, win_rate, headshot_rate, kills_per_match, damage_per_match";
-const BASE_WHERE: &str = "arena_mode = ? AND NOT EXISTS (SELECT 1 FROM excluded_players tombstone WHERE tombstone.aid = arena_mode_stats.aid)";
+// SQLite can probe the exclusion table by rowid directly. IS NOT TRUE
+// preserves NOT EXISTS semantics even for legacy rows with NULL aid.
+const BASE_WHERE: &str =
+    "arena_mode = ? AND (arena_mode_stats.aid IN (SELECT aid FROM excluded_players)) IS NOT TRUE";
 
 pub(super) struct CohortInput {
     aid: i64,
@@ -542,6 +545,32 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kd_ratio REAL,win_rate REAL,headshot_rate REAL,kills_per_match REAL,damage_per_match REAL,parser_version INTEGER,PRIMARY KEY(aid,arena_mode));CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);").unwrap();
         db
+    }
+
+    #[test]
+    fn scan_skips_exclusions_and_target_but_keeps_legacy_null_aid() {
+        let db = database();
+        db.execute_batch(
+            "INSERT INTO excluded_players VALUES (2);
+             INSERT INTO arena_mode_stats(aid,arena_mode,games_count,parser_version)
+             VALUES (1,'overall',10,5),(2,'overall',11,5),(3,'overall',12,5),(NULL,'overall',13,5);",
+        )
+        .unwrap();
+        let mut games = Vec::new();
+        scan(&db, "overall", Some(1), [None; 4], |row| {
+            games.push(row[1].unwrap() as i64);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(games, [12]);
+        games.clear();
+        scan(&db, "overall", None, [None; 4], |row| {
+            games.push(row[1].unwrap() as i64);
+            Ok(())
+        })
+        .unwrap();
+        games.sort_unstable();
+        assert_eq!(games, [10, 12, 13]);
     }
 
     #[test]

@@ -546,26 +546,39 @@ pub(crate) fn capture_settled(mode: Mode, queue: &str) -> String {
     )
 }
 
-fn tracked(db: &Connection, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked>> {
+fn tracked(db: &rusqlite::Transaction<'_>, mode: Mode) -> rusqlite::Result<HashMap<i64, Tracked>> {
     let (table, scope) = tracked_players(mode);
     let name = mode.as_str();
     let mut query = db.prepare(&format!(
-        "SELECT p.aid,COALESCE(p.profile_updated_at,0),
-         (SELECT MAX(s.profile_updated_at) FROM progression_sync.progression_snapshots s
-             WHERE s.mode='{name}' AND s.cycle_id='persistent' AND s.aid=p.aid) FROM {table} p WHERE {scope}"
+        "SELECT p.aid,COALESCE(p.profile_updated_at,0) FROM {table} p WHERE {scope}"
     ))?;
 
-    query
+    let mut profiles = query
         .query_map([], |r| {
             Ok((
                 r.get(0)?,
                 Tracked {
                     current: r.get(1)?,
-                    snapshot: r.get(2)?,
+                    snapshot: None,
                 },
             ))
         })?
-        .collect()
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    // Stream the covering identity/time index once. Profile index order is
+    // unrelated to aid, so individual MAX probes churn the SQLite page cache.
+    if !profiles.is_empty() {
+        let mut latest = db.prepare(
+            "SELECT aid,MAX(profile_updated_at) FROM progression_sync.progression_snapshots
+             WHERE mode=?1 AND cycle_id='persistent' GROUP BY aid",
+        )?;
+        let mut rows = latest.query([name])?;
+        while let Some(row) = rows.next()? {
+            if let Some(profile) = profiles.get_mut(&row.get::<_, i64>(0)?) {
+                profile.snapshot = row.get(1)?;
+            }
+        }
+    }
+    Ok(profiles)
 }
 fn count_unblocked_tracked(db: &Connection, mode: Mode) -> rusqlite::Result<usize> {
     let (table, scope) = tracked_players(mode);
@@ -590,8 +603,10 @@ fn apply(lease: &mut Lease, mut feed: Feed, started: i64, source: bool) -> AnyRe
     let unchanged = feed.body.is_none();
     // Finish parsing the bounded feed before obtaining a write lock.
     let (mut plan, count) = if let Some((raw, _)) = &mut feed.body {
-        let current = tracked(&lease.db, mode)?;
-        let blocked = excluded(&lease.db)?;
+        let read = lease.db.transaction()?;
+        let current = tracked(&read, mode)?;
+        let blocked = excluded(&read)?;
+        read.commit()?;
         let scan = Scan {
             mode,
             tracked: &current,
@@ -869,6 +884,31 @@ fn run_mode(mode: Mode) -> i32 {
 mod tests {
     use super::*;
     use std::{io::BufRead, net::TcpListener, thread};
+
+    #[test]
+    fn tracked_keeps_only_latest_persistent_snapshot_for_existing_profiles() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "ATTACH ':memory:' AS progression_sync;
+             CREATE TABLE players(aid INTEGER PRIMARY KEY,profile_updated_at INTEGER);
+             CREATE TABLE mode_players(mode TEXT,aid INTEGER,profile_updated_at INTEGER);
+             CREATE TABLE progression_sync.progression_snapshots(mode TEXT,cycle_id TEXT,aid INTEGER,profile_updated_at INTEGER);
+             INSERT INTO players VALUES(1,11),(2,NULL);
+             INSERT INTO mode_players VALUES('pve',1,21),('arena',2,33);
+             INSERT INTO progression_sync.progression_snapshots VALUES
+               ('regular','persistent',1,13),('regular','persistent',1,9),
+               ('regular','persistent',3,20),('regular','other',2,99),
+               ('pve','persistent',1,22);",
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        let regular = tracked(&tx, Mode::Regular).unwrap();
+        assert_eq!(regular.len(), 2);
+        assert_eq!(regular[&1].snapshot, Some(13));
+        assert_eq!((regular[&2].current, regular[&2].snapshot), (0, None));
+        let pve = tracked(&tx, Mode::Pve).unwrap();
+        assert_eq!(pve.len(), 1);
+        assert_eq!((pve[&1].current, pve[&1].snapshot), (21, Some(22)));
+    }
 
     fn upstream(response: &'static str) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

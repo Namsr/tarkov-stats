@@ -41,7 +41,3 @@ export function detectAxisSeasons(matches: AxisMatch[]): AxisSeason[] {
   seasons.at(-1)!.current = true;
   return seasons.reverse();
 }
-
-export function axisSeasonMatches(matches: AxisMatch[], season: AxisSeason): AxisMatch[] {
-  return matches.filter((match) => match.queueId === AXIS_CHANNEL_ID && match.time != null && match.time >= season.startsAt && (season.endsAt == null || match.time < season.endsAt));
-}
