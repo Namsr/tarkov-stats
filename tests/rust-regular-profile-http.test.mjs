@@ -126,6 +126,8 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal((await request(deadWorker, 2100)).status, 503);
   const events = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
   try {
+    // The analytics writer can still be committing when the HTTP response arrives.
+    events.exec("PRAGMA busy_timeout=1000");
     await until(() => events.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
       AND mode='regular' AND aid=2100 AND status=503 AND error_code='regular_snapshot_unavailable'`).get(),
       "failed stored profile reads retain the failure code");
