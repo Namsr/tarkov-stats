@@ -63,14 +63,17 @@ def backend(root, data):
                RUST_COHORT_BIN=str(root / "bin/tarkov-cohort-worker"), RUST_REQUIRE_COHORT_CONTRACT="true",
                RUST_ABOUT_CONTACT_ADDRESS="test@example.org", RUST_SUPPORT_GITHUB_URL="https://github.com/example",
                RUST_SUPPORT_DISCORD_URL="https://discord.gg/example", AUTH_SECRET=secrets.token_hex(32),
-               ACHIEVEMENTS_CACHE_DIR=str(data), AVERAGE_PUBLICATIONS_ENABLED="false", OBSERVABILITY_SAMPLE_RATE="0")
+               ACHIEVEMENTS_CACHE_DIR=str(data), AVERAGE_PUBLICATIONS_ENABLED="false", OBSERVABILITY_SAMPLE_RATE="0",
+               SEASONAL_CYCLE_ID="fixture", SEASONAL_STARTS_AT="1", SEASONAL_ENABLED="true",
+               SEASONAL_UPSTREAM_CONTRACT="direct_profile", SEASONAL_COLLECTION_SOURCE="operator")
     for prefix in ("", "BANS_", "PROGRESSION_", "ADMIN_ANALYTICS_", "AVERAGE_PUBLICATION_", "REPORTS_",
                    "LEADERBOARD_", "SYSTEM_METRICS_", "ACHIEVEMENT_TEMPO_"):
         env[prefix + "SQLITE_PATH"] = str(data / (prefix + "fixture.db"))
     for page in "ABOUT ACCOUNT COMMUNITY COMPARE HOME LEADERBOARD PLAYER POPULATION SUPPORT".split():
         env[f"RUST_{page}_SSR_ENABLED"] = "true"
     for api in ("REGULAR_PROFILE", "PVE_PROFILE", "ARENA_PROFILE", "SEASONAL_PROFILE",
-                "PERSISTENT_COHORT", "FAVORITE_STATS"):
+                "PERSISTENT_COHORT", "FAVORITE_STATS", "PERSISTENT_LEADERBOARD_PREVIEW",
+                "ARENA_LEADERBOARD_PREVIEW", "SEASONAL_LEADERBOARD_PREVIEW"):
         env[f"RUST_{api}_API_ENABLED"] = "true"
     for name in ("ARENA_UI", "ARENA_COHORT_API", "PLAYER_RISK_API", "PROGRESSION_TIMELINE_API", "HOME_COVERAGE_API"):
         env[name + "_UPSTREAM"] = "web:3001"  # Axum route selectors, not network destinations
@@ -94,12 +97,33 @@ def backend(root, data):
     return env
 
 
-def get(port, path, status=200):
+def get(port, path, status=200, *, expected_json=None):
     with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
         client.request("GET", path, headers={"Host": "tarkovstats.online"})
         response = client.getresponse()
         check(response.status == status, f"{port} {path}: HTTP {response.status}, expected {status}")
-        return response.read()
+        if expected_json is None:
+            return response.read()
+        # A plain 404 from an unmounted router must not pass the rehearsal.
+        check(response.headers.get_content_type() == "application/json",
+              f"{port} {path}: expected a Rust preview JSON error")
+        if status == 404:
+            check(response.getheader("Cache-Control") == "no-store",
+                  f"{port} {path}: preview miss must not be cached")
+        check(json.loads(response.read(4096)) == expected_json, f"{port} {path}: wrong preview error")
+
+
+def probe_previews(port):
+    queries = ["mode=regular", "mode=pve", "mode=pvp-season&cycle=fixture"]
+    queries += [f"mode=arena&arenaMode={mode}" for mode in
+                ("blastGang", "teamFight", "lastHero", "checkpoint", "shootOutDuo")]
+    # Use a nonexistent player, not the saved profile placeholder. This
+    # verifies ingress and selectors without a cohort job or any writes.
+    base = "/api/leaderboard/preview?aid=999999&"
+    for query in queries:
+        get(port, base + query, 404, expected_json={"error": "preview_unavailable"})
+    get(port, base + "mode=pvp-season&cycle=retired", 400,
+        expected_json={"error": "invalid_preview_request"})
 
 
 @contextmanager
@@ -147,6 +171,7 @@ def smoke(root):
                          for line in Path("/proc/net", proto).read_text().splitlines()[1:] if line.split()[3] == "0A"]
             check(sorted(listeners) == [f"0100007F:{p:04X}" for p in (38080, 38081, 38082)], "unexpected listeners")
             get(38080, "/__health", 404)
+            probe_previews(38080)
             get(38082, "/internal/profile-admission", 404)
             subprocess.run(["/bin/sh", PROBE, "38080", "101"], cwd=root, env=common, timeout=100, check=True)
             saved = json.loads(get(38080, "/api/player/profile?mode=regular&aid=101&cycle=persistent"))
