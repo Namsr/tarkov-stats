@@ -331,7 +331,14 @@ fn numeric_averages(
     if vectors.iter().all(Option::is_none) {
         return Some(vec![None; COLUMNS.len()]);
     }
-    if !rarray_available(db) {
+    // A schema object can shadow the eponymous module. Avoid calling any
+    // unrelated table-valued function that happens to use the same name.
+    let occupied: i64 = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'rarray' COLLATE NOCASE UNION ALL SELECT 1 FROM temp.sqlite_schema WHERE name = 'rarray' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    ).ok()?;
+    if occupied != 0 {
         return None;
     }
     let projection = COLUMNS
@@ -398,10 +405,18 @@ fn numeric_averages(
         if vector.len() != counts[i] {
             continue;
         }
+        let as_number = |v: &SqlValue| match v {
+            SqlValue::Integer(n) => *n as f64,
+            SqlValue::Real(n) => *n,
+            _ => unreachable!(),
+        };
+        vector.sort_unstable_by(|a, b| as_number(a).partial_cmp(&as_number(b)).unwrap());
         let (offset, length) = if input.statistic == "median" {
-            middle_numbers(&mut vector)
+            (
+                (vector.len() - 1) / 2,
+                if vector.len().is_multiple_of(2) { 2 } else { 1 },
+            )
         } else {
-            vector.sort_unstable_by(compare_number);
             let trim = (vector.len() as f64 * 0.05).floor() as usize;
             (trim, vector.len() - 2 * trim)
         };
