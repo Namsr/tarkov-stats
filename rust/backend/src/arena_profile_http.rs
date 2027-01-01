@@ -433,7 +433,7 @@ pub(crate) struct Phases {
     pub(crate) profile: Option<u64>,
     risk: Option<u64>,
     pub(crate) seasonal_cycle: Option<String>,
-    pub(crate) seasonal_failure: Option<(&'static str, &'static str)>,
+    pub(crate) failure: Option<(&'static str, &'static str)>,
 }
 fn elapsed(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
@@ -630,10 +630,10 @@ async fn respond(
                 .and_then(|v| v.to_str().ok())
                 .filter(|v| http::uuid(v))
         );
-        if let Some((stage, code)) = phases.seasonal_failure {
-            event["failure_stage"] = json!(stage);
-            event["error_code"] = json!(code);
-        }
+    }
+    if let Some((stage, code)) = phases.failure {
+        event["failure_stage"] = json!(stage);
+        event["error_code"] = json!(code);
     }
     state.app.storage.event(event.clone());
     if !reply.status.is_success() || total >= 1000 {

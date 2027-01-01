@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
 use tokio::task::JoinSet;
 
+// Keep one job running and one ready without filling five of the eight
+// shared worker slots from a single profile. Refill on each completion.
+const BATCH_IN_FLIGHT: usize = 2;
+
 pub fn router(app: Arc<App>, publications: bool) -> Router {
     Router::new()
         .route(
@@ -229,28 +233,37 @@ async fn batch(
     let started = Instant::now();
     let mut pending = JoinSet::new();
     let needs_matches = purpose == "matches";
-    for &mode in &modes {
-        let app = app.clone();
-        pending.spawn(async move {
-            (
-                mode,
-                comparison(
-                    &app,
-                    aid,
-                    mode,
-                    statistic,
-                    version,
-                    publications,
-                    needs_matches,
-                )
-                .await,
-            )
-        });
-    }
+    let deadline = tokio::time::Instant::from_std(started) + app.cache.response_timeout();
+    let mut remaining = modes.iter().copied();
     let mut cohorts = json!({});
     let mut stale = false;
     let mut generated_at = f64::INFINITY;
-    while let Some(completed) = pending.join_next().await {
+    loop {
+        while pending.len() < BATCH_IN_FLIGHT && tokio::time::Instant::now() < deadline {
+            let Some(mode) = remaining.next() else {
+                break;
+            };
+            let app = app.clone();
+            pending.spawn(async move {
+                (
+                    mode,
+                    comparison(
+                        &app,
+                        aid,
+                        mode,
+                        statistic,
+                        version,
+                        publications,
+                        needs_matches,
+                    )
+                    .await,
+                )
+            });
+        }
+        let Ok(Some(completed)) = tokio::time::timeout_at(deadline, pending.join_next()).await
+        else {
+            break;
+        };
         if let Ok((mode, Some(mut loaded))) = completed {
             normalize_zero(&mut loaded.value);
             cohorts[mode] = loaded.value;

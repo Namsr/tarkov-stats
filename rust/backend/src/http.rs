@@ -62,13 +62,9 @@ impl Timing {
             started: Instant::now(),
             aid: None,
             cycle: None,
-            host: (mode == "arena")
-                .then(|| {
-                    headers
-                        .get("x-forwarded-host")
-                        .or_else(|| headers.get("host"))
-                })
-                .flatten()
+            host: headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get("host"))
                 .and_then(|v| v.to_str().ok())
                 .and_then(crate::arena::normalized_host),
             request_id: headers
@@ -473,6 +469,24 @@ pub async fn security(request: axum::extract::Request, next: axum::middleware::N
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cohort_hosts_use_the_same_allowlist_across_modes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "tarkovstats.online".parse().unwrap());
+        headers.insert(
+            "x-forwarded-host",
+            "www.tarkovstats.ru:443".parse().unwrap(),
+        );
+        for mode in ["arena", "pve", "regular", "seasonal"] {
+            assert_eq!(
+                Timing::new(mode, &headers).host.as_deref(),
+                Some("tarkovstats.ru")
+            );
+        }
+        headers.insert("x-forwarded-host", "unknown.invalid".parse().unwrap());
+        assert!(Timing::new("regular", &headers).host.is_none());
+    }
+
     #[test]
     fn request_ids_accept_only_bounded_uuid_shape() {
         assert!(uuid("12345678-1234-5678-9abc-123456789abc"));

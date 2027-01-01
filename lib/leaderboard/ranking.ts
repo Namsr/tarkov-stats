@@ -78,8 +78,6 @@ export function compareOrderKeys(left: OrderKey, right: OrderKey): number {
   return 0;
 }
 
-export function performanceOrderKey(score: number, aid: number): OrderKey { return metricOrderKey(score, aid); }
-
 export function arpOrderKey(input: {
   arp: number;
   blastGangMatches: number | null;

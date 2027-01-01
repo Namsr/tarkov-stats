@@ -545,7 +545,7 @@ impl Service {
         if self.app.config.archive_end(cycle, now_ms()).is_some() {
             phases.seasonal_cycle = Some(cycle.to_owned());
             let Ok(saved) = self.stored(cycle, aid).await else {
-                phases.seasonal_failure = Some(("storage", "seasonal_storage_read"));
+                phases.failure = Some(("storage", "seasonal_storage_read"));
                 return error(
                     cycle,
                     aid,
@@ -554,7 +554,7 @@ impl Service {
                 );
             };
             let Some(profile) = saved else {
-                phases.seasonal_failure = Some(("storage", "seasonal_archive_missing"));
+                phases.failure = Some(("storage", "seasonal_archive_missing"));
                 let mut reply = error(
                     cycle,
                     aid,
@@ -627,7 +627,7 @@ impl Service {
                             .await;
                     }
                     Capture::Wrong => {
-                        phases.seasonal_failure = Some(("upstream", "seasonal_account_mismatch"));
+                        phases.failure = Some(("upstream", "seasonal_account_mismatch"));
                         return error(
                             cycle,
                             aid,
@@ -651,7 +651,7 @@ impl Service {
                         "seasonal_invalid_payload",
                     ),
                     Capture::Unavailable => {
-                        phases.seasonal_failure = Some(("storage", "seasonal_storage_capture"));
+                        phases.failure = Some(("storage", "seasonal_storage_capture"));
                         return error(
                             cycle,
                             aid,
@@ -682,14 +682,14 @@ impl Service {
                 *reason,
             ),
         };
-        phases.seasonal_failure = Some(("upstream", reason));
+        phases.failure = Some(("upstream", reason));
         if failure == StatusCode::NOT_FOUND && saved.is_none() {
             // A failed read is not proof of absence. Also recheck for a
             // concurrent capture of this same cycle while we fetched.
             match self.stored(cycle, aid).await {
                 Ok(snapshot) => saved = snapshot,
                 Err(()) => {
-                    phases.seasonal_failure = Some(("storage", "seasonal_storage_read"));
+                    phases.failure = Some(("storage", "seasonal_storage_read"));
                     return error(
                         cycle,
                         aid,

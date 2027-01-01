@@ -68,6 +68,10 @@ pub struct Loaded<T = Value> {
 }
 
 impl Cache {
+    pub(crate) fn response_timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn new(storage: Storage, worker: Worker) -> Self {
         let timeout = std::env::var("DYNAMIC_COMPUTE_TIMEOUT_MS")
             .ok()
