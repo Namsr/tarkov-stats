@@ -395,14 +395,58 @@ impl PreparedOverall {
     }
 }
 
+// The legacy scan already knows the size of each filtered vector. Estimate
+// geometric capacities before attempting a second scan, including room for
+// the excluded target. An oversized population falls back without rebuilding
+// on every unrelated SQLite commit.
+fn estimate_overall_bytes(rows: usize, counts: [usize; 6]) -> usize {
+    let bytes = |count: usize, item: usize| {
+        count
+            .saturating_add(1)
+            .max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .saturating_mul(item)
+    };
+    counts
+        .into_iter()
+        .fold(bytes(rows, size_of::<i64>()), |sum, count| {
+            sum.saturating_add(bytes(count, size_of::<(f64, i64)>()))
+        })
+}
+
 #[derive(Default)]
 pub(super) struct OverallCache {
     stamp: Option<(i64, u64)>,
+    stable_reads: usize,
     attempted: bool,
+    estimated_bytes: Option<usize>,
+    rejected_estimate: Option<usize>,
     prepared: Option<PreparedOverall>,
 }
 
 impl OverallCache {
+    fn observe_legacy(&mut self, samples: &Samples) {
+        self.estimated_bytes = Some(estimate_overall_bytes(
+            samples.n,
+            std::array::from_fn(|i| samples.values[i].len()),
+        ));
+    }
+
+    fn should_prepare(&self, median: bool) -> bool {
+        // Sorting is already needed by a trimmed mean; a median-only stream
+        // needs more evidence of stability to justify sorting the whole cache.
+        let min_reads = if median { 4 } else { 3 };
+        !self.attempted && self.stable_reads >= min_reads
+            && self.estimated_bytes.is_some_and(|estimate| {
+                estimate <= MAX_OVERALL_CACHE_BYTES
+                    // A legacy duplicate or allocator may exceed our estimate.
+                    // Retry a failed preparation only after meaningful shrinkage
+                    // (or a new connection), not after a mere unrelated commit.
+                    && self.rejected_estimate.is_none_or(|rejected| estimate.saturating_add(1024 * 1024) <= rejected)
+            })
+    }
+
     fn result(
         &mut self,
         snapshot: &Connection,
@@ -424,14 +468,23 @@ impl OverallCache {
         if self.stamp != Some(stamp) {
             self.stamp = Some(stamp);
             self.prepared = None;
+            self.stable_reads = 1;
             self.attempted = false;
+            self.estimated_bytes = None;
             // Under unrelated write churn, use the existing cold path rather
             // than rebuilding a population on every new snapshot.
             return None;
         }
-        if !self.attempted {
+        self.stable_reads = self.stable_reads.saturating_add(1);
+        if self.should_prepare(median) {
             self.attempted = true;
-            self.prepared = PreparedOverall::read(snapshot, MAX_OVERALL_CACHE_BYTES).ok();
+            match PreparedOverall::read(snapshot, MAX_OVERALL_CACHE_BYTES) {
+                Ok(data) => {
+                    self.prepared = Some(data);
+                    self.rejected_estimate = None;
+                }
+                Err(_) => self.rejected_estimate = self.estimated_bytes,
+            }
         }
         self.prepared.as_ref().map(|data| data.result(aid, median))
     }
@@ -453,7 +506,7 @@ pub(super) fn cohort_cached(
 fn cohort_impl(
     db: &mut Connection,
     input: &CohortInput,
-    cache: Option<&mut OverallCache>,
+    mut cache: Option<&mut OverallCache>,
 ) -> Result<Value, String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     let mut statement = tx.prepare_cached(&format!("SELECT hours,games_count,parser_version FROM arena_mode_stats WHERE {BASE_WHERE} AND aid=? LIMIT 1")).map_err(|e| e.to_string())?;
@@ -505,7 +558,9 @@ fn cohort_impl(
         ranges = [Some(hr.min), Some(hr.max), Some(mr.min), Some(mr.max)];
     }
     let prepared = if input.mode == "overall" {
-        cache.and_then(|cache| cache.result(&tx, input.aid, input.median))
+        cache
+            .as_deref_mut()
+            .and_then(|cache| cache.result(&tx, input.aid, input.median))
     } else {
         None
     };
@@ -520,6 +575,11 @@ fn cohort_impl(
         scan(&tx, &input.mode, Some(input.aid), ranges, |row| {
             samples.add(&row, &mut budget)
         })?;
+        if input.mode == "overall"
+            && let Some(cache) = cache
+        {
+            cache.observe_legacy(&samples);
+        }
         (
             samples.n,
             samples.metrics(input.median, TARGET),
@@ -793,7 +853,37 @@ mod tests {
             cohort_cached(&mut db, &input, &mut cache).unwrap(),
             expected
         );
+        assert!(cache.prepared.is_none());
+        assert_eq!(
+            cohort_cached(&mut db, &input, &mut cache).unwrap(),
+            expected
+        );
         assert!(cache.prepared.is_some());
+    }
+
+    #[test]
+    fn overall_admission_rejects_oversize_and_recovers_when_population_shrinks() {
+        let large = estimate_overall_bytes(140_000, [140_000; 6]);
+        let small = estimate_overall_bytes(60_000, [60_000; 6]);
+        assert!(large > MAX_OVERALL_CACHE_BYTES && small < MAX_OVERALL_CACHE_BYTES);
+        let mut cache = OverallCache {
+            stable_reads: 4,
+            estimated_bytes: Some(large),
+            ..Default::default()
+        };
+        assert!(!cache.should_prepare(false));
+        cache.estimated_bytes = Some(small);
+        cache.stable_reads = 2;
+        assert!(!cache.should_prepare(false));
+        cache.stable_reads = 3;
+        assert!(!cache.should_prepare(true));
+        assert!(cache.should_prepare(false));
+        cache.stable_reads = 4;
+        assert!(cache.should_prepare(true));
+        cache.rejected_estimate = Some(small);
+        assert!(!cache.should_prepare(true));
+        cache.estimated_bytes = Some(estimate_overall_bytes(20_000, [20_000; 6]));
+        assert!(cache.should_prepare(true));
     }
 
     #[test]
@@ -826,6 +916,11 @@ mod tests {
                 cohort_cached(&mut reader, &input, &mut cache).unwrap(),
                 first
             );
+            assert!(cache.prepared.is_none());
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                first
+            );
             assert!(cache.prepared.is_some());
             let tx = reader.transaction().unwrap();
             let value: f64 = tx
@@ -851,6 +946,11 @@ mod tests {
             let fresh = cohort(&mut reader, &input).unwrap();
             assert_eq!(fresh["sampleN"], 48);
             assert_eq!(fresh["metrics"]["kd_ratio"]["value"], 10.0);
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                fresh
+            );
+            assert!(cache.prepared.is_none());
             assert_eq!(
                 cohort_cached(&mut reader, &input, &mut cache).unwrap(),
                 fresh

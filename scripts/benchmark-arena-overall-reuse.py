@@ -47,14 +47,14 @@ def seed(db, count):
     db.commit()
 
 
-def run(binary, db, writer, queries, churn=False):
+def run(binary, db, writer, queries, churn_every=0):
     env = {**os.environ, "SQLITE_PATH": str(db)}
     process = subprocess.Popen([str(binary)], env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True, encoding="utf-8")
     outputs, durations = [], []
     try:
         for index, (aid, statistic) in enumerate(queries):
-            if churn:
+            if churn_every and index % churn_every == 0:
                 writer.execute("UPDATE unrelated SET n=n+1")
                 writer.commit()
             request = {"version": 1, "id": index + 1, "args": [
@@ -89,6 +89,8 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--rows", type=int, default=60000)
+    parser.add_argument("--statistic", choices=["mixed","median","trimmed_mean"], default="mixed")
+    parser.add_argument("--scenario", choices=["stable","writer-churn","pair-churn","triple-churn","quad-churn"], action="append")
     args = parser.parse_args()
     binaries = {"before": args.before.resolve(strict=True),
                 "after": args.after.resolve(strict=True)}
@@ -99,14 +101,14 @@ def main():
         with closing(sqlite3.connect(path)) as writer:
             seed(writer, args.rows)
             queries = [(2 + (i * 13) % (args.rows - 3),
-                        "median" if i % 2 else "trimmed_mean")
+                        ("median" if i % 2 else "trimmed_mean") if args.statistic == "mixed" else args.statistic)
                        for i in range(40)]
-            for scenario in ("stable", "writer-churn"):
+            for scenario in args.scenario or ("stable", "writer-churn", "pair-churn", "triple-churn", "quad-churn"):
                 measurements = {"before": [], "after": []}
                 expected = None
                 for role in ("before", "after", "after", "before"):
                     elapsed, results = run(binaries[role], path, writer, queries,
-                                           churn=scenario == "writer-churn")
+                                           churn_every={"stable":0,"writer-churn":1,"pair-churn":2,"triple-churn":3,"quad-churn":4}[scenario])
                     if expected is None:
                         expected = results
                     if results != expected:
@@ -115,8 +117,8 @@ def main():
                 for role, samples in measurements.items():
                     print(json.dumps({"scenario": scenario, "role": role,
                                       "rows": args.rows, "exact_json": True,
-                                      "first_two": report([x for s in samples for x in s[:2]]),
-                                      "remaining": report([x for s in samples for x in s[2:]])}))
+                                      "first_four": report([x for s in samples for x in s[:4]]),
+                                      "remaining": report([x for s in samples for x in s[4:]])}))
 
 
 if __name__ == "__main__":
