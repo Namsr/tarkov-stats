@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 #[path = "../../shared/native_worker_contract.rs"]
 mod worker_contract;
 
-use std::{env, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::VecDeque, env, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -230,8 +230,15 @@ impl Kind {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueClass {
+    Interactive,
+    ArenaBatch,
+}
+
 struct Job {
     args: Value,
+    class: QueueClass,
     queued: Instant,
     deadline: Instant,
     reply: oneshot::Sender<Result<Computed, Failure>>,
@@ -243,6 +250,42 @@ impl Job {
             && matches!(Kind::from_job(&self.args), Some(Kind::StoredRegularProfile))
     }
 }
+// Dispatch single requests ahead of Arena batch subrequests, but guarantee the
+// batch FIFO a turn every third dispatch whenever both classes have work.
+// The one shared worker, eight permits, deadlines and cache keys stay unchanged.
+#[derive(Default)]
+struct PendingJobs {
+    interactive: VecDeque<Job>,
+    batch: VecDeque<Job>,
+    consecutive_interactive: usize,
+}
+
+impl PendingJobs {
+    fn push(&mut self, job: Job) {
+        match job.class {
+            QueueClass::Interactive => self.interactive.push_back(job),
+            QueueClass::ArenaBatch => self.batch.push_back(job),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        if self.batch.is_empty() {
+            self.consecutive_interactive = 0;
+            self.interactive.pop_front()
+        } else if self.interactive.is_empty() || self.consecutive_interactive >= 2 {
+            self.consecutive_interactive = 0;
+            self.batch.pop_front()
+        } else {
+            self.consecutive_interactive += 1;
+            self.interactive.pop_front()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.interactive.is_empty() && self.batch.is_empty()
+    }
+}
+
 struct Session {
     child: Child,
     input: ChildStdin,
@@ -391,8 +434,23 @@ impl Worker {
         let task = tokio::spawn(async move {
             let mut session: Option<Session> = None;
             let mut next_id = 0;
+            let mut pending = PendingJobs::default();
             loop {
-                let job = tokio::select! {biased;_ = stopped.changed()=>break,job=receiver.recv()=>match job{Some(job)=>job,None=>break}};
+                if pending.is_empty() {
+                    let job = tokio::select! {biased;_ = stopped.changed()=>break,job=receiver.recv()=>match job{Some(job)=>job,None=>break}};
+                    pending.push(job);
+                }
+                // Every queued item retains its original semaphore permit, so
+                // moving them into the dispatcher cannot grow either FIFO.
+                while let Ok(job) = receiver.try_recv() {
+                    pending.push(job);
+                }
+                if *stopped.borrow() {
+                    break;
+                }
+                let Some(job) = pending.pop() else {
+                    continue;
+                };
                 // The optional profile overview can stop waiting before
                 // dispatch. Do not spend the shared worker on an unused read.
                 if job.is_abandoned_snapshot() {
@@ -400,7 +458,8 @@ impl Worker {
                 }
                 let dispatched = Instant::now();
                 let queue_ms = (dispatched - job.queued).as_millis() as u64;
-                let result = if dispatched >= job.deadline {
+                let expired = dispatched >= job.deadline;
+                let result = if expired {
                     Err(Failure::new(
                         "deadline",
                         "Cohort request timed out in queue",
@@ -419,9 +478,12 @@ impl Worker {
                     }
                 };
                 let worker_ms = dispatched.elapsed().as_millis() as u64;
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.reason != "calculation_error")
+                // A job that expired in the queue has never touched the child;
+                // do not destroy its healthy connection and warm page cache.
+                if !expired
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| error.reason != "calculation_error")
                     && let Some(child) = session.take()
                 {
                     child.stop().await;
@@ -440,6 +502,11 @@ impl Worker {
             }
             if let Some(child) = session {
                 child.stop().await;
+            }
+            while let Some(job) = pending.pop() {
+                let _ = job
+                    .reply
+                    .send(Err(Failure::new("stopped", "Cohort worker stopped")));
             }
             while let Ok(job) = receiver.try_recv() {
                 let _ = job
@@ -460,6 +527,14 @@ impl Worker {
         self.slots.available_permits() == WORKER_JOB_SLOTS
     }
     pub async fn compute(&self, args: Value) -> Result<Computed, Failure> {
+        self.compute_scheduled(args, QueueClass::Interactive).await
+    }
+
+    pub(crate) async fn compute_scheduled(
+        &self,
+        args: Value,
+        class: QueueClass,
+    ) -> Result<Computed, Failure> {
         if matches!(
             Kind::from_job(&args),
             Some(Kind::AchievementBaseline | Kind::AchievementMetadata)
@@ -483,6 +558,7 @@ impl Worker {
         self.sender
             .try_send(Job {
                 args,
+                class,
                 queued,
                 deadline,
                 reply,
@@ -522,6 +598,7 @@ mod tests {
             let queued = Instant::now();
             let job = Job {
                 args: json!({"kind":kind}),
+                class: QueueClass::Interactive,
                 queued,
                 deadline: queued + Duration::from_secs(1),
                 reply,
@@ -536,6 +613,41 @@ mod tests {
         let (cohort, answer) = enqueue("arena");
         drop(answer);
         assert!(!cohort.is_abandoned_snapshot());
+    }
+
+    #[test]
+    fn arena_batch_dispatch_is_bounded_fifo_and_not_starved() {
+        let slots = Arc::new(Semaphore::new(WORKER_JOB_SLOTS));
+        let queued = Instant::now();
+        let mut pending = PendingJobs::default();
+        for (id, class) in [
+            (1, QueueClass::ArenaBatch),
+            (2, QueueClass::ArenaBatch),
+            (3, QueueClass::Interactive),
+            (4, QueueClass::Interactive),
+            (5, QueueClass::Interactive),
+            (6, QueueClass::Interactive),
+            (7, QueueClass::ArenaBatch),
+            (8, QueueClass::Interactive),
+        ] {
+            let (reply, _answer) = oneshot::channel();
+            pending.push(Job {
+                args: json!(id),
+                class,
+                queued,
+                deadline: queued + Duration::from_secs(5),
+                reply,
+                _permit: slots.clone().try_acquire_owned().unwrap(),
+            });
+        }
+        assert!(slots.clone().try_acquire_owned().is_err());
+        let mut order = Vec::new();
+        while let Some(job) = pending.pop() {
+            order.push(job.args.as_u64().unwrap());
+        }
+        assert_eq!(order, [3, 4, 1, 5, 6, 2, 8, 7]);
+        assert_eq!(slots.available_permits(), WORKER_JOB_SLOTS);
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]
