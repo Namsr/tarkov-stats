@@ -22,6 +22,8 @@ const METRICS: [&str; 5] = [
 ];
 // Kept in parity tests against lib/arena/storage.ts.
 const PARSER_VERSION: i64 = 5;
+// A single bounded population cache; never keep one allocation per account or mode.
+const MAX_OVERALL_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const COLUMNS: &str =
     "hours, games_count, kd_ratio, win_rate, headshot_rate, kills_per_match, damage_per_match";
 // SQLite can probe the exclusion table by rowid directly. IS NOT TRUE
@@ -292,7 +294,220 @@ fn empty_cohort(input: &CohortInput) -> Value {
         "bounds":{"hours":{"min":null,"max":null},"matches":{"min":if input.mode=="overall" {Some(10)} else {None},"max":null}}})
 }
 
+/// A prepared Overall population for the identical SQLite snapshot. It retains
+/// account identity only to reproduce the SQL leave-one-out query exactly,
+/// including duplicate legacy accounts, NULL metrics and sparse samples.
+struct PreparedOverall {
+    aids: Vec<i64>,
+    values: [Vec<(f64, i64)>; 6],
+}
+
+impl PreparedOverall {
+    fn read(db: &Connection, limit: usize) -> Result<Self, String> {
+        let (condition, params) = condition("overall", None, [None; 4]);
+        let mut statement = db
+            .prepare_cached(&format!(
+                "SELECT aid,{COLUMNS} FROM arena_mode_stats WHERE {condition} AND aid IS NOT NULL"
+            ))
+            .map_err(|e| e.to_string())?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(params))
+            .map_err(|e| e.to_string())?;
+        let mut this = Self {
+            aids: Vec::new(),
+            values: std::array::from_fn(|_| Vec::new()),
+        };
+        let mut budget = VectorBudget { used: 0, limit };
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            // Non-integral legacy IDs fall back to SQLite's existing comparison,
+            // rather than coercing them differently from WHERE aid != ?.
+            let aid = row.get::<_, i64>(0).map_err(|e| e.to_string())?;
+            budget.push_item(&mut this.aids, aid)?;
+            for index in 0..6 {
+                if let Some(value) = number(row, if index == 5 { 2 } else { index + 3 })
+                    .map_err(|e| e.to_string())?
+                {
+                    budget.push_item(&mut this.values[index], (value, aid))?;
+                }
+            }
+        }
+        this.aids.sort_unstable();
+        for values in &mut this.values {
+            values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        Ok(this)
+    }
+
+    fn result(&self, aid: i64, median: bool) -> (usize, Value, Value) {
+        let excluded = self.aids.partition_point(|value| *value <= aid)
+            - self.aids.partition_point(|value| *value < aid);
+        let metrics = Value::Object(
+            METRICS
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    (
+                        (*name).into(),
+                        Self::summary(&self.values[index], aid, median),
+                    )
+                })
+                .collect(),
+        );
+        (
+            self.aids.len() - excluded,
+            metrics,
+            Self::summary(&self.values[5], aid, median),
+        )
+    }
+
+    fn summary(sorted: &[(f64, i64)], aid: i64, median: bool) -> Value {
+        let n = sorted.iter().filter(|(_, owner)| *owner != aid).count();
+        let value = if n < TARGET {
+            None
+        } else {
+            // Filtering a sorted vector is equivalent to sorting the filtered
+            // values. Sum in the original sorted order (no prefix subtraction).
+            let (offset, count) = if median {
+                ((n - 1) / 2, 2 - n % 2)
+            } else {
+                let trim = (n as f64 * 0.05).floor() as usize;
+                (trim, n - 2 * trim)
+            };
+            let mut selected = sorted
+                .iter()
+                .filter(|(_, owner)| *owner != aid)
+                .skip(offset)
+                .take(count)
+                .map(|(value, _)| *value);
+            let result = if median {
+                let first = selected.next().expect("nonempty median");
+                if count == 1 {
+                    first
+                } else {
+                    (first + selected.next().expect("second median")) / 2.0
+                }
+            } else {
+                selected.sum::<f64>() / count as f64
+            };
+            result.is_finite().then_some(result)
+        };
+        json!({"value":value,"count":n,"reason":if n==0 {Some("no_valid_values")} else if n<TARGET {Some("insufficient_values")}else{None}})
+    }
+}
+
+// The legacy scan already knows the size of each filtered vector. Estimate
+// geometric capacities before attempting a second scan, including room for
+// the excluded target. An oversized population falls back without rebuilding
+// on every unrelated SQLite commit.
+fn estimate_overall_bytes(rows: usize, counts: [usize; 6]) -> usize {
+    let bytes = |count: usize, item: usize| {
+        count
+            .saturating_add(1)
+            .max(4)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .saturating_mul(item)
+    };
+    counts
+        .into_iter()
+        .fold(bytes(rows, size_of::<i64>()), |sum, count| {
+            sum.saturating_add(bytes(count, size_of::<(f64, i64)>()))
+        })
+}
+
+#[derive(Default)]
+pub(super) struct OverallCache {
+    stamp: Option<(i64, u64)>,
+    stable_reads: usize,
+    attempted: bool,
+    estimated_bytes: Option<usize>,
+    rejected_estimate: Option<usize>,
+    prepared: Option<PreparedOverall>,
+}
+
+impl OverallCache {
+    fn observe_legacy(&mut self, samples: &Samples) {
+        self.estimated_bytes = Some(estimate_overall_bytes(
+            samples.n,
+            std::array::from_fn(|i| samples.values[i].len()),
+        ));
+    }
+
+    fn should_prepare(&self, median: bool) -> bool {
+        // Sorting is already needed by a trimmed mean; a median-only stream
+        // needs more evidence of stability to justify sorting the whole cache.
+        let min_reads = if median { 4 } else { 3 };
+        !self.attempted && self.stable_reads >= min_reads
+            && self.estimated_bytes.is_some_and(|estimate| {
+                estimate <= MAX_OVERALL_CACHE_BYTES
+                    // A legacy duplicate or allocator may exceed our estimate.
+                    // Retry a failed preparation only after meaningful shrinkage
+                    // (or a new connection), not after a mere unrelated commit.
+                    && self.rejected_estimate.is_none_or(|rejected| estimate.saturating_add(1024 * 1024) <= rejected)
+            })
+    }
+
+    fn result(
+        &mut self,
+        snapshot: &Connection,
+        aid: i64,
+        median: bool,
+    ) -> Option<(usize, Value, Value)> {
+        let version: i64 = match snapshot.pragma_query_value(None, "data_version", |row| row.get(0))
+        {
+            Ok(version) => version,
+            Err(_) => {
+                *self = Self::default();
+                return None;
+            }
+        };
+        // Called only after the target SELECT has pinned the transaction's
+        // WAL snapshot. data_version tracks commits on other connections;
+        // total_changes also protects local writers in tests/legacy callers.
+        let stamp = (version, snapshot.total_changes());
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            self.prepared = None;
+            self.stable_reads = 1;
+            self.attempted = false;
+            self.estimated_bytes = None;
+            // Under unrelated write churn, use the existing cold path rather
+            // than rebuilding a population on every new snapshot.
+            return None;
+        }
+        self.stable_reads = self.stable_reads.saturating_add(1);
+        if self.should_prepare(median) {
+            self.attempted = true;
+            match PreparedOverall::read(snapshot, MAX_OVERALL_CACHE_BYTES) {
+                Ok(data) => {
+                    self.prepared = Some(data);
+                    self.rejected_estimate = None;
+                }
+                Err(_) => self.rejected_estimate = self.estimated_bytes,
+            }
+        }
+        self.prepared.as_ref().map(|data| data.result(aid, median))
+    }
+}
+
+#[cfg(test)]
 pub(super) fn cohort(db: &mut Connection, input: &CohortInput) -> Result<Value, String> {
+    cohort_impl(db, input, None)
+}
+
+pub(super) fn cohort_cached(
+    db: &mut Connection,
+    input: &CohortInput,
+    cache: &mut OverallCache,
+) -> Result<Value, String> {
+    cohort_impl(db, input, Some(cache))
+}
+
+fn cohort_impl(
+    db: &mut Connection,
+    input: &CohortInput,
+    mut cache: Option<&mut OverallCache>,
+) -> Result<Value, String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
     let mut statement = tx.prepare_cached(&format!("SELECT hours,games_count,parser_version FROM arena_mode_stats WHERE {BASE_WHERE} AND aid=? LIMIT 1")).map_err(|e| e.to_string())?;
     let target = statement
@@ -342,19 +557,40 @@ pub(super) fn cohort(db: &mut Connection, input: &CohortInput) -> Result<Value, 
         }
         ranges = [Some(hr.min), Some(hr.max), Some(mr.min), Some(mr.max)];
     }
-    let mut samples = Samples::new();
-    let mut budget = VectorBudget {
-        used: 0,
-        limit: MAX_VECTOR_BYTES,
+    let prepared = if input.mode == "overall" {
+        cache
+            .as_deref_mut()
+            .and_then(|cache| cache.result(&tx, input.aid, input.median))
+    } else {
+        None
     };
-    scan(&tx, &input.mode, Some(input.aid), ranges, |row| {
-        samples.add(&row, &mut budget)
-    })?;
-    let sufficient = samples.n >= TARGET;
+    let (sample_n, metrics, average_matches) = if let Some(result) = prepared {
+        result
+    } else {
+        let mut samples = Samples::new();
+        let mut budget = VectorBudget {
+            used: 0,
+            limit: MAX_VECTOR_BYTES,
+        };
+        scan(&tx, &input.mode, Some(input.aid), ranges, |row| {
+            samples.add(&row, &mut budget)
+        })?;
+        if input.mode == "overall"
+            && let Some(cache) = cache
+        {
+            cache.observe_legacy(&samples);
+        }
+        (
+            samples.n,
+            samples.metrics(input.median, TARGET),
+            summary(&mut samples.values[5], input.median, TARGET),
+        )
+    };
+    let sufficient = sample_n >= TARGET;
     let answer = json!({"aid":input.aid,"mode":input.mode,"strategy":if input.mode=="overall"{"population"}else{"matched"},
         "statistic":statistic_name(input.median),"target":{"hours":hours,"matches":matches},"percent":percent,"bounds":bounds,
-        "sampleN":samples.n,"required":20,"quality":if sufficient{"sufficient"}else{"unavailable"},"reason":if sufficient{None}else{Some("insufficient_cohort")},
-        "metrics":samples.metrics(input.median,20),"averageMatches":summary(&mut samples.values[5],input.median,20)});
+        "sampleN":sample_n,"required":20,"quality":if sufficient{"sufficient"}else{"unavailable"},"reason":if sufficient{None}else{Some("insufficient_cohort")},
+        "metrics":metrics,"averageMatches":average_matches});
     tx.commit().map_err(|e| e.to_string())?;
     Ok(answer)
 }
@@ -571,6 +807,162 @@ mod tests {
         .unwrap();
         games.sort_unstable();
         assert_eq!(games, [10, 12, 13]);
+    }
+
+    #[test]
+    fn overall_preparation_matches_legacy_exclusions_duplicates_and_sparse_metrics() {
+        let mut db = database();
+        db.execute_batch(
+            "WITH RECURSIVE ids(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM ids WHERE aid<73)
+             INSERT INTO arena_mode_stats(aid,arena_mode,hours,games_count,kd_ratio,win_rate,headshot_rate,kills_per_match,damage_per_match,parser_version)
+             SELECT aid,'overall',CASE aid%7 WHEN 0 THEN NULL ELSE 100+aid END,
+              CASE aid%11 WHEN 0 THEN 5 ELSE 100+aid END,
+              CASE aid%5 WHEN 0 THEN NULL ELSE aid%17 END,
+              CASE aid%19 WHEN 0 THEN 13 ELSE NULL END,
+              CASE aid%3 WHEN 0 THEN 'bad' ELSE aid%21 END,
+              aid%13-3,aid%17,CASE aid%23 WHEN 0 THEN 4 ELSE 5 END FROM ids;
+             INSERT INTO excluded_players VALUES (3),(5);
+             INSERT INTO arena_mode_stats(aid,arena_mode,games_count,kd_ratio,parser_version) VALUES(NULL,'overall',100,999,5);
+             ALTER TABLE arena_mode_stats RENAME TO original;
+             CREATE TABLE arena_mode_stats AS SELECT * FROM original UNION ALL SELECT * FROM original WHERE aid=2;",
+        ).unwrap();
+        let mut cache = OverallCache::default();
+        for statistic in ["trimmed_mean", "median"] {
+            for aid in [1, 2, 3, 5, 11, 23, 45, 70, 99] {
+                let input =
+                    parse_cohort(&[json!(aid), json!("overall"), json!(statistic)]).unwrap();
+                let expected = cohort(&mut db, &input).unwrap();
+                assert_eq!(
+                    cohort_cached(&mut db, &input, &mut cache).unwrap(),
+                    expected
+                );
+            }
+        }
+        assert!(cache.prepared.is_some());
+        assert!(PreparedOverall::read(&db, 16).is_err());
+        let input = parse_cohort(&[json!(1), json!("overall")]).unwrap();
+        db.execute("INSERT INTO excluded_players VALUES (7)", [])
+            .unwrap();
+        let expected = cohort(&mut db, &input).unwrap();
+        assert_eq!(
+            cohort_cached(&mut db, &input, &mut cache).unwrap(),
+            expected
+        );
+        assert!(cache.prepared.is_none());
+        assert_eq!(
+            cohort_cached(&mut db, &input, &mut cache).unwrap(),
+            expected
+        );
+        assert!(cache.prepared.is_none());
+        assert_eq!(
+            cohort_cached(&mut db, &input, &mut cache).unwrap(),
+            expected
+        );
+        assert!(cache.prepared.is_some());
+    }
+
+    #[test]
+    fn overall_admission_rejects_oversize_and_recovers_when_population_shrinks() {
+        let large = estimate_overall_bytes(140_000, [140_000; 6]);
+        let small = estimate_overall_bytes(60_000, [60_000; 6]);
+        assert!(large > MAX_OVERALL_CACHE_BYTES && small < MAX_OVERALL_CACHE_BYTES);
+        let mut cache = OverallCache {
+            stable_reads: 4,
+            estimated_bytes: Some(large),
+            ..Default::default()
+        };
+        assert!(!cache.should_prepare(false));
+        cache.estimated_bytes = Some(small);
+        cache.stable_reads = 2;
+        assert!(!cache.should_prepare(false));
+        cache.stable_reads = 3;
+        assert!(!cache.should_prepare(true));
+        assert!(cache.should_prepare(false));
+        cache.stable_reads = 4;
+        assert!(cache.should_prepare(true));
+        cache.rejected_estimate = Some(small);
+        assert!(!cache.should_prepare(true));
+        cache.estimated_bytes = Some(estimate_overall_bytes(20_000, [20_000; 6]));
+        assert!(cache.should_prepare(true));
+    }
+
+    #[test]
+    fn overall_preparation_uses_pinned_wal_snapshot_and_invalidates_external_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "tarkov-arena-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("players.db");
+        {
+            let writer = Connection::open(&path).unwrap();
+            writer.execute_batch("PRAGMA journal_mode=WAL;
+                CREATE TABLE arena_mode_stats(aid INTEGER,arena_mode TEXT,hours REAL,games_count INTEGER,kd_ratio REAL,win_rate REAL,headshot_rate REAL,kills_per_match REAL,damage_per_match REAL,parser_version INTEGER,PRIMARY KEY(aid,arena_mode));
+                CREATE TABLE excluded_players(aid INTEGER PRIMARY KEY);
+                WITH RECURSIVE ids(aid) AS (VALUES(1) UNION ALL SELECT aid+1 FROM ids WHERE aid<50)
+                INSERT INTO arena_mode_stats(aid,arena_mode,hours,games_count,kd_ratio,parser_version)
+                SELECT aid,'overall',100,100,2,5 FROM ids;").unwrap();
+            let mut reader =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let input = parse_cohort(&[json!(1), json!("overall")]).unwrap();
+            let mut cache = OverallCache::default();
+            let first = cohort_cached(&mut reader, &input, &mut cache).unwrap();
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                first
+            );
+            assert!(cache.prepared.is_none());
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                first
+            );
+            assert!(cache.prepared.is_some());
+            let tx = reader.transaction().unwrap();
+            let value: f64 = tx
+                .query_row(
+                    "SELECT kd_ratio FROM arena_mode_stats WHERE aid=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, 2.0);
+            let stamp = cache.stamp;
+            writer
+                .execute("UPDATE arena_mode_stats SET kd_ratio=10", [])
+                .unwrap();
+            writer
+                .execute("INSERT INTO excluded_players VALUES (2)", [])
+                .unwrap();
+            let (n, metrics, _) = cache.result(&tx, 1, false).unwrap();
+            assert_eq!(cache.stamp, stamp);
+            assert_eq!(n, 49);
+            assert_eq!(metrics["kd_ratio"]["value"], 2.0);
+            tx.commit().unwrap();
+            let fresh = cohort(&mut reader, &input).unwrap();
+            assert_eq!(fresh["sampleN"], 48);
+            assert_eq!(fresh["metrics"]["kd_ratio"]["value"], 10.0);
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                fresh
+            );
+            assert!(cache.prepared.is_none());
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                fresh
+            );
+            assert!(cache.prepared.is_none());
+            assert_eq!(
+                cohort_cached(&mut reader, &input, &mut cache).unwrap(),
+                fresh
+            );
+            assert!(cache.prepared.is_some());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

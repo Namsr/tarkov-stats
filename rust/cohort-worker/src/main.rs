@@ -648,6 +648,7 @@ fn open_path(path: String) -> Result<Connection, String> {
 #[derive(Default)]
 struct Databases {
     arena_ready: bool,
+    arena_overall: arena::OverallCache,
     population_ready: [bool; 2],
     players: Option<Connection>,
     progression: Option<Connection>,
@@ -658,6 +659,7 @@ struct Databases {
 impl Databases {
     fn players(&mut self) -> Result<&mut Connection, String> {
         if self.players.is_none() {
+            self.arena_overall = arena::OverallCache::default();
             self.players = Some(open_path(
                 env::var("SQLITE_PATH")
                     .ok()
@@ -671,6 +673,7 @@ impl Databases {
         if !self.arena_ready {
             if !arena::ready(self.players()?) {
                 self.players = None;
+                self.arena_overall = arena::OverallCache::default();
                 self.population_ready = [false; 2];
                 return Err("Arena storage schema is unavailable".into());
             }
@@ -687,6 +690,7 @@ impl Databases {
         if !self.population_ready[index] {
             if !population::ready(self.players()?, mode) {
                 self.players = None;
+                self.arena_overall = arena::OverallCache::default();
                 self.arena_ready = false;
                 self.population_ready = [false; 2];
                 return Err("Population storage schema is unavailable".into());
@@ -827,10 +831,14 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             "arena_risk" => arena::risk(databases.arena()?, &job.args),
             "arena" => {
                 let input = arena::parse_cohort(&job.args)?;
-                let Ok(db) = databases.arena() else {
+                if databases.arena().is_err() {
                     return Ok(Value::Null);
-                };
-                arena::cohort(db, &input)
+                }
+                arena::cohort_cached(
+                    databases.players.as_mut().expect("arena opened players"),
+                    &input,
+                    &mut databases.arena_overall,
+                )
             }
             "arena_publication" if job.args.is_empty() => arena::publication(databases.arena()?),
             "arena_population" => {
