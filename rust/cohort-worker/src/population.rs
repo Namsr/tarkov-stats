@@ -1,12 +1,12 @@
 // Persistent population portraits/distributions. The SQL mirrors lib/db.ts;
 // these are deliberately not the per-player comparison-cohort filters.
-use super::MAX_VECTOR_BYTES;
+use super::{MAX_VECTOR_BYTES, VectorBudget};
 use rusqlite::{
     Connection, params_from_iter,
     types::{Value as SqlValue, ValueRef},
 };
 use serde_json::{Map, Value, json};
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 pub const COLUMNS: [&str; 17] = [
     "hours",
@@ -279,6 +279,36 @@ fn numeric_value(value: ValueRef<'_>) -> Option<(SqlValue, bool)> {
         _ => None,
     }
 }
+fn rarray_available(db: &Connection) -> bool {
+    // Schema objects can shadow the eponymous module.
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'rarray' COLLATE NOCASE UNION ALL SELECT 1 FROM temp.sqlite_schema WHERE name = 'rarray' COLLATE NOCASE)",
+        [], |row| row.get::<_, i64>(0),
+    ).is_ok_and(|occupied| occupied == 0)
+}
+fn compare_number(a: &SqlValue, b: &SqlValue) -> std::cmp::Ordering {
+    let number = |v: &SqlValue| match v {
+        SqlValue::Integer(n) => *n as f64,
+        SqlValue::Real(n) => *n,
+        _ => unreachable!(),
+    };
+    number(a).partial_cmp(&number(b)).unwrap()
+}
+fn middle_numbers(vector: &mut [SqlValue]) -> (usize, usize) {
+    let n = vector.len();
+    let mid = n / 2;
+    let (lower, _, _) = vector.select_nth_unstable_by(mid, compare_number);
+    if n.is_multiple_of(2) {
+        let max = lower
+            .iter()
+            .enumerate()
+            .max_by(|a, b| compare_number(a.1, b.1))
+            .unwrap()
+            .0;
+        lower.swap(max, mid - 1);
+    }
+    ((n - 1) / 2, if n.is_multiple_of(2) { 2 } else { 1 })
+}
 fn numeric_averages(
     db: &Connection,
     input: &AverageInput,
@@ -492,16 +522,10 @@ fn averages_impl(
         } else {
             0
         };
-        let bounded_median = input.statistic == "median"
-            && (input.mode != "regular" || input.period == "all")
-            && input.min.is_none()
-            && input.max.is_none();
-        let sql = if input.statistic == "median" && !bounded_median {
-            format!(
-                "WITH ranked AS (SELECT {column} AS v,ROW_NUMBER() OVER(ORDER BY {column}) AS rn,COUNT(*) OVER() AS n FROM {} WHERE {where_metric} AND {column} IS NOT NULL) SELECT AVG(v) FROM ranked WHERE rn IN(CAST((n+1)/2 AS INTEGER),CAST((n+2)/2 AS INTEGER))",
-                table(&input.mode)
-            )
-        } else if input.statistic == "trimmed_mean" && trim == 0 {
+        // The per-metric count uses the same predicate in the same read
+        // transaction; ranking every row again is unnecessary even for bounds.
+        let bounded_median = input.statistic == "median";
+        let sql = if input.statistic == "trimmed_mean" && trim == 0 {
             format!(
                 "SELECT AVG({column}) FROM {} WHERE {where_metric}",
                 table(&input.mode)
@@ -550,13 +574,7 @@ impl Bucket {
         json!({"lo":self.lo,"hi":self.hi,"n":self.n as u64,"sum":self.sum})
     }
 }
-fn bucket_sql(
-    dimension: &str,
-    column: Option<&str>,
-    source: &str,
-    conditions: &str,
-    statistic: &str,
-) -> String {
+fn bucket_bounds_sql(dimension: &str) -> (String, String) {
     let (top, step_edge, small, large) = if dimension == "hours" {
         (10000, 2000, 50, 100)
     } else {
@@ -568,6 +586,16 @@ fn bucket_sql(
     let hi = format!(
         "CASE WHEN {dimension}>={top} THEN NULL WHEN {dimension}<{step_edge} THEN ({lo})+{small} ELSE ({lo})+{large} END"
     );
+    (lo, hi)
+}
+fn bucket_sql(
+    dimension: &str,
+    column: Option<&str>,
+    source: &str,
+    conditions: &str,
+    statistic: &str,
+) -> String {
+    let (lo, hi) = bucket_bounds_sql(dimension);
     if let Some(column) = column
         && statistic == "median"
     {
@@ -582,6 +610,94 @@ fn bucket_sql(
             .unwrap_or_else(|| "0".into())
     )
 }
+
+// For ordinary numeric buckets, SQLite's window ranking sorts every row even
+// though only one or two values affect its AVG. Keep SQLite's exact bucket
+// coordinates and AVG arithmetic. A guarded, bounded vector path selects the
+// middle values without materializing window ranks. Exceptional or nonstandard
+// legacy storage, missing modules and allocation pressure retain original SQL.
+fn numeric_median_buckets(
+    db: &Connection,
+    mode: &str,
+    dimension: &str,
+    column: &str,
+    conditions: &str,
+    parameters: &[SqlValue],
+    limit: usize,
+) -> Option<Vec<Bucket>> {
+    if !rarray_available(db) {
+        return None;
+    }
+    let mut average = db
+        .prepare("SELECT COALESCE(AVG(value)*?,0) FROM rarray(?)")
+        .ok()?;
+    let (lo, hi) = bucket_bounds_sql(dimension);
+    let mut statement = db
+        .prepare(&format!(
+            "SELECT {lo},{hi},{column} FROM {} WHERE {conditions}",
+            table(mode)
+        ))
+        .ok()?;
+    let mut rows = statement.query(params_from_iter(parameters.iter())).ok()?;
+    let mut groups = BTreeMap::<(Option<i64>, Option<i64>), (bool, Vec<SqlValue>)>::new();
+    // Reserve room for the bounded bucket outputs alongside the vectors.
+    let mut budget = VectorBudget {
+        used: 0,
+        limit: limit.saturating_sub(256 * size_of::<Bucket>()),
+    };
+    while let Some(row) = rows.next().ok()? {
+        let coord = |value| match value {
+            ValueRef::Integer(n) if (-SAFE_INTEGER..=SAFE_INTEGER).contains(&n) => Some(n),
+            _ => None,
+        };
+        let lo = match row.get_ref(0).ok()? {
+            ValueRef::Null => None,
+            value => Some(coord(value)?),
+        };
+        let hi = match row.get_ref(1).ok()? {
+            ValueRef::Null => None,
+            value => Some(coord(value)?),
+        };
+        let (value, kind) = numeric_value(row.get_ref(2).ok()?)?;
+        // Normal positive axes have <= 121 buckets. Avoid an unbounded map
+        // on malformed legacy axes while leaving that data to SQLite.
+        if groups.len() >= 256 && !groups.contains_key(&(lo, hi)) {
+            return None;
+        }
+        let (previous, values) = groups.entry((lo, hi)).or_insert_with(|| (kind, Vec::new()));
+        if *previous != kind {
+            return None;
+        }
+        budget.push_item(values, value).ok()?;
+    }
+    drop(rows);
+    drop(statement);
+    let mut output = Vec::<Bucket>::new();
+    output.try_reserve_exact(groups.len()).ok()?;
+    let mut previous_lo = None;
+    for ((lo, hi), (_, mut values)) in groups {
+        if previous_lo == Some(lo) {
+            return None;
+        }
+        previous_lo = Some(lo);
+        let n = values.len();
+        let (offset, length) = middle_numbers(&mut values);
+        values.truncate(offset + length);
+        values.drain(..offset);
+        let array = Rc::new(values);
+        let mut result = average.query(rusqlite::params![n as i64, array]).ok()?;
+        let sum = number_at(result.next().ok()??, 0).ok()?;
+        output.push(Bucket {
+            // SQLite sorts NULL before numeric coordinates; number_at maps
+            // the raw NULL to zero only after that ordering has been applied.
+            lo: lo.map_or(0.0, |v| v as f64),
+            hi: hi.map(|v| v as f64),
+            n: n as f64,
+            sum,
+        });
+    }
+    Some(output)
+}
 fn buckets(
     db: &Connection,
     mode: &str,
@@ -592,12 +708,45 @@ fn buckets(
     parameters: &[SqlValue],
 ) -> Result<Vec<Bucket>, String> {
     let conditions = column.map_or_else(|| base.to_string(), |c| metric_where(base, c));
+    if statistic == "median"
+        && let Some(column) = column
+        && let Some(result) = numeric_median_buckets(
+            db,
+            mode,
+            dimension,
+            column,
+            &conditions,
+            parameters,
+            MAX_VECTOR_BYTES,
+        )
+    {
+        return Ok(result);
+    }
+    buckets_sql(
+        db,
+        mode,
+        dimension,
+        column,
+        statistic,
+        &conditions,
+        parameters,
+    )
+}
+fn buckets_sql(
+    db: &Connection,
+    mode: &str,
+    dimension: &str,
+    column: Option<&str>,
+    statistic: &str,
+    conditions: &str,
+    parameters: &[SqlValue],
+) -> Result<Vec<Bucket>, String> {
     let mut statement = db
         .prepare(&bucket_sql(
             dimension,
             column,
             table(mode),
-            &conditions,
+            conditions,
             statistic,
         ))
         .map_err(|e| e.to_string())?;
@@ -1042,6 +1191,38 @@ mod tests {
                         let (base, params) = base_where(mode, period, cutoff_now);
                         let old = averages_impl(&db, &q, &base, &params, false, MAX_VECTOR_BYTES)
                             .unwrap();
+                        if statistic == "median" {
+                            // Independent reference for the pre-change ranked
+                            // median SQL, including mixed INTEGER/REAL/TEXT/BLOB.
+                            let mut bounded = base.clone();
+                            let mut bound_params = params.clone();
+                            if let Some(min) = min {
+                                bounded.push_str(" AND pmc_raids >= ?");
+                                bound_params.push(SqlValue::Real(min));
+                            }
+                            if let Some(max) = max {
+                                bounded.push_str(if inclusive {
+                                    " AND pmc_raids <= ?"
+                                } else {
+                                    " AND pmc_raids < ?"
+                                });
+                                bound_params.push(SqlValue::Real(max));
+                            }
+                            for column in COLUMNS {
+                                let filter = metric_where(&bounded, column);
+                                let sql = format!(
+                                    "WITH ranked AS(SELECT {column} AS v,ROW_NUMBER() OVER(ORDER BY {column}) AS rn,COUNT(*) OVER() AS n FROM {} WHERE {filter}) SELECT AVG(v) FROM ranked WHERE rn IN(CAST((n+1)/2 AS INTEGER),CAST((n+2)/2 AS INTEGER))",
+                                    table(mode)
+                                );
+                                let mut stmt = db.prepare(&sql).unwrap();
+                                let mut rows =
+                                    stmt.query(params_from_iter(bound_params.iter())).unwrap();
+                                assert_eq!(
+                                    old.0[column],
+                                    nullable_at(rows.next().unwrap().unwrap(), 0).unwrap()
+                                );
+                            }
+                        }
                         assert_eq!(
                             averages_impl(&db, &q, &base, &params, true, MAX_VECTOR_BYTES).unwrap(),
                             old,
@@ -1258,5 +1439,123 @@ mod tests {
         assert_eq!(result["body"]["buckets"][0]["sum"], 3.0);
         assert!(sql_number(ValueRef::Integer(9_007_199_254_740_993)).is_err());
         assert!(js_text_number("\u{0085}").is_nan());
+    }
+
+    #[test]
+    fn numeric_median_buckets_preserve_sql_order_exactly_and_fail_closed() {
+        let db = database();
+        let insert = "INSERT INTO mode_players(mode,aid,hours,pmc_raids,pvp_stats_known,pmc_kd_ratio,kd_ratio) VALUES('pve',?,?,?,?,?,?)";
+        for i in 1..=270 {
+            let hours = match i % 11 {
+                0 => None,
+                1 => Some(0.0),
+                2 => Some(-51.5),
+                3 => Some(10000.0),
+                4 => Some(1999.999),
+                5 => Some(2000.0),
+                _ => Some((i * 97 % 10000) as f64 + 0.75),
+            };
+            db.execute(
+                insert,
+                rusqlite::params![
+                    i,
+                    hours,
+                    i % 3000,
+                    i % 3 != 0,
+                    (i % 7) as f64 / 3.0,
+                    if i % 17 == 0 {
+                        None
+                    } else {
+                        Some(i as f64 / 7.0 - 20.0)
+                    }
+                ],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO excluded_players VALUES (5),(17)", [])
+            .unwrap();
+        let (base, params) = base_where("pve", "all", 0.0);
+        let json_buckets =
+            |buckets: Vec<Bucket>| buckets.iter().map(Bucket::json).collect::<Vec<_>>();
+        for axis in ["hours", "pmc_raids"] {
+            for metric in ["kd_ratio", "pmc_kd_ratio"] {
+                let filter = metric_where(&base, metric);
+                let expected = json_buckets(
+                    buckets_sql(&db, "pve", axis, Some(metric), "median", &filter, &params)
+                        .unwrap(),
+                );
+                let actual = numeric_median_buckets(
+                    &db,
+                    "pve",
+                    axis,
+                    metric,
+                    &filter,
+                    &params,
+                    MAX_VECTOR_BYTES,
+                )
+                .unwrap();
+                assert_eq!(json_buckets(actual), expected);
+                assert!(
+                    numeric_median_buckets(&db, "pve", axis, metric, &filter, &params, 0).is_none()
+                );
+            }
+        }
+        // An exceptional stored value or a shadowed module preserves the SQL
+        // fallback including SQLite's storage-class ordering and AVG coercion.
+        db.execute("UPDATE mode_players SET kd_ratio='bad' WHERE aid=270", [])
+            .unwrap();
+        let filter = metric_where(&base, "kd_ratio");
+        assert!(
+            numeric_median_buckets(
+                &db,
+                "pve",
+                "hours",
+                "kd_ratio",
+                &filter,
+                &params,
+                MAX_VECTOR_BYTES
+            )
+            .is_none()
+        );
+        assert_eq!(
+            json_buckets(
+                buckets(
+                    &db,
+                    "pve",
+                    "hours",
+                    Some("kd_ratio"),
+                    "median",
+                    &base,
+                    &params
+                )
+                .unwrap()
+            ),
+            json_buckets(
+                buckets_sql(
+                    &db,
+                    "pve",
+                    "hours",
+                    Some("kd_ratio"),
+                    "median",
+                    &filter,
+                    &params
+                )
+                .unwrap()
+            )
+        );
+        db.execute_batch("CREATE TEMP TABLE rarray(value);")
+            .unwrap();
+        assert!(
+            numeric_median_buckets(
+                &db,
+                "pve",
+                "hours",
+                "pmc_kd_ratio",
+                &metric_where(&base, "pmc_kd_ratio"),
+                &params,
+                MAX_VECTOR_BYTES
+            )
+            .is_none()
+        );
     }
 }
