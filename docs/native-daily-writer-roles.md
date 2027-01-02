@@ -35,6 +35,46 @@ Provider endpoint transport and cutoff values must be tested separately.
 Absent or false is not confirmation for a `json_feed` Seasonal source. The
 regular/PvE/Arena index launchers do not receive this Seasonal-only setting.
 
+
+## Accepting one authorized Night
+
+This is an evidence checklist, not permission to start, rerun or reschedule
+a job. The exact receipt fields below require builds containing
+[rank receipts (#924)](https://github.com/Namsr/tarkov-stats/pull/924)
+and [collection receipts (#925)](https://github.com/Namsr/tarkov-stats/pull/925).
+Fixtures and draft status are not evidence of deployment.
+
+1. Record the approved window, runtime and data-volume identity, expected
+   scopes, and previous publication pointers. Require scheduler evidence
+   captured from before start through terminal completion. Match the
+   parent job to its systemd invocation
+   and each expected child job to its own invocation and terminal result.
+   A queued job, unit name, wall-clock overlap, or `CYCLE_DONE` alone
+   cannot show which execution belonged to this run.
+2. Follow the run in order: nickname indexes → profile collection →
+   leaderboards → averages/progression. Compare only the matching child
+   reports with the same volume's committed data. Apply the per-role
+   receipt checks in this runbook; a legitimate unchanged/not-due result
+   is not a new publication. Do not silently omit Seasonal or either
+   Arena period when expected by the confirmed scope policy.
+3. Separately verify ordinary public reads through the deployed Rust
+   route on both domains. For each expected leaderboard scope, require
+   the correct mode, Seasonal cycle or Arena mode and period, and
+   `publicationStatus: ready` with the exact `generation` and
+   `generatedAt` from the matched write. Confirm the effective Blast
+   Gang ARP scope from the trusted configuration and receipt; the public
+   period field alone does not identify it. Require expected content, not
+   just HTTP 200; counts can differ from raw storage because of live
+   exclusions. Compare promised averages/progression revisions where
+   their public contract exposes them; otherwise record that public
+   freshness is not independently proven for that surface.
+
+Report **Night not proven** if the invocation chain, terminal evidence,
+required scope, committed revision or public read does not match. A fresh
+cache, earlier last-good data, a healthy site, or a staged test cannot close
+a missing link. Keep observation separate from any change to timer or
+writer ownership.
+
 ## Authority and inputs
 
 The proposed systemd early check is not sufficient. Under the real writer
