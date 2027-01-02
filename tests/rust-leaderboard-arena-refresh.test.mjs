@@ -138,6 +138,7 @@ test("Arena incremental consumes one atomic change window across all scopes and 
       }
     }
     const first=await refresh();
+    assert.ok(first.scopes.every(s=>Number.isSafeInteger(s.scopeElapsedMs)&&s.scopeElapsedMs>=0));
     assert.equal(first.kind,"refresh");
     assert.ok(first.scopes.every(s=>s.kind==="full"&&s.fullReason==="initial"));
     const old=readAll();
@@ -154,6 +155,7 @@ test("Arena incremental consumes one atomic change window across all scopes and 
     assert.deepEqual(readAll(),old);
     out.exec("DROP TRIGGER stop_late_delta;");
     const pending=await refresh();
+    assert.ok(pending.scopes.every(s=>Number.isSafeInteger(s.scopeElapsedMs)&&s.scopeElapsedMs>=0));
     assert.ok(pending.scopes.every(s=>s.kind==="incremental"&&s.changedMembers===2));
     const after=readAll();
     assert.ok(after.cursor>old.cursor);
