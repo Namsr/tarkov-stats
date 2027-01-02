@@ -132,9 +132,16 @@ async fn comparison(
     publications: bool,
     needs_matches: bool,
 ) -> Option<crate::cache::Loaded> {
-    let mut result = arena_cohort::load(app, aid, mode, statistic, version)
-        .await
-        .ok()?;
+    let mut result = arena_cohort::load_scheduled(
+        app,
+        aid,
+        mode,
+        statistic,
+        version,
+        crate::compute::QueueClass::Normal,
+    )
+    .await
+    .ok()?;
     let target = &result.value;
     if target["reason"] != "insufficient_cohort"
         || (target["quality"] == "sufficient"
@@ -171,11 +178,12 @@ async fn comparison(
     let job = json!({"kind":"arena_population","args":[query.input()]});
     if let Ok(p) = app
         .cache
-        .load(
+        .load_scheduled(
             query.cache_key(version),
             query.fallback_key(),
             job,
             crate::now_ms(),
+            crate::compute::QueueClass::Normal,
         )
         .await
     {

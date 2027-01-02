@@ -110,7 +110,10 @@ impl Service {
     async fn stored(&self, aid: i64) -> Result<Option<Value>, &'static str> {
         let result = self
             .worker
-            .compute(json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}))
+            .compute_scheduled(
+                json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}),
+                crate::compute::QueueClass::Interactive,
+            )
             .await
             .map_err(|error| error.reason)?
             .value;
