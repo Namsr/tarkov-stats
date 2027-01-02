@@ -182,7 +182,10 @@ async fn body_classified(
     if !status.is_success() {
         let message = "public profile request returned an unsuccessful status";
         return Err(
-            if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+            if status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
                 ReadError::Temporary(message)
             } else {
                 ReadError::Other(message)
@@ -673,13 +676,13 @@ mod tests {
                 .unwrap()
                 .into())
         };
-        for status in [408, 429, 500, 503] {
+        for status in [408, 429, 500, 503, 599] {
             assert!(matches!(
                 body_classified(response(status, "")).await,
                 Err(ReadError::Temporary(_))
             ));
         }
-        for status in [301, 400, 401, 403, 410] {
+        for status in [301, 400, 401, 403, 410, 499] {
             assert!(matches!(
                 body_classified(response(status, "")).await,
                 Err(ReadError::Other(_))
