@@ -353,6 +353,11 @@ pub(super) async fn respond(service: Arc<Service>, raw: &str, headers: &HeaderMa
                 status: 200,
                 outcome: "success",
                 cache: Some(loaded.cache),
+                source: match result["strategy"].as_str() {
+                    Some("matched") => Some("matched"),
+                    Some("population") => Some("population"),
+                    _ => None,
+                },
                 storage: Some("sqlite"),
                 cohort_ms: Some(start.elapsed().as_millis() as u64),
                 phases: loaded.phases,

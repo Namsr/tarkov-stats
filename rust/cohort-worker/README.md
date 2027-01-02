@@ -61,8 +61,12 @@ windows determine the selected cohort. Below 20 matched players, persistent and 
 use their eligible population; named Arena modes never fall back. Arena overall
 always uses its eligible population. All selected metric values are read once, then
 sorted and aggregated in Rust, replacing the SQL materialization and per-metric
-sorts. The vectors are released after every request. Their aggregate capacity is
-limited to 128 MiB, with geometric checked allocation. Exceeding this budget
+sorts. The vectors are normally released after every request; exact persistent
+population fallback vectors can be retained in three bounded slots (32 MiB
+combined), subject to SQLite snapshot and cutoff validation. Scratch and
+retained vector capacity share the existing 128 MiB limit: release prepared
+slots for other vector-heavy jobs or when a legacy query needs the space.
+Exceeding this budget
 returns an explicit error; rows are never silently truncated. Roughly two
 million fully populated persistent rows fit, depending on capacity growth.
 Arena averages also hold bucket samples and fit fewer rows. This
