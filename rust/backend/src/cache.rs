@@ -1,5 +1,5 @@
 use crate::{
-    compute::{Computed, Failure, Kind, Worker},
+    compute::{Computed, Failure, Kind, QueueClass, Worker},
     storage::Storage,
 };
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,18 @@ impl Cache {
         args: Value,
         now: i64,
     ) -> Result<Loaded, Failure> {
+        self.load_scheduled(key, fallback, args, now, QueueClass::Normal)
+            .await
+    }
+
+    pub(crate) async fn load_scheduled(
+        &self,
+        key: String,
+        fallback: String,
+        args: Value,
+        now: i64,
+        class: QueueClass,
+    ) -> Result<Loaded, Failure> {
         let worker = self.worker.clone();
         let input = args.clone();
         let seasonal_average = matches!(Kind::from_job(&args), Some(Kind::SeasonalAverage));
@@ -172,7 +184,7 @@ impl Cache {
             args,
             now,
             async move {
-                let mut computed = worker.compute(input).await?;
+                let mut computed = worker.compute_scheduled(input, class).await?;
                 if seasonal_average {
                     if computed.value.get("available").and_then(Value::as_bool) != Some(true) {
                         return Err(Failure {

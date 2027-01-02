@@ -99,6 +99,9 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   assert.equal(actual.status, 200, native.logs());
   assert.equal(actual.headers.get("cache-control"), "public, max-age=60, stale-while-revalidate=300");
   assert.match(actual.headers.get("server-timing"), /total;dur=\d+/);
+  for (const phase of ["storeread", "storequeue", "storeworker", "risk", "enrichment"]) {
+    assert.match(actual.headers.get("server-timing"), new RegExp(`${phase};dur=\\d+`));
+  }
   const { GET } = await import("../app/api/player/profile/route.ts");
   const { NextRequest } = await import("next/server");
   const fetchLoopback = globalThis.fetch;
@@ -128,6 +131,10 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
   try {
     // The analytics writer can still be committing when the HTTP response arrives.
     events.exec("PRAGMA busy_timeout=1000");
+    await until(() => events.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
+      AND mode='regular' AND aid=2100 AND status=200 AND source='stored'
+      AND store_read_ms>=0 AND queue_ms>=0 AND worker_ms>=0 AND risk_ms>=0
+      AND profile_ms IS NULL AND metadata_ms IS NULL AND baseline_ms IS NULL AND mastery_ms IS NULL`).get(), "stored profile timings survive analytics persistence");
     await until(() => events.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
       AND mode='regular' AND aid=2100 AND status=503 AND error_code='regular_snapshot_unavailable'`).get(),
       "failed stored profile reads retain the failure code");
@@ -175,10 +182,39 @@ test("native full Regular profile HTTP preserves saved contract, capture and sta
     assert.deepEqual(empty.data.viewModel.mastering.items, []);
     assert.ok(!calls.includes("json.tarkov.dev:443"));
 
+    // Mastery-only also needs no achievement catalogue (or baseline).
+    writeFileSync(join(coldDir, "weapon-mastery.json"), JSON.stringify({
+      version: 1, savedAt: recent, entries: [{ id: "training-synthetic", weapons: ["weapon-id"], level2: 10, level3: 50 }],
+    }));
+    const stored = progress.prepare("SELECT stats_json FROM progression_snapshots WHERE aid=2100 AND mode='regular'").get().stats_json;
+    const update = progress.prepare("UPDATE progression_snapshots SET stats_json=? WHERE aid=2100 AND mode='regular'");
+    const { decodeStorageJson } = await import("../lib/storage-json.ts");
+    update.run(JSON.stringify({ ...decodeStorageJson(stored), weaponMastery: [{ id: "training-synthetic", progress: 20 }] }));
+    try {
+      const masteryOnly = await request(app, 2100);
+      assert.equal(masteryOnly.status, 200);
+      assert.deepEqual(masteryOnly.data.viewModel.achievements.items, []);
+      assert.deepEqual(masteryOnly.data.viewModel.skills.achievements, []);
+      assert.deepEqual(masteryOnly.data.viewModel.mastering.items,
+        [{ id: "training-synthetic", progress: 20, weapon: "training-synthetic", level: 2 }]);
+      assert.ok(!calls.includes("json.tarkov.dev:443"));
+      assert.match(masteryOnly.headers.get("server-timing"), /mastery;dur=\d+/);
+      assert.doesNotMatch(masteryOnly.headers.get("server-timing"), /(?:baseline|metadata);dur=/);
+      const eventDb = new DatabaseSync(process.env.ADMIN_ANALYTICS_SQLITE_PATH, { readOnly: true });
+      try {
+        eventDb.exec("PRAGMA busy_timeout=1000");
+        await until(() => eventDb.prepare(`SELECT 1 FROM request_events WHERE operation='player_profile'
+          AND mode='regular' AND aid=2100 AND status=200 AND source='stored'
+          AND mastery_ms>=0 AND metadata_ms IS NULL AND baseline_ms IS NULL`).get(), "mastery-only telemetry records only actual work");
+      } finally { eventDb.close(); }
+    } finally { update.run(stored); }
+
     const nonempty = await request(app, 2101);
     assert.equal(nonempty.status, 200);
     assert.equal(nonempty.data.viewModel.achievements.items[0].id, "first_raid");
     assert.ok(calls.includes("json.tarkov.dev:443"));
+    assert.match(nonempty.headers.get("server-timing"), /baseline;dur=\d+/);
+    assert.match(nonempty.headers.get("server-timing"), /metadata;dur=\d+/);
   });
 
   await t.test("cold profile and comparison share only concurrent canonical Regular reads", async (st) => {

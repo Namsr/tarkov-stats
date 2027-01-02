@@ -350,6 +350,15 @@ def verify_publication(receipt, saved, previous, started):
             and (gen, stamp) == saved and all(type(n) is int for n in saved) and saved != previous, "publication pointer mismatch")
 
 
+def arena_rank_cost(receipt):
+    # Optional diagnostics only. Never log arbitrary report values or affect publication gates.
+    cost = {k: v for k in ("scopeElapsedMs", "ordinalMs", "changedMembers", "touchedSorts")
+            if type(v := receipt.get(k)) is int and 0 <= v <= 2**53 - 1}
+    if receipt.get("kind") in ("incremental", "full"):
+        cost["kind"] = receipt["kind"]
+    return cost
+
+
 def ranks(args):
     before = rank_pointers()
     started, report = execute("ranks", ["run-native-ranks", PLAYERS, PROGRESS, RANKS], *args)
@@ -366,7 +375,8 @@ def ranks(args):
     receipts.update({r["scope"]: r for r in arena})
     for key, receipt in receipts.items():
         verify_publication(receipt, after.get(key), before.get(key), started)
-    event("ranks", state="complete", generations={k: v["generation"] for k, v in receipts.items()},
+    event("ranks", state="complete", arenaScopeCost={r["scope"]: arena_rank_cost(r) for r in arena},
+          generations={k: v["generation"] for k, v in receipts.items()},
           published={k: {"generation": after[k][0], "generatedAt": after[k][1]} for k in receipts})
 
 

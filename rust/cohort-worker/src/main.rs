@@ -2,6 +2,7 @@ mod achievement_publication;
 mod arena;
 mod baseline;
 mod nickname_index;
+mod persistent_prepared;
 mod persistent_snapshot;
 mod population;
 mod seasonal;
@@ -184,6 +185,7 @@ fn bounds(center: f64, percent: u32, hours: bool) -> Bounds {
 
 struct Population {
     n: usize,
+    sorted: bool,
     hours: Option<Bounds>,
     raids: Option<Bounds>,
     values: [Vec<f64>; 7],
@@ -193,6 +195,7 @@ impl Population {
     fn empty() -> Self {
         Self {
             n: 0,
+            sorted: false,
             hours: None,
             raids: None,
             values: std::array::from_fn(|_| Vec::new()),
@@ -290,11 +293,33 @@ fn append_range(parameters: &mut Vec<rusqlite::types::Value>, input: &Input, per
     parameters.extend([h.min, h.max, r.min, r.max].map(rusqlite::types::Value::Real));
 }
 
+fn projection(mode: Mode) -> String {
+    let pmc_kd = if mode == Mode::Pve {
+        "CASE WHEN pvp_stats_known = 1 THEN pmc_kd_ratio END"
+    } else {
+        "pmc_kd_ratio"
+    };
+    format!(
+        "hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level"
+    )
+}
+
+#[cfg(test)]
 fn read_population(
     db: &Connection,
     input: &Input,
     cutoff: i64,
     percent: Option<u32>,
+) -> Result<Population, String> {
+    read_population_limited(db, input, cutoff, percent, MAX_VECTOR_BYTES)
+}
+
+fn read_population_limited(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    limit: usize,
 ) -> Result<Population, String> {
     let (table, index) = input.mode.source();
     let (eligible, mut parameters) = eligibility(input, cutoff);
@@ -307,26 +332,19 @@ fn read_population(
     };
     // PvE peers without known PvP still contribute ordinary metrics. The
     // pmc_kd_ratio metric alone needs known PvP among the direct scalar fields.
-    let pmc_kd = if input.mode == Mode::Pve {
-        "CASE WHEN pvp_stats_known = 1 THEN pmc_kd_ratio END"
-    } else {
-        "pmc_kd_ratio"
-    };
+    let columns = projection(input.mode);
     // Match the existing covering-index read, avoiding profile JSON/table lookups.
     // In both persistent queries put the range before eligibility: bundled SQLite
     // otherwise seeks from hours > 0 instead of the tighter hours >= ? bound.
     let sql = format!(
-        "SELECT hours, pmc_raids, kd_ratio, {pmc_kd}, kills_per_raid, CASE WHEN pvp_stats_known = 1 AND pvp_stats_version = 1 AND pmc_raids > 0 THEN 1.0 * pmc_killed_pmc / pmc_raids END, pmc_survival_rate, longest_win_streak, level FROM {table} INDEXED BY {index} WHERE 1{range_sql} AND {eligible}"
+        "SELECT {columns} FROM {table} INDEXED BY {index} WHERE 1{range_sql} AND {eligible}"
     );
     let mut statement = db.prepare_cached(&sql).map_err(|e| e.to_string())?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(parameters))
         .map_err(|e| e.to_string())?;
     let mut population = Population::empty();
-    let mut budget = VectorBudget {
-        used: 0,
-        limit: MAX_VECTOR_BYTES,
-    };
+    let mut budget = VectorBudget { used: 0, limit };
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let hours = row.get::<_, f64>(0).map_err(|e| e.to_string())?;
         let raids = row.get::<_, f64>(1).map_err(|e| e.to_string())?;
@@ -348,6 +366,42 @@ fn read_population(
         }
     }
     Ok(population)
+}
+
+fn read_with_cache_budget(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    cache: Option<&mut persistent_prepared::Cache>,
+) -> Result<Population, String> {
+    read_with_cache_budget_limit(db, input, cutoff, percent, cache, MAX_VECTOR_BYTES)
+}
+
+fn read_with_cache_budget_limit(
+    db: &Connection,
+    input: &Input,
+    cutoff: i64,
+    percent: Option<u32>,
+    cache: Option<&mut persistent_prepared::Cache>,
+    limit: usize,
+) -> Result<Population, String> {
+    let Some(cache) = cache else {
+        return read_population_limited(db, input, cutoff, percent, limit);
+    };
+    let held = cache.capacity_bytes();
+    let result = read_population_limited(db, input, cutoff, percent, limit.saturating_sub(held));
+    // Keep the previous legacy capacity available even for large matches or
+    // unusual fallback populations. The failed scan has released its vectors.
+    if held > 0
+        && result
+            .as_ref()
+            .is_err_and(|e| e == MEMORY_LIMIT_ERROR || e == "Cohort exceeds available memory")
+    {
+        cache.clear();
+        return read_population_limited(db, input, cutoff, percent, limit);
+    }
+    result
 }
 
 enum Window {
@@ -511,7 +565,7 @@ fn result(
     let mut percentiles = Map::new();
     for (index, metric) in METRICS.iter().enumerate() {
         let values = &mut population.values[index];
-        if !input.median {
+        if !input.median && !population.sorted {
             values.sort_unstable_by(f64::total_cmp);
         }
         let n = values.len();
@@ -545,7 +599,7 @@ fn result(
             TARGET
         };
         let value = if n >= required {
-            let ordered = if input.median {
+            let ordered = if input.median && !population.sorted {
                 middle_values(values)
             } else {
                 values.as_slice()
@@ -588,7 +642,30 @@ fn result(
     })
 }
 
+#[cfg(test)]
 fn compute(db: &mut Connection, input: &Input) -> Result<Value, String> {
+    compute_cached(db, input, None)
+}
+
+fn compute_cached(
+    db: &mut Connection,
+    input: &Input,
+    cache: Option<&mut persistent_prepared::Cache>,
+) -> Result<Value, String> {
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as i64
+        - 90 * 86_400_000;
+    compute_at(db, input, cutoff, cache)
+}
+
+fn compute_at(
+    db: &mut Connection,
+    input: &Input,
+    cutoff: i64,
+    mut cache: Option<&mut persistent_prepared::Cache>,
+) -> Result<Value, String> {
     if input.hours <= 0.0 || input.raids <= 0.0 {
         return Ok(result(
             input,
@@ -598,27 +675,42 @@ fn compute(db: &mut Connection, input: &Input) -> Result<Value, String> {
             Some("no_activity"),
         ));
     }
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis() as i64
-        - 90 * 86_400_000;
     // Count, selection, metrics and tombstones see one consistent WAL snapshot.
     let transaction = db.transaction().map_err(|e| e.to_string())?;
     // Dense cohorts already have enough peers at the minimum radius. Seek
     // straight to that interval and use its rows instead of classifying a
     // prefix of the 30% window and then reading the same peers again.
     let smallest = Some(PERCENTAGES[0]);
-    let narrow = read_population(&transaction, input, cutoff, smallest)?;
+    let narrow =
+        read_with_cache_budget(&transaction, input, cutoff, smallest, cache.as_deref_mut())?;
     let (percent, population) = if narrow.n >= TARGET {
         (smallest, narrow)
     } else {
         drop(narrow);
         let percent = selected_percent(&transaction, input, cutoff)?;
-        (
-            percent,
-            read_population(&transaction, input, cutoff, percent)?,
-        )
+        let population = if percent.is_none() {
+            if let Some(prepared) = cache
+                .as_deref_mut()
+                .and_then(|cache| cache.read(&transaction, input, cutoff))
+            {
+                prepared
+            } else {
+                let cold = read_with_cache_budget(
+                    &transaction,
+                    input,
+                    cutoff,
+                    None,
+                    cache.as_deref_mut(),
+                )?;
+                if let Some(cache) = cache {
+                    cache.observe(input, &cold);
+                }
+                cold
+            }
+        } else {
+            read_with_cache_budget(&transaction, input, cutoff, percent, cache)?
+        };
+        (percent, population)
     };
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(result(
@@ -647,6 +739,7 @@ fn open_path(path: String) -> Result<Connection, String> {
 
 #[derive(Default)]
 struct Databases {
+    fallback: persistent_prepared::Cache,
     arena_ready: bool,
     population_ready: [bool; 2],
     players: Option<Connection>,
@@ -658,6 +751,7 @@ struct Databases {
 impl Databases {
     fn players(&mut self) -> Result<&mut Connection, String> {
         if self.players.is_none() {
+            self.fallback = persistent_prepared::Cache::default();
             self.players = Some(open_path(
                 env::var("SQLITE_PATH")
                     .ok()
@@ -671,6 +765,7 @@ impl Databases {
         if !self.arena_ready {
             if !arena::ready(self.players()?) {
                 self.players = None;
+                self.fallback = persistent_prepared::Cache::default();
                 self.population_ready = [false; 2];
                 return Err("Arena storage schema is unavailable".into());
             }
@@ -687,6 +782,7 @@ impl Databases {
         if !self.population_ready[index] {
             if !population::ready(self.players()?, mode) {
                 self.players = None;
+                self.fallback = persistent_prepared::Cache::default();
                 self.arena_ready = false;
                 self.population_ready = [false; 2];
                 return Err("Population storage schema is unavailable".into());
@@ -776,6 +872,9 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
         if job.kind == "average_metrics" {
             metric_series_job(&mut job)?;
         }
+        // Other vector-using algorithms retain their full existing budget.
+        // Do not cool these slots for the ordinary bounded owner/read jobs.
+        databases.fallback.before_job(&job.kind);
         let job = &job;
         match job.kind.as_str() {
             "native_worker_contract" if job.args.len() == 1 && job.args[0].as_u64() == Some(1) => {
@@ -783,7 +882,12 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
             }
             "persistent" => {
                 let input = Input::parse(job)?;
-                compute(databases.players()?, &input)
+                databases.players()?;
+                compute_cached(
+                    databases.players.as_mut().expect("players opened"),
+                    &input,
+                    Some(&mut databases.fallback),
+                )
             }
             "achievement_publication" if job.args.is_empty() => {
                 achievement_publication::calculate(databases.players()?, &job.mode)
@@ -822,7 +926,12 @@ fn handle(frame: &[u8], databases: &mut Databases) -> Value {
                 let Some(input) = persistent_snapshot::read(databases, job)? else {
                     return Ok(Value::Null);
                 };
-                compute(databases.population(input.mode.as_str())?, &input)
+                databases.population(input.mode.as_str())?;
+                compute_cached(
+                    databases.players.as_mut().expect("players opened"),
+                    &input,
+                    Some(&mut databases.fallback),
+                )
             }
             "arena_risk" => arena::risk(databases.arena()?, &job.args),
             "arena" => {
