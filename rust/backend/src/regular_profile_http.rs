@@ -107,16 +107,18 @@ impl Service {
         })
     }
 
-    async fn stored(&self, aid: i64) -> Result<Option<Value>, &'static str> {
-        let result = self
+    async fn stored(&self, aid: i64, phases: &mut Phases) -> Result<Option<Value>, &'static str> {
+        let computed = self
             .worker
             .compute_scheduled(
                 json!({"kind":"stored_pvp_snapshot_v2","args":[aid]}),
                 crate::compute::QueueClass::Interactive,
             )
             .await
-            .map_err(|error| error.reason)?
-            .value;
+            .map_err(|error| error.reason)?;
+        phases.store_queue = Some(computed.queue_ms);
+        phases.store_worker = Some(computed.worker_ms);
+        let result = computed.value;
         if result.is_null() {
             return Ok(None);
         }
@@ -373,7 +375,7 @@ impl Service {
     ) -> Reply {
         let identity = json!({"aid":aid,"mode":"regular","cycleId":CYCLE});
         let storage_started = Instant::now();
-        let stored = self.stored(aid).await;
+        let stored = self.stored(aid, phases).await;
         phases.store = Some(storage_started.elapsed().as_millis() as u64);
         let saved = match stored {
             Ok(saved) => saved,
@@ -402,7 +404,7 @@ impl Service {
             if force || stale_parser || stale_storage {
                 self.schedule_refresh(Mode::Regular, aid);
             }
-            return self.saved_reply(aid, saved, force).await;
+            return self.saved_reply(aid, saved, force, phases).await;
         }
         let source_started = Instant::now();
         let upstream = self.upstream(Mode::Regular, aid, force).await;
@@ -412,7 +414,7 @@ impl Service {
                 if let Some(old) = saved.as_ref().filter(|saved| {
                     saved["upstreamUpdatedAt"].as_i64().unwrap_or(0) > current.version
                 }) {
-                    return self.saved_reply(aid, old, force).await;
+                    return self.saved_reply(aid, old, force, phases).await;
                 }
                 let Ok(profile) = ProfileSource::from_wire(&current.source, &current.aids) else {
                     return Reply {
@@ -425,7 +427,14 @@ impl Service {
                 let stats = current.parsed["stats"].clone();
                 let updated_at = profile.updated().filter(|n| *n != 0.0);
                 let (body, original) = self
-                    .render(aid, &stats, profile, current.aids.clone(), Value::Null)
+                    .render(
+                        aid,
+                        &stats,
+                        profile,
+                        current.aids.clone(),
+                        Value::Null,
+                        phases,
+                    )
                     .await;
                 if matches!(
                     self.schedule_capture(
@@ -438,7 +447,7 @@ impl Service {
                     CaptureAdmission::Closing | CaptureAdmission::AtCapacity
                 ) {
                     if let Some(old) = saved.as_ref() {
-                        return refresh_failed(self.saved_reply(aid, old, force).await);
+                        return refresh_failed(self.saved_reply(aid, old, force, phases).await);
                     }
                     return Reply {
                         status: StatusCode::SERVICE_UNAVAILABLE,
@@ -455,9 +464,10 @@ impl Service {
                     "upstream",
                 )
             }
-            Upstream::Missing | Upstream::Unavailable if saved.is_some() => {
-                refresh_failed(self.saved_reply(aid, saved.as_ref().unwrap(), force).await)
-            }
+            Upstream::Missing | Upstream::Unavailable if saved.is_some() => refresh_failed(
+                self.saved_reply(aid, saved.as_ref().unwrap(), force, phases)
+                    .await,
+            ),
             Upstream::Missing => Reply {
                 status: StatusCode::NOT_FOUND,
                 data: json!({"error":"Profile not found. It may be private, or hasn't been viewed on tarkov.dev yet — open it there once to cache it, then retry.","identity":identity}),
@@ -480,9 +490,11 @@ impl Service {
         profile: ProfileSource,
         achievement_ids: Vec<String>,
         captured_at: Value,
+        phases: &mut Phases,
     ) -> (Value, Value) {
         let updated = stats["profileUpdatedAt"].as_i64().unwrap_or(0);
         let parser = stats["pvpStatsParserVersion"].as_i64().unwrap_or(0);
+        let risk_started = Instant::now();
         let risk = match tokio::time::timeout(
             Duration::from_millis(250),
             self.risk_read.clone().acquire_owned(),
@@ -497,6 +509,12 @@ impl Service {
             .unwrap_or_default(),
             _ => Value::Null,
         };
+        phases.risk = Some(
+            phases
+                .risk
+                .unwrap_or(0)
+                .saturating_add(risk_started.elapsed().as_millis() as u64),
+        );
         let (mut result, original) = persistent_profile_view::project_and_source(Portrait {
             aid,
             mode: "regular",
@@ -507,17 +525,41 @@ impl Service {
             captured_at,
             risk,
         });
-        profile_enrichment::persistent(
+        let enrichment_started = Instant::now();
+        let enrichment = profile_enrichment::persistent(
             &self.app.storage,
             Some(&self.references),
             "regular",
             &mut result["viewModel"],
         )
         .await;
+        for (total, current) in [
+            (&mut phases.baseline, enrichment.baseline),
+            (&mut phases.metadata, enrichment.metadata),
+            (&mut phases.mastery, enrichment.mastery),
+        ] {
+            if let Some(ms) = current {
+                *total = Some(total.unwrap_or(0).saturating_add(ms));
+            }
+        }
+        // Includes baseline/reference/mastery lookups and decoration, not the
+        // upstream request or worker. Sum when a failed refresh renders twice.
+        phases.enrichment = Some(
+            phases
+                .enrichment
+                .unwrap_or(0)
+                .saturating_add(enrichment_started.elapsed().as_millis() as u64),
+        );
         (result, original)
     }
 
-    async fn saved_reply(self: &Arc<Self>, aid: i64, saved: &Value, force: bool) -> Reply {
+    async fn saved_reply(
+        self: &Arc<Self>,
+        aid: i64,
+        saved: &Value,
+        force: bool,
+        phases: &mut Phases,
+    ) -> Reply {
         let stats = &saved["stats"];
         let ids = serde_json::from_value(saved["achievementIds"].clone()).unwrap_or_default();
         let (body, _) = self
@@ -527,6 +569,7 @@ impl Service {
                 ProfileSource::default(),
                 ids,
                 saved["capturedAt"].clone(),
+                phases,
             )
             .await;
         if body["viewModel"]["risk"].is_null() {
