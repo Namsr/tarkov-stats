@@ -153,6 +153,10 @@ class Receipts(unittest.TestCase):
                   "shootOutDuo", "blastGang:initial") for suffix in ("", ":after-pve")]
         pair = {"generation": 44, "generatedAt": 51}
         arena = [{"scope": scope, **pair} for scope in scopes]
+        arena[0].update(kind="incremental", scopeElapsedMs=380000, ordinalMs=270000, changedMembers=5,
+                        touchedSorts=0, ignored="do-not-log")
+        arena[1].update(kind={"invalid": True}, scopeElapsedMs=-1, ordinalMs=True,
+                        changedMembers=2**53, touchedSorts="do-not-log")
         rows = [{"scope": m, "status": "published", "report": pair.copy()} for m in night.MODES[:2]]
         rows.append({"scope": "arena", "status": "published", "report": {"scopes": arena}})
         args = ({"TARKOVSTATS_NATIVE_ARENA_ARP_SEASON": "initial"},)
@@ -176,6 +180,11 @@ class Receipts(unittest.TestCase):
                      patch.object(night, "query", side_effect=lambda path, sql: db.execute(sql).fetchall()):
                     night.ranks(args)
                     self.assertEqual(event.call_args.kwargs["published"], {s: pair for s in [*night.MODES[:2], *scopes]})
+                    costs = event.call_args.kwargs["arenaScopeCost"]
+                    self.assertEqual(set(costs), set(scopes))
+                    self.assertEqual(costs[scopes[0]], {"kind": "incremental", "scopeElapsedMs": 380000,
+                                                        "ordinalMs": 270000, "changedMembers": 5, "touchedSorts": 0})
+                    self.assertTrue(all(costs[s] == {} for s in scopes[1:]))
 
             run()  # valid incremental: only the timestamp changed
             for kwargs in ({"break_history": True}, {"replay": True}):
