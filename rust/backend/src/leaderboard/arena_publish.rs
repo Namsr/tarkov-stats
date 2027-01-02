@@ -119,6 +119,7 @@ fn publish(
         let season = (mode == "blastGang").then_some(settings.season);
         let confirmed = season.is_some() && settings.season_confirmed;
         for (period, tabs) in [("before-pve", &before), ("after-pve", &after)] {
+            let scope_started = std::time::Instant::now();
             let at = now()?;
             let scope = super::arena_scope(mode, settings.season, period);
             let config = Config {
@@ -245,6 +246,8 @@ fn publish(
                     "incremental"
                 });
                 result["fullReason"] = json!(full);
+                // Excludes shared setup and final commit; includes calibration and ordinal writes.
+                result["scopeElapsedMs"] = json!(scope_started.elapsed().as_millis() as u64);
             }
             result["scope"] = json!(scope);
             results.push(result);

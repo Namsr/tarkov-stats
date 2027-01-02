@@ -81,6 +81,25 @@ pub(crate) async fn load(
     statistic: &str,
     version: u64,
 ) -> Result<crate::cache::Loaded, crate::compute::Failure> {
+    load_scheduled(
+        app,
+        aid,
+        mode,
+        statistic,
+        version,
+        crate::compute::QueueClass::Interactive,
+    )
+    .await
+}
+
+pub(crate) async fn load_scheduled(
+    app: &App,
+    aid: i64,
+    mode: &str,
+    statistic: &str,
+    version: u64,
+    class: crate::compute::QueueClass,
+) -> Result<crate::cache::Loaded, crate::compute::Failure> {
     let key = format!("cohort:arena:{aid}:{mode}:{statistic}:{version}");
     // Match the durable cache key shared by both legacy Arena GET handlers.
     let fallback = json!([
@@ -89,7 +108,9 @@ pub(crate) async fn load(
     ])
     .to_string();
     let job = json!({"kind":"arena","args":[aid,mode,statistic]});
-    app.cache.load(key, fallback, job, crate::now_ms()).await
+    app.cache
+        .load_scheduled(key, fallback, job, crate::now_ms(), class)
+        .await
 }
 
 async fn cohort(
